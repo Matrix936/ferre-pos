@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
   Alert,
   Box,
   Button,
+  Checkbox,
   Dialog,
   DialogActions,
   DialogContent,
@@ -28,6 +29,7 @@ import { AsyncButton } from '../../shared/components/AsyncButton';
 import { TablePager } from '../../shared/components/TablePager';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
 import { useDebouncedValue } from '../../shared/hooks/useDebouncedValue';
+import { useFeedback } from '../../shared/hooks/useFeedback';
 import { dialogActionsSx, dialogContentSx } from '../../shared/ui/patterns';
 import { TicketPreview } from './TicketPreview';
 import { buildEscposLogoRaster } from '../utils/escposLogo';
@@ -58,6 +60,16 @@ interface HistorialVentaDetalle {
   precioVentaPactado: number;
 }
 
+interface DevolucionFormRow {
+  detalleVentaId: string;
+  productoId: string;
+  descripcion: string;
+  cantidadVendida: number;
+  precioVentaPactado: number;
+  cantidad: string;
+  reintegrarStock: boolean;
+}
+
 interface EmpresaConfigFiscal {
   rfc: string;
   razonSocial: string;
@@ -69,6 +81,10 @@ interface EmpresaConfigFiscal {
 interface PerifericosConfig {
   impresoraTickets: string;
   impresoraEtiquetas: string;
+  ticketPaperWidth: number;
+  ticketDensity: number;
+  ticketLogoWidthDots: number;
+  mostrarSubtotalIva: boolean;
   updatedAt: string;
 }
 
@@ -77,10 +93,15 @@ interface HistorialVentasPage {
   total: number;
 }
 
+const toCents = (value: number) => Math.round((Number.isFinite(value) ? value : 0) * 100);
+const fromCents = (value: number) => value / 100;
+const roundMoney = (value: number) => fromCents(toCents(value));
+
 export function HistorialVentasView() {
   const { user } = useAuth();
   const { sucursales, usuarios } = useCatalogos();
   const { logo } = useConfig();
+  const { showFeedback } = useFeedback();
   const isSuperAdmin = user?.role === 'SUPERADMIN';
   const [ventas, setVentas] = useState<HistorialVenta[]>([]);
   const [fechaInicio, setFechaInicio] = useState('');
@@ -97,13 +118,24 @@ export function HistorialVentasView() {
   const [cancelError, setCancelError] = useState('');
   const [printing, setPrinting] = useState(false);
   const [detailError, setDetailError] = useState('');
+  const [openDevolucionDialog, setOpenDevolucionDialog] = useState(false);
+  const [devolucionRows, setDevolucionRows] = useState<DevolucionFormRow[]>([]);
+  const [motivoDevolucion, setMotivoDevolucion] = useState('');
+  const [claveDevolucion, setClaveDevolucion] = useState('');
+  const [loadingDevolucion, setLoadingDevolucion] = useState(false);
+  const [openGarantiaDialog, setOpenGarantiaDialog] = useState(false);
+  const [garantiaDetalleId, setGarantiaDetalleId] = useState('');
+  const [motivoGarantia, setMotivoGarantia] = useState('');
+  const [loadingGarantia, setLoadingGarantia] = useState(false);
   const [empresaConfig, setEmpresaConfig] = useState<EmpresaConfigFiscal | null>(null);
+  const [mostrarSubtotalIva, setMostrarSubtotalIva] = useState(true);
   const [page, setPage] = useState(0);
   const [pageSize, setPageSizeState] = useState(10);
   const [totalRows, setTotalRows] = useState(0);
   const debouncedFolioSearch = useDebouncedValue(folioSearch, 250);
+  const detalleRequestRef = useRef(0);
 
-  const fetchVentas = async () => {
+  const fetchVentas = async (active = () => true) => {
     const filtro = {
       fechaInicio: fechaInicio ? `${fechaInicio}T00:00:00.000Z` : undefined,
       fechaFin: fechaFin ? `${fechaFin}T23:59:59.999Z` : undefined,
@@ -112,34 +144,61 @@ export function HistorialVentasView() {
       folio: debouncedFolioSearch.trim() || undefined,
     };
     const data = await invoke<HistorialVentasPage>('get_historial_ventas_page', { filtro, page, pageSize });
-    setVentas(data.rows);
-    setTotalRows(data.total);
+    if (active()) {
+      setVentas(data.rows);
+      setTotalRows(data.total);
+    }
   };
 
   useEffect(() => {
-    fetchVentas().catch((error) => console.error('Error historial ventas:', error));
+    let active = true;
+    fetchVentas(() => active).catch((error) => console.error('Error historial ventas:', error));
+    return () => {
+      active = false;
+    };
   }, [fechaInicio, fechaFin, sucursalId, usuarioId, user?.sucursalId, isSuperAdmin, debouncedFolioSearch, page, pageSize]);
 
   useEffect(() => {
+    let active = true;
     invoke<EmpresaConfigFiscal | null>('get_empresa_config')
-      .then(setEmpresaConfig)
+      .then((data) => {
+        if (active) setEmpresaConfig(data);
+      })
       .catch((error) => console.error('Error configuración fiscal:', error));
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    invoke<PerifericosConfig>('get_perifericos_config')
+      .then((config) => {
+        if (active) setMostrarSubtotalIva(config.mostrarSubtotalIva ?? true);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
   }, []);
 
   const openDetalle = async (venta: HistorialVenta) => {
+    const requestId = detalleRequestRef.current + 1;
+    detalleRequestRef.current = requestId;
     setSelectedVenta(venta);
     setDetalle([]);
     setDetailError('');
     try {
       const data = await invoke<HistorialVentaDetalle[]>('get_detalle_venta', { ventaId: venta.id });
-      setDetalle(data);
+      if (detalleRequestRef.current === requestId) setDetalle(data);
     } catch (error) {
-      setDetailError(`Error al cargar detalle: ${error}`);
+      if (detalleRequestRef.current === requestId) setDetailError(`Error al cargar detalle: ${error}`);
     }
   };
 
   const handleCloseDetalle = () => {
-    if (printing || loadingCancel) return;
+    if (printing || loadingCancel || loadingDevolucion || loadingGarantia) return;
+    detalleRequestRef.current += 1;
     setSelectedVenta(null);
     setDetalle([]);
     setDetailError('');
@@ -157,10 +216,12 @@ export function HistorialVentasView() {
         throw new Error('No hay impresora de tickets configurada.');
       }
       const sucursal = sucursales.find((item) => item.id === selectedVenta.sucursalId);
-      const logoBytes = await buildEscposLogoRaster(logo, 42).catch(() => undefined);
+      const paperWidth = config.ticketPaperWidth || 42;
+      const logoBytes = await buildEscposLogoRaster(logo, paperWidth, config.ticketLogoWidthDots || 384).catch(() => undefined);
       await invoke('imprimir_ticket_y_abrir_caja', {
         printerName,
-        paperWidth: 42,
+        paperWidth,
+        ticketDensity: config.ticketDensity ?? 2,
         abrirCajon: false,
         ticket: {
           folio: selectedVenta.id.slice(0, 8).toUpperCase(),
@@ -179,14 +240,15 @@ export function HistorialVentasView() {
             marca: item.marca,
             cantidad: item.cantidad,
             precioUnitario: item.precioVentaPactado,
-            importe: item.cantidad * item.precioVentaPactado,
+            importe: roundMoney(item.cantidad * item.precioVentaPactado),
           })),
-          subtotal: selectedVenta.total / 1.16,
+          subtotal: roundMoney(selectedVenta.total / 1.16),
           descuento: 0,
-          total: selectedVenta.total,
-          recibido: selectedVenta.metodoPago === 'EFECTIVO' ? selectedVenta.efectivoRecibido ?? selectedVenta.total : undefined,
-          cambio: selectedVenta.metodoPago === 'EFECTIVO' ? selectedVenta.cambioEntregado ?? 0 : undefined,
+          total: roundMoney(selectedVenta.total),
+          recibido: selectedVenta.metodoPago === 'EFECTIVO' ? roundMoney(selectedVenta.efectivoRecibido ?? selectedVenta.total) : undefined,
+          cambio: selectedVenta.metodoPago === 'EFECTIVO' ? roundMoney(selectedVenta.cambioEntregado ?? 0) : undefined,
           mensaje: '¡Gracias por su compra!',
+          mostrarSubtotalIva,
         },
       });
     } catch (error) {
@@ -245,6 +307,108 @@ export function HistorialVentasView() {
   };
 
   const cancelacionDisabled = loadingCancel || !motivoCancelacion.trim() || !usuarioAutorizoClave.trim();
+  const openDevolucion = () => {
+    if (!selectedVenta || detalle.length === 0) return;
+    setDevolucionRows(
+      detalle.map((item) => ({
+        detalleVentaId: item.id,
+        productoId: item.productoId,
+        descripcion: item.descripcion,
+        cantidadVendida: item.cantidad,
+        precioVentaPactado: item.precioVentaPactado,
+        cantidad: '',
+        reintegrarStock: true,
+      })),
+    );
+    setMotivoDevolucion('');
+    setClaveDevolucion('');
+    setOpenDevolucionDialog(true);
+  };
+
+  const updateDevolucionRow = (detalleVentaId: string, patch: Partial<DevolucionFormRow>) => {
+    setDevolucionRows((prev) => prev.map((row) => (row.detalleVentaId === detalleVentaId ? { ...row, ...patch } : row)));
+  };
+
+  const devolucionSeleccionada = devolucionRows
+    .map((row) => ({ ...row, cantidadNumber: Number(row.cantidad || 0) }))
+    .filter((row) => Number.isFinite(row.cantidadNumber) && row.cantidadNumber > 0);
+  const totalDevolucionPreview = devolucionSeleccionada.reduce(
+    (sum, row) => sum + roundMoney(row.cantidadNumber * row.precioVentaPactado),
+    0,
+  );
+  const devolucionDisabled =
+    loadingDevolucion ||
+    !motivoDevolucion.trim() ||
+    !claveDevolucion.trim() ||
+    devolucionSeleccionada.length === 0 ||
+    devolucionSeleccionada.some((row) => row.cantidadNumber > row.cantidadVendida);
+
+  const handleRegistrarDevolucion = async () => {
+    if (!selectedVenta || !user || devolucionDisabled) return;
+    setLoadingDevolucion(true);
+    setDetailError('');
+    try {
+      await invoke('registrar_devolucion', {
+        devolucion: {
+          id: crypto.randomUUID(),
+          ventaId: selectedVenta.id,
+          usuarioSolicitoId: user.id,
+          usuarioAutorizoId: user.id,
+          usuarioAutorizoClave: claveDevolucion.trim(),
+          motivo: motivoDevolucion.trim(),
+          fecha: new Date().toISOString(),
+          detalles: devolucionSeleccionada.map((row) => ({
+            id: crypto.randomUUID(),
+            detalleVentaId: row.detalleVentaId,
+            productoId: row.productoId,
+            cantidad: row.cantidadNumber,
+            reintegrarStock: row.reintegrarStock,
+          })),
+        },
+      });
+      setOpenDevolucionDialog(false);
+      showFeedback('Devolución registrada correctamente.');
+    } catch (error) {
+      showFeedback(`Error al registrar devolución: ${error}`, 'error');
+    } finally {
+      setLoadingDevolucion(false);
+    }
+  };
+
+  const openGarantia = () => {
+    if (detalle.length === 0) return;
+    setGarantiaDetalleId(detalle[0]?.id ?? '');
+    setMotivoGarantia('');
+    setOpenGarantiaDialog(true);
+  };
+
+  const garantiaDisabled = loadingGarantia || !garantiaDetalleId || !motivoGarantia.trim();
+
+  const handleRegistrarGarantia = async () => {
+    if (!selectedVenta || !user || garantiaDisabled) return;
+    const detalleSeleccionado = detalle.find((item) => item.id === garantiaDetalleId);
+    if (!detalleSeleccionado) return;
+    setLoadingGarantia(true);
+    try {
+      await invoke('registrar_garantia', {
+        garantia: {
+          id: crypto.randomUUID(),
+          ventaId: selectedVenta.id,
+          detalleVentaId: detalleSeleccionado.id,
+          productoId: detalleSeleccionado.productoId,
+          usuarioRegistroId: user.id,
+          fechaRegistro: new Date().toISOString(),
+          motivo: motivoGarantia.trim(),
+        },
+      });
+      setOpenGarantiaDialog(false);
+      showFeedback('Garantía registrada correctamente.');
+    } catch (error) {
+      showFeedback(`Error al registrar garantía: ${error}`, 'error');
+    } finally {
+      setLoadingGarantia(false);
+    }
+  };
 
   useDialogHotkeys({
     open: openCancelDialog,
@@ -289,7 +453,7 @@ export function HistorialVentasView() {
 
       <Paper elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider', overflow: 'hidden' }}>
         <TableContainer>
-          <Table>
+          <Table sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
             <TableHead sx={{ bgcolor: 'background.default' }}>
               <TableRow>
                 <TableCell sx={{ fontWeight: 600 }}>Folio</TableCell>
@@ -357,6 +521,7 @@ export function HistorialVentasView() {
                 regimenFiscal={empresaConfig?.regimenFiscal}
                 codigoPostal={sucursales.find((sucursal) => sucursal.id === selectedVenta.sucursalId)?.codigoPostal}
                 logoSrc={logo || undefined}
+                mostrarSubtotalIva={mostrarSubtotalIva}
               />
               <Paper elevation={0} sx={{ p: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider' }}>
                 <Typography variant="subtitle1" sx={{ fontWeight: 800, mb: 1 }}>
@@ -381,6 +546,24 @@ export function HistorialVentasView() {
         </DialogContent>
         <DialogActions sx={dialogActionsSx}>
           <RoleGuard allowedRoles={['SUPERADMIN', 'ADMIN']}>
+            <AsyncButton
+              variant="outlined"
+              onClick={openDevolucion}
+              disabled={!selectedVenta || selectedVenta.estado === 'CANCELADA' || detalle.length === 0 || loadingDevolucion}
+              loading={loadingDevolucion}
+              loadingText="Registrando..."
+            >
+              Devolver
+            </AsyncButton>
+            <AsyncButton
+              variant="outlined"
+              onClick={openGarantia}
+              disabled={!selectedVenta || selectedVenta.estado === 'CANCELADA' || detalle.length === 0 || loadingGarantia}
+              loading={loadingGarantia}
+              loadingText="Registrando..."
+            >
+              Garantía
+            </AsyncButton>
             <AsyncButton
               color="error"
               variant="contained"
@@ -439,6 +622,123 @@ export function HistorialVentasView() {
             loadingText="Cancelando..."
           >
             Confirmar cancelación
+          </AsyncButton>
+        </DialogActions>
+      </Dialog>
+
+      <Dialog open={openDevolucionDialog} onClose={loadingDevolucion ? undefined : () => setOpenDevolucionDialog(false)} maxWidth="md" fullWidth>
+        <DialogTitle>Registrar devolución</DialogTitle>
+        <DialogContent sx={dialogContentSx}>
+          <Alert severity="info">
+            Captura solo las cantidades que regresan. Si el producto vuelve al anaquel, deja activa la casilla de reintegrar stock.
+          </Alert>
+          <TableContainer component={Paper} elevation={0} sx={{ border: '1px solid', borderColor: 'divider' }}>
+            <Table size="small" sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
+              <TableHead>
+                <TableRow>
+                  <TableCell>Producto</TableCell>
+                  <TableCell align="right">Vendido</TableCell>
+                  <TableCell align="right">Devolver</TableCell>
+                  <TableCell align="center">Stock</TableCell>
+                </TableRow>
+              </TableHead>
+              <TableBody>
+                {devolucionRows.map((row) => (
+                  <TableRow key={row.detalleVentaId}>
+                    <TableCell>
+                      <Typography variant="body2" sx={{ fontWeight: 700 }}>{row.descripcion}</Typography>
+                      <Typography variant="caption" color="text.secondary">${row.precioVentaPactado.toFixed(2)} c/u</Typography>
+                    </TableCell>
+                    <TableCell align="right">{row.cantidadVendida}</TableCell>
+                    <TableCell align="right">
+                      <TextField
+                        size="small"
+                        type="number"
+                        value={row.cantidad}
+                        onChange={(event) => updateDevolucionRow(row.detalleVentaId, { cantidad: event.target.value })}
+                        slotProps={{ htmlInput: { min: 0, max: row.cantidadVendida, step: 1 } }}
+                        sx={{ width: 110 }}
+                      />
+                    </TableCell>
+                    <TableCell align="center">
+                      <Checkbox
+                        checked={row.reintegrarStock}
+                        onChange={(event) => updateDevolucionRow(row.detalleVentaId, { reintegrarStock: event.target.checked })}
+                      />
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </TableContainer>
+          <TextField
+            label="Motivo de devolución"
+            value={motivoDevolucion}
+            onChange={(event) => setMotivoDevolucion(event.target.value)}
+            multiline
+            minRows={3}
+            fullWidth
+          />
+          <TextField
+            label="Contraseña/PIN autorizador"
+            type="password"
+            value={claveDevolucion}
+            onChange={(event) => setClaveDevolucion(event.target.value)}
+            fullWidth
+          />
+          <Typography variant="subtitle1" sx={{ fontWeight: 900 }}>
+            Total estimado a devolver: ${roundMoney(totalDevolucionPreview).toFixed(2)}
+          </Typography>
+        </DialogContent>
+        <DialogActions sx={dialogActionsSx}>
+          <Button onClick={() => setOpenDevolucionDialog(false)} disabled={loadingDevolucion}>Cancelar</Button>
+          <AsyncButton
+            variant="contained"
+            onClick={handleRegistrarDevolucion}
+            disabled={devolucionDisabled}
+            loading={loadingDevolucion}
+            loadingText="Registrando..."
+          >
+            Registrar devolución
+          </AsyncButton>
+        </DialogActions>
+      </Dialog>
+
+      <Dialog open={openGarantiaDialog} onClose={loadingGarantia ? undefined : () => setOpenGarantiaDialog(false)} maxWidth="sm" fullWidth>
+        <DialogTitle>Registrar garantía</DialogTitle>
+        <DialogContent sx={dialogContentSx}>
+          <TextField
+            select
+            label="Producto"
+            value={garantiaDetalleId}
+            onChange={(event) => setGarantiaDetalleId(event.target.value)}
+            fullWidth
+          >
+            {detalle.map((item) => (
+              <MenuItem key={item.id} value={item.id}>
+                {item.descripcion}
+              </MenuItem>
+            ))}
+          </TextField>
+          <TextField
+            label="Motivo / falla reportada"
+            value={motivoGarantia}
+            onChange={(event) => setMotivoGarantia(event.target.value)}
+            multiline
+            minRows={4}
+            fullWidth
+          />
+        </DialogContent>
+        <DialogActions sx={dialogActionsSx}>
+          <Button onClick={() => setOpenGarantiaDialog(false)} disabled={loadingGarantia}>Cancelar</Button>
+          <AsyncButton
+            variant="contained"
+            onClick={handleRegistrarGarantia}
+            disabled={garantiaDisabled}
+            loading={loadingGarantia}
+            loadingText="Registrando..."
+          >
+            Registrar garantía
           </AsyncButton>
         </DialogActions>
       </Dialog>

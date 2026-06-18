@@ -6,4 +6,5 @@ export interface Usuario {
   nombre: string;
   role: Role;
   sucursalId: string;
+  activo: boolean;
 }

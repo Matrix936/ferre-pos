@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { Alert, Box, Button } from '@mui/material';
 import DownloadIcon from '@mui/icons-material/Download';
 import { IndicadorFiltro, IndicadorFiltros, IndicadorLoadingBanner, IndicadorPage, MetricCard, MetricGrid, comparisonText, emptyIndicadorFiltro, money, previousPeriodFiltro, toBackendFiltro } from './IndicadoresCommon';
+import { SimpleBarChart, SimpleDonutChart } from '../../shared/components/LazySimpleCharts';
 import { downloadCsv } from '../../shared/utils/csv';
 
 interface IndicadorFinancieroResumen {
@@ -67,6 +68,30 @@ export function IndicadorFinancieroView() {
         <MetricCard label="Compras" value={money(data?.compras ?? 0)} helper={comparisonText(data?.compras ?? 0, previousData?.compras)} />
         <MetricCard label="Cuentas por cobrar" value={money(data?.cuentasPorCobrar ?? 0)} />
       </MetricGrid>
+      <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', lg: '0.9fr 1.1fr' }, mb: 2 }}>
+        <SimpleDonutChart
+          title="Cobros por método"
+          subtitle="Composición de ingresos de ventas"
+          data={[
+            { label: 'Efectivo', value: data?.ventasEfectivo ?? 0, color: '#2E7D32' },
+            { label: 'Tarjeta', value: data?.ventasTarjeta ?? 0, color: '#1976D2' },
+            { label: 'Transferencia', value: data?.ventasTransferencia ?? 0, color: '#00897B' },
+            { label: 'Crédito', value: data?.ventasCredito ?? 0, color: '#ED6C02' },
+          ]}
+          formatValue={money}
+        />
+        <SimpleBarChart
+          title="Flujo operativo"
+          subtitle="Entradas, salidas y obligaciones"
+          data={[
+            { label: 'Ingresos caja', value: data?.ingresosCaja ?? 0, color: '#2E7D32' },
+            { label: 'Egresos caja', value: data?.egresosCaja ?? 0, color: '#D32F2F' },
+            { label: 'Compras', value: data?.compras ?? 0, color: '#ED6C02' },
+            { label: 'Cuentas por cobrar', value: data?.cuentasPorCobrar ?? 0, color: '#9C27B0' },
+          ]}
+          formatValue={money}
+        />
+      </Box>
       <Box sx={{ display: 'flex', justifyContent: 'flex-end' }}>
         <Button
           size="small"

@@ -14,9 +14,9 @@ import { BuildCircle as AjusteIcon } from '@mui/icons-material';
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { ProductoInventario } from '../types';
-import { FeedbackSnackbar } from '../../shared/components/FeedbackSnackbar';
 import { useDebouncedValue } from '../../shared/hooks/useDebouncedValue';
 import { useFeedback } from '../../shared/hooks/useFeedback';
+import { useConfirm } from '../../shared/context/ConfirmContext';
 
 const motivosSugeridos = [
   'Defecto de fábrica',
@@ -40,7 +40,8 @@ export function MermasAjustesView() {
   const [motivo, setMotivo] = useState(motivosSugeridos[0]);
   const [cantidad, setCantidad] = useState('');
   const [loading, setLoading] = useState(false);
-  const { feedbackMessage, feedbackSeverity, showFeedback, closeFeedback } = useFeedback();
+  const { showFeedback } = useFeedback();
+  const { confirmAction } = useConfirm();
 
   const isSuperAdmin = user?.role === 'SUPERADMIN';
   const sucursalTrabajo = isSuperAdmin ? selectedSucursalId : user?.sucursalId ?? '';
@@ -104,6 +105,14 @@ export function MermasAjustesView() {
       return;
     }
 
+    const confirmed = await confirmAction({
+      title: 'Registrar ajuste de inventario',
+      message: `¿Confirmas registrar ${tipoMovimiento} por ${qty} pieza(s) de "${productoSeleccionado.descripcion}"? El stock se actualizará inmediatamente.`,
+      confirmText: 'Registrar',
+      confirmColor: tipoMovimiento === 'AJUSTE_ENTRADA' ? 'primary' : 'warning',
+    });
+    if (!confirmed) return;
+
     setLoading(true);
     try {
       await invoke('registrar_merma_ajuste', {
@@ -145,36 +154,30 @@ export function MermasAjustesView() {
             <TextField label="Sucursal" value={sucursales.find((s) => s.id === sucursalTrabajo)?.nombre || ''} disabled />
           )}
           <Autocomplete
-            freeSolo
             options={productos}
-            getOptionLabel={(option) => (typeof option === 'string' ? option : option.descripcion)}
+            value={productoSeleccionado}
+            getOptionLabel={(option) => option.descripcion}
+            isOptionEqualToValue={(option, value) => option.id === value.id}
             filterOptions={(options) => options}
             noOptionsText="Escribe al menos 3 caracteres para buscar coincidencias"
             inputValue={search}
             onInputChange={(_, value, reason) => {
               if (reason === 'reset') {
-                setSearch('');
+                setSearch(value);
                 setProductos([]);
                 return;
               }
               setSearch(value);
+              if (reason === 'input') {
+                setProductoSeleccionado(null);
+              }
               if (reason !== 'input' || !value.trim()) {
                 setProductos([]);
               }
             }}
             onChange={(_, value) => {
-              if (!value) return;
-              if (typeof value === 'string') {
-                const selected = productos.find((item) =>
-                  item.descripcion.toLowerCase().includes(value.trim().toLowerCase()),
-                );
-                if (selected) {
-                  setProductoSeleccionado(selected);
-                }
-              } else {
-                setProductoSeleccionado(value);
-              }
-              setSearch('');
+              setProductoSeleccionado(value);
+              setSearch(value?.descripcion ?? '');
               setProductos([]);
             }}
             renderOption={(props, option) => (
@@ -195,7 +198,12 @@ export function MermasAjustesView() {
               </Box>
             )}
             renderInput={(params) => (
-              <TextField {...params} label="Buscar producto por descripción, código o clave" fullWidth />
+              <TextField
+                {...params}
+                label="Buscar producto por descripción, código o clave"
+                helperText="Selecciona un producto válido de la lista."
+                fullWidth
+              />
             )}
           />
         </Box>
@@ -231,7 +239,7 @@ export function MermasAjustesView() {
                   : 'Salida de inventario por pérdida, daño o corrección.'
             }
             fullWidth
-            slotProps={{ htmlInput: { min: 0.001, step: '0.001', inputMode: 'decimal' } }}
+            slotProps={{ htmlInput: { min: 0, step: '1', inputMode: 'decimal' } }}
           />
 
           <TextField
@@ -260,7 +268,6 @@ export function MermasAjustesView() {
         </Box>
       </Paper>
 
-      <FeedbackSnackbar message={feedbackMessage} severity={feedbackSeverity} onClose={closeFeedback} />
     </Box>
   );
 }

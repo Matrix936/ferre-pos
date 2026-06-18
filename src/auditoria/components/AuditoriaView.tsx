@@ -1,0 +1,248 @@
+import { invoke } from '@tauri-apps/api/core';
+import {
+  Box,
+  Chip,
+  FormControl,
+  InputLabel,
+  MenuItem,
+  Paper,
+  Select,
+  Stack,
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableRow,
+  TextField,
+  Typography,
+} from '@mui/material';
+import { useEffect, useMemo, useState } from 'react';
+import { useAuth } from '../../auth/context/AuthContext';
+import { useCatalogos } from '../../catalogos/context/CatalogosContext';
+import { TablePager } from '../../shared/components/TablePager';
+import { useFeedback } from '../../shared/hooks/useFeedback';
+
+interface BitacoraItem {
+  id: string;
+  entidadTipo: string;
+  entidadId: string;
+  accion: string;
+  descripcion: string;
+  usuarioId: string;
+  usuarioNombre: string;
+  sucursalId?: string | null;
+  sucursalNombre?: string | null;
+  fecha: string;
+  metadataJson: string;
+}
+
+interface BitacoraPage {
+  rows: BitacoraItem[];
+  total: number;
+}
+
+const entidadOptions = ['VENTA', 'DEVOLUCION', 'GARANTIA', 'ORDEN_COMPRA', 'TRAZABILIDAD', 'APARTADO'];
+const accionOptions = ['CREAR', 'REGISTRAR', 'ACTUALIZAR_ESTADO', 'CAMBIAR_ESTADO'];
+
+function formatDate(value: string) {
+  if (!value) return '-';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return date.toLocaleString('es-MX', { dateStyle: 'short', timeStyle: 'short' });
+}
+
+function normalizeMetadata(value: string) {
+  if (!value || value === '{}') return '';
+  try {
+    return JSON.stringify(JSON.parse(value), null, 0);
+  } catch {
+    return value;
+  }
+}
+
+export function AuditoriaView() {
+  const { user } = useAuth();
+  const { sucursales, usuarios } = useCatalogos();
+  const { showFeedback } = useFeedback();
+  const isSuperAdmin = user?.role === 'SUPERADMIN';
+  const [rows, setRows] = useState<BitacoraItem[]>([]);
+  const [totalRows, setTotalRows] = useState(0);
+  const [page, setPage] = useState(0);
+  const [pageSize, setPageSize] = useState(10);
+  const [loading, setLoading] = useState(false);
+  const [sucursalId, setSucursalId] = useState('');
+  const [usuarioId, setUsuarioId] = useState('');
+  const [entidadTipo, setEntidadTipo] = useState('');
+  const [accion, setAccion] = useState('');
+  const [busqueda, setBusqueda] = useState('');
+  const [fechaInicio, setFechaInicio] = useState('');
+  const [fechaFin, setFechaFin] = useState('');
+
+  const scopedSucursalId = isSuperAdmin ? sucursalId : user?.sucursalId ?? '';
+  const totalPages = Math.max(1, Math.ceil(totalRows / pageSize));
+
+  const usuariosFiltrados = useMemo(() => {
+    if (isSuperAdmin || !user?.sucursalId) return usuarios;
+    return usuarios.filter((usuario) => usuario.sucursalId === user.sucursalId);
+  }, [isSuperAdmin, user?.sucursalId, usuarios]);
+
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    invoke<BitacoraPage>('get_bitacora_auditoria', {
+      filtro: {
+        fechaInicio: fechaInicio || null,
+        fechaFin: fechaFin || null,
+        sucursalId: scopedSucursalId || null,
+        usuarioId: usuarioId || null,
+        entidadTipo: entidadTipo || null,
+        accion: accion || null,
+        busqueda: busqueda.trim() || null,
+      },
+      page,
+      pageSize,
+    })
+      .then((data) => {
+        if (!active) return;
+        setRows(data.rows);
+        setTotalRows(data.total);
+      })
+      .catch((error) => {
+        if (active) showFeedback(`No se pudo cargar la auditoría: ${String(error)}`, 'error');
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [accion, busqueda, entidadTipo, fechaFin, fechaInicio, page, pageSize, scopedSucursalId, showFeedback, usuarioId]);
+
+  const resetPage = () => setPage(0);
+
+  return (
+    <Box sx={{ width: '100%', mt: 2 }}>
+      <Paper elevation={0} sx={{ p: 2.5, border: '1px solid', borderColor: 'divider', borderRadius: 2 }}>
+        <Stack direction={{ xs: 'column', md: 'row' }} spacing={2} sx={{ justifyContent: 'space-between', alignItems: { xs: 'stretch', md: 'center' } }}>
+          <Box>
+            <Typography variant="h5" sx={{ fontWeight: 800 }}>
+              Auditoría operativa
+            </Typography>
+            <Typography variant="body2" color="text.secondary">
+              Trazabilidad de acciones sensibles por usuario, sucursal y módulo.
+            </Typography>
+          </Box>
+          <Chip label={loading ? 'Cargando...' : `${totalRows} eventos`} color={loading ? 'default' : 'primary'} variant="outlined" />
+        </Stack>
+
+        <Box
+          sx={{
+            display: 'grid',
+            gridTemplateColumns: { xs: '1fr', md: 'repeat(4, minmax(0, 1fr))' },
+            gap: 2,
+            mt: 2.5,
+          }}
+        >
+          {isSuperAdmin ? (
+            <FormControl size="small">
+              <InputLabel>Sucursal</InputLabel>
+              <Select label="Sucursal" value={sucursalId} onChange={(event) => { setSucursalId(event.target.value); resetPage(); }}>
+                <MenuItem value="">Todas</MenuItem>
+                {sucursales.map((sucursal) => (
+                  <MenuItem key={sucursal.id} value={sucursal.id}>{sucursal.nombre}</MenuItem>
+                ))}
+              </Select>
+            </FormControl>
+          ) : (
+            <TextField size="small" label="Sucursal" value={sucursales.find((item) => item.id === user?.sucursalId)?.nombre ?? user?.sucursalId ?? ''} disabled />
+          )}
+          <FormControl size="small">
+            <InputLabel>Usuario</InputLabel>
+            <Select label="Usuario" value={usuarioId} onChange={(event) => { setUsuarioId(event.target.value); resetPage(); }}>
+              <MenuItem value="">Todos</MenuItem>
+              {usuariosFiltrados.map((usuario) => (
+                <MenuItem key={usuario.id} value={usuario.id}>{usuario.nombre}</MenuItem>
+              ))}
+            </Select>
+          </FormControl>
+          <FormControl size="small">
+            <InputLabel>Módulo</InputLabel>
+            <Select label="Módulo" value={entidadTipo} onChange={(event) => { setEntidadTipo(event.target.value); resetPage(); }}>
+              <MenuItem value="">Todos</MenuItem>
+              {entidadOptions.map((option) => <MenuItem key={option} value={option}>{option}</MenuItem>)}
+            </Select>
+          </FormControl>
+          <FormControl size="small">
+            <InputLabel>Acción</InputLabel>
+            <Select label="Acción" value={accion} onChange={(event) => { setAccion(event.target.value); resetPage(); }}>
+              <MenuItem value="">Todas</MenuItem>
+              {accionOptions.map((option) => <MenuItem key={option} value={option}>{option}</MenuItem>)}
+            </Select>
+          </FormControl>
+          <TextField size="small" type="date" label="Desde" slotProps={{ inputLabel: { shrink: true } }} value={fechaInicio} onChange={(event) => { setFechaInicio(event.target.value); resetPage(); }} />
+          <TextField size="small" type="date" label="Hasta" slotProps={{ inputLabel: { shrink: true } }} value={fechaFin} onChange={(event) => { setFechaFin(event.target.value); resetPage(); }} />
+          <TextField size="small" label="Buscar" value={busqueda} onChange={(event) => { setBusqueda(event.target.value); resetPage(); }} sx={{ gridColumn: { xs: 'auto', md: 'span 2' } }} />
+        </Box>
+
+        <TableContainer sx={{ mt: 2 }}>
+          <Table size="small" sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
+            <TableHead>
+              <TableRow>
+                <TableCell>Fecha</TableCell>
+                <TableCell>Módulo</TableCell>
+                <TableCell>Acción</TableCell>
+                <TableCell>Descripción</TableCell>
+                <TableCell>Usuario</TableCell>
+                <TableCell>Sucursal</TableCell>
+                <TableCell>Referencia</TableCell>
+              </TableRow>
+            </TableHead>
+            <TableBody>
+              {rows.length === 0 ? (
+                <TableRow>
+                  <TableCell colSpan={7} align="center" sx={{ py: 5, color: 'text.secondary' }}>
+                    {loading ? 'Cargando eventos...' : 'No hay eventos con los filtros actuales.'}
+                  </TableCell>
+                </TableRow>
+              ) : (
+                rows.map((row) => (
+                  <TableRow key={row.id} hover>
+                    <TableCell>{formatDate(row.fecha)}</TableCell>
+                    <TableCell><Chip size="small" label={row.entidadTipo} variant="outlined" /></TableCell>
+                    <TableCell>{row.accion}</TableCell>
+                    <TableCell>{row.descripcion}</TableCell>
+                    <TableCell>{row.usuarioNombre}</TableCell>
+                    <TableCell>{row.sucursalNombre ?? '-'}</TableCell>
+                    <TableCell>
+                      <Typography variant="caption" sx={{ display: 'block' }}>{row.entidadId}</Typography>
+                      {normalizeMetadata(row.metadataJson) && (
+                        <Typography variant="caption" color="text.secondary">{normalizeMetadata(row.metadataJson)}</Typography>
+                      )}
+                    </TableCell>
+                  </TableRow>
+                ))
+              )}
+            </TableBody>
+          </Table>
+        </TableContainer>
+
+        <TablePager
+          page={page}
+          pageSize={pageSize}
+          totalPages={totalPages}
+          totalRows={totalRows}
+          fromRow={totalRows === 0 ? 0 : page * pageSize + 1}
+          toRow={Math.min((page + 1) * pageSize, totalRows)}
+          canPreviousPage={page > 0 && !loading}
+          canNextPage={page + 1 < totalPages && !loading}
+          onPreviousPage={() => setPage((current) => Math.max(current - 1, 0))}
+          onNextPage={() => setPage((current) => Math.min(current + 1, totalPages - 1))}
+          onPageSizeChange={(next) => { setPageSize(next); setPage(0); }}
+          rowLabel="eventos"
+          summary={`Mostrando ${totalRows === 0 ? '0' : page * pageSize + 1}-${Math.min((page + 1) * pageSize, totalRows)} de ${totalRows} eventos`}
+        />
+      </Paper>
+    </Box>
+  );
+}

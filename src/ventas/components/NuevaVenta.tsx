@@ -14,6 +14,7 @@ import {
   DialogContent,
   DialogTitle,
   FormControlLabel,
+  InputAdornment,
   List,
   ListItemButton,
   ListItemText,
@@ -43,19 +44,23 @@ import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { useConfig } from '../../config/context/ConfigContext';
 import { Cliente, ProductoInventario, RegistrarVentaPayload } from '../../inventario/types';
 import { AsyncButton } from '../../shared/components/AsyncButton';
-import { FeedbackSeverity, FeedbackSnackbar } from '../../shared/components/FeedbackSnackbar';
+import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
 import { TablePager } from '../../shared/components/TablePager';
 import { useBarcodeScanner } from '../../shared/hooks/useBarcodeScanner';
 import { useDebouncedValue } from '../../shared/hooks/useDebouncedValue';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
+import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { dialogActionsSx, dialogContentSx } from '../../shared/ui/patterns';
+import { findProductoBySearchText } from '../../inventario/utils/productSearch';
 import { buildEscposLogoRaster } from '../utils/escposLogo';
 
 interface VentaRow {
   productoId: string;
+  codigoProveedor?: string;
   descripcion: string;
   marca: string;
+  unidad: string;
   cantidad: string;
   precioVenta: string;
   precioOriginal?: number | null;
@@ -94,6 +99,10 @@ interface CajaActualResumen {
 interface PerifericosConfig {
   impresoraTickets: string;
   impresoraEtiquetas: string;
+  ticketPaperWidth: number;
+  ticketDensity: number;
+  ticketLogoWidthDots: number;
+  mostrarSubtotalIva: boolean;
   updatedAt: string;
 }
 
@@ -108,10 +117,32 @@ interface EmpresaConfigFiscal {
 const toCents = (value: number) => Math.round((Number.isFinite(value) ? value : 0) * 100);
 const fromCents = (value: number) => value / 100;
 const formatMoney = (value: number) => `$${fromCents(toCents(value)).toFixed(2)}`;
+const CAJA_STATUS_TIMEOUT_MS = 8_000;
+
+const withTimeout = <T,>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> =>
+  new Promise<T>((resolve, reject) => {
+    const timeoutId = window.setTimeout(() => reject(new Error(message)), timeoutMs);
+    promise.then(
+      (value) => {
+        window.clearTimeout(timeoutId);
+        resolve(value);
+      },
+      (error) => {
+        window.clearTimeout(timeoutId);
+        reject(error);
+      },
+    );
+  });
+
 const getPrecioOriginal = (row: VentaRow) => Number(row.precioOriginal || row.precioVenta || 0);
 const getPrecioFinal = (row: VentaRow) => Number(row.precioVenta || 0);
 const getDescuentoUnitario = (row: VentaRow) => Math.max(0, getPrecioOriginal(row) - getPrecioFinal(row));
 const isPrecioMayoreo = (row: VentaRow) => row.tipoPrecioVendido?.includes('MAYOREO') ?? false;
+const getMotivoDescuento = (row: VentaRow) => {
+  if (row.nombrePromo) return { label: row.nombrePromo, color: 'success' as const };
+  if (isPrecioMayoreo(row)) return { label: 'Mayoreo', color: 'primary' as const };
+  return null;
+};
 const precioConPromo = (precio: number, tipo?: string | null, valor?: number | null) => {
   if (!tipo || !valor || valor <= 0) return precio;
   if (tipo === 'PORCENTAJE') return fromCents(toCents(precio * (1 - valor / 100)));
@@ -148,9 +179,53 @@ const resolvePrecioVentaRow = (row: VentaRow, cantidad: number) => {
   }
   return aplicarPromoPreview(row, precioMostrador, 'MOSTRADOR');
 };
-const isValidQuantity = (value: string) => {
+const ventaRowFromProducto = (producto: ProductoInventario, cantidad: number): VentaRow => {
+  const baseRow: VentaRow = {
+    productoId: producto.id,
+    codigoProveedor: producto.codigoProveedor,
+    descripcion: producto.descripcion,
+    marca: producto.marca,
+    unidad: producto.unidad || 'Pieza',
+    cantidad: String(cantidad),
+    precioVenta: String(producto.precioVenta ?? 0),
+    precioOriginal: producto.precioOriginal ?? null,
+    precioDescontado: producto.precioDescontado ?? null,
+    nombrePromo: producto.nombrePromo ?? null,
+    promocionId: producto.promocionId ?? null,
+    promoTipoDescuento: producto.promoTipoDescuento ?? null,
+    promoValor: producto.promoValor ?? null,
+    costoPromedio: producto.costoPromedio ?? 0,
+    precioMostrador: producto.precioOriginal ?? producto.precioVenta ?? 0,
+    precio1: producto.precio1 ?? 0,
+    precio2: producto.precio2 ?? 0,
+    precio3: producto.precio3 ?? 0,
+    precio4: producto.precio4 ?? 0,
+    mayoreoApartir: producto.mayoreoApartir ?? 0,
+    aGranel: producto.aGranel ?? false,
+    noEnCatalogo: producto.noEnCatalogo ?? false,
+    ventasNegativas: producto.ventasNegativas ?? false,
+    tipoPrecioVendido: producto.nombrePromo ? 'MOSTRADOR+PROMO' : 'MOSTRADOR',
+  };
+  const resolved = resolvePrecioVentaRow(baseRow, cantidad);
+  return {
+    ...baseRow,
+    precioVenta: String(resolved.precioVenta),
+    precioOriginal: resolved.precioOriginal,
+    tipoPrecioVendido: resolved.tipoPrecioVendido,
+  };
+};
+const normalizeQuantityInput = (value: string, allowDecimal: boolean) => {
+  const normalized = value.replace(',', '.');
+  if (allowDecimal || normalized.trim() === '') return normalized;
+  const parsed = Number(normalized);
+  if (!Number.isFinite(parsed)) return normalized;
+  return String(Math.max(0, Math.round(parsed)));
+};
+
+const isValidQuantity = (value: string, allowDecimal = true) => {
   const trimmed = value.trim();
-  if (!/^\d+(\.\d{0,3})?$/.test(trimmed)) return false;
+  const pattern = allowDecimal ? /^\d+(\.\d{0,3})?$/ : /^\d+$/;
+  if (!pattern.test(trimmed)) return false;
   const parsed = Number(trimmed);
   return Number.isFinite(parsed) && parsed > 0;
 };
@@ -226,20 +301,22 @@ export function NuevaVenta() {
   const { user } = useAuth();
   const { sucursales } = useCatalogos();
   const { logo } = useConfig();
+  const { showFeedback } = useFeedback();
   const [carrito, setCarrito] = useState<VentaRow[]>([]);
   const [busqueda, setBusqueda] = useState('');
   const [opcionesBusqueda, setOpcionesBusqueda] = useState<ProductoInventario[]>([]);
+  const [resolviendoBusqueda, setResolviendoBusqueda] = useState(false);
   const [metodoPago, setMetodoPago] = useState('EFECTIVO');
   const [clientes, setClientes] = useState<Cliente[]>([]);
   const [clienteId, setClienteId] = useState('');
+  const [proyectoId, setProyectoId] = useState('');
+  const [proyectos, setProyectos] = useState<{ id: string; nombre: string; clienteId: string }[]>([]);
   const [requiereFactura, setRequiereFactura] = useState(false);
   const [clienteRapidoNombre, setClienteRapidoNombre] = useState('');
   const [clienteRapidoTelefono, setClienteRapidoTelefono] = useState('');
   const [clienteRapidoDomicilio, setClienteRapidoDomicilio] = useState('');
   const [openCobrar, setOpenCobrar] = useState(false);
   const [efectivoRecibido, setEfectivoRecibido] = useState('');
-  const [snackbar, setSnackbar] = useState('');
-  const [snackbarSeverity, setSnackbarSeverity] = useState<FeedbackSeverity>('success');
   const [loading, setLoading] = useState(false);
   const [openConfirmarVenta, setOpenConfirmarVenta] = useState(false);
   const [recordarConfirmacionVenta, setRecordarConfirmacionVenta] = useState(false);
@@ -249,53 +326,117 @@ export function NuevaVenta() {
   const [openRecuperar, setOpenRecuperar] = useState(false);
   const [cajaAbierta, setCajaAbierta] = useState(false);
   const [checkingCaja, setCheckingCaja] = useState(true);
+  const [cajaCheckError, setCajaCheckError] = useState('');
   const [openVentaRapida, setOpenVentaRapida] = useState(false);
   const [ventaRapidaDescripcion, setVentaRapidaDescripcion] = useState('');
   const [ventaRapidaCantidad, setVentaRapidaCantidad] = useState('1');
   const [ventaRapidaPrecio, setVentaRapidaPrecio] = useState('');
+  const [productoGranel, setProductoGranel] = useState<ProductoInventario | null>(null);
+  const [cantidadGranel, setCantidadGranel] = useState('');
+  const [importeGranel, setImporteGranel] = useState('');
   const [selectedRowIndex, setSelectedRowIndex] = useState<number | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const referenciaInputRef = useRef<HTMLInputElement>(null);
   const efectivoInputRef = useRef<HTMLInputElement>(null);
   const lastProductoAddedRef = useRef<{ id: string; at: number } | null>(null);
+  const focusTimeoutRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const cajaRequestIdRef = useRef(0);
+  const prepararCobroLockRef = useRef(false);
+  const resolviendoBusquedaLockRef = useRef(false);
+  const confirmarCobroLockRef = useRef(false);
+  const shortcutHandlerRef = useRef<(event: KeyboardEvent) => void>(() => {});
 
   const sucursalId = user?.sucursalId ?? '';
   const canUseCredito = user?.role === 'SUPERADMIN' || user?.role === 'ADMIN';
   const canUseVentaRapida = canUseCredito;
   const busquedaDebounced = useDebouncedValue(busqueda, 300);
 
-  const fetchCajaActual = async () => {
-    setCheckingCaja(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      cajaRequestIdRef.current += 1;
+      if (focusTimeoutRef.current !== null) {
+        window.clearTimeout(focusTimeoutRef.current);
+      }
+    };
+  }, []);
+
+  const fetchCajaActual = useCallback(async () => {
+    const requestId = cajaRequestIdRef.current + 1;
+    cajaRequestIdRef.current = requestId;
+    const isCurrentRequest = () =>
+      mountedRef.current && cajaRequestIdRef.current === requestId;
+
+    if (isCurrentRequest()) {
+      setCheckingCaja(true);
+      setCajaCheckError('');
+    }
     if (!user?.id || !sucursalId) {
-      setCajaAbierta(false);
-      setCheckingCaja(false);
+      if (isCurrentRequest()) {
+        setCajaAbierta(false);
+        setCheckingCaja(false);
+      }
       return;
     }
     try {
-      const data = await invoke<CajaActualResumen | null>('get_caja_actual', {
-        usuarioId: user.id,
-        sucursalId,
-      });
-      setCajaAbierta(Boolean(data && data.sesion.estado === 'ABIERTA'));
-    } finally {
-      setCheckingCaja(false);
-    }
-  };
-
-  useEffect(() => {
-    fetchCajaActual().catch((error) => {
+      const data = await withTimeout(
+        invoke<CajaActualResumen | null>('get_caja_actual', {
+          usuarioId: user.id,
+          sucursalId,
+        }),
+        CAJA_STATUS_TIMEOUT_MS,
+        'La consulta de caja tardó demasiado. Intenta nuevamente.',
+      );
+      if (isCurrentRequest()) {
+        setCajaAbierta(Boolean(data && data.sesion.estado === 'ABIERTA'));
+      }
+    } catch (error) {
       console.error('Error caja actual:', error);
-      setCajaAbierta(false);
-      setCheckingCaja(false);
-    });
-  }, [user?.id, sucursalId]);
+      if (isCurrentRequest()) {
+        setCajaAbierta(false);
+        setCajaCheckError(
+          error instanceof Error
+            ? error.message
+            : 'No se pudo verificar el estado de caja.',
+        );
+      }
+    } finally {
+      if (isCurrentRequest()) {
+        setCheckingCaja(false);
+      }
+    }
+  }, [sucursalId, user?.id]);
 
   useEffect(() => {
-    if (!canUseCredito) return;
+    void fetchCajaActual();
+  }, [fetchCajaActual]);
+
+  useEffect(() => {
+    if (!canUseCredito) return undefined;
+    let active = true;
     invoke<Cliente[]>('get_clientes')
-      .then((data) => setClientes(data))
+      .then((data) => {
+        if (active) setClientes(data);
+      })
       .catch((error) => console.error('Error clientes:', error));
+    return () => {
+      active = false;
+    };
   }, [canUseCredito]);
+
+  useEffect(() => {
+    let active = true;
+    invoke<{ id: string; nombre: string; clienteId: string }[]>('get_proyectos', { clienteId: null })
+      .then((data) => {
+        if (active) setProyectos(data);
+      })
+      .catch((error) => console.error('Error proyectos:', error));
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const total = useMemo(
     () =>
@@ -349,7 +490,7 @@ export function NuevaVenta() {
 
   const cambio = useMemo(() => fromCents(toCents(Number(efectivoRecibido || 0)) - toCents(total)), [efectivoRecibido, total]);
   const carritoInvalido = useMemo(
-    () => carrito.some((row) => !isValidQuantity(row.cantidad) || !isValidMoney(row.precioVenta)),
+    () => carrito.some((row) => !isValidQuantity(row.cantidad, Boolean(row.aGranel)) || !isValidMoney(row.precioVenta)),
     [carrito],
   );
   const efectivoFormatoInvalido = metodoPago === 'EFECTIVO' && !/^\d+(\.\d{0,2})?$/.test(efectivoRecibido.trim() || '0');
@@ -364,84 +505,93 @@ export function NuevaVenta() {
     (metodoPago === 'CREDITO' && (!clienteId || creditoInsuficiente));
 
   const focusSearch = () => {
-    window.setTimeout(() => searchInputRef.current?.focus(), 0);
+    if (focusTimeoutRef.current !== null) {
+      window.clearTimeout(focusTimeoutRef.current);
+    }
+    focusTimeoutRef.current = window.setTimeout(() => {
+      searchInputRef.current?.focus();
+      focusTimeoutRef.current = null;
+    }, 0);
   };
 
   const showToast = (message: string, severity: 'success' | 'info' | 'warning' | 'error' = 'success') => {
-    setSnackbarSeverity(severity);
-    setSnackbar(message);
+    showFeedback(message, severity);
   };
 
-  const addProducto = (producto: ProductoInventario) => {
+  const commitProducto = (producto: ProductoInventario, cantidadAgregada: number) => {
     setCarrito((prev) => {
       const idx = prev.findIndex((item) => item.productoId === producto.id);
       if (idx >= 0) {
         setSelectedRowIndex(idx);
         return prev.map((item, index) => {
           if (index !== idx) return item;
-          const cantidad = Number(item.cantidad || 0) + 1;
-          const baseRow: VentaRow = {
-            ...item,
-            descripcion: producto.descripcion,
-            marca: producto.marca,
-            cantidad: String(cantidad),
-            precioVenta: String(producto.precioVenta ?? item.precioVenta ?? 0),
-            precioOriginal: producto.precioOriginal ?? null,
-            precioDescontado: producto.precioDescontado ?? null,
-            nombrePromo: producto.nombrePromo ?? null,
-            promocionId: producto.promocionId ?? null,
-            promoTipoDescuento: producto.promoTipoDescuento ?? null,
-            promoValor: producto.promoValor ?? null,
-            costoPromedio: producto.costoPromedio ?? 0,
-            precioMostrador: producto.precioOriginal ?? producto.precioVenta ?? 0,
-            precio1: producto.precio1 ?? 0,
-            precio2: producto.precio2 ?? 0,
-            precio3: producto.precio3 ?? 0,
-            precio4: producto.precio4 ?? 0,
-            mayoreoApartir: producto.mayoreoApartir ?? 0,
-            aGranel: producto.aGranel ?? false,
-            noEnCatalogo: producto.noEnCatalogo ?? false,
-            ventasNegativas: producto.ventasNegativas ?? false,
-            tipoPrecioVendido: producto.nombrePromo ? 'MOSTRADOR+PROMO' : 'MOSTRADOR',
-          };
-          const resolved = resolvePrecioVentaRow(baseRow, cantidad);
-          return {
-            ...baseRow,
-            precioVenta: String(resolved.precioVenta),
-            precioOriginal: resolved.precioOriginal,
-            tipoPrecioVendido: resolved.tipoPrecioVendido,
-          };
+          const cantidad = Number(item.cantidad || 0) + cantidadAgregada;
+          return ventaRowFromProducto(
+            {
+              ...producto,
+              precioVenta: producto.precioVenta ?? Number(item.precioVenta || 0),
+              precioOriginal: producto.precioOriginal ?? item.precioOriginal,
+            },
+            cantidad,
+          );
         });
       }
       setSelectedRowIndex(prev.length);
       return [
         ...prev,
-        {
-          productoId: producto.id,
-          descripcion: producto.descripcion,
-          marca: producto.marca,
-          cantidad: '1',
-          precioVenta: String(producto.precioVenta ?? 0),
-          precioOriginal: producto.precioOriginal ?? null,
-          precioDescontado: producto.precioDescontado ?? null,
-          nombrePromo: producto.nombrePromo ?? null,
-          promocionId: producto.promocionId ?? null,
-          promoTipoDescuento: producto.promoTipoDescuento ?? null,
-          promoValor: producto.promoValor ?? null,
-          costoPromedio: producto.costoPromedio ?? 0,
-          precioMostrador: producto.precioOriginal ?? producto.precioVenta ?? 0,
-          precio1: producto.precio1 ?? 0,
-          precio2: producto.precio2 ?? 0,
-          precio3: producto.precio3 ?? 0,
-          precio4: producto.precio4 ?? 0,
-          mayoreoApartir: producto.mayoreoApartir ?? 0,
-          aGranel: producto.aGranel ?? false,
-          noEnCatalogo: producto.noEnCatalogo ?? false,
-          ventasNegativas: producto.ventasNegativas ?? false,
-          tipoPrecioVendido: producto.nombrePromo ? 'MOSTRADOR+PROMO' : 'MOSTRADOR',
-        },
+        ventaRowFromProducto(producto, cantidadAgregada),
       ];
     });
+  };
+
+  const closeCapturaGranel = () => {
+    setProductoGranel(null);
+    setCantidadGranel('');
+    setImporteGranel('');
+    focusSearch();
+  };
+
+  const handleCantidadGranelChange = (value: string) => {
+    setCantidadGranel(value);
+    const cantidad = Number(value);
+    const precio = Number(productoGranel?.precioVenta || 0);
+    if (!value || !Number.isFinite(cantidad) || cantidad <= 0 || precio <= 0) {
+      setImporteGranel('');
+      return;
+    }
+    setImporteGranel((cantidad * precio).toFixed(2));
+  };
+
+  const handleImporteGranelChange = (value: string) => {
+    setImporteGranel(value);
+    const importe = Number(value);
+    const precio = Number(productoGranel?.precioVenta || 0);
+    if (!value || !Number.isFinite(importe) || importe <= 0 || precio <= 0) {
+      setCantidadGranel('');
+      return;
+    }
+    setCantidadGranel((importe / precio).toFixed(3));
+  };
+
+  const handleConfirmarGranel = () => {
+    if (!productoGranel) return;
+    const cantidad = Number(cantidadGranel);
+    if (!Number.isFinite(cantidad) || cantidad <= 0) {
+      showToast('Captura una cantidad o importe válido.', 'warning');
+      return;
+    }
+    commitProducto(productoGranel, Number(cantidad.toFixed(3)));
+    closeCapturaGranel();
+  };
+
+  const addProducto = (producto: ProductoInventario) => {
+    if (Boolean(producto.aGranel)) {
+      setProductoGranel(producto);
+      setCantidadGranel('');
+      setImporteGranel('');
+      return;
+    }
+    commitProducto(producto, 1);
   };
 
   const refreshCarritoPromociones = async () => {
@@ -463,44 +613,25 @@ export function NuevaVenta() {
         if (row.productoId === 'VENTA-DIVERSA') return row;
         const producto = index.get(row.productoId);
         if (!producto) return row;
-        const baseRow: VentaRow = {
-          ...row,
-          descripcion: producto.descripcion,
-          marca: producto.marca,
-          precioVenta: String(producto.precioVenta ?? row.precioVenta ?? 0),
-          precioOriginal: producto.precioOriginal ?? null,
-          precioDescontado: producto.precioDescontado ?? null,
-          nombrePromo: producto.nombrePromo ?? null,
-          promocionId: producto.promocionId ?? null,
-          promoTipoDescuento: producto.promoTipoDescuento ?? null,
-          promoValor: producto.promoValor ?? null,
-          costoPromedio: producto.costoPromedio ?? 0,
-          precioMostrador: producto.precioOriginal ?? producto.precioVenta ?? 0,
-          precio1: producto.precio1 ?? 0,
-          precio2: producto.precio2 ?? 0,
-          precio3: producto.precio3 ?? 0,
-          precio4: producto.precio4 ?? 0,
-          mayoreoApartir: producto.mayoreoApartir ?? 0,
-          aGranel: producto.aGranel ?? false,
-          noEnCatalogo: producto.noEnCatalogo ?? false,
-          ventasNegativas: producto.ventasNegativas ?? false,
-        };
-        const resolved = resolvePrecioVentaRow(baseRow, Number(baseRow.cantidad || 0));
-        return { ...baseRow, precioVenta: String(resolved.precioVenta), precioOriginal: resolved.precioOriginal, tipoPrecioVendido: resolved.tipoPrecioVendido };
+        return ventaRowFromProducto(producto, Number(row.cantidad || 0));
       }),
     );
   };
 
   const prepararCobro = async () => {
+    if (prepararCobroLockRef.current) return;
     if (loading || checkingCaja || carrito.length === 0 || !cajaAbierta) return;
     if (carritoInvalido) {
       showToast('Revisa cantidades y precios antes de cobrar.', 'warning');
       return;
     }
+    prepararCobroLockRef.current = true;
     try {
       await refreshCarritoPromociones();
     } catch (error) {
       console.error('Error refrescando promociones antes de cobrar:', error);
+    } finally {
+      prepararCobroLockRef.current = false;
     }
     setOpenCobrar(true);
   };
@@ -579,31 +710,72 @@ export function NuevaVenta() {
     };
   }, [sucursalId, busquedaDebounced]);
 
-  const handleAgregarDesdeBusqueda = (rawValue: string) => {
-    const q = rawValue.trim().toLowerCase();
-    if (!q) return;
-    const producto = opcionesBusqueda.find(
+  const resolveProductoBusqueda = async (rawValue: string) => {
+    const query = rawValue.trim();
+    if (!query || !sucursalId) return null;
+
+    const normalizedQuery = query.toLowerCase();
+    const exactLocalMatch = opcionesBusqueda.find(
       (item) =>
-        item.descripcion.toLowerCase().includes(q) ||
-        item.codigoBarras.toLowerCase().includes(q) ||
-        item.codigoProveedor.toLowerCase().includes(q) ||
-        item.claveProducto.toLowerCase().includes(q),
+        item.codigoBarras.toLowerCase() === normalizedQuery ||
+        item.codigoProveedor.toLowerCase() === normalizedQuery ||
+        item.claveProducto.toLowerCase() === normalizedQuery ||
+        item.id.toLowerCase() === normalizedQuery,
     );
-    if (!producto) {
-      showToast('No se encontró el producto.', 'warning');
-      return;
+    if (exactLocalMatch) return exactLocalMatch;
+
+    if (query === busquedaDebounced.trim()) {
+      const localMatch = findProductoBySearchText(opcionesBusqueda, query);
+      if (localMatch) return localMatch;
     }
-    addProductoFromSearch(producto);
-    setBusqueda('');
-    setOpcionesBusqueda([]);
+
+    const data = await invoke<ProductoInventario[]>('buscar_productos_por_sucursal', {
+      sucursalId,
+      query,
+    });
+    return (
+      data.find(
+        (item) =>
+          item.codigoBarras.toLowerCase() === normalizedQuery ||
+          item.codigoProveedor.toLowerCase() === normalizedQuery ||
+          item.claveProducto.toLowerCase() === normalizedQuery ||
+          item.id.toLowerCase() === normalizedQuery,
+      ) ??
+      findProductoBySearchText(data, query) ??
+      null
+    );
+  };
+
+  const handleAgregarDesdeBusqueda = async (rawValue: string) => {
+    if (resolviendoBusquedaLockRef.current) return;
+    if (resolviendoBusqueda) return;
+    resolviendoBusquedaLockRef.current = true;
+    setResolviendoBusqueda(true);
+    try {
+      const producto = await resolveProductoBusqueda(rawValue);
+      if (!producto) {
+        showToast('No se encontró un producto válido para agregar.', 'warning');
+        return;
+      }
+      addProductoFromSearch(producto);
+      setBusqueda('');
+      setOpcionesBusqueda([]);
+    } catch (error) {
+      console.error('Error resolviendo producto:', error);
+      showToast(`Error al buscar producto: ${error}`, 'error');
+    } finally {
+      resolviendoBusquedaLockRef.current = false;
+      setResolviendoBusqueda(false);
+    }
   };
 
   const updateRow = (productoId: string, field: 'cantidad', value: string) => {
     setCarrito((prev) =>
       prev.map((row) => {
         if (row.productoId !== productoId) return row;
-        const updated = { ...row, [field]: value };
-        const cantidad = Number(value || 0);
+        const normalizedValue = normalizeQuantityInput(value, Boolean(row.aGranel));
+        const updated = { ...row, [field]: normalizedValue };
+        const cantidad = Number(normalizedValue || 0);
         if (!Number.isFinite(cantidad) || cantidad <= 0) return updated;
         const resolved = resolvePrecioVentaRow(updated, cantidad);
         return {
@@ -664,6 +836,7 @@ export function NuevaVenta() {
               ? {
                   ...row,
                   descripcion: row.descripcion || ventaRapidaDescripcion.trim(),
+                  unidad: row.unidad || producto.unidad || 'Pieza',
                   cantidad: String(Number(row.cantidad || 0) + cantidad),
                   precioVenta: String(precioNormalizado),
                   precioOriginal: precioNormalizado,
@@ -679,6 +852,7 @@ export function NuevaVenta() {
             productoId: producto.id,
             descripcion: ventaRapidaDescripcion.trim(),
             marca: producto.marca || 'Sin marca',
+            unidad: producto.unidad || 'Pieza',
             cantidad: String(cantidad),
             precioVenta: String(precioNormalizado),
             precioOriginal: precioNormalizado,
@@ -740,10 +914,12 @@ export function NuevaVenta() {
       throw new Error('No hay impresora de tickets configurada.');
     }
     const sucursal = sucursales.find((item) => item.id === venta.sucursalId);
-    const logoBytes = await buildEscposLogoRaster(logo, 42).catch(() => undefined);
+    const paperWidth = config.ticketPaperWidth || 42;
+    const logoBytes = await buildEscposLogoRaster(logo, paperWidth, config.ticketLogoWidthDots || 384).catch(() => undefined);
     await invoke('imprimir_ticket_y_abrir_caja', {
       printerName,
-      paperWidth: 42,
+      paperWidth,
+      ticketDensity: config.ticketDensity ?? 2,
       abrirCajon: metodoPago === 'EFECTIVO',
       ticket: {
         folio: venta.id.slice(0, 8).toUpperCase(),
@@ -774,6 +950,7 @@ export function NuevaVenta() {
         recibido: metodoPago === 'EFECTIVO' ? fromCents(toCents(Number(efectivoRecibido || 0))) : undefined,
         cambio: metodoPago === 'EFECTIVO' ? fromCents(toCents(Math.max(cambio, 0))) : undefined,
         mensaje: 'Gracias por su compra',
+        mostrarSubtotalIva: config.mostrarSubtotalIva ?? true,
       },
     });
     return printerName;
@@ -787,6 +964,7 @@ export function NuevaVenta() {
   };
 
   const confirmarCobro = async (confirmacionForzada = false) => {
+    if (confirmarCobroLockRef.current) return;
     if (loading) return;
     if (!user?.id || !sucursalId || carrito.length === 0) return;
     if (!cajaAbierta) {
@@ -818,6 +996,7 @@ export function NuevaVenta() {
       return;
     }
 
+    confirmarCobroLockRef.current = true;
     setLoading(true);
     try {
       const payload: RegistrarVentaPayload = {
@@ -833,6 +1012,7 @@ export function NuevaVenta() {
         clienteRapidoTelefono: clienteRapidoTelefono.trim() || undefined,
         clienteRapidoDomicilio: clienteRapidoDomicilio.trim() || undefined,
         requiereFactura,
+        proyectoId: proyectoId || undefined,
         detalles: carrito.map((row) => ({
           id: crypto.randomUUID(),
           productoId: row.productoId,
@@ -854,12 +1034,13 @@ export function NuevaVenta() {
       setOpenCobrar(false);
       setOpenConfirmarVenta(false);
       clearVenta();
-      fetchCajaActual().catch((error) => console.error('Error caja actual:', error));
+      void fetchCajaActual();
       focusSearch();
     } catch (error) {
       console.error('Error al registrar venta:', error);
       showToast(`Error al registrar venta: ${error}`, 'error');
     } finally {
+      confirmarCobroLockRef.current = false;
       setLoading(false);
     }
   };
@@ -867,6 +1048,11 @@ export function NuevaVenta() {
   const esperaDisabled = !referenciaEspera.trim();
   const ventaRapidaDisabled =
     !ventaRapidaDescripcion.trim() || Number(ventaRapidaCantidad || 0) <= 0 || Number(ventaRapidaPrecio || 0) <= 0;
+  const capturaGranelDisabled =
+    !productoGranel ||
+    !Number.isFinite(Number(cantidadGranel)) ||
+    Number(cantidadGranel) <= 0 ||
+    Number(productoGranel.precioVenta || 0) <= 0;
   useDialogHotkeys({
     open: openEspera,
     disabled: esperaDisabled,
@@ -878,6 +1064,12 @@ export function NuevaVenta() {
     disabled: ventaRapidaDisabled,
     onConfirm: handleAgregarVentaRapida,
     onCancel: () => setOpenVentaRapida(false),
+  });
+  useDialogHotkeys({
+    open: Boolean(productoGranel),
+    disabled: capturaGranelDisabled,
+    onConfirm: handleConfirmarGranel,
+    onCancel: closeCapturaGranel,
   });
   useDialogHotkeys({
     open: openCobrar,
@@ -899,18 +1091,22 @@ export function NuevaVenta() {
 
   useEffect(() => {
     if (openEspera) {
-      window.setTimeout(() => referenciaInputRef.current?.focus(), 0);
+      const timeoutId = window.setTimeout(() => referenciaInputRef.current?.focus(), 0);
+      return () => window.clearTimeout(timeoutId);
     }
+    return undefined;
   }, [openEspera]);
 
   useEffect(() => {
     if (openCobrar && metodoPago === 'EFECTIVO') {
-      window.setTimeout(() => efectivoInputRef.current?.focus(), 0);
+      const timeoutId = window.setTimeout(() => efectivoInputRef.current?.focus(), 0);
+      return () => window.clearTimeout(timeoutId);
     }
+    return undefined;
   }, [openCobrar, metodoPago]);
 
   useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
+    shortcutHandlerRef.current = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
       const isTyping = target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA' || target?.getAttribute('role') === 'combobox';
       const key = event.key.toUpperCase();
@@ -940,6 +1136,10 @@ export function NuevaVenta() {
 
       if (!key.startsWith('F')) return;
 
+      if (productoGranel && key !== 'F2') {
+        return;
+      }
+
       if (key === 'F1') {
         event.preventDefault();
         if (canUseVentaRapida) setOpenVentaRapida(true);
@@ -952,6 +1152,9 @@ export function NuevaVenta() {
         setOpenEspera(false);
         setOpenRecuperar(false);
         setOpenVentaRapida(false);
+        setProductoGranel(null);
+        setCantidadGranel('');
+        setImporteGranel('');
         focusSearch();
         return;
       }
@@ -1007,10 +1210,13 @@ export function NuevaVenta() {
         }
       }
     };
+  });
 
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => shortcutHandlerRef.current(event);
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [carrito, selectedRowIndex, busqueda, clienteId, efectivoRecibido, openConfirmarVenta, openCobrar, openEspera, openVentaRapida, metodoPago, cambio, total, loading, checkingCaja, cajaAbierta, canUseVentaRapida, ventaRapidaDescripcion, ventaRapidaCantidad, ventaRapidaPrecio, carritoInvalido, efectivoFormatoInvalido, creditoInsuficiente]);
+  }, []);
 
   return (
     <Box sx={{ width: '100%', mt: 2, height: 'calc(100vh - 112px)', display: 'flex', flexDirection: 'column', minHeight: 0 }}>
@@ -1038,7 +1244,20 @@ export function NuevaVenta() {
             Verificando estado de caja...
           </Alert>
         )}
-        {!checkingCaja && !cajaAbierta && (
+        {!checkingCaja && cajaCheckError && (
+          <Alert
+            severity="error"
+            sx={{ mb: 2 }}
+            action={
+              <Button color="inherit" size="small" onClick={() => void fetchCajaActual()}>
+                Reintentar
+              </Button>
+            }
+          >
+            {cajaCheckError}
+          </Alert>
+        )}
+        {!checkingCaja && !cajaCheckError && !cajaAbierta && (
           <Alert severity="warning" sx={{ mb: 2 }}>
             Caja cerrada. Puedes preparar el carrito, pero abre caja antes de cobrar.
           </Alert>
@@ -1049,6 +1268,7 @@ export function NuevaVenta() {
             options={opcionesBusqueda}
             getOptionLabel={(option) => (typeof option === 'string' ? option : option.descripcion)}
             filterOptions={(options) => options}
+            loading={resolviendoBusqueda}
             noOptionsText="Escribe al menos 3 caracteres para buscar coincidencias"
             inputValue={busqueda}
             onInputChange={(_, value, reason) => {
@@ -1065,7 +1285,7 @@ export function NuevaVenta() {
             onChange={(_, value) => {
               if (!value) return;
               if (typeof value === 'string') {
-                handleAgregarDesdeBusqueda(value);
+                void handleAgregarDesdeBusqueda(value);
                 return;
               }
               addProductoFromSearch(value);
@@ -1073,8 +1293,14 @@ export function NuevaVenta() {
               setOpcionesBusqueda([]);
             }}
             renderOption={(props, option) => (
-              <Box component="li" {...props}>
-                <Box sx={{ display: 'flex', justifyContent: 'space-between', width: '100%', gap: 2 }}>
+              <Box component="li" {...props} sx={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+                <AvatarProductoTruper 
+                  codigo={option.codigoProveedor || option.id} 
+                  descripcion={option.descripcion} 
+                  sx={{ width: 40, height: 40 }} 
+                  hoverZoom
+                />
+                <Box sx={{ display: 'flex', justifyContent: 'space-between', width: '100%', gap: 2, alignItems: 'center' }}>
                   <Box>
                     <Typography variant="body2" sx={{ fontWeight: 600 }}>
                       {option.descripcion}
@@ -1118,10 +1344,10 @@ export function NuevaVenta() {
                       return;
                     }
                     event.preventDefault();
-                    handleAgregarDesdeBusqueda(busqueda);
+                    void handleAgregarDesdeBusqueda(busqueda);
                   }
                 }}
-                helperText="F2 enfoca este campo. Enter agrega la coincidencia más cercana."
+                helperText="F2 enfoca este campo. Enter agrega solo productos válidos del inventario."
               />
             )}
           />
@@ -1130,14 +1356,22 @@ export function NuevaVenta() {
 
       <Paper elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider', overflow: 'hidden', flex: 1, minHeight: 0 }}>
         <TableContainer sx={{ maxHeight: '100%', overflow: 'auto' }}>
-          <Table>
+          <Table
+            sx={{
+              '& th, & td': {
+                textAlign: 'center',
+              },
+            }}
+          >
             <TableHead sx={{ bgcolor: 'background.default' }}>
               <TableRow>
+                <TableCell sx={{ width: 64, p: 1 }}></TableCell>
                 <TableCell sx={{ fontWeight: 600 }}>Producto</TableCell>
                 <TableCell sx={{ fontWeight: 600 }}>Marca</TableCell>
                 <TableCell sx={{ fontWeight: 600 }}>Cantidad</TableCell>
                 <TableCell sx={{ fontWeight: 600 }}>Precio</TableCell>
                 <TableCell sx={{ fontWeight: 600 }}>Descuento</TableCell>
+                <TableCell sx={{ fontWeight: 600 }}>Motivo</TableCell>
                 <TableCell sx={{ fontWeight: 600 }}>Importe</TableCell>
                 <TableCell sx={{ fontWeight: 600 }}>Acciones</TableCell>
               </TableRow>
@@ -1145,49 +1379,81 @@ export function NuevaVenta() {
             <TableBody>
               {carritoPager.paginatedRows.map((row, pageIndex) => {
                 const index = carritoPager.startIndex + pageIndex;
+                const motivoDescuento = getMotivoDescuento(row);
                 return (
                 <TableRow
                   key={`${row.productoId}-${index}`}
                   hover
                   selected={selectedRowIndex === index}
                   onClick={() => setSelectedRowIndex(index)}
+                  sx={{ '& > td': { verticalAlign: 'middle' } }}
                 >
+                  <TableCell sx={{ p: 1 }}>
+                    <AvatarProductoTruper 
+                      codigo={row.codigoProveedor || row.productoId} 
+                      descripcion={row.descripcion} 
+                      hoverZoom
+                    />
+                  </TableCell>
                   <TableCell>
                     <Box component="span">{row.descripcion}</Box>
                   </TableCell>
                   <TableCell>{row.marca || '-'}</TableCell>
-                  <TableCell sx={{ width: 140 }}>
-                    <TextField
-                      size="small"
-                      type="number"
-                      value={row.cantidad}
-                      onChange={(e) => updateRow(row.productoId, 'cantidad', e.target.value)}
-                      error={Boolean(row.cantidad) && !isValidQuantity(row.cantidad)}
-                      helperText={Boolean(row.cantidad) && !isValidQuantity(row.cantidad) ? 'Cantidad inválida' : ' '}
-                      slotProps={{ htmlInput: { min: 0.001, step: '0.001', inputMode: 'decimal' } }}
-                    />
+                  <TableCell sx={{ width: 190 }}>
+                    <Box
+                      sx={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: 1,
+                        minHeight: 42,
+                      }}
+                    >
+                      <TextField
+                        size="small"
+                        type="number"
+                        value={row.cantidad}
+                        onChange={(e) => updateRow(row.productoId, 'cantidad', e.target.value)}
+                        error={Boolean(row.cantidad) && !isValidQuantity(row.cantidad, Boolean(row.aGranel))}
+                        helperText={Boolean(row.cantidad) && !isValidQuantity(row.cantidad, Boolean(row.aGranel)) ? 'Cantidad inválida' : undefined}
+                        sx={{
+                          width: 86,
+                          '& .MuiInputBase-root': { height: 40 },
+                          '& .MuiFormHelperText-root': {
+                            position: 'absolute',
+                            mt: 5,
+                            mx: 0,
+                            whiteSpace: 'nowrap',
+                          },
+                        }}
+                        slotProps={{ htmlInput: { min: 0, step: row.aGranel ? '0.001' : '1', inputMode: row.aGranel ? 'decimal' : 'numeric' } }}
+                      />
+                      <Chip
+                        label={row.unidad || 'Pieza'}
+                        size="small"
+                        variant="outlined"
+                        sx={{
+                          maxWidth: 82,
+                          height: 26,
+                          '& .MuiChip-label': {
+                            px: 1,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                          },
+                        }}
+                      />
+                    </Box>
                   </TableCell>
                   <TableCell sx={{ width: 180 }}>
                     {getDescuentoUnitario(row) > 0 ? (
-                      <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.25 }}>
-                        <Stack direction="row" spacing={0.75} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
-                          {row.nombrePromo && (
-                            <Chip
-                              label={row.nombrePromo}
-                              size="small"
-                              color="success"
-                              sx={{ height: 22, borderRadius: '6px', fontWeight: 700 }}
-                            />
-                          )}
-                          {isPrecioMayoreo(row) && (
-                            <Chip
-                              label="Mayoreo"
-                              size="small"
-                              color="primary"
-                              sx={{ height: 22, borderRadius: '6px', fontWeight: 700 }}
-                            />
-                          )}
-                        </Stack>
+                      <Box
+                        sx={{
+                          display: 'flex',
+                          flexDirection: 'column',
+                          alignItems: 'center',
+                          gap: 0.25,
+                        }}
+                      >
                         <Typography variant="caption" sx={{ color: 'text.secondary', textDecoration: 'line-through' }}>
                           {formatMoney(getPrecioOriginal(row))}
                         </Typography>
@@ -1203,7 +1469,7 @@ export function NuevaVenta() {
                   </TableCell>
                   <TableCell sx={{ width: 150 }}>
                     {getDescuentoUnitario(row) > 0 ? (
-                      <Stack spacing={0.25}>
+                      <Stack spacing={0.25} sx={{ alignItems: 'center' }}>
                         <Typography variant="body2" sx={{ color: 'success.main', fontWeight: 800 }}>
                           -{formatMoney(getDescuentoUnitario(row) * Number(row.cantidad || 0))}
                         </Typography>
@@ -1211,6 +1477,29 @@ export function NuevaVenta() {
                           {formatMoney(getDescuentoUnitario(row))} c/u
                         </Typography>
                       </Stack>
+                    ) : (
+                      <Typography variant="body2" color="text.secondary">-</Typography>
+                    )}
+                  </TableCell>
+                  <TableCell sx={{ width: 180 }}>
+                    {motivoDescuento && getDescuentoUnitario(row) > 0 ? (
+                      <Chip
+                        label={motivoDescuento.label}
+                        size="small"
+                        color={motivoDescuento.color}
+                        variant="outlined"
+                        sx={{
+                          maxWidth: 160,
+                          height: 24,
+                          borderRadius: '6px',
+                          fontWeight: 700,
+                          '& .MuiChip-label': {
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          },
+                        }}
+                      />
                     ) : (
                       <Typography variant="body2" color="text.secondary">-</Typography>
                     )}
@@ -1226,7 +1515,7 @@ export function NuevaVenta() {
               })}
               {carrito.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={7} align="center" sx={{ py: 4, color: 'text.secondary' }}>
+                  <TableCell colSpan={9} align="center" sx={{ py: 4, color: 'text.secondary' }}>
                     Carrito vacío.
                   </TableCell>
                 </TableRow>
@@ -1391,6 +1680,87 @@ export function NuevaVenta() {
         </DialogActions>
       </Dialog>
 
+      <Dialog
+        open={Boolean(productoGranel)}
+        onClose={closeCapturaGranel}
+        maxWidth="xs"
+        fullWidth
+      >
+        <DialogTitle>Captura a granel</DialogTitle>
+        <DialogContent sx={dialogContentSx}>
+          <Box
+            sx={{
+              p: 1.5,
+              border: '1px solid',
+              borderColor: 'divider',
+              borderRadius: 1.5,
+              bgcolor: 'action.hover',
+            }}
+          >
+            <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
+              {productoGranel?.descripcion}
+            </Typography>
+            <Typography variant="body2" color="text.secondary">
+              {formatMoney(Number(productoGranel?.precioVenta || 0))} por{' '}
+              {productoGranel?.unidad || 'unidad'}
+            </Typography>
+          </Box>
+
+          <TextField
+            label={`Venta por Cantidad / Peso (${productoGranel?.unidad || 'unidad'})`}
+            type="number"
+            value={cantidadGranel}
+            onChange={(event) => handleCantidadGranelChange(event.target.value)}
+            autoFocus
+            fullWidth
+            error={Boolean(cantidadGranel) && Number(cantidadGranel) <= 0}
+            helperText="Admite hasta tres decimales."
+            slotProps={{
+              htmlInput: {
+                min: 0.001,
+                step: '0.001',
+                inputMode: 'decimal',
+              },
+            }}
+          />
+
+          <TextField
+            label="Venta por Importe / Dinero"
+            type="number"
+            value={importeGranel}
+            onChange={(event) => handleImporteGranelChange(event.target.value)}
+            fullWidth
+            slotProps={{
+              input: {
+                startAdornment: <InputAdornment position="start">$</InputAdornment>,
+              },
+              htmlInput: {
+                min: 0.01,
+                step: '0.01',
+                inputMode: 'decimal',
+              },
+            }}
+          />
+
+          <Typography variant="caption" color="text.secondary">
+            Tab alterna los campos, Enter agrega y Esc cancela.
+          </Typography>
+        </DialogContent>
+        <DialogActions sx={dialogActionsSx}>
+          <Button tabIndex={-1} onClick={closeCapturaGranel}>
+            Cancelar
+          </Button>
+          <Button
+            tabIndex={-1}
+            variant="contained"
+            onClick={handleConfirmarGranel}
+            disabled={capturaGranelDisabled}
+          >
+            Agregar al carrito
+          </Button>
+        </DialogActions>
+      </Dialog>
+
       <Dialog open={openVentaRapida} onClose={() => setOpenVentaRapida(false)} maxWidth="xs" fullWidth>
         <DialogTitle>Artículo diverso</DialogTitle>
         <DialogContent sx={dialogContentSx}>
@@ -1464,6 +1834,19 @@ export function NuevaVenta() {
                 </MenuItem>
                 );
               })}
+            </TextField>
+          )}
+          {proyectos.length > 0 && (
+            <TextField
+              select
+              label="Proyecto / Obra"
+              value={proyectoId}
+              onChange={(e) => setProyectoId(e.target.value)}
+            >
+              <MenuItem value="">Sin proyecto</MenuItem>
+              {proyectos.map((p) => (
+                <MenuItem key={p.id} value={p.id}>{p.nombre}</MenuItem>
+              ))}
             </TextField>
           )}
           <FormControlLabel
@@ -1622,7 +2005,6 @@ export function NuevaVenta() {
         </DialogActions>
       </Dialog>
 
-      <FeedbackSnackbar message={snackbar} severity={snackbarSeverity} onClose={() => setSnackbar('')} />
     </Box>
   );
 }

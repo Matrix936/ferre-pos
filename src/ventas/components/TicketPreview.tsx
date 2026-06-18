@@ -29,9 +29,13 @@ interface TicketPreviewProps {
   regimenFiscal?: string;
   codigoPostal?: string;
   logoSrc?: string;
+  mostrarSubtotalIva?: boolean;
 }
 
-const money = (value: number) => `$${(Number.isFinite(value) ? value : 0).toFixed(2)}`;
+const toCents = (value: number) => Math.round((Number.isFinite(value) ? value : 0) * 100);
+const fromCents = (value: number) => value / 100;
+const roundMoney = (value: number) => fromCents(toCents(value));
+const money = (value: number) => `$${roundMoney(value).toFixed(2)}`;
 const ticketFont = "'Courier New', Courier, monospace";
 const CREDIT_NOTICE =
   'AVISO DE CRÉDITO: Este comprobante expira a los 30 días naturales de su expedición. Pasada la fecha límite de pago, se aplicará una penalización de interés moratorio mensual sobre el saldo pendiente. ';
@@ -64,15 +68,20 @@ export function TicketPreview({
   regimenFiscal = '',
   codigoPostal = '',
   logoSrc = logoDefecto,
+  mostrarSubtotalIva = true,
 }: TicketPreviewProps) {
-  const total = Number((Number.isFinite(venta.total) ? venta.total : 0).toFixed(2));
-  const subtotal = Number((total / 1.16).toFixed(2));
-  const iva = Number((total - subtotal).toFixed(2));
+  const totalCents = toCents(venta.total);
+  const total = fromCents(totalCents);
+  const subtotalCents = toCents(total / 1.16);
+  const subtotal = fromCents(subtotalCents);
+  const iva = fromCents(totalCents - subtotalCents);
   const descuento = 0;
   const isCredito = venta.metodoPago.toUpperCase() === 'CREDITO';
   const isEfectivo = venta.metodoPago.toUpperCase() === 'EFECTIVO';
-  const efectivoRecibido = typeof venta.efectivoRecibido === 'number' ? venta.efectivoRecibido : total;
-  const cambioEntregado = typeof venta.cambioEntregado === 'number' ? venta.cambioEntregado : Math.max(efectivoRecibido - total, 0);
+  const efectivoRecibido = roundMoney(typeof venta.efectivoRecibido === 'number' ? venta.efectivoRecibido : total);
+  const cambioEntregado = roundMoney(
+    typeof venta.cambioEntregado === 'number' ? venta.cambioEntregado : Math.max(efectivoRecibido - total, 0)
+  );
 
   return (
     <Paper
@@ -124,7 +133,7 @@ export function TicketPreview({
       <DashedDivider />
 
       {detalles.map((item) => {
-        const importe = item.cantidad * item.precioVentaPactado;
+        const importe = roundMoney(item.cantidad * item.precioVentaPactado);
         return (
           <Box key={item.id} sx={{ mb: 1 }}>
             <Typography sx={{ fontFamily: ticketFont, fontSize: '13px', fontWeight: 700, lineHeight: 1.25 }}>
@@ -142,9 +151,13 @@ export function TicketPreview({
 
       <DashedDivider />
 
-      <TicketRow left="Subtotal" right={money(subtotal)} />
-      <TicketRow left="Descuento" right={`-${money(descuento)}`} />
-      <TicketRow left="IVA 16%" right={money(iva)} />
+      {mostrarSubtotalIva && (
+        <>
+          <TicketRow left="Subtotal" right={money(subtotal)} />
+          <TicketRow left="Descuento" right={`-${money(descuento)}`} />
+          <TicketRow left="IVA 16%" right={money(iva)} />
+        </>
+      )}
       <Box sx={{ mt: 1 }}>
         <TicketRow left="TOTAL" right={money(total)} bold />
       </Box>

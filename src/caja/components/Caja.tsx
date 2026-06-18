@@ -16,7 +16,6 @@ import { Add as AddIcon, Remove as RemoveIcon, PointOfSale as CorteIcon, Save as
 import { useAuth } from '../../auth/context/AuthContext';
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { ConfirmActionDialog } from '../../shared/components/ConfirmActionDialog';
-import { FeedbackSnackbar } from '../../shared/components/FeedbackSnackbar';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { dialogActionsSx, dialogContentSx } from '../../shared/ui/patterns';
@@ -64,7 +63,7 @@ export function CajaView() {
   const [montoInicial, setMontoInicial] = useState('0');
   const [loading, setLoading] = useState(false);
   const [pendingCloseAmount, setPendingCloseAmount] = useState<number | null>(null);
-  const { feedbackMessage, feedbackSeverity, showFeedback, closeFeedback } = useFeedback();
+  const { showFeedback } = useFeedback();
 
   const [openMovimiento, setOpenMovimiento] = useState(false);
   const [tipoMovimiento, setTipoMovimiento] = useState<'INGRESO' | 'EGRESO'>('INGRESO');
@@ -76,7 +75,7 @@ export function CajaView() {
 
   const diferencia = useMemo(() => {
     if (!cajaActual) return 0;
-    return Number(montoFinalReal || 0) - cajaActual.montoEsperadoActual;
+    return (toCents(Number(montoFinalReal || 0)) - toCents(cajaActual.montoEsperadoActual)) / 100;
   }, [montoFinalReal, cajaActual]);
 
   const montoInicialValido = MONEY_PATTERN.test(montoInicial.trim() || '0');
@@ -93,17 +92,21 @@ export function CajaView() {
     montoFinalRealValido &&
     Number(montoFinalReal || 0) <= 0;
 
-  const fetchCajaActual = async () => {
+  const fetchCajaActual = async (active = () => true) => {
     if (!user?.id || !user?.sucursalId) return;
     const data = await invoke<CajaEstado | null>('get_caja_actual', {
       usuarioId: user.id,
       sucursalId: user.sucursalId,
     });
-    setCajaActual(data);
+    if (active()) setCajaActual(data);
   };
 
   useEffect(() => {
-    fetchCajaActual().catch((error) => console.error('Error al consultar caja actual:', error));
+    let active = true;
+    fetchCajaActual(() => active).catch((error) => console.error('Error al consultar caja actual:', error));
+    return () => {
+      active = false;
+    };
   }, [user?.id, user?.sucursalId]);
 
   const handleAbrirCaja = async () => {
@@ -196,7 +199,7 @@ export function CajaView() {
       if (cajaActual.montoEsperadoActual > 0 && montoContado <= 0) {
         throw new Error('No puedes cerrar la caja en $0.00 cuando el monto esperado es mayor a cero.');
       }
-      const diferenciaCierre = Math.round((montoContado - cajaActual.montoEsperadoActual) * 100) / 100;
+      const diferenciaCierre = (toCents(montoContado) - toCents(cajaActual.montoEsperadoActual)) / 100;
       if (diferenciaCierre !== 0) {
         setPendingCloseAmount(montoContado);
         return;
@@ -387,7 +390,6 @@ export function CajaView() {
           if (pendingCloseAmount !== null) return cerrarCajaConMonto(pendingCloseAmount);
         }}
       />
-      <FeedbackSnackbar message={feedbackMessage} severity={feedbackSeverity} onClose={closeFeedback} />
     </Box>
   );
 }

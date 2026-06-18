@@ -1,6 +1,5 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
-  Alert,
   Box,
   Button,
   CircularProgress,
@@ -15,37 +14,77 @@ import { CloudUpload as CloudUploadIcon, Palette as PaletteIcon, Save as SaveIco
 import { useConfig } from '../../config/context/ConfigContext';
 import { validateLogoFile } from '../../shared/utils/logoValidation';
 import { configActionButtonSx, configIconBadgeSx, configPanelSx, configSectionHeaderSx } from './configSectionStyles';
+import { useConfirm } from '../../shared/context/ConfirmContext';
+import { useFeedback } from '../../shared/hooks/useFeedback';
 
 export function SeccionApariencia() {
   const { systemName, setSystemName, logo, setLogo, logoAnimationEnabled, setLogoAnimationEnabled } = useConfig();
+  const { confirmAction } = useConfirm();
+  const { showFeedback } = useFeedback();
   const [tempName, setTempName] = useState(systemName);
-  const [error, setError] = useState<string | null>(null);
-  const [logoInfo, setLogoInfo] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const saveTimeoutRef = useRef<number | null>(null);
 
-  const handleSave = () => {
+  useEffect(() => {
+    return () => {
+      if (saveTimeoutRef.current !== null) {
+        window.clearTimeout(saveTimeoutRef.current);
+      }
+    };
+  }, []);
+
+  const handleSave = async () => {
+    const confirmed = await confirmAction({
+      title: 'Guardar apariencia',
+      message: 'Se actualizará la identidad visual del sistema en esta terminal. ¿Deseas continuar?',
+      confirmText: 'Guardar',
+      confirmColor: 'primary',
+    });
+    if (!confirmed) return;
+
     setSaving(true);
-    setSystemName(tempName);
-    window.setTimeout(() => setSaving(false), 450);
+    setSystemName(tempName.trim());
+    if (saveTimeoutRef.current !== null) {
+      window.clearTimeout(saveTimeoutRef.current);
+    }
+    saveTimeoutRef.current = window.setTimeout(() => {
+      setSaving(false);
+      showFeedback('Apariencia guardada correctamente.', 'success');
+      saveTimeoutRef.current = null;
+    }, 450);
   };
 
   const handleLogoUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (file) {
-      setError(null);
-      setLogoInfo(null);
       try {
         const result = await validateLogoFile(file);
         setLogo(result.dataUrl);
-        setLogoInfo(result.warning || `Logo cargado correctamente (${result.width}x${result.height}px).`);
+        showFeedback(
+          result.warning || `Logo cargado correctamente (${result.width}x${result.height}px).`,
+          result.warning ? 'warning' : 'success',
+        );
       } catch (validationError) {
-        setError(validationError instanceof Error ? validationError.message : 'No se pudo validar el logo.');
+        showFeedback(validationError instanceof Error ? validationError.message : 'No se pudo validar el logo.', 'error');
       }
     }
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
+  };
+
+  const handleRemoveLogo = async () => {
+    const confirmed = await confirmAction({
+      title: 'Quitar logo',
+      message: 'El sistema volverá a usar el identificador visual predeterminado hasta que cargues otro logotipo.',
+      confirmText: 'Quitar',
+      confirmColor: 'error',
+    });
+    if (!confirmed) return;
+
+    setLogo(null);
+    showFeedback('Logo eliminado correctamente.', 'info');
   };
 
   return (
@@ -75,17 +114,6 @@ export function SeccionApariencia() {
           <Typography variant="body2" color="text.secondary">
             Acepta logos horizontales, cuadrados o verticales. Se adaptan al espacio sin recortarse.
           </Typography>
-
-          {error && (
-            <Alert severity="error" sx={{ width: '100%' }}>
-              {error}
-            </Alert>
-          )}
-          {logoInfo && (
-            <Alert severity={logoInfo.startsWith('El logo') ? 'warning' : 'success'} sx={{ width: '100%' }}>
-              {logoInfo}
-            </Alert>
-          )}
 
           <Box
             sx={{
@@ -141,11 +169,7 @@ export function SeccionApariencia() {
                 variant="text"
                 color="error"
                 size="small"
-                onClick={() => {
-                  setLogo(null);
-                  setLogoInfo(null);
-                  setError(null);
-                }}
+                onClick={handleRemoveLogo}
               >
                 Quitar Logo
               </Button>

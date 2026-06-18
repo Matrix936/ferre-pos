@@ -24,11 +24,11 @@ import { invoke } from '@tauri-apps/api/core';
 import { Sucursal } from '../types';
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { ConfirmActionDialog } from '../../shared/components/ConfirmActionDialog';
-import { FeedbackSnackbar } from '../../shared/components/FeedbackSnackbar';
 import { TablePager } from '../../shared/components/TablePager';
 import { TableActions } from '../../shared/components/TableActions';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
 import { useFeedback } from '../../shared/hooks/useFeedback';
+import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { dialogActionsSx, dialogContentSx } from '../../shared/ui/patterns';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
@@ -47,7 +47,8 @@ export function SucursalesView() {
   const [saving, setSaving] = useState(false);
   const [deletingId, setDeletingId] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<Sucursal | null>(null);
-  const { feedbackMessage, feedbackSeverity, showFeedback, closeFeedback } = useFeedback();
+  const { showFeedback } = useFeedback();
+  const { confirmAction } = useConfirm();
 
   const handleOpen = (sucursal?: Sucursal) => {
     if (sucursal) {
@@ -81,6 +82,13 @@ export function SucursalesView() {
       telefono,
       codigoPostal,
     };
+
+    const confirmed = await confirmAction({
+      title: editMode ? 'Actualizar sucursal' : 'Crear sucursal',
+      message: `¿Confirmas ${editMode ? 'actualizar' : 'crear'} la sucursal "${sucursal.nombre}"?`,
+      confirmText: editMode ? 'Actualizar' : 'Crear',
+    });
+    if (!confirmed) return;
 
     setSaving(true);
     try {
@@ -182,7 +190,7 @@ export function SucursalesView() {
 
       <Paper elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider', overflow: 'hidden' }}>
         <TableContainer>
-          <Table sx={{ minWidth: 650 }}>
+          <Table sx={{ minWidth: 650, '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
             <TableHead sx={{ bgcolor: 'background.default' }}>
               <TableRow>
                 <TableCell sx={{ fontWeight: 600 }}>Nombre</TableCell>
@@ -302,7 +310,6 @@ export function SucursalesView() {
           if (deleteTarget) return handleDelete(deleteTarget.id);
         }}
       />
-      <FeedbackSnackbar message={feedbackMessage} severity={feedbackSeverity} onClose={closeFeedback} />
     </Box>
   );
 }

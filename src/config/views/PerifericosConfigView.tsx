@@ -6,37 +6,50 @@ import {
   Button,
   CircularProgress,
   Divider,
+  FormControlLabel,
   MenuItem,
   Paper,
+  Switch,
   TextField,
   Typography,
 } from '@mui/material';
 import { Print as PrintIcon, Refresh as RefreshIcon, Save as SaveIcon } from '@mui/icons-material';
 import { configActionButtonSx, configIconBadgeSx, configPanelSx, configSectionHeaderSx } from '../components/configSectionStyles';
+import { useConfirm } from '../../shared/context/ConfirmContext';
+import { useFeedback } from '../../shared/hooks/useFeedback';
 
 interface PerifericosConfig {
   impresoraTickets: string;
   impresoraEtiquetas: string;
+  ticketPaperWidth: number;
+  ticketDensity: number;
+  ticketLogoWidthDots: number;
+  mostrarSubtotalIva: boolean;
   updatedAt: string;
 }
 
 const emptyConfig: PerifericosConfig = {
   impresoraTickets: '',
   impresoraEtiquetas: '',
+  ticketPaperWidth: 42,
+  ticketDensity: 2,
+  ticketLogoWidthDots: 384,
+  mostrarSubtotalIva: true,
   updatedAt: '',
 };
 
 export function PerifericosConfigView() {
+  const { confirmAction } = useConfirm();
+  const { showFeedback } = useFeedback();
   const [printers, setPrinters] = useState<string[]>([]);
   const [config, setConfig] = useState<PerifericosConfig>(emptyConfig);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [message, setMessage] = useState('');
-  const [error, setError] = useState('');
+  const [testingTicket, setTestingTicket] = useState(false);
+  const [testingLabel, setTestingLabel] = useState(false);
 
   const load = async () => {
     setLoading(true);
-    setError('');
     try {
       const [systemPrinters, savedConfig] = await Promise.all([
         invoke<string[]>('get_system_printers'),
@@ -45,33 +58,67 @@ export function PerifericosConfigView() {
       setPrinters(systemPrinters);
       setConfig(savedConfig ?? emptyConfig);
     } catch (loadError) {
-      setError(String(loadError));
+      showFeedback(String(loadError), 'error');
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
-    load().catch((loadError) => setError(String(loadError)));
+    load().catch((loadError) => showFeedback(String(loadError), 'error'));
   }, []);
 
   const handleSave = async () => {
+    const confirmed = await confirmAction({
+      title: 'Guardar periféricos',
+      message: 'Se actualizarán las impresoras predeterminadas y el perfil de ticket térmico. ¿Deseas continuar?',
+      confirmText: 'Guardar',
+      confirmColor: 'primary',
+    });
+    if (!confirmed) return;
+
     setSaving(true);
-    setError('');
-    setMessage('');
     try {
       const saved = await invoke<PerifericosConfig>('guardar_perifericos_config', {
         config: {
           impresoraTickets: config.impresoraTickets,
           impresoraEtiquetas: config.impresoraEtiquetas,
+          ticketPaperWidth: config.ticketPaperWidth,
+          ticketDensity: config.ticketDensity,
+          ticketLogoWidthDots: config.ticketLogoWidthDots,
+          mostrarSubtotalIva: config.mostrarSubtotalIva,
         },
       });
       setConfig(saved);
-      setMessage('Periféricos guardados correctamente.');
+      showFeedback('Periféricos guardados correctamente.', 'success');
     } catch (saveError) {
-      setError(String(saveError));
+      showFeedback(String(saveError), 'error');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleTestTicket = async () => {
+    setTestingTicket(true);
+    try {
+      await invoke('imprimir_ticket_prueba');
+      showFeedback('Ticket de prueba enviado a la impresora configurada.', 'success');
+    } catch (testError) {
+      showFeedback(String(testError), 'error');
+    } finally {
+      setTestingTicket(false);
+    }
+  };
+
+  const handleTestLabel = async () => {
+    setTestingLabel(true);
+    try {
+      await invoke('imprimir_etiqueta_prueba');
+      showFeedback('Etiqueta de prueba enviada a la impresora configurada.', 'success');
+    } catch (testError) {
+      showFeedback(String(testError), 'error');
+    } finally {
+      setTestingLabel(false);
     }
   };
 
@@ -135,8 +182,6 @@ export function PerifericosConfigView() {
       </Box>
       <Divider sx={{ mb: 3 }} />
 
-      {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
-      {message && <Alert severity="success" sx={{ mb: 2 }}>{message}</Alert>}
       {printers.length === 0 && !loading && (
         <Alert severity="warning" sx={{ mb: 2 }}>
           No se encontraron impresoras instaladas. Revisa los drivers de Windows y vuelve a actualizar.
@@ -177,7 +222,91 @@ export function PerifericosConfigView() {
         </TextField>
       </Box>
 
-      <Box sx={{ display: 'flex', justifyContent: 'flex-end', mt: 3 }}>
+      <Divider sx={{ my: 3 }} />
+
+      <Typography variant="subtitle2" sx={{ fontWeight: 800, mb: 1 }}>
+        Perfil de ticket térmico
+      </Typography>
+      <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: 'repeat(3, 1fr)' }, gap: 2 }}>
+        <TextField
+          select
+          label="Ancho del papel"
+          value={config.ticketPaperWidth}
+          onChange={(event) => setConfig((prev) => ({ ...prev, ticketPaperWidth: Number(event.target.value) }))}
+          disabled={loading}
+          helperText="58mm suele usar 32; 80mm usa 42 o 48."
+        >
+          <MenuItem value={32}>58mm - 32 caracteres</MenuItem>
+          <MenuItem value={42}>80mm - 42 caracteres</MenuItem>
+          <MenuItem value={48}>80mm ancho - 48 caracteres</MenuItem>
+        </TextField>
+
+        <TextField
+          select
+          label="Densidad de impresión"
+          value={config.ticketDensity}
+          onChange={(event) => setConfig((prev) => ({ ...prev, ticketDensity: Number(event.target.value) }))}
+          disabled={loading}
+          helperText="Sube este valor si la tinta se ve baja."
+        >
+          <MenuItem value={0}>Baja</MenuItem>
+          <MenuItem value={1}>Media</MenuItem>
+          <MenuItem value={2}>Alta</MenuItem>
+          <MenuItem value={3}>Máxima</MenuItem>
+        </TextField>
+
+        <TextField
+          select
+          label="Tamaño máximo del logo"
+          value={config.ticketLogoWidthDots}
+          onChange={(event) => setConfig((prev) => ({ ...prev, ticketLogoWidthDots: Number(event.target.value) }))}
+          disabled={loading}
+          helperText="Reduce si el logo se corta; sube si queda pequeño."
+        >
+          <MenuItem value={240}>Compacto</MenuItem>
+          <MenuItem value={384}>Normal</MenuItem>
+          <MenuItem value={504}>Grande 80mm</MenuItem>
+          <MenuItem value={576}>Máximo</MenuItem>
+        </TextField>
+      </Box>
+
+      <Divider sx={{ my: 3 }} />
+
+      <Typography variant="subtitle2" sx={{ fontWeight: 800, mb: 1 }}>
+        Visualización del ticket
+      </Typography>
+      <FormControlLabel
+        control={
+          <Switch
+            checked={config.mostrarSubtotalIva}
+            onChange={(event) => setConfig((prev) => ({ ...prev, mostrarSubtotalIva: event.target.checked }))}
+            disabled={loading}
+          />
+        }
+        label="Mostrar Subtotal e IVA en ticket"
+      />
+
+      <Box sx={{ display: 'flex', justifyContent: 'space-between', gap: 1.5, flexWrap: 'wrap', mt: 3 }}>
+        <Box sx={{ display: 'flex', gap: 1.5, flexWrap: 'wrap' }}>
+          <Button
+            variant="outlined"
+            startIcon={testingTicket ? <CircularProgress size={18} color="inherit" /> : <PrintIcon />}
+            onClick={handleTestTicket}
+            disabled={loading || saving || testingTicket || !config.impresoraTickets}
+            sx={configActionButtonSx}
+          >
+            {testingTicket ? 'Imprimiendo...' : 'Probar ticket'}
+          </Button>
+          <Button
+            variant="outlined"
+            startIcon={testingLabel ? <CircularProgress size={18} color="inherit" /> : <PrintIcon />}
+            onClick={handleTestLabel}
+            disabled={loading || saving || testingLabel || !config.impresoraEtiquetas}
+            sx={configActionButtonSx}
+          >
+            {testingLabel ? 'Imprimiendo...' : 'Probar etiqueta'}
+          </Button>
+        </Box>
         <Button
           variant="contained"
           startIcon={saving ? <CircularProgress size={18} color="inherit" /> : <SaveIcon />}

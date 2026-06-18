@@ -30,9 +30,13 @@ export interface ProductoInventario {
   aGranel?: boolean;
   noEnCatalogo?: boolean;
   ventasNegativas?: boolean;
+  requiereTrazabilidad?: boolean;
   caducidad?: string | null;
   fotos?: string;
   descripcionCatalogo?: string;
+  precioContratista?: number;
+  precioConstructor?: number;
+  precioEmpresa?: number;
 }
 
 export interface ProductoPayload {
@@ -57,11 +61,14 @@ export interface ProductoPayload {
   aGranel?: boolean;
   noEnCatalogo?: boolean;
   ventasNegativas?: boolean;
+  requiereTrazabilidad?: boolean;
   caducidad?: string | null;
   fotos?: string;
   descripcionCatalogo?: string;
+  precioContratista?: number;
+  precioConstructor?: number;
+  precioEmpresa?: number;
 }
-
 export type ProductoCatalogo = ProductoPayload;
 
 export interface ProductoCatalogoPage {
@@ -76,10 +83,13 @@ export interface ProductoInventarioPage {
 
 export interface InventarioSucursalPayload {
   sucursalId: string;
-  stock: number;
+  stock?: number;
   stockMinimo: number;
-  precioVenta: number;
   costoPromedio: number;
+  precioVenta: number;
+  precioContratista?: number;
+  precioConstructor?: number;
+  precioEmpresa?: number;
 }
 
 export interface Proveedor {
@@ -119,7 +129,9 @@ export interface RegistrarCompraPayload {
   proveedorId: string;
   sucursalId: string;
   fecha: string;
+  condicionPago?: string;
   detalles: CompraDetallePayload[];
+  proyectoId?: string;
 }
 
 export interface VentaDetallePayload {
@@ -146,6 +158,7 @@ export interface RegistrarVentaPayload {
   clienteRapidoDomicilio?: string;
   requiereFactura?: boolean;
   detalles: VentaDetallePayload[];
+  proyectoId?: string;
 }
 
 export interface Cliente {
@@ -155,4 +168,6 @@ export interface Cliente {
   direccion: string;
   limiteCredito: number;
   saldoDeudor: number;
+  tipoCliente: string;
+  diasCredito: number;
 }

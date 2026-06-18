@@ -25,11 +25,11 @@ import { useCatalogos } from '../context/CatalogosContext';
 import { UnidadMedida } from '../../inventario/types';
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { ConfirmActionDialog } from '../../shared/components/ConfirmActionDialog';
-import { FeedbackSnackbar } from '../../shared/components/FeedbackSnackbar';
 import { TablePager } from '../../shared/components/TablePager';
 import { TableActions } from '../../shared/components/TableActions';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
 import { useFeedback } from '../../shared/hooks/useFeedback';
+import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { dialogActionsSx, dialogContentSx } from '../../shared/ui/patterns';
 
@@ -44,7 +44,8 @@ export function UnidadesView() {
   const [saving, setSaving] = useState(false);
   const [deletingId, setDeletingId] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<UnidadMedida | null>(null);
-  const { feedbackMessage, feedbackSeverity, showFeedback, closeFeedback } = useFeedback();
+  const { showFeedback } = useFeedback();
+  const { confirmAction } = useConfirm();
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -65,6 +66,12 @@ export function UnidadesView() {
   const handleSave = async () => {
     if (saving) return;
     const unidad: UnidadMedida = { id: currentId, nombre: nombre.trim(), claveSat: claveSat.trim().toUpperCase() };
+    const confirmed = await confirmAction({
+      title: editMode ? 'Actualizar unidad' : 'Crear unidad',
+      message: `¿Confirmas ${editMode ? 'actualizar' : 'crear'} la unidad "${unidad.nombre}"?`,
+      confirmText: editMode ? 'Actualizar' : 'Crear',
+    });
+    if (!confirmed) return;
     setSaving(true);
     try {
       if (editMode) {
@@ -133,7 +140,7 @@ export function UnidadesView() {
 
       <Paper elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider', overflow: 'hidden' }}>
         <TableContainer>
-          <Table>
+          <Table sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
             <TableHead sx={{ bgcolor: 'background.default' }}>
               <TableRow>
                 <TableCell sx={{ fontWeight: 600 }}>Nombre</TableCell>
@@ -223,7 +230,6 @@ export function UnidadesView() {
           if (deleteTarget) return handleDelete(deleteTarget.id);
         }}
       />
-      <FeedbackSnackbar message={feedbackMessage} severity={feedbackSeverity} onClose={closeFeedback} />
     </Box>
   );
 }

@@ -1,4 +1,12 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { User, AuthState } from '../types';
 
@@ -16,33 +24,47 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     isAuthenticated: false,
     isLoading: true,
   });
+  const sessionRequestIdRef = useRef(0);
 
   useEffect(() => {
+    const requestId = sessionRequestIdRef.current + 1;
+    sessionRequestIdRef.current = requestId;
+    let active = true;
+
     const verificarSesion = async () => {
       try {
         const user = await invoke<User | null>('get_sesion_actual');
+        if (!active || sessionRequestIdRef.current !== requestId) return;
         setState({
           user,
           isAuthenticated: Boolean(user),
           isLoading: false,
         });
       } catch (error) {
+        if (!active || sessionRequestIdRef.current !== requestId) return;
         console.error('Error al recuperar sesión actual:', error);
         setState({ user: null, isAuthenticated: false, isLoading: false });
       }
     };
-    verificarSesion();
+    void verificarSesion();
+    return () => {
+      active = false;
+      sessionRequestIdRef.current += 1;
+    };
   }, []);
 
-  const login = (user: User) => {
+  const login = useCallback((user: User) => {
+    sessionRequestIdRef.current += 1;
     setState({ user, isAuthenticated: true, isLoading: false });
-  };
+  }, []);
 
-  const updateUser = (user: User) => {
+  const updateUser = useCallback((user: User) => {
+    sessionRequestIdRef.current += 1;
     setState({ user, isAuthenticated: true, isLoading: false });
-  };
+  }, []);
 
-  const logout = async () => {
+  const logout = useCallback(async () => {
+    sessionRequestIdRef.current += 1;
     await invoke('cerrar_sesion_local');
 
     try {
@@ -55,10 +77,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     localStorage.clear();
     sessionStorage.clear();
     setState({ user: null, isAuthenticated: false, isLoading: false });
-  };
+  }, []);
+
+  const value = useMemo(
+    () => ({ ...state, login, updateUser, logout }),
+    [login, logout, state, updateUser],
+  );
 
   return (
-    <AuthContext.Provider value={{ ...state, login, updateUser, logout }}>
+    <AuthContext.Provider value={value}>
       {children}
     </AuthContext.Provider>
   );

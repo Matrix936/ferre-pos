@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { Alert, Box, Button, Paper, Table, TableBody, TableCell, TableContainer, TableHead, TableRow } from '@mui/material';
 import DownloadIcon from '@mui/icons-material/Download';
 import { IndicadorFiltro, IndicadorFiltros, IndicadorLoadingBanner, IndicadorPage, MetricCard, MetricGrid, comparisonText, emptyIndicadorFiltro, money, numberText, percent, previousPeriodFiltro, toBackendFiltro } from './IndicadoresCommon';
+import { SimpleBarChart } from '../../shared/components/LazySimpleCharts';
 import { TablePager } from '../../shared/components/TablePager';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { downloadCsv } from '../../shared/utils/csv';
@@ -73,6 +74,18 @@ export function RentabilidadView() {
         <MetricCard label="Margen" value={percent(data?.margenPorcentaje ?? 0)} helper={comparisonText(data?.margenPorcentaje ?? 0, previousData?.margenPorcentaje)} />
         <MetricCard label="Productos evaluados" value={numberText(data?.productos.length ?? 0)} />
       </MetricGrid>
+      <Box sx={{ mb: 2 }}>
+        <SimpleBarChart
+          title="Utilidad por producto"
+          subtitle="Los artículos que más aportan margen bruto"
+          data={(data?.productos ?? []).map((item) => ({
+            label: item.descripcion,
+            value: Math.max(item.utilidad, 0),
+            color: item.margenPorcentaje < 10 ? '#ED6C02' : '#2E7D32',
+          }))}
+          formatValue={money}
+        />
+      </Box>
       <Box sx={{ display: 'flex', justifyContent: 'flex-end', mb: 1.5 }}>
         <Button
           size="small"
@@ -94,7 +107,7 @@ export function RentabilidadView() {
       </Box>
       <Paper elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider', overflow: 'hidden' }}>
         <TableContainer>
-          <Table>
+          <Table sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
             <TableHead sx={{ bgcolor: 'background.default' }}>
               <TableRow>
                 <TableCell sx={{ fontWeight: 700 }}>Producto</TableCell>

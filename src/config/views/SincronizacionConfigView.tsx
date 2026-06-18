@@ -28,7 +28,6 @@ import {
   WarningAmber as WarningIcon,
 } from '@mui/icons-material';
 import { ConfirmActionDialog } from '../../shared/components/ConfirmActionDialog';
-import { FeedbackSnackbar } from '../../shared/components/FeedbackSnackbar';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { configActionButtonSx, configIconBadgeSx, configPanelSx, configSectionHeaderSx } from '../components/configSectionStyles';
 
@@ -83,10 +82,9 @@ export function SincronizacionConfigView() {
   const [isBusy, setIsBusy] = useState(false);
   const [isBusyBackup, setIsBusyBackup] = useState(false);
   const [backupAction, setBackupAction] = useState<'download' | 'apply' | 'upload' | 'uploadFull' | 'restore' | ''>('');
-  const [errorMessage, setErrorMessage] = useState('');
   const [backupMessage, setBackupMessage] = useState('');
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
-  const { feedbackMessage, feedbackSeverity, showFeedback, closeFeedback } = useFeedback();
+  const { showFeedback } = useFeedback();
 
   const isDark = theme.palette.mode === 'dark';
 
@@ -101,7 +99,7 @@ export function SincronizacionConfigView() {
       setInputUrl(config.isConnected ? '' : config.url || '');
       setInputKey('');
     } catch (error) {
-      setErrorMessage(String(error));
+      showFeedback(String(error), 'error');
     } finally {
       setCheckingStatus(false);
     }
@@ -113,12 +111,11 @@ export function SincronizacionConfigView() {
 
   const handleConnect = async () => {
     if (!inputUrl.trim() || !inputKey.trim()) {
-      setErrorMessage('Ambos campos son obligatorios.');
+      showFeedback('Ambos campos son obligatorios.', 'warning');
       return;
     }
 
     setIsBusy(true);
-    setErrorMessage('');
     try {
       const config = await invoke<SupabaseConfig>('test_and_save_supabase_connect', {
         url: inputUrl.trim(),
@@ -131,7 +128,6 @@ export function SincronizacionConfigView() {
       setInputKey('');
       showFeedback('Conexión exitosa. El sistema ahora está listo para sincronizar.');
     } catch (error) {
-      setErrorMessage(String(error));
       showFeedback(String(error), 'error');
     } finally {
       setIsBusy(false);
@@ -140,7 +136,6 @@ export function SincronizacionConfigView() {
 
   const executeDisconnect = async () => {
     setIsBusy(true);
-    setErrorMessage('');
     try {
       await invoke('disconnect_supabase');
       setIsConnected(false);
@@ -150,7 +145,6 @@ export function SincronizacionConfigView() {
       setInputKey('');
       showFeedback('Conexión a Supabase desactivada.', 'info');
     } catch (error) {
-      setErrorMessage(String(error));
       showFeedback(String(error), 'error');
     } finally {
       setIsBusy(false);
@@ -517,12 +511,6 @@ export function SincronizacionConfigView() {
                   sx={{ mb: 3 }}
                 />
 
-                {errorMessage && (
-                  <Alert severity="error" sx={{ mb: 2 }}>
-                    {errorMessage}
-                  </Alert>
-                )}
-
                 <Button
                   fullWidth
                   variant="contained"
@@ -682,7 +670,6 @@ export function SincronizacionConfigView() {
           await action();
         }}
       />
-      <FeedbackSnackbar message={feedbackMessage} severity={feedbackSeverity} onClose={closeFeedback} />
     </Box>
   );
 }

@@ -1,9 +1,12 @@
 import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
-  Alert,
   Box,
   Button,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogTitle,
   Divider,
   Paper,
   TextField,
@@ -12,6 +15,10 @@ import {
 import { Save as SaveIcon } from '@mui/icons-material';
 import { User } from '../../auth/types';
 import { useAuth } from '../../auth/context/AuthContext';
+import { AsyncButton } from '../../shared/components/AsyncButton';
+import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
+import { useFeedback } from '../../shared/hooks/useFeedback';
+import { dialogActionsSx, dialogContentSx } from '../../shared/ui/patterns';
 
 function splitNombreCompleto(nombreCompleto: string) {
   const parts = nombreCompleto.trim().split(/\s+/).filter(Boolean);
@@ -37,6 +44,7 @@ function splitNombreCompleto(nombreCompleto: string) {
 
 export function MiPerfilView() {
   const { user, updateUser } = useAuth();
+  const { showFeedback } = useFeedback();
   const [nombres, setNombres] = useState('');
   const [apellidoPaterno, setApellidoPaterno] = useState('');
   const [apellidoMaterno, setApellidoMaterno] = useState('');
@@ -45,8 +53,7 @@ export function MiPerfilView() {
   const [nuevaPassword, setNuevaPassword] = useState('');
   const [confirmarPassword, setConfirmarPassword] = useState('');
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState('');
-  const [success, setSuccess] = useState('');
+  const [passwordDialogOpen, setPasswordDialogOpen] = useState(false);
 
   useEffect(() => {
     if (!user) return;
@@ -58,12 +65,30 @@ export function MiPerfilView() {
     setEmail(user.email);
   }, [user]);
 
-  const handleSave = async () => {
-    setError('');
-    setSuccess('');
-
+  const requestSave = () => {
     if (nuevaPassword && nuevaPassword !== confirmarPassword) {
-      setError('La nueva contraseña y su confirmación no coinciden.');
+      showFeedback('La nueva contraseña y su confirmación no coinciden.', 'warning');
+      return;
+    }
+
+    if (!nombres.trim() || !apellidoPaterno.trim() || !email.trim()) {
+      showFeedback('Completa nombres, apellido paterno y correo electrónico.', 'warning');
+      return;
+    }
+
+    setPasswordActual('');
+    setPasswordDialogOpen(true);
+  };
+
+  const closePasswordDialog = () => {
+    if (saving) return;
+    setPasswordDialogOpen(false);
+    setPasswordActual('');
+  };
+
+  const handleSave = async () => {
+    if (!passwordActual.trim()) {
+      showFeedback('Confirma tu contraseña actual para guardar los cambios.', 'warning');
       return;
     }
 
@@ -71,11 +96,11 @@ export function MiPerfilView() {
     try {
       const usuario = await invoke<User>('update_mi_perfil', {
         perfil: {
-          nombres,
-          apellidoPaterno,
-          apellidoMaterno,
-          email,
-          passwordActual,
+          nombres: nombres.trim(),
+          apellidoPaterno: apellidoPaterno.trim(),
+          apellidoMaterno: apellidoMaterno.trim(),
+          email: email.trim(),
+          passwordActual: passwordActual.trim(),
           nuevaPassword: nuevaPassword || null,
         },
       });
@@ -84,13 +109,22 @@ export function MiPerfilView() {
       setPasswordActual('');
       setNuevaPassword('');
       setConfirmarPassword('');
-      setSuccess('Perfil actualizado correctamente.');
+      setPasswordDialogOpen(false);
+      showFeedback('Perfil actualizado correctamente.', 'success');
     } catch (err) {
-      setError(err as string);
+      showFeedback(String(err), 'error');
     } finally {
       setSaving(false);
     }
   };
+
+  useDialogHotkeys({
+    open: passwordDialogOpen,
+    disabled: saving || !passwordActual.trim(),
+    cancelDisabled: saving,
+    onConfirm: handleSave,
+    onCancel: closePasswordDialog,
+  });
 
   return (
     <Box sx={{ width: '100%', mt: 2 }}>
@@ -103,20 +137,8 @@ export function MiPerfilView() {
           Información personal
         </Typography>
         <Typography variant="body2" color="text.secondary" sx={{ mb: 3 }}>
-          Para guardar cualquier cambio se requiere confirmar tu contraseña actual.
+          Edita tus datos con calma. Al guardar te pediremos tu contraseña actual para confirmar la operación.
         </Typography>
-
-        {error && (
-          <Alert severity="error" sx={{ mb: 3 }}>
-            {error}
-          </Alert>
-        )}
-
-        {success && (
-          <Alert severity="success" sx={{ mb: 3 }}>
-            {success}
-          </Alert>
-        )}
 
         <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: '1fr 1fr' }, gap: 3 }}>
           <TextField
@@ -157,15 +179,6 @@ export function MiPerfilView() {
 
         <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: '1fr 1fr' }, gap: 3 }}>
           <TextField
-            label="Contraseña actual"
-            type="password"
-            value={passwordActual}
-            onChange={(event) => setPasswordActual(event.target.value)}
-            required
-            fullWidth
-          />
-          <Box />
-          <TextField
             label="Nueva contraseña"
             type="password"
             value={nuevaPassword}
@@ -185,8 +198,8 @@ export function MiPerfilView() {
           <Button
             variant="contained"
             startIcon={<SaveIcon />}
-            onClick={handleSave}
-            disabled={!nombres || !apellidoPaterno || !email || !passwordActual || saving}
+            onClick={requestSave}
+            disabled={!nombres || !apellidoPaterno || !email || saving}
             disableElevation
             sx={{ px: 4 }}
           >
@@ -194,6 +207,39 @@ export function MiPerfilView() {
           </Button>
         </Box>
       </Paper>
+
+      <Dialog open={passwordDialogOpen} onClose={closePasswordDialog} fullWidth maxWidth="xs">
+        <DialogTitle>Confirmar cambios</DialogTitle>
+        <DialogContent sx={dialogContentSx}>
+          <Typography variant="body2" color="text.secondary">
+            Ingresa tu contraseña actual para guardar los cambios de tu perfil.
+          </Typography>
+          <TextField
+            autoFocus
+            label="Contraseña actual"
+            type="password"
+            value={passwordActual}
+            onChange={(event) => setPasswordActual(event.target.value)}
+            required
+            fullWidth
+          />
+        </DialogContent>
+        <DialogActions sx={dialogActionsSx}>
+          <Button onClick={closePasswordDialog} disabled={saving}>
+            Cancelar
+          </Button>
+          <AsyncButton
+            variant="contained"
+            loading={saving}
+            loadingText="Guardando..."
+            disabled={!passwordActual.trim()}
+            onClick={handleSave}
+            disableElevation
+          >
+            Guardar cambios
+          </AsyncButton>
+        </DialogActions>
+      </Dialog>
     </Box>
   );
 }

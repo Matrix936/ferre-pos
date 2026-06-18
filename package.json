@@ -8,7 +8,14 @@
     "build": "tsc && vite build",
     "check:frontend": "tsc --noEmit",
     "check:backend": "cd src-tauri && cargo check",
-    "qa": "npm run check:frontend && npm run check:backend && npm run build",
+    "check:backend-tests": "cd src-tauri && cargo test",
+    "check:sync-schema": "node scripts/check-sync-schema.mjs",
+    "check:rust-panics": "node scripts/check-rust-panics.mjs",
+    "check:rust-sql-mappers": "node scripts/check-rust-sql-mappers.mjs",
+    "check:frontend-lifecycle": "node scripts/check-frontend-lifecycle.mjs",
+    "check:tauri-blocking-work": "node scripts/check-tauri-blocking-work.mjs",
+    "check:frontend-heavy-imports": "node scripts/check-frontend-heavy-imports.mjs",
+    "qa": "npm run check:sync-schema && npm run check:rust-panics && npm run check:rust-sql-mappers && npm run check:tauri-blocking-work && npm run check:frontend-lifecycle && npm run check:frontend-heavy-imports && npm run check:frontend && npm run check:backend && npm run check:backend-tests && npm run build",
     "preview": "vite preview",
     "tauri": "tauri"
   },
@@ -27,6 +34,7 @@
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "react-router-dom": "^7.15.0",
+    "recharts": "^3.8.1",
     "xlsx": "^0.18.5"
   },
   "devDependencies": {

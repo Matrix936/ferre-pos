@@ -20,14 +20,16 @@ import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { ProductoInventario, RegistrarCompraPayload } from '../../inventario/types';
 import { AsyncButton } from '../../shared/components/AsyncButton';
-import { FeedbackSnackbar } from '../../shared/components/FeedbackSnackbar';
+import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
 import { TablePager } from '../../shared/components/TablePager';
 import { useDebouncedValue } from '../../shared/hooks/useDebouncedValue';
 import { useFeedback } from '../../shared/hooks/useFeedback';
+import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 
 interface CompraRow {
   productoId: string;
+  codigoProveedor?: string;
   descripcion: string;
   marca: string;
   cantidad: string;
@@ -44,9 +46,13 @@ export function NuevaCompra() {
   const [detalle, setDetalle] = useState<CompraRow[]>([]);
   const [search, setSearch] = useState('');
   const [proveedorId, setProveedorId] = useState('');
+  const [condicionPago, setCondicionPago] = useState('CONTADO');
+  const [proyectoId, setProyectoId] = useState('');
+  const [proyectos, setProyectos] = useState<{ id: string; nombre: string }[]>([]);
   const [selectedSucursalId, setSelectedSucursalId] = useState(user?.sucursalId ?? '');
   const [loading, setLoading] = useState(false);
-  const { feedbackMessage, feedbackSeverity, showFeedback, closeFeedback } = useFeedback();
+  const { showFeedback } = useFeedback();
+  const { confirmAction } = useConfirm();
 
   const isSuperAdmin = user?.role === 'SUPERADMIN';
   const sucursalCompraId = isSuperAdmin ? selectedSucursalId : user?.sucursalId ?? '';
@@ -78,6 +84,16 @@ export function NuevaCompra() {
     };
   }, [searchDebounced, sucursalCompraId]);
 
+  useEffect(() => {
+    let active = true;
+    invoke<{ id: string; nombre: string }[]>('get_proyectos', { clienteId: null })
+      .then((data) => {
+        if (active) setProyectos(data);
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, []);
+
   const total = useMemo(
     () =>
       detalle.reduce((acc, row) => {
@@ -106,6 +122,7 @@ export function NuevaCompra() {
       ...prev,
       {
         productoId: producto.id,
+        codigoProveedor: producto.codigoProveedor,
         descripcion: producto.descripcion,
         marca: producto.marca,
         cantidad: '1',
@@ -135,6 +152,12 @@ export function NuevaCompra() {
       showFeedback('Revisa cantidades y costos. Cantidad máximo 3 decimales y costo máximo 2 decimales.', 'warning');
       return;
     }
+    const confirmed = await confirmAction({
+      title: 'Registrar compra',
+      message: `¿Confirmas registrar esta entrada con ${detalle.length} producto(s)? El stock se actualizará en la sucursal seleccionada.`,
+      confirmText: 'Registrar',
+    });
+    if (!confirmed) return;
     setLoading(true);
     try {
       const payload: RegistrarCompraPayload = {
@@ -142,6 +165,8 @@ export function NuevaCompra() {
         proveedorId,
         sucursalId: sucursalCompraId,
         fecha: new Date().toISOString(),
+        condicionPago,
+        proyectoId: proyectoId || undefined,
         detalles: detalle.map((row) => ({
           id: crypto.randomUUID(),
           productoId: row.productoId,
@@ -189,10 +214,31 @@ export function NuevaCompra() {
           ) : (
             <TextField label="Sucursal" value={sucursales.find((s) => s.id === sucursalCompraId)?.nombre || ''} disabled />
           )}
+          <TextField select label="Condición de pago" value={condicionPago} onChange={(e) => setCondicionPago(e.target.value)}>
+            <MenuItem value="CONTADO">Contado</MenuItem>
+            <MenuItem value="CREDITO_15">Crédito 15 días</MenuItem>
+            <MenuItem value="CREDITO_30">Crédito 30 días</MenuItem>
+            <MenuItem value="CREDITO_60">Crédito 60 días</MenuItem>
+            <MenuItem value="CREDITO_90">Crédito 90 días</MenuItem>
+          </TextField>
+          {proyectos.length > 0 && (
+            <TextField
+              select
+              label="Proyecto / Obra"
+              value={proyectoId}
+              onChange={(e) => setProyectoId(e.target.value)}
+            >
+              <MenuItem value="">Sin proyecto</MenuItem>
+              {proyectos.map((p) => (
+                <MenuItem key={p.id} value={p.id}>{p.nombre}</MenuItem>
+              ))}
+            </TextField>
+          )}
           <Autocomplete
-            freeSolo
             options={productosBusqueda}
-            getOptionLabel={(option) => (typeof option === 'string' ? option : option.descripcion)}
+            value={null}
+            getOptionLabel={(option) => option.descripcion}
+            isOptionEqualToValue={(option, value) => option.id === value.id}
             filterOptions={(options) => options}
             noOptionsText="Escribe al menos 3 caracteres para buscar coincidencias"
             inputValue={search}
@@ -209,22 +255,19 @@ export function NuevaCompra() {
             }}
             onChange={(_, value) => {
               if (!value) return;
-              if (typeof value === 'string') {
-                const selected = productosBusqueda.find((item) =>
-                  item.descripcion.toLowerCase().includes(value.trim().toLowerCase()),
-                );
-                if (selected) {
-                  addProducto(selected);
-                }
-              } else {
-                addProducto(value);
-              }
+              addProducto(value);
               setSearch('');
               setProductosBusqueda([]);
             }}
             renderOption={(props, option) => (
-              <Box component="li" {...props}>
-                <Box sx={{ display: 'flex', justifyContent: 'space-between', width: '100%', gap: 2 }}>
+              <Box component="li" {...props} sx={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+                <AvatarProductoTruper 
+                  codigo={option.codigoProveedor || option.id} 
+                  descripcion={option.descripcion} 
+                  sx={{ width: 40, height: 40 }} 
+                  hoverZoom
+                />
+                <Box sx={{ display: 'flex', justifyContent: 'space-between', width: '100%', gap: 2, alignItems: 'center' }}>
                   <Box>
                     <Typography variant="body2" sx={{ fontWeight: 600 }}>
                       {option.descripcion}
@@ -252,9 +295,10 @@ export function NuevaCompra() {
 
       <Paper elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider', overflow: 'hidden' }}>
         <TableContainer>
-          <Table>
+          <Table sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
             <TableHead sx={{ bgcolor: 'background.default' }}>
               <TableRow>
+                <TableCell sx={{ width: 64, p: 1 }}></TableCell>
                 <TableCell sx={{ fontWeight: 600 }}>Descripción</TableCell>
                 <TableCell sx={{ fontWeight: 600 }}>Marca</TableCell>
                 <TableCell sx={{ fontWeight: 600 }}>Cantidad</TableCell>
@@ -274,6 +318,13 @@ export function NuevaCompra() {
                   (!MONEY_PATTERN.test(row.precioCostoPactado.trim()) || Number(row.precioCostoPactado) <= 0);
                 return (
                   <TableRow key={row.productoId} hover>
+                    <TableCell sx={{ p: 1 }}>
+                      <AvatarProductoTruper 
+                        codigo={row.codigoProveedor || row.productoId} 
+                        descripcion={row.descripcion} 
+                        hoverZoom
+                      />
+                    </TableCell>
                     <TableCell>{row.descripcion}</TableCell>
                     <TableCell>{row.marca || '-'}</TableCell>
                     <TableCell sx={{ width: 140 }}>
@@ -284,7 +335,7 @@ export function NuevaCompra() {
                         onChange={(e) => updateRow(row.productoId, 'cantidad', e.target.value)}
                         error={cantidadInvalida}
                         helperText={cantidadInvalida ? 'Mayor a 0, máximo 3 decimales.' : ' '}
-                        slotProps={{ htmlInput: { min: 0.001, step: '0.001', inputMode: 'decimal' } }}
+                        slotProps={{ htmlInput: { min: 0, step: '1', inputMode: 'decimal' } }}
                       />
                     </TableCell>
                     <TableCell sx={{ width: 180 }}>
@@ -309,7 +360,7 @@ export function NuevaCompra() {
               })}
               {detalle.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={6} align="center" sx={{ py: 4, color: 'text.secondary' }}>
+                  <TableCell colSpan={7} align="center" sx={{ py: 4, color: 'text.secondary' }}>
                     Agrega productos para registrar la entrada.
                   </TableCell>
                 </TableRow>
@@ -349,7 +400,6 @@ export function NuevaCompra() {
         </AsyncButton>
       </Box>
 
-      <FeedbackSnackbar message={feedbackMessage} severity={feedbackSeverity} onClose={closeFeedback} />
     </Box>
   );
 }

@@ -30,12 +30,13 @@ import { Add as AddIcon, Edit as EditIcon, Save as SaveIcon } from '@mui/icons-m
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { ProductoCatalogo } from '../../inventario/types';
 import { AsyncButton } from '../../shared/components/AsyncButton';
-import { FeedbackSnackbar } from '../../shared/components/FeedbackSnackbar';
 import { TablePager } from '../../shared/components/TablePager';
 import { TableActions } from '../../shared/components/TableActions';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
 import { useDebouncedValue } from '../../shared/hooks/useDebouncedValue';
 import { useFeedback } from '../../shared/hooks/useFeedback';
+import { useConfirm } from '../../shared/context/ConfirmContext';
+import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
 import { dialogActionsSx, dialogContentSx } from '../../shared/ui/patterns';
 
 interface ProductoCatalogoPage {
@@ -78,6 +79,7 @@ const emptyProduct = (): ProductoCatalogo => ({
   aGranel: false,
   noEnCatalogo: false,
   ventasNegativas: false,
+  requiereTrazabilidad: false,
   caducidad: null,
   fotos: '',
   descripcionCatalogo: '',
@@ -97,20 +99,24 @@ export function ProductosView() {
   const [totalRows, setTotalRows] = useState(0);
   const [page, setPage] = useState(0);
   const [pageSize, setPageSizeState] = useState(10);
-  const { feedbackMessage, feedbackSeverity, showFeedback, closeFeedback } = useFeedback();
+  const { showFeedback } = useFeedback();
+  const { confirmAction } = useConfirm();
   const debouncedSearch = useDebouncedValue(search, 250);
 
   const fetchProductos = async (options?: { active?: () => boolean }) => {
     setLoadingRows(true);
-    const data = await invoke<ProductoCatalogoPage>('get_productos_catalogo_page', {
-      query: debouncedSearch.trim(),
-      page,
-      pageSize,
-    });
-    if (options?.active && !options.active()) return;
-    setProductos(data.rows);
-    setTotalRows(data.total);
-    setLoadingRows(false);
+    try {
+      const data = await invoke<ProductoCatalogoPage>('get_productos_catalogo_page', {
+        query: debouncedSearch.trim(),
+        page,
+        pageSize,
+      });
+      if (options?.active && !options.active()) return;
+      setProductos(data.rows);
+      setTotalRows(data.total);
+    } finally {
+      if (!options?.active || options.active()) setLoadingRows(false);
+    }
   };
 
   useEffect(() => {
@@ -163,6 +169,20 @@ export function ProductosView() {
       setWarning('Selecciona un proveedor válido.');
       return;
     }
+    const preciosMayoreo = [producto.precio1, producto.precio2, producto.precio3, producto.precio4]
+      .map((value) => Number(value || 0))
+      .filter((value) => value > 0);
+    if (Number(producto.mayoreoApartir || 0) > 0 && preciosMayoreo.length === 0) {
+      setProductoTab(1);
+      setWarning('Captura al menos un Precio mayoreo. "Mayoreo a partir de" solo define la cantidad mínima, no el precio especial.');
+      return;
+    }
+    const confirmed = await confirmAction({
+      title: editMode ? 'Actualizar producto' : 'Crear producto',
+      message: `¿Confirmas ${editMode ? 'actualizar' : 'crear'} el producto "${producto.descripcion.trim()}"?`,
+      confirmText: editMode ? 'Actualizar' : 'Crear',
+    });
+    if (!confirmed) return;
     setSaving(true);
     try {
       const payload = {
@@ -185,6 +205,7 @@ export function ProductosView() {
         aGranel: Boolean(producto.aGranel),
         noEnCatalogo: Boolean(producto.noEnCatalogo),
         ventasNegativas: Boolean(producto.ventasNegativas),
+        requiereTrazabilidad: Boolean(producto.requiereTrazabilidad),
         caducidad: producto.caducidad || null,
         fotos: producto.fotos?.trim() ?? '',
         descripcionCatalogo: producto.descripcionCatalogo?.trim() ?? '',
@@ -249,6 +270,12 @@ export function ProductosView() {
               descripcion: item.descripcion,
               marca: item.marca,
               unidad: item.unidad,
+              comercial: [
+                Number(item.mayoreoApartir || 0) > 0 ? 'Mayoreo' : '',
+                item.aGranel ? 'Granel' : '',
+                item.requiereTrazabilidad ? 'Trazable' : '',
+                item.ventasNegativas ? 'Venta sin existencia' : '',
+              ].filter(Boolean).join(', ') || '-',
               satProducto: item.satClaveProdServ,
               satUnidad: item.satClaveUnidad,
             }))}
@@ -257,6 +284,7 @@ export function ProductosView() {
               { key: 'descripcion', label: 'Descripción' },
               { key: 'marca', label: 'Marca' },
               { key: 'unidad', label: 'Unidad' },
+              { key: 'comercial', label: 'Comercial' },
               { key: 'satProducto', label: 'SAT Producto' },
               { key: 'satUnidad', label: 'SAT Unidad' },
             ]}
@@ -267,43 +295,101 @@ export function ProductosView() {
       <Paper elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider', overflow: 'hidden' }}>
         {loadingRows && <LinearProgress />}
         <TableContainer>
-          <Table sx={{ minWidth: 900 }}>
-            <TableHead sx={{ bgcolor: 'background.default' }}>
+          <Table
+            sx={{
+              minWidth: 900,
+              '& .MuiTableCell-root': {
+                textAlign: 'center',
+                verticalAlign: 'middle',
+              },
+            }}
+          >
+              <TableHead sx={{ bgcolor: 'background.default' }}>
               <TableRow>
-                <TableCell sx={{ fontWeight: 600 }}>Código proveedor</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Descripción</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Marca</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Unidad</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Clave SAT</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Acciones</TableCell>
+                <TableCell align="center" sx={{ fontWeight: 600 }}>Foto</TableCell>
+                <TableCell align="center" sx={{ fontWeight: 600 }}>Código proveedor</TableCell>
+                <TableCell align="center" sx={{ fontWeight: 600 }}>Descripción</TableCell>
+                <TableCell align="center" sx={{ fontWeight: 600 }}>Marca</TableCell>
+                <TableCell align="center" sx={{ fontWeight: 600 }}>Unidad</TableCell>
+                <TableCell align="center" sx={{ fontWeight: 600 }}>Comercial</TableCell>
+                <TableCell align="center" sx={{ fontWeight: 600 }}>Clave SAT</TableCell>
+                <TableCell align="center" sx={{ fontWeight: 600 }}>Acciones</TableCell>
               </TableRow>
             </TableHead>
             <TableBody>
               {productos.map((item) => (
-                <TableRow key={item.id} hover>
-                  <TableCell>{item.codigoProveedor || '-'}</TableCell>
-                  <TableCell>
-                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, flexWrap: 'wrap' }}>
-                      <Box component="span">{item.descripcion}</Box>
-                      {item.aGranel && <Chip size="small" label="Granel" sx={{ height: 22, borderRadius: 1 }} />}
+                <TableRow
+                  key={item.id}
+                  hover
+                  sx={{
+                    '& > .MuiTableCell-root': {
+                      textAlign: 'center',
+                      verticalAlign: 'middle',
+                    },
+                  }}
+                >
+                  <TableCell align="center" sx={{ p: 1 }}>
+                    <AvatarProductoTruper codigo={item.codigoProveedor} descripcion={item.descripcion} hoverZoom />
+                  </TableCell>
+                  <TableCell align="center">{item.codigoProveedor || '-'}</TableCell>
+                  <TableCell align="center">{item.descripcion}</TableCell>
+                  <TableCell align="center">{item.marca || '-'}</TableCell>
+                  <TableCell align="center">{item.unidad || '-'}</TableCell>
+                  <TableCell align="center" sx={{ minWidth: 180 }}>
+                    <Box
+                      sx={{
+                        minHeight: 28,
+                        width: '100%',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        alignContent: 'center',
+                        gap: 0.5,
+                        flexWrap: 'wrap',
+                        textAlign: 'center',
+                        '& .MuiChip-label': {
+                          textAlign: 'center',
+                          width: '100%',
+                        },
+                        '& .MuiChip-root': {
+                          justifyContent: 'center',
+                          mx: 0,
+                        },
+                      }}
+                    >
                       {Number(item.mayoreoApartir || 0) > 0 && (
-                        <Chip size="small" color="primary" label="Mayoreo" sx={{ height: 22, borderRadius: 1, fontWeight: 700 }} />
+                        <Chip size="small" variant="outlined" color="primary" label="Mayoreo" sx={{ height: 22, borderRadius: 1 }} />
                       )}
+                      {item.aGranel && (
+                        <Chip size="small" variant="outlined" label="Granel" sx={{ height: 22, borderRadius: 1 }} />
+                      )}
+                      {item.requiereTrazabilidad && (
+                        <Chip size="small" variant="outlined" color="secondary" label="Trazable" sx={{ height: 22, borderRadius: 1 }} />
+                      )}
+                      {item.ventasNegativas && (
+                        <Chip size="small" variant="outlined" color="warning" label="Sin existencia" sx={{ height: 22, borderRadius: 1 }} />
+                      )}
+                      {Number(item.mayoreoApartir || 0) <= 0 &&
+                        !item.aGranel &&
+                        !item.requiereTrazabilidad &&
+                        !item.ventasNegativas && (
+                          <Typography variant="body2" color="text.secondary" sx={{ width: '100%', textAlign: 'center' }}>-</Typography>
+                        )}
                     </Box>
                   </TableCell>
-                  <TableCell>{item.marca || '-'}</TableCell>
-                  <TableCell>{item.unidad || '-'}</TableCell>
-                  <TableCell>{item.satClaveProdServ || '-'}</TableCell>
-                  <TableCell>
-                    <Button size="small" startIcon={<EditIcon />} onClick={() => handleOpen(item)}>
-                      Editar
-                    </Button>
+                  <TableCell align="center">{item.satClaveProdServ || '-'}</TableCell>
+                  <TableCell align="center">
+                    <Box sx={{ display: 'flex', justifyContent: 'center', alignItems: 'center', width: '100%' }}>
+                      <Button size="small" startIcon={<EditIcon />} onClick={() => handleOpen(item)}>
+                        Editar
+                      </Button>
+                    </Box>
                   </TableCell>
                 </TableRow>
               ))}
               {!loadingRows && productos.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={6} align="center" sx={{ py: 4, color: 'text.secondary' }}>
+                  <TableCell colSpan={8} align="center" sx={{ py: 4, color: 'text.secondary' }}>
                     No hay productos registrados.
                   </TableCell>
                 </TableRow>
@@ -411,15 +497,15 @@ export function ProductosView() {
 
           <ProductoTabPanel value={productoTab} index={1}>
             <Alert severity="info" sx={{ gridColumn: { xs: 'auto', md: '1 / -1' } }}>
-              Estos precios especiales se aplican automáticamente en Punto de Venta cuando la cantidad alcanza el mínimo de mayoreo.
+              Captura la cantidad mínima y al menos un precio de mayoreo. El Punto de Venta aplicará el primer precio de mayoreo menor al precio de venta de la sucursal.
             </Alert>
             <TextField
               label="Mayoreo a partir de"
               type="number"
               value={producto.mayoreoApartir ?? 0}
               onChange={(e) => update('mayoreoApartir', Number(e.target.value || 0))}
-              helperText="Cantidad mínima para activar precio de mayoreo"
-              slotProps={{ htmlInput: { min: 0, step: '0.001' } }}
+              helperText="Cantidad mínima para activar un precio especial"
+              slotProps={{ htmlInput: { min: 0, step: '1' } }}
             />
             <TextField
               label="Precio mayoreo 1"
@@ -457,6 +543,10 @@ export function ProductosView() {
               <FormControlLabel
                 control={<Checkbox checked={Boolean(producto.ventasNegativas)} onChange={(e) => update('ventasNegativas', e.target.checked)} />}
                 label="Permitir venta sin existencia"
+              />
+              <FormControlLabel
+                control={<Checkbox checked={Boolean(producto.requiereTrazabilidad)} onChange={(e) => update('requiereTrazabilidad', e.target.checked)} />}
+                label="Producto trazable"
               />
             </Box>
           </ProductoTabPanel>
@@ -505,7 +595,6 @@ export function ProductosView() {
           </AsyncButton>
         </DialogActions>
       </Dialog>
-      <FeedbackSnackbar message={feedbackMessage} severity={feedbackSeverity} onClose={closeFeedback} />
     </Box>
   );
 }

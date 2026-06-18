@@ -1,7 +1,6 @@
 import { Button, Stack } from '@mui/material';
 import { ContentCopy, FileDownload, PictureAsPdf } from '@mui/icons-material';
 import { useState } from 'react';
-import { FeedbackSnackbar } from './FeedbackSnackbar';
 import { useFeedback } from '../hooks/useFeedback';
 
 type ExportColumn<T> = {
@@ -29,7 +28,7 @@ function toPlainRows<T extends Record<string, unknown>>(rows: T[], columns: Expo
 export function TableActions<T extends Record<string, unknown>>({ filename, rows, columns }: TableActionsProps<T>) {
   const [exportingExcel, setExportingExcel] = useState(false);
   const [exportingPdf, setExportingPdf] = useState(false);
-  const { feedbackMessage, feedbackSeverity, showFeedback, closeFeedback } = useFeedback();
+  const { showFeedback } = useFeedback();
 
   const handleCopy = async () => {
     const header = columns.map((column) => column.label).join('\t');
@@ -130,7 +129,6 @@ export function TableActions<T extends Record<string, unknown>>({ filename, rows
           {exportingPdf ? 'Exportando...' : 'Exportar PDF'}
         </Button>
       </Stack>
-      <FeedbackSnackbar message={feedbackMessage} severity={feedbackSeverity} onClose={closeFeedback} />
     </>
   );
 }

@@ -114,6 +114,7 @@ export function InitialSetupDialog({ open, onClose, onComplete }: InitialSetupDi
       email: email.trim(),
       role,
       sucursalId: sucursalPreview.id,
+      activo: true,
     };
 
     try {

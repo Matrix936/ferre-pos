@@ -13,12 +13,12 @@ function loadImage(src: string) {
   });
 }
 
-export async function buildEscposLogoRaster(logoSrc?: string | null, paperWidth = 42) {
+export async function buildEscposLogoRaster(logoSrc?: string | null, paperWidth = 42, logoMaxWidthDots = 384) {
   if (!logoSrc) return undefined;
 
   const image = await loadImage(logoSrc);
   const maxDots = paperDotsByWidth[paperWidth] ?? 504;
-  const targetWidth = Math.min(maxDots, 384);
+  const targetWidth = Math.min(maxDots, Math.max(160, Math.min(576, logoMaxWidthDots)));
   const scale = Math.min(targetWidth / image.width, 1);
   const width = Math.max(1, Math.round(image.width * scale));
   const height = Math.max(1, Math.round(image.height * scale));

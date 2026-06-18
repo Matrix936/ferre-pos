@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
-  Alert,
   Box,
   Button,
   Chip,
@@ -23,6 +22,7 @@ import { FactCheck as FacturarIcon, Verified as TimbrarIcon } from '@mui/icons-m
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { TablePager } from '../../shared/components/TablePager';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
+import { useFeedback } from '../../shared/hooks/useFeedback';
 import { dialogActionsSx, dialogContentSx } from '../../shared/ui/patterns';
 
 interface HistorialVenta {
@@ -63,12 +63,12 @@ function buildTestUuid() {
 }
 
 export function FacturacionHub() {
+  const { showError, showSuccess, showWarning } = useFeedback();
   const [ventas, setVentas] = useState<HistorialVenta[]>([]);
   const [facturas, setFacturas] = useState<FacturaEmitida[]>([]);
   const [facturasVentas, setFacturasVentas] = useState<FacturaEmitida[]>([]);
   const [selectedVenta, setSelectedVenta] = useState<HistorialVenta | null>(null);
   const [payload, setPayload] = useState<FacturaPayload | null>(null);
-  const [error, setError] = useState('');
   const [loadingVentaId, setLoadingVentaId] = useState('');
   const [loadingTimbrado, setLoadingTimbrado] = useState(false);
   const [ventasPage, setVentasPage] = useState(0);
@@ -78,7 +78,7 @@ export function FacturacionHub() {
   const [facturasPageSize, setFacturasPageSizeState] = useState(10);
   const [facturasTotalRows, setFacturasTotalRows] = useState(0);
 
-  const fetchData = async () => {
+  const fetchData = async (shouldUpdate: () => boolean = () => true) => {
     const [ventasData, facturasData] = await Promise.all([
       invoke<HistorialVentasPage>('get_historial_ventas_page', {
         filtro: { estado: 'COMPLETADA' },
@@ -95,6 +95,7 @@ export function FacturacionHub() {
         ventaIds: ventasData.rows.map((venta) => venta.id),
       })
       : [];
+    if (!shouldUpdate()) return;
     setVentas(ventasData.rows);
     setVentasTotalRows(ventasData.total);
     setFacturas(facturasData.rows);
@@ -103,8 +104,14 @@ export function FacturacionHub() {
   };
 
   useEffect(() => {
-    fetchData().catch((err) => setError(String(err)));
-  }, [ventasPage, ventasPageSize, facturasPage, facturasPageSize]);
+    let active = true;
+    fetchData(() => active).catch((err) => {
+      if (active) showError(String(err));
+    });
+    return () => {
+      active = false;
+    };
+  }, [ventasPage, ventasPageSize, facturasPage, facturasPageSize, showError]);
 
   const facturaPorVenta = useMemo(
     () => new Map([...facturas, ...facturasVentas].map((factura) => [factura.ventaId, factura])),
@@ -128,14 +135,13 @@ export function FacturacionHub() {
   const handleGenerarFactura = async (venta: HistorialVenta) => {
     const factura = facturaPorVenta.get(venta.id);
     if (factura?.estado === 'TIMBRADA') {
-      setError('Esta venta ya tiene una factura timbrada.');
+      showWarning('Esta venta ya tiene una factura timbrada.');
       return;
     }
     if (factura?.estado === 'CANCELADA') {
-      setError('Esta venta tiene una factura cancelada. Revisa el historial antes de generar otra.');
+      showWarning('Esta venta tiene una factura cancelada. Revisa el historial antes de generar otra.');
       return;
     }
-    setError('');
     setLoadingVentaId(venta.id);
     try {
       const data = await invoke<FacturaPayload>('get_payload_factura', { ventaId: venta.id });
@@ -143,7 +149,7 @@ export function FacturacionHub() {
       setPayload(data);
       await fetchData();
     } catch (err) {
-      setError(String(err));
+      showError(String(err));
     } finally {
       setLoadingVentaId('');
     }
@@ -152,7 +158,6 @@ export function FacturacionHub() {
   const handleSimularTimbrado = async () => {
     if (!selectedVenta) return;
     setLoadingTimbrado(true);
-    setError('');
     try {
       await invoke('actualizar_estado_factura', {
         input: {
@@ -165,8 +170,9 @@ export function FacturacionHub() {
       setPayload(null);
       setSelectedVenta(null);
       await fetchData();
+      showSuccess('Factura timbrada correctamente.');
     } catch (err) {
-      setError(String(err));
+      showError(String(err));
     } finally {
       setLoadingTimbrado(false);
     }
@@ -186,8 +192,6 @@ export function FacturacionHub() {
         Facturación electrónica
       </Typography>
 
-      {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
-
       <Paper elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider', overflow: 'hidden', mb: 3 }}>
         <Box sx={{ p: 2, borderBottom: '1px solid', borderColor: 'divider' }}>
           <Typography variant="h6" sx={{ fontWeight: 700 }}>Ventas completadas</Typography>
@@ -196,7 +200,7 @@ export function FacturacionHub() {
           </Typography>
         </Box>
         <TableContainer>
-          <Table>
+          <Table sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
             <TableHead sx={{ bgcolor: 'background.default' }}>
               <TableRow>
                 <TableCell sx={{ fontWeight: 600 }}>Folio venta</TableCell>
@@ -275,7 +279,7 @@ export function FacturacionHub() {
           <Typography variant="h6" sx={{ fontWeight: 700 }}>Facturas emitidas</Typography>
         </Box>
         <TableContainer>
-          <Table>
+          <Table sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
             <TableHead sx={{ bgcolor: 'background.default' }}>
               <TableRow>
                 <TableCell sx={{ fontWeight: 600 }}>Folio</TableCell>

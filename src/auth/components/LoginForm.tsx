@@ -120,7 +120,7 @@ export function LoginForm() {
         anonKey: connectKey.trim(),
       });
       await invoke("sincronizar_desde_nube");
-      const sucursales = await invoke<SucursalRemota[]>("get_sucursales");
+      const sucursales = await invoke<SucursalRemota[]>("get_sucursales_configuracion_inicial");
       setRemoteSucursales(sucursales);
       setSelectedSucursalId(sucursales[0]?.id || "");
       setConnectStep("branch");

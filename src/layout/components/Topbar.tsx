@@ -30,10 +30,9 @@ import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'r
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { useNavigate } from 'react-router-dom';
-import { RoleGuard } from '../../auth/components/RoleGuard';
 import { ColorModeContext } from '../../theme';
-import { FeedbackSnackbar } from '../../shared/components/FeedbackSnackbar';
 import { useFeedback } from '../../shared/hooks/useFeedback';
+import { useSerialPolling } from '../../shared/hooks/useSerialPolling';
 
 interface TopbarProps {
   onToggleSidebar: () => void;
@@ -96,9 +95,10 @@ export function Topbar({ onToggleSidebar }: TopbarProps) {
   const [notificaciones, setNotificaciones] = useState<Notificacion[]>([]);
   const [anchorEl, setAnchorEl] = useState<null | HTMLElement>(null);
   const [notificationsAnchorEl, setNotificationsAnchorEl] = useState<null | HTMLElement>(null);
-  const { feedbackMessage, feedbackSeverity, showFeedback, closeFeedback } = useFeedback();
+  const { showFeedback } = useFeedback();
   const notificationsMountedRef = useRef(true);
   const navigate = useNavigate();
+  const isSuperAdmin = String(user?.role ?? '').trim().toUpperCase() === 'SUPERADMIN';
 
   useEffect(() => {
     const intervalId = window.setInterval(() => {
@@ -108,31 +108,22 @@ export function Topbar({ onToggleSidebar }: TopbarProps) {
     return () => window.clearInterval(intervalId);
   }, []);
 
-  useEffect(() => {
-    let active = true;
-
-    const loadSyncStatus = async () => {
-      try {
-        const status = await invoke<SyncStatus>('get_sync_status');
-        if (active) setSyncStatus(status);
-      } catch (error) {
-        console.error('Error al consultar sincronización:', error);
-      }
-    };
-
-    loadSyncStatus();
-    const intervalId = window.setInterval(loadSyncStatus, 15000);
-
-    return () => {
-      active = false;
-      window.clearInterval(intervalId);
-    };
+  const loadSyncStatus = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const status = await invoke<SyncStatus>('get_sync_status');
+      if (signal?.aborted) return;
+      setSyncStatus(status);
+    } catch (error) {
+      console.error('Error al consultar sincronización:', error);
+    }
   }, []);
 
-  const loadNotificaciones = useCallback(async () => {
+  useSerialPolling(loadSyncStatus, 15000);
+
+  const loadNotificaciones = useCallback(async (signal?: AbortSignal) => {
     try {
       const data = await invoke<Notificacion[]>('get_notificaciones', { soloNoLeidas: false });
-      if (notificationsMountedRef.current) {
+      if (!signal?.aborted && notificationsMountedRef.current) {
         setNotificaciones(data);
       }
     } catch (error) {
@@ -142,14 +133,13 @@ export function Topbar({ onToggleSidebar }: TopbarProps) {
 
   useEffect(() => {
     notificationsMountedRef.current = true;
-    loadNotificaciones();
-    const intervalId = window.setInterval(loadNotificaciones, 15000);
 
     return () => {
       notificationsMountedRef.current = false;
-      window.clearInterval(intervalId);
     };
-  }, [loadNotificaciones]);
+  }, []);
+
+  useSerialPolling(loadNotificaciones, 15000);
 
   const sucursalNombre = useMemo(() => {
     const sucursal = sucursales.find((item) => item.id === user?.sucursalId);
@@ -157,12 +147,16 @@ export function Topbar({ onToggleSidebar }: TopbarProps) {
   }, [sucursales, user?.sucursalId]);
 
   const syncLabel = useMemo(() => {
+    if (syncStatus.ultimoError) return 'Error de sync';
     if (syncStatus.pendientes <= 0) return 'Sincronizado';
     if (syncStatus.ventasPendientes && syncStatus.ventasPendientes > 0) {
       return `${syncStatus.ventasPendientes} ${syncStatus.ventasPendientes === 1 ? 'venta' : 'ventas'}`;
     }
     return `${syncStatus.pendientes} ${syncStatus.pendientes === 1 ? 'pendiente' : 'pendientes'}`;
   }, [syncStatus]);
+
+  const hasSyncError = Boolean(syncStatus.ultimoError);
+  const syncTone = hasSyncError ? 'error' : syncStatus.pendientes <= 0 ? 'success' : 'warning';
 
   const syncTooltip = useMemo(() => {
     const lastSuccess = formatSyncDate(syncStatus.ultimoExitoAt);
@@ -341,10 +335,12 @@ export function Topbar({ onToggleSidebar }: TopbarProps) {
                   easing: muiTheme.transitions.easing.easeInOut,
                 }),
                 '&:hover': {
-                  borderColor: syncStatus.pendientes <= 0 ? 'success.main' : 'warning.main',
-                  bgcolor: syncStatus.pendientes <= 0
+                  borderColor: `${syncTone}.main`,
+                  bgcolor: syncTone === 'success'
                     ? theme.palette.mode === 'dark' ? 'rgba(46, 125, 50, 0.12)' : 'rgba(46, 125, 50, 0.06)'
-                    : theme.palette.mode === 'dark' ? 'rgba(237, 108, 2, 0.14)' : 'rgba(237, 108, 2, 0.08)',
+                    : syncTone === 'warning'
+                      ? theme.palette.mode === 'dark' ? 'rgba(237, 108, 2, 0.14)' : 'rgba(237, 108, 2, 0.08)'
+                      : theme.palette.mode === 'dark' ? 'rgba(211, 47, 47, 0.14)' : 'rgba(211, 47, 47, 0.08)',
                 },
               }}
             >
@@ -353,10 +349,12 @@ export function Topbar({ onToggleSidebar }: TopbarProps) {
                   width: 8,
                   height: 8,
                   borderRadius: '50%',
-                  bgcolor: syncStatus.pendientes <= 0 ? 'success.main' : 'warning.main',
-                  boxShadow: syncStatus.pendientes <= 0
+                  bgcolor: `${syncTone}.main`,
+                  boxShadow: syncTone === 'success'
                     ? '0 0 0 3px rgba(46, 125, 50, 0.12)'
-                    : '0 0 0 3px rgba(237, 108, 2, 0.14)',
+                    : syncTone === 'warning'
+                      ? '0 0 0 3px rgba(237, 108, 2, 0.14)'
+                      : '0 0 0 3px rgba(211, 47, 47, 0.14)',
                   flex: '0 0 auto',
                 }}
               />
@@ -370,10 +368,12 @@ export function Topbar({ onToggleSidebar }: TopbarProps) {
                     px: 0.75,
                     py: 0.25,
                     borderRadius: '6px',
-                    bgcolor: syncStatus.pendientes <= 0
+                    bgcolor: syncTone === 'success'
                       ? theme.palette.mode === 'dark' ? 'rgba(46, 125, 50, 0.18)' : 'rgba(46, 125, 50, 0.1)'
-                      : theme.palette.mode === 'dark' ? 'rgba(237, 108, 2, 0.2)' : 'rgba(237, 108, 2, 0.12)',
-                    color: syncStatus.pendientes <= 0 ? 'success.main' : 'warning.main',
+                      : syncTone === 'warning'
+                        ? theme.palette.mode === 'dark' ? 'rgba(237, 108, 2, 0.2)' : 'rgba(237, 108, 2, 0.12)'
+                        : theme.palette.mode === 'dark' ? 'rgba(211, 47, 47, 0.2)' : 'rgba(211, 47, 47, 0.12)',
+                    color: `${syncTone}.main`,
                     fontSize: '0.65rem',
                     fontWeight: 800,
                     lineHeight: 1,
@@ -546,11 +546,11 @@ export function Topbar({ onToggleSidebar }: TopbarProps) {
             <MenuItem onClick={() => { handleCloseMenu(); navigate('/mi-perfil'); }} sx={{ gap: 1.5, py: 1.5 }}>
               <Person fontSize="small" color="action" /> Mi Perfil
             </MenuItem>
-            <RoleGuard allowedRoles={["SUPERADMIN"]}>
+            {isSuperAdmin && (
               <MenuItem onClick={() => { handleCloseMenu(); navigate('/configuracion'); }} sx={{ gap: 1.5, py: 1.5 }}>
                 <Settings fontSize="small" color="action" /> Configuración
               </MenuItem>
-            </RoleGuard>
+            )}
             <Divider />
             <MenuItem onClick={handleLogout} sx={{ gap: 1.5, py: 1.5, color: 'error.main' }}>
               <Logout fontSize="small" /> Cerrar Sesión
@@ -559,7 +559,6 @@ export function Topbar({ onToggleSidebar }: TopbarProps) {
         </Box>
 
       </Toolbar>
-      <FeedbackSnackbar message={feedbackMessage} severity={feedbackSeverity} onClose={closeFeedback} />
     </AppBar>
   );
 }

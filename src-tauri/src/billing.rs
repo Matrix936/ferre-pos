@@ -1,0 +1,685 @@
+use crate::errors::{map_write_error, AppError};
+use crate::ids::generate_uuid_like;
+use crate::validation::{
+    cents_to_money, money_to_cents, normalize_upper_trim, round_money, sum_money_cents,
+    validate_codigo_postal_sat, validate_regimen_fiscal_sat, validate_rfc_sat,
+};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Invoice {
+    pub id: String,
+    pub venta_id: String,
+    pub uuid: Option<String>,
+    pub rfc_receptor: String,
+    pub monto_total: f64,
+    pub estado: String,
+    pub fecha_emision: String,
+    pub pdf_path: Option<String>,
+    pub xml_path: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InvoicePage {
+    pub rows: Vec<Invoice>,
+    pub total: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct CfdiIssuer {
+    pub rfc: String,
+    pub nombre: String,
+    pub regimen_fiscal: String,
+    pub lugar_expedicion: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct CfdiReceiver {
+    pub cliente_id: String,
+    pub rfc: String,
+    pub nombre: String,
+    pub regimen_fiscal: String,
+    pub domicilio_fiscal_receptor: String,
+    pub uso_cfdi: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct CfdiTaxTransfer {
+    pub base: f64,
+    pub impuesto: String,
+    pub tipo_factor: String,
+    pub tasa_o_cuota: String,
+    pub importe: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct CfdiConcept {
+    pub producto_id: String,
+    pub clave_prod_serv: String,
+    pub no_identificacion: String,
+    pub cantidad: f64,
+    pub clave_unidad: String,
+    pub unidad: String,
+    pub descripcion: String,
+    pub valor_unitario: f64,
+    pub importe: f64,
+    pub objeto_imp: String,
+    pub impuestos: Vec<CfdiTaxTransfer>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct InvoicePayload {
+    pub version: String,
+    pub serie: String,
+    pub folio: String,
+    pub fecha: String,
+    pub moneda: String,
+    pub tipo_de_comprobante: String,
+    pub exportacion: String,
+    pub metodo_pago: String,
+    pub forma_pago: String,
+    pub subtotal: f64,
+    pub total_impuestos_trasladados: f64,
+    pub total: f64,
+    pub emisor: CfdiIssuer,
+    pub receptor: CfdiReceiver,
+    pub conceptos: Vec<CfdiConcept>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateInvoiceStatusInput {
+    pub factura_id: String,
+    pub uuid: String,
+    pub pdf_path: Option<String>,
+    pub xml_path: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanyFiscalConfig {
+    pub rfc: String,
+    pub razon_social: String,
+    pub regimen_fiscal: String,
+    pub registro_patronal: Option<String>,
+    pub actualizado_at: String,
+}
+
+pub fn normalize_company_config(
+    input: CompanyFiscalConfig,
+) -> Result<CompanyFiscalConfig, AppError> {
+    let normalized = CompanyFiscalConfig {
+        rfc: normalize_upper_trim(&input.rfc),
+        razon_social: input.razon_social.trim().to_string(),
+        regimen_fiscal: input.regimen_fiscal.trim().to_string(),
+        registro_patronal: input
+            .registro_patronal
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToString::to_string),
+        actualizado_at: String::new(),
+    };
+    validate_company_config(&normalized)?;
+    Ok(normalized)
+}
+
+pub fn validate_company_config(input: &CompanyFiscalConfig) -> Result<(), AppError> {
+    if input.rfc.is_empty() || input.razon_social.is_empty() || input.regimen_fiscal.is_empty() {
+        return Err(AppError::Validation(
+            "RFC, razón social y régimen fiscal son obligatorios.".to_string(),
+        ));
+    }
+    validate_rfc_sat(&input.rfc)?;
+    validate_regimen_fiscal_sat(&input.regimen_fiscal)?;
+    Ok(())
+}
+
+pub fn validate_concept_keys(
+    product_service_key: &str,
+    unit_key: &str,
+    description: &str,
+) -> Result<(), AppError> {
+    let product_service_key = product_service_key.trim();
+    let unit_key = unit_key.trim();
+    if product_service_key.len() != 8
+        || !product_service_key
+            .chars()
+            .all(|value| value.is_ascii_digit())
+    {
+        return Err(AppError::Validation(format!(
+            "El producto '{description}' debe tener Clave Producto/Servicio SAT de 8 dígitos."
+        )));
+    }
+    if unit_key.len() != 3 {
+        return Err(AppError::Validation(format!(
+            "El producto '{description}' debe tener Clave Unidad SAT de exactamente 3 caracteres."
+        )));
+    }
+    Ok(())
+}
+
+pub fn cfdi_payment_form(payment_method: &str) -> String {
+    match payment_method {
+        "EFECTIVO" => "01",
+        "TRANSFERENCIA" => "03",
+        "TARJETA" => "04",
+        "CREDITO" => "99",
+        _ => "99",
+    }
+    .to_string()
+}
+
+pub fn cfdi_payment_method(payment_method: &str) -> String {
+    if payment_method == "CREDITO" {
+        "PPD".to_string()
+    } else {
+        "PUE".to_string()
+    }
+}
+
+pub fn get_company_config(conn: &Connection) -> Result<Option<CompanyFiscalConfig>, AppError> {
+    conn.query_row(
+        "
+        SELECT rfc, razon_social, regimen_fiscal, registro_patronal, actualizado_at
+        FROM empresa_config_fiscal
+        WHERE id = 1
+        ",
+        [],
+        map_company_config,
+    )
+    .optional()
+    .map_err(AppError::from)
+}
+
+pub fn save_company_config(
+    conn: &Connection,
+    config: &CompanyFiscalConfig,
+) -> Result<CompanyFiscalConfig, AppError> {
+    conn.execute(
+        "
+        INSERT INTO empresa_config_fiscal (
+            id, rfc, razon_social, regimen_fiscal, registro_patronal, actualizado_at
+        ) VALUES (1, ?1, ?2, ?3, ?4, datetime('now'))
+        ON CONFLICT(id) DO UPDATE SET
+            rfc = excluded.rfc,
+            razon_social = excluded.razon_social,
+            regimen_fiscal = excluded.regimen_fiscal,
+            registro_patronal = excluded.registro_patronal,
+            actualizado_at = datetime('now')
+        ",
+        params![
+            config.rfc,
+            config.razon_social,
+            config.regimen_fiscal,
+            config.registro_patronal
+        ],
+    )
+    .map_err(|error| map_write_error(error, "configuración fiscal de empresa"))?;
+    get_company_config(conn)?.ok_or_else(|| {
+        AppError::Db("No se pudo volver a leer la configuración fiscal guardada.".to_string())
+    })
+}
+
+pub fn build_invoice_payload(
+    conn: &mut Connection,
+    sale_id: &str,
+    branch_scope: Option<&str>,
+) -> Result<InvoicePayload, AppError> {
+    let tx = conn.transaction()?;
+    let sale: Option<(String, String, String, Option<String>, String, f64)> = tx
+        .query_row(
+            "
+            SELECT fecha, metodo_pago, estado, cliente_id, sucursal_id, total
+            FROM ventas
+            WHERE id = ?1
+            ",
+            [sale_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let (sale_date, payment_method, sale_status, client_id, branch_id, paid_total) = sale
+        .ok_or_else(|| {
+            AppError::Validation("No se encontró la venta que se desea facturar.".to_string())
+        })?;
+    ensure_branch_scope(branch_scope, &branch_id)?;
+    if sale_status != "COMPLETADA" {
+        return Err(AppError::Validation(
+            "Solo se pueden facturar ventas COMPLETADAS.".to_string(),
+        ));
+    }
+
+    let existing_status: Option<String> = tx
+        .query_row(
+            "SELECT estado FROM facturas_emitidas WHERE venta_id = ?1 ORDER BY fecha_emision DESC LIMIT 1",
+            [sale_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if matches!(existing_status.as_deref(), Some("TIMBRADA")) {
+        return Err(AppError::Conflict(
+            "Esta venta ya tiene una factura TIMBRADA.".to_string(),
+        ));
+    }
+
+    let company = get_company_config(&tx)?.ok_or_else(|| {
+        AppError::Validation(
+            "Configura los datos fiscales de la empresa emisora antes de facturar.".to_string(),
+        )
+    })?;
+    validate_company_config(&company)?;
+
+    let expedition_place: Option<String> = tx
+        .query_row(
+            "SELECT codigo_postal FROM sucursales WHERE id = ?1 AND eliminado = 0",
+            [&branch_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let expedition_place = expedition_place
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| {
+            AppError::Validation(
+                "La sucursal de la venta no tiene código postal para LugarExpedicion.".to_string(),
+            )
+        })?;
+    validate_codigo_postal_sat(&expedition_place)?;
+
+    let client_id = client_id.ok_or_else(|| {
+        AppError::Validation(
+            "La venta no tiene cliente asociado. Asigna cliente antes de generar CFDI.".to_string(),
+        )
+    })?;
+    let receiver = tx
+        .query_row(
+            "
+            SELECT cliente_id, rfc, razon_social, regimen_fiscal, codigo_postal
+            FROM clientes_datos_fiscales
+            WHERE cliente_id = ?1
+            ",
+            [&client_id],
+            |row| {
+                Ok(CfdiReceiver {
+                    cliente_id: row.get(0)?,
+                    rfc: row.get(1)?,
+                    nombre: row.get(2)?,
+                    regimen_fiscal: row.get(3)?,
+                    domicilio_fiscal_receptor: row.get(4)?,
+                    uso_cfdi: "G03".to_string(),
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| {
+            AppError::Validation("El cliente no tiene datos fiscales registrados.".to_string())
+        })?;
+    validate_rfc_sat(&normalize_upper_trim(&receiver.rfc))?;
+    validate_regimen_fiscal_sat(receiver.regimen_fiscal.trim())?;
+    validate_codigo_postal_sat(receiver.domicilio_fiscal_receptor.trim())?;
+
+    let concepts = {
+        let mut stmt = tx.prepare(
+            "
+            SELECT dv.producto_id, p.clave_producto, p.descripcion, p.unidad,
+                   p.sat_clave_prod_serv, p.sat_clave_unidad, dv.cantidad,
+                   dv.precio_venta_pactado
+            FROM detalle_ventas dv
+            INNER JOIN productos p ON p.id = dv.producto_id
+            WHERE dv.venta_id = ?1
+            ORDER BY p.descripcion
+            ",
+        )?;
+        let rows = stmt.query_map([sale_id], |row| {
+            let quantity: f64 = row.get(6)?;
+            let net_unit_price: f64 = row.get(7)?;
+            let unit_value = round_money(net_unit_price / 1.16);
+            let amount = round_money(quantity * unit_value);
+            let line_total = round_money(quantity * net_unit_price);
+            Ok(CfdiConcept {
+                producto_id: row.get(0)?,
+                no_identificacion: row.get(1)?,
+                descripcion: row.get(2)?,
+                unidad: row.get(3)?,
+                clave_prod_serv: row.get(4)?,
+                clave_unidad: row.get(5)?,
+                cantidad: quantity,
+                valor_unitario: unit_value,
+                importe: amount,
+                objeto_imp: "02".to_string(),
+                impuestos: vec![CfdiTaxTransfer {
+                    base: amount,
+                    impuesto: "002".to_string(),
+                    tipo_factor: "Tasa".to_string(),
+                    tasa_o_cuota: "0.160000".to_string(),
+                    importe: round_money(line_total - amount),
+                }],
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    if concepts.is_empty() {
+        return Err(AppError::Validation(
+            "La venta no tiene conceptos para facturar.".to_string(),
+        ));
+    }
+    for concept in &concepts {
+        validate_concept_keys(
+            &concept.clave_prod_serv,
+            &concept.clave_unidad,
+            &concept.descripcion,
+        )?;
+    }
+
+    let subtotal = sum_money_cents(concepts.iter().map(|concept| concept.importe));
+    let transferred_taxes = sum_money_cents(
+        concepts
+            .iter()
+            .flat_map(|concept| concept.impuestos.iter())
+            .map(|tax| tax.importe),
+    );
+    let calculated_total_cents = money_to_cents(subtotal) + money_to_cents(transferred_taxes);
+    let paid_total_cents = money_to_cents(paid_total);
+    if calculated_total_cents != paid_total_cents {
+        return Err(AppError::Conflict(format!(
+            "La venta tiene una inconsistencia fiscal: los conceptos suman ${:.2}, pero caja registró ${:.2}.",
+            cents_to_money(calculated_total_cents),
+            cents_to_money(paid_total_cents)
+        )));
+    }
+    let total = cents_to_money(paid_total_cents);
+    let payload = InvoicePayload {
+        version: "4.0".to_string(),
+        serie: "POS".to_string(),
+        folio: sale_id.to_string(),
+        fecha: sale_date.clone(),
+        moneda: "MXN".to_string(),
+        tipo_de_comprobante: "I".to_string(),
+        exportacion: "01".to_string(),
+        metodo_pago: cfdi_payment_method(&payment_method),
+        forma_pago: cfdi_payment_form(&payment_method),
+        subtotal,
+        total_impuestos_trasladados: transferred_taxes,
+        total,
+        emisor: CfdiIssuer {
+            rfc: company.rfc,
+            nombre: company.razon_social,
+            regimen_fiscal: company.regimen_fiscal,
+            lugar_expedicion: expedition_place,
+        },
+        receptor: receiver,
+        conceptos: concepts,
+    };
+
+    tx.execute(
+        "
+        INSERT OR IGNORE INTO facturas_emitidas (
+            id, venta_id, uuid, rfc_receptor, monto_total, estado, fecha_emision,
+            pdf_path, xml_path, sync_uuid, sincronizado, updated_at
+        ) VALUES (?1, ?2, NULL, ?3, ?4, 'PENDIENTE', ?5, NULL, NULL, ?6, 0, datetime('now'))
+        ",
+        params![
+            format!("FAC-{sale_id}"),
+            sale_id,
+            payload.receptor.rfc,
+            payload.total,
+            sale_date,
+            generate_uuid_like()
+        ],
+    )
+    .map_err(|error| map_write_error(error, "factura"))?;
+    tx.commit()?;
+    Ok(payload)
+}
+
+pub fn mark_invoice_stamped(
+    conn: &mut Connection,
+    branch_scope: Option<&str>,
+    invoice_id: &str,
+    uuid: &str,
+    pdf_path: Option<&str>,
+    xml_path: Option<&str>,
+) -> Result<(), AppError> {
+    let tx = conn.transaction()?;
+    let invoice: Option<(String, String)> = tx
+        .query_row(
+            "
+            SELECT v.sucursal_id, v.estado
+            FROM facturas_emitidas fe
+            INNER JOIN ventas v ON v.id = fe.venta_id
+            WHERE fe.id = ?1
+            ",
+            [invoice_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let (branch_id, sale_status) = invoice
+        .ok_or_else(|| AppError::Validation("No se encontró la factura indicada.".to_string()))?;
+    ensure_branch_scope(branch_scope, &branch_id)?;
+    if sale_status != "COMPLETADA" {
+        return Err(AppError::Validation(
+            "No se puede timbrar una factura cuya venta ya fue cancelada.".to_string(),
+        ));
+    }
+
+    let uuid_exists: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM facturas_emitidas WHERE uuid = ?1 AND id <> ?2",
+        params![uuid, invoice_id],
+        |row| row.get(0),
+    )?;
+    if uuid_exists > 0 {
+        return Err(AppError::Conflict(
+            "El UUID indicado ya está asignado a otra factura.".to_string(),
+        ));
+    }
+
+    let affected = tx
+        .execute(
+            "
+            UPDATE facturas_emitidas
+            SET estado = 'TIMBRADA',
+                uuid = ?2,
+                pdf_path = ?3,
+                xml_path = ?4,
+                sincronizado = 0,
+                updated_at = datetime('now')
+            WHERE id = ?1
+              AND estado = 'PENDIENTE'
+            ",
+            params![invoice_id, uuid, pdf_path, xml_path],
+        )
+        .map_err(|error| map_write_error(error, "factura"))?;
+    if affected != 1 {
+        return Err(AppError::Conflict(
+            "No se encontró una factura PENDIENTE para timbrar.".to_string(),
+        ));
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn ensure_branch_scope(branch_scope: Option<&str>, actual_branch: &str) -> Result<(), AppError> {
+    if branch_scope.is_some_and(|allowed| allowed != actual_branch) {
+        return Err(AppError::Auth(
+            "No tienes permisos para operar datos de otra sucursal.".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn list_invoices(conn: &Connection, branch_id: Option<&str>) -> Result<Vec<Invoice>, AppError> {
+    let mut sql = invoice_select();
+    let mut values = Vec::new();
+    if let Some(branch_id) = branch_id {
+        sql.push_str(" WHERE v.sucursal_id = ?1");
+        values.push(branch_id.to_string());
+    }
+    sql.push_str(" ORDER BY fe.fecha_emision DESC");
+    query_invoices(conn, &sql, &values)
+}
+
+pub fn list_invoices_page(
+    conn: &Connection,
+    branch_id: Option<&str>,
+    page: i64,
+    page_size: i64,
+) -> Result<InvoicePage, AppError> {
+    let offset = page * page_size;
+    let mut where_sql = String::new();
+    let mut values = Vec::new();
+    if let Some(branch_id) = branch_id {
+        where_sql.push_str(" WHERE v.sucursal_id = ?");
+        values.push(branch_id.to_string());
+    }
+    let count_sql = format!(
+        "SELECT COUNT(*) FROM facturas_emitidas fe INNER JOIN ventas v ON v.id = fe.venta_id {where_sql}"
+    );
+    let total = conn.query_row(&count_sql, params_from_iter(values.iter()), |row| {
+        row.get(0)
+    })?;
+
+    let mut select_values = values;
+    select_values.push(page_size.to_string());
+    select_values.push(offset.to_string());
+    let sql = format!(
+        "{} {where_sql} ORDER BY fe.fecha_emision DESC LIMIT ? OFFSET ?",
+        invoice_select()
+    );
+    Ok(InvoicePage {
+        rows: query_invoices(conn, &sql, &select_values)?,
+        total,
+    })
+}
+
+pub fn list_invoices_by_sales(
+    conn: &Connection,
+    branch_id: Option<&str>,
+    sale_ids: &[String],
+) -> Result<Vec<Invoice>, AppError> {
+    if sale_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = std::iter::repeat("?")
+        .take(sale_ids.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut sql = format!("{} WHERE fe.venta_id IN ({placeholders})", invoice_select());
+    let mut values = sale_ids.to_vec();
+    if let Some(branch_id) = branch_id {
+        sql.push_str(" AND v.sucursal_id = ?");
+        values.push(branch_id.to_string());
+    }
+    sql.push_str(" ORDER BY fe.fecha_emision DESC");
+    query_invoices(conn, &sql, &values)
+}
+
+fn invoice_select() -> String {
+    "
+    SELECT fe.id, fe.venta_id, fe.uuid, fe.rfc_receptor, fe.monto_total, fe.estado,
+           fe.fecha_emision, fe.pdf_path, fe.xml_path
+    FROM facturas_emitidas fe
+    INNER JOIN ventas v ON v.id = fe.venta_id
+    "
+    .to_string()
+}
+
+fn query_invoices(
+    conn: &Connection,
+    sql: &str,
+    values: &[String],
+) -> Result<Vec<Invoice>, AppError> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(params_from_iter(values.iter()), map_invoice)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
+}
+
+fn map_invoice(row: &Row<'_>) -> rusqlite::Result<Invoice> {
+    Ok(Invoice {
+        id: row.get(0)?,
+        venta_id: row.get(1)?,
+        uuid: row.get(2)?,
+        rfc_receptor: row.get(3)?,
+        monto_total: row.get(4)?,
+        estado: row.get(5)?,
+        fecha_emision: row.get(6)?,
+        pdf_path: row.get(7)?,
+        xml_path: row.get(8)?,
+    })
+}
+
+fn map_company_config(row: &Row<'_>) -> rusqlite::Result<CompanyFiscalConfig> {
+    Ok(CompanyFiscalConfig {
+        rfc: row.get(0)?,
+        razon_social: row.get(1)?,
+        regimen_fiscal: row.get(2)?,
+        registro_patronal: row.get(3)?,
+        actualizado_at: row.get(4)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credit_uses_ppd_and_form_99() {
+        assert_eq!(cfdi_payment_method("CREDITO"), "PPD");
+        assert_eq!(cfdi_payment_form("CREDITO"), "99");
+    }
+
+    #[test]
+    fn cash_and_card_use_pue_with_real_form() {
+        assert_eq!(cfdi_payment_method("EFECTIVO"), "PUE");
+        assert_eq!(cfdi_payment_form("EFECTIVO"), "01");
+        assert_eq!(cfdi_payment_form("TARJETA"), "04");
+        assert_eq!(cfdi_payment_form("TRANSFERENCIA"), "03");
+    }
+
+    #[test]
+    fn sat_concept_keys_are_strict() {
+        assert!(validate_concept_keys("27111700", "H87", "Martillo").is_ok());
+        assert!(validate_concept_keys("2711170", "H87", "Martillo").is_err());
+        assert!(validate_concept_keys("27111700", "PZA1", "Martillo").is_err());
+    }
+
+    #[test]
+    fn branch_scope_rejects_cross_branch_operations() {
+        assert!(ensure_branch_scope(None, "S2").is_ok());
+        assert!(ensure_branch_scope(Some("S1"), "S1").is_ok());
+        assert!(ensure_branch_scope(Some("S1"), "S2").is_err());
+    }
+
+    #[test]
+    fn company_config_is_normalized_before_persistence() -> Result<(), AppError> {
+        let normalized = normalize_company_config(CompanyFiscalConfig {
+            rfc: "  abc010101abc  ".to_string(),
+            razon_social: "  Ferretería Demo  ".to_string(),
+            regimen_fiscal: " 601 ".to_string(),
+            registro_patronal: Some("   ".to_string()),
+            actualizado_at: "fecha manipulada".to_string(),
+        })?;
+
+        assert_eq!(normalized.rfc, "ABC010101ABC");
+        assert_eq!(normalized.razon_social, "Ferretería Demo");
+        assert_eq!(normalized.regimen_fiscal, "601");
+        assert_eq!(normalized.registro_patronal, None);
+        assert!(normalized.actualizado_at.is_empty());
+        Ok(())
+    }
+}

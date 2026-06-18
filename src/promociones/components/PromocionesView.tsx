@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
   Alert,
@@ -36,10 +36,10 @@ import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { ConfirmActionDialog } from '../../shared/components/ConfirmActionDialog';
-import { FeedbackSnackbar } from '../../shared/components/FeedbackSnackbar';
 import { TablePager } from '../../shared/components/TablePager';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
 import { useFeedback } from '../../shared/hooks/useFeedback';
+import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { dialogActionsSx, dialogContentSx } from '../../shared/ui/patterns';
 
@@ -117,7 +117,9 @@ export function PromocionesView() {
   const [sucursalIds, setSucursalIds] = useState<string[]>([]);
   const [deletingId, setDeletingId] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<Promocion | null>(null);
-  const { feedbackMessage, feedbackSeverity, showFeedback, closeFeedback } = useFeedback();
+  const dataRequestRef = useRef(0);
+  const { showFeedback } = useFeedback();
+  const { confirmAction } = useConfirm();
 
   const isSuperAdmin = user?.role === 'SUPERADMIN';
   const sucursalesDisponibles = isSuperAdmin
@@ -168,26 +170,38 @@ export function PromocionesView() {
     return ids;
   };
 
-  const fetchProductosPromociones = async (ids: string[] = sucursalIds) => {
+  const fetchProductosPromociones = async (ids: string[] = sucursalIds, options?: { active?: () => boolean }) => {
+    const requestId = ++dataRequestRef.current;
     const data = await invoke<ProductoPromocionPrecio[]>('get_productos_para_promociones', {
       sucursalIds: getScopedSucursalIds(ids),
     });
+    if (options?.active && !options.active()) return;
+    if (requestId !== dataRequestRef.current) return;
     setProductos(data);
   };
 
-  const fetchData = async () => {
+  const fetchData = async (options?: { active?: () => boolean }) => {
+    const requestId = ++dataRequestRef.current;
     const [promosData, productosData] = await Promise.all([
       invoke<Promocion[]>('get_promociones'),
       invoke<ProductoPromocionPrecio[]>('get_productos_para_promociones', {
         sucursalIds: getScopedSucursalIds(isSuperAdmin ? [] : user?.sucursalId ? [user.sucursalId] : []),
       }),
     ]);
+    if (options?.active && !options.active()) return;
+    if (requestId !== dataRequestRef.current) return;
     setPromociones(promosData);
     setProductos(productosData);
   };
 
   useEffect(() => {
-    fetchData().catch((err) => setError(String(err)));
+    let active = true;
+    fetchData({ active: () => active }).catch((err) => {
+      if (active) setError(String(err));
+    });
+    return () => {
+      active = false;
+    };
   }, [user?.role, user?.sucursalId]);
 
   const resetForm = () => {
@@ -337,6 +351,14 @@ export function PromocionesView() {
       return;
     }
 
+    const isEditingPromotion = promociones.some((promo) => promo.id === currentId);
+    const confirmed = await confirmAction({
+      title: isEditingPromotion ? 'Actualizar promoción' : 'Crear promoción',
+      message: `¿Confirmas ${isEditingPromotion ? 'actualizar' : 'crear'} la promoción "${nombre}"?`,
+      confirmText: isEditingPromotion ? 'Actualizar' : 'Crear',
+    });
+    if (!confirmed) return;
+
     setSaving(true);
     setError('');
     try {
@@ -435,7 +457,7 @@ export function PromocionesView() {
 
       <Paper elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider', overflow: 'hidden' }}>
         <TableContainer>
-          <Table>
+          <Table sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
             <TableHead sx={{ bgcolor: 'background.default' }}>
               <TableRow>
                 <TableCell sx={{ fontWeight: 600 }}>Promoción</TableCell>
@@ -773,7 +795,6 @@ export function PromocionesView() {
           if (deleteTarget) return handleDelete(deleteTarget.id);
         }}
       />
-      <FeedbackSnackbar message={feedbackMessage} severity={feedbackSeverity} onClose={closeFeedback} />
     </Box>
   );
 }

@@ -26,10 +26,10 @@ import { useAuth } from '../../auth/context/AuthContext';
 import { Cliente } from '../../inventario/types';
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { ConfirmActionDialog } from '../../shared/components/ConfirmActionDialog';
-import { FeedbackSnackbar } from '../../shared/components/FeedbackSnackbar';
 import { TablePager } from '../../shared/components/TablePager';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
 import { useFeedback } from '../../shared/hooks/useFeedback';
+import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { dialogActionsSx, dialogContentSx } from '../../shared/ui/patterns';
 
@@ -62,6 +62,8 @@ export function ClientesView() {
   const [telefono, setTelefono] = useState('');
   const [direccion, setDireccion] = useState('');
   const [limiteCredito, setLimiteCredito] = useState('0');
+  const [tipoCliente, setTipoCliente] = useState('CONSUMIDOR');
+  const [diasCredito, setDiasCredito] = useState('0');
   const [saldoEdicion, setSaldoEdicion] = useState(0);
 
   const [openAbono, setOpenAbono] = useState(false);
@@ -79,7 +81,8 @@ export function ClientesView() {
   const [savingAbono, setSavingAbono] = useState(false);
   const [loadingFiscalId, setLoadingFiscalId] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<Cliente | null>(null);
-  const { feedbackMessage, feedbackSeverity, showFeedback, closeFeedback } = useFeedback();
+  const { showFeedback } = useFeedback();
+  const { confirmAction } = useConfirm();
   const montoAbonoValido =
     MONEY_PATTERN.test(montoAbono.trim()) &&
     Number(montoAbono) > 0 &&
@@ -114,6 +117,8 @@ export function ClientesView() {
       setTelefono(cliente.telefono);
       setDireccion(cliente.direccion);
       setLimiteCredito(String(cliente.limiteCredito));
+      setTipoCliente(cliente.tipoCliente || 'CONSUMIDOR');
+      setDiasCredito(String(cliente.diasCredito || 0));
       setSaldoEdicion(cliente.saldoDeudor);
     } else {
       setEditMode(false);
@@ -122,6 +127,8 @@ export function ClientesView() {
       setTelefono('');
       setDireccion('');
       setLimiteCredito('0');
+      setTipoCliente('CONSUMIDOR');
+      setDiasCredito('0');
       setSaldoEdicion(0);
     }
     setOpenCliente(true);
@@ -148,7 +155,15 @@ export function ClientesView() {
       direccion: direccion.trim(),
       limiteCredito: Number(limiteCredito || 0),
       saldoDeudor: 0,
+      tipoCliente: tipoCliente,
+      diasCredito: Number(diasCredito || 0),
     };
+    const confirmed = await confirmAction({
+      title: editMode ? 'Actualizar cliente' : 'Crear cliente',
+      message: `¿Confirmas ${editMode ? 'actualizar' : 'crear'} el cliente "${cliente.nombre}"?`,
+      confirmText: editMode ? 'Actualizar' : 'Crear',
+    });
+    if (!confirmed) return;
     setSavingCliente(true);
     try {
       if (editMode) {
@@ -213,6 +228,12 @@ export function ClientesView() {
 
   const handleGuardarFiscal = async () => {
     if (!clienteFiscal) return;
+    const confirmed = await confirmAction({
+      title: 'Guardar datos fiscales',
+      message: `¿Confirmas guardar los datos fiscales de "${clienteFiscal.nombre}"?`,
+      confirmText: 'Guardar',
+    });
+    if (!confirmed) return;
     setSavingFiscal(true);
     try {
       await invoke('guardar_cliente_datos_fiscales', {
@@ -240,6 +261,13 @@ export function ClientesView() {
       showFeedback('Captura un abono válido, mayor a cero y no superior al saldo deudor.', 'warning');
       return;
     }
+
+    const confirmed = await confirmAction({
+      title: 'Registrar abono',
+      message: `¿Confirmas registrar un abono por $${Number(montoAbono || 0).toFixed(2)} a "${clienteAbono.nombre}"?`,
+      confirmText: 'Registrar',
+    });
+    if (!confirmed) return;
 
     setSavingAbono(true);
     try {
@@ -321,7 +349,7 @@ export function ClientesView() {
 
       <Paper elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider', overflow: 'hidden' }}>
         <TableContainer>
-          <Table>
+          <Table sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
             <TableHead sx={{ bgcolor: 'background.default' }}>
               <TableRow>
                 <TableCell sx={{ fontWeight: 600 }}>Cliente</TableCell>
@@ -402,6 +430,26 @@ export function ClientesView() {
                   : 'Usa 0 para clientes sin crédito autorizado.'
               }
               slotProps={{ htmlInput: { min: 0, step: '0.01' } }}
+            />
+            <TextField
+              label="Tipo de cliente"
+              select
+              value={tipoCliente}
+              onChange={(e) => setTipoCliente(e.target.value)}
+              helperText="Define precios especiales si están configurados en el producto."
+            >
+              <MenuItem value="CONSUMIDOR">Consumidor (mostrador)</MenuItem>
+              <MenuItem value="CONTRATISTA">Contratista</MenuItem>
+              <MenuItem value="CONSTRUCTOR">Constructor</MenuItem>
+              <MenuItem value="EMPRESA">Empresa</MenuItem>
+            </TextField>
+            <TextField
+              label="Días de crédito"
+              type="number"
+              value={diasCredito}
+              onChange={(e) => setDiasCredito(e.target.value)}
+              helperText="Días para vencer la venta a crédito. 0 = sin vencimiento."
+              slotProps={{ htmlInput: { min: 0, max: 365, step: '1' } }}
             />
           </Box>
         </DialogContent>
@@ -530,7 +578,6 @@ export function ClientesView() {
           if (deleteTarget) return handleDeleteCliente(deleteTarget.id);
         }}
       />
-      <FeedbackSnackbar message={feedbackMessage} severity={feedbackSeverity} onClose={closeFeedback} />
     </Box>
   );
 }

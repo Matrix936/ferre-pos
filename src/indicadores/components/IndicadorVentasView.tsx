@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { Alert, Box, Button, Paper, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Typography } from '@mui/material';
 import DownloadIcon from '@mui/icons-material/Download';
 import { IndicadorFiltro, IndicadorFiltros, IndicadorLoadingBanner, IndicadorPage, MetricCard, MetricGrid, comparisonText, emptyIndicadorFiltro, money, numberText, previousPeriodFiltro, toBackendFiltro } from './IndicadoresCommon';
+import { SimpleBarChart, SimpleDonutChart } from '../../shared/components/LazySimpleCharts';
 import { TablePager } from '../../shared/components/TablePager';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { downloadCsv } from '../../shared/utils/csv';
@@ -79,6 +80,20 @@ export function IndicadorVentasView() {
         <MetricCard label="Contado" value={money(data?.ventasContado ?? 0)} helper={comparisonText(data?.ventasContado ?? 0, previousData?.ventasContado)} />
         <MetricCard label="Crédito" value={money(data?.ventasCredito ?? 0)} helper={comparisonText(data?.ventasCredito ?? 0, previousData?.ventasCredito)} />
       </MetricGrid>
+      <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', lg: '0.9fr 1.1fr' }, mb: 2 }}>
+        <SimpleDonutChart
+          title="Métodos de pago"
+          subtitle="Participación por importe"
+          data={(data?.metodos ?? []).map((item) => ({ label: item.metodoPago, value: item.total }))}
+          formatValue={money}
+        />
+        <SimpleBarChart
+          title="Productos más vendidos"
+          subtitle="Unidades por producto"
+          data={(data?.productosMasVendidos ?? []).map((item) => ({ label: item.descripcion, value: item.unidadesVendidas }))}
+          formatValue={numberText}
+        />
+      </Box>
       <Box sx={{ display: 'flex', justifyContent: 'flex-end', mb: 1.5 }}>
         <Button
           size="small"
@@ -108,7 +123,7 @@ export function IndicadorVentasView() {
       <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', lg: '0.8fr 1.2fr' }, gap: 2 }}>
         <Paper elevation={0} sx={{ p: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider' }}>
           <Typography variant="subtitle2" sx={{ fontWeight: 800, mb: 1.5 }}>Métodos de pago</Typography>
-          <Table size="small">
+          <Table size="small" sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
             <TableHead>
               <TableRow>
                 <TableCell>Método</TableCell>
@@ -129,7 +144,7 @@ export function IndicadorVentasView() {
         </Paper>
         <Paper elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider', overflow: 'hidden' }}>
           <TableContainer>
-            <Table>
+            <Table sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
               <TableHead sx={{ bgcolor: 'background.default' }}>
                 <TableRow>
                   <TableCell sx={{ fontWeight: 700 }}>Producto</TableCell>

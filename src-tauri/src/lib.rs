@@ -1,52 +1,113 @@
 use bcrypt::{hash, verify, DEFAULT_COST};
-use r2d2::Pool;
-use r2d2_sqlite::SqliteConnectionManager;
-use rusqlite::types::{Value, ValueRef};
-use rusqlite::{params, params_from_iter, Connection, Error as SqliteError, OptionalExtension, Transaction};
+use rusqlite::types::Value;
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map as JsonMap, Value as JsonValue};
+use serde_json::Value as JsonValue;
 use std::collections::{HashMap, HashSet};
-use std::fmt;
 use std::fs;
 use std::fs::File;
-use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::io::Write;
 use std::process::Command;
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-type DbPool = Pool<SqliteConnectionManager>;
-type AppResult<T> = Result<T, String>;
+mod audit;
+mod authorization;
+mod backup;
+mod billing;
+mod cash;
+mod credit;
+mod db;
+mod errors;
+mod ids;
+mod images;
+mod inventory;
+mod layaways;
+mod legacy_import;
+mod notifications;
+mod printing;
+mod process;
+mod products;
+mod runtime;
+mod sales;
+mod schema;
+mod sqlite_json;
+mod stock_operations;
+mod supabase_client;
+mod sync_status;
+mod traceability;
+mod validation;
+mod warranties;
 
-const BACKUP_TABLES: &[&str] = &[
-    "sucursales",
-    "empresa_config_fiscal",
-    "usuarios",
-    "proveedores",
-    "marcas",
-    "categorias",
-    "unidades",
-    "productos",
-    "inventario_sucursal",
-    "clientes",
-    "clientes_datos_fiscales",
-    "compras",
-    "detalle_compras",
-    "ventas",
-    "detalle_ventas",
-    "creditos_abonos",
-    "cajas_sesiones",
-    "caja_movimientos",
-    "traspasos",
-    "detalle_traspasos",
-    "mermas_ajustes",
-    "movimientos_inventario",
-    "facturas_emitidas",
-    "promociones",
-    "promocion_sucursales",
-];
-
-const LOCAL_ONLY_BACKUP_TABLES: &[&str] = &["notificaciones"];
+use backup::{
+    apply_backup_to_conn, backup_dir, build_backup, map_backup_column_to_local, BackupLocal,
+    BACKUP_TABLES,
+};
+use billing::{
+    build_invoice_payload, get_company_config, list_invoices, list_invoices_by_sales,
+    list_invoices_page, mark_invoice_stamped, normalize_company_config, save_company_config,
+    CompanyFiscalConfig as EmpresaConfigFiscal, Invoice as FacturaEmitida,
+    InvoicePage as FacturasEmitidasPage, InvoicePayload as FacturaPayload,
+    UpdateInvoiceStatusInput as ActualizarEstadoFacturaInput,
+};
+use cash::{
+    close_cash as close_cash_transaction, expected_cash_amount, get_open_cash_state,
+    open_cash as open_cash_transaction,
+    register_cash_movement as register_cash_movement_transaction, repair_duplicate_open_sessions,
+    CashActor, CashMovementInput as MovimientoCajaInput, CashState as CajaEstado,
+    CloseCashInput as CerrarCajaInput, OpenCashInput as AbrirCajaInput,
+};
+use db::{create_sqlite_pool, get_conn, DbPool, DbState};
+use errors::{map_write_error, to_command_error, AppError, AppResult};
+use ids::{current_timestamp_string, generate_uuid_like, unix_millis};
+use inventory::insertar_movimiento_inventario;
+use legacy_import::{
+    catalog_id, csv_value, ensure_import_catalog, import_legacy_articles, import_universal,
+    inspect_csv_file, read_csv_file_to_utf8,
+    LegacyArticlesInput as ImportarArticulosLegacyInput,
+    LegacyArticlesResult as ImportarArticulosLegacyResult,
+    SelectedCsvFile as CsvArchivoSeleccionado, UniversalImportInput as ImportarDatosUniversalInput,
+    UniversalImportResult as ImportarDatosUniversalResult,
+};
+use notifications::{
+    evaluate_business_notifications, list_notifications, mark_all_notifications_read,
+    mark_notification_read, upsert_notification, Notification as Notificacion,
+};
+use printing::{
+    build_ticket_escpos, normalize_logo_width_dots, normalize_ticket_density,
+    normalize_ticket_paper_width, TicketPayloadInput, TicketProductoInput,
+};
+use process::{escape_powershell_single, run_command_output, run_command_with_timeout};
+use products::{
+    apply_active_promotion, discounted_price, map_producto_con_stock, ProductoConStock,
+};
+use runtime::run_blocking_task;
+use sales::{
+    cancel_sale as cancel_sale_transaction, register_sale as register_sale_transaction,
+    CancelSaleInput, RegisterSaleInput as RegistrarVentaInput, SaleActor,
+};
+use schema::{add_column_if_missing, table_columns, table_has_column};
+use sqlite_json::{is_safe_identifier, json_to_sql_value, query_json_rows_with_local_ids};
+use stock_operations::{
+    consolidate_purchase_lines, consolidate_transfer_lines, post_purchase,
+    validate_inventory_adjustment, validate_purchase, validate_purchase_order_transition,
+    validate_transfer, CompraDetalleInput, PurchasePosting, RecibirTraspasoInput,
+    RegistrarCompraInput, RegistrarMermaAjusteInput, RegistrarTraspasoInput,
+};
+use supabase_client::{
+    assert_supabase_config_values, supabase_request_builder, supabase_upsert_builder,
+};
+use sync_status::{
+    count_sync_pending, count_table_sync_pending, current_sqlite_timestamp,
+    get_sync_status_from_conn, record_sync_worker_status, update_sync_runtime_status, SyncStatus,
+};
+use validation::{
+    build_full_name, cents_to_money, is_bcrypt_hash, is_valid_role, money_to_cents,
+    normalize_email_trim, normalize_filter, normalize_money, normalize_page_args,
+    normalize_plain_trim, normalize_title_trim, normalize_upper_trim, round_money,
+    validate_codigo_postal_sat, validate_digits_exact, validate_exact_len,
+    validate_regimen_fiscal_sat, validate_rfc_sat, validate_uuid_sat_like,
+};
 
 const SYNC_TABLES: &[&str] = &[
     "sucursales",
@@ -74,6 +135,19 @@ const SYNC_TABLES: &[&str] = &[
     "facturas_emitidas",
     "promociones",
     "promocion_sucursales",
+    "devoluciones",
+    "detalle_devoluciones",
+    "garantias",
+    "bitacora_auditoria",
+    "apartados",
+    "detalle_apartados",
+    "apartados_pagos",
+    "ordenes_compra_sugeridas",
+    "detalle_ordenes_compra_sugeridas",
+    "producto_trazabilidad",
+    "cotizaciones",
+    "cotizacion_detalles",
+    "catalogo_dun",
 ];
 
 const PULL_TABLES: &[&str] = &[
@@ -102,6 +176,17 @@ const PULL_TABLES: &[&str] = &[
     "mermas_ajustes",
     "movimientos_inventario",
     "facturas_emitidas",
+    "devoluciones",
+    "detalle_devoluciones",
+    "garantias",
+    "bitacora_auditoria",
+    "apartados",
+    "detalle_apartados",
+    "apartados_pagos",
+    "ordenes_compra_sugeridas",
+    "detalle_ordenes_compra_sugeridas",
+    "producto_trazabilidad",
+    "catalogo_dun",
 ];
 
 const UUID_SYNC_TABLES: &[&str] = &[
@@ -116,6 +201,18 @@ const UUID_SYNC_TABLES: &[&str] = &[
     "detalle_traspasos",
     "mermas_ajustes",
     "facturas_emitidas",
+    "devoluciones",
+    "detalle_devoluciones",
+    "garantias",
+    "bitacora_auditoria",
+    "apartados",
+    "detalle_apartados",
+    "apartados_pagos",
+    "ordenes_compra_sugeridas",
+    "detalle_ordenes_compra_sugeridas",
+    "producto_trazabilidad",
+    "cotizaciones",
+    "cotizacion_detalles",
 ];
 
 const SOFT_DELETE_TABLES: &[&str] = &[
@@ -129,56 +226,24 @@ const SOFT_DELETE_TABLES: &[&str] = &[
     "inventario_sucursal",
     "clientes",
     "promociones",
+    "devoluciones",
+    "detalle_devoluciones",
+    "garantias",
+    "bitacora_auditoria",
+    "apartados",
+    "detalle_apartados",
+    "apartados_pagos",
+    "ordenes_compra_sugeridas",
+    "detalle_ordenes_compra_sugeridas",
+    "producto_trazabilidad",
+    "catalogo_dun",
 ];
 
 const AUTO_SYNC_BATCH_SIZE: usize = 50;
-#[derive(Debug)]
-enum AppError {
-    Db(String),
-    Pool(String),
-    Auth(String),
-    Validation(String),
-    Conflict(String),
-    Crypto(String),
-}
+const FULL_UPLOAD_BATCH_SIZE: usize = 10;
 
-impl fmt::Display for AppError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            AppError::Db(message) => write!(f, "Error de base de datos: {message}"),
-            AppError::Pool(message) => write!(f, "No se pudo obtener conexión a la base de datos: {message}"),
-            AppError::Auth(message) => write!(f, "{message}"),
-            AppError::Validation(message) => write!(f, "{message}"),
-            AppError::Conflict(message) => write!(f, "{message}"),
-            AppError::Crypto(message) => write!(f, "Error de seguridad al procesar contraseña: {message}"),
-        }
-    }
-}
-
-impl From<SqliteError> for AppError {
-    fn from(error: SqliteError) -> Self {
-        match error {
-            SqliteError::QueryReturnedNoRows => AppError::Auth("Credenciales inválidas o usuario no encontrado.".to_string()),
-            SqliteError::SqliteFailure(_, Some(message)) => AppError::Db(message),
-            other => AppError::Db(other.to_string()),
-        }
-    }
-}
-
-impl From<r2d2::Error> for AppError {
-    fn from(error: r2d2::Error) -> Self {
-        AppError::Pool(error.to_string())
-    }
-}
-
-impl From<bcrypt::BcryptError> for AppError {
-    fn from(error: bcrypt::BcryptError) -> Self {
-        AppError::Crypto(error.to_string())
-    }
-}
-
-fn to_command_error(error: AppError) -> String {
-    error.to_string()
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -189,6 +254,8 @@ pub struct Usuario {
     nombre: String,
     role: String,
     sucursal_id: String,
+    #[serde(default = "default_true")]
+    activo: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -272,11 +339,61 @@ pub struct Producto {
     #[serde(default)]
     ventas_negativas: bool,
     #[serde(default)]
+    requiere_trazabilidad: bool,
+    #[serde(default)]
     caducidad: Option<String>,
     #[serde(default)]
     fotos: String,
     #[serde(default)]
     descripcion_catalogo: String,
+    #[serde(default)]
+    precio_contratista: f64,
+    #[serde(default)]
+    precio_constructor: f64,
+    #[serde(default)]
+    precio_empresa: f64,
+    #[serde(default)]
+    unidad_compra: String,
+    #[serde(default)]
+    unidad_venta: String,
+    #[serde(default)]
+    factor_conversion: f64,
+    #[serde(default)]
+    margen_mercado: String,
+    #[serde(default)]
+    caja_inner: f64,
+    #[serde(default)]
+    caja_master: f64,
+    #[serde(default)]
+    precio_base: f64,
+    #[serde(default)]
+    precio_minimo_venta: f64,
+    #[serde(default)]
+    es_alta_rotacion: bool,
+    #[serde(default)]
+    precio_distribuidor_con_iva: f64,
+    #[serde(default)]
+    precio_mayoreo_con_iva: f64,
+    #[serde(default)]
+    precio_publico_con_iva: f64,
+    #[serde(default)]
+    precio_medio_mayoreo_con_iva: f64,
+    #[serde(default)]
+    precio_distribuidor_sin_iva: f64,
+    #[serde(default)]
+    precio_mayoreo_sin_iva: f64,
+    #[serde(default)]
+    precio_publico_sin_iva: f64,
+    #[serde(default)]
+    precio_medio_mayoreo_sin_iva: f64,
+    #[serde(default)]
+    familia_codigo: String,
+    #[serde(default)]
+    familia_descripcion: String,
+    #[serde(default)]
+    peso_kg: f64,
+    #[serde(default)]
+    volumen_cm3: f64,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -289,131 +406,12 @@ pub struct InventarioSucursalInput {
     precio_venta: f64,
     #[serde(default)]
     costo_promedio: f64,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct LegacyArticuloImportRow {
-    id: Option<i64>,
-    clave: Option<String>,
-    descripcion_articulo: Option<String>,
-    unidad: Option<String>,
-    codigo_barra: Option<String>,
-    existencia_stock: Option<f64>,
-    caducidad: Option<String>,
-    provedor: Option<i64>,
     #[serde(default)]
-    proveedor_nombre: Option<String>,
-    categoria: Option<String>,
-    marca: Option<i64>,
+    precio_contratista: f64,
     #[serde(default)]
-    marca_nombre: Option<String>,
-    fotos: Option<String>,
-    descripcion_catalogo: Option<String>,
-    precio_compra: Option<f64>,
-    precio_venta: Option<f64>,
-    precio_1: Option<f64>,
-    precio_2: Option<f64>,
-    precio_3: Option<f64>,
-    precio_4: Option<f64>,
-    mayoreo_apartir: Option<f64>,
-    cant_min_stock: Option<f64>,
-    a_granel: Option<String>,
-    no_en_catalogo: Option<String>,
-    ventas_negativas: Option<String>,
-    created_at: Option<String>,
-    updated_at: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct ImportarArticulosLegacyInput {
-    sucursal_id: String,
-    proveedor_default_id: String,
-    rows: Vec<LegacyArticuloImportRow>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct ImportarArticulosLegacyResult {
-    total_leidos: usize,
-    productos_upsertados: usize,
-    inventario_upsertado: usize,
-    catalogos_actualizados: usize,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct ImportarDatosUniversalInput {
-    destino: String,
-    rows: Vec<HashMap<String, JsonValue>>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct ImportarDatosUniversalResult {
-    destino: String,
-    total_leidos: usize,
-    registros_upsertados: usize,
-    omitidos: usize,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ImportarCsvProductosMapeadoInput {
-    file_path: String,
-    sucursal_id: String,
-    column_indexes: HashMap<String, usize>,
+    precio_constructor: f64,
     #[serde(default)]
-    delimiter: String,
-    #[serde(default)]
-    foreign_key_map: HashMap<String, HashMap<String, String>>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AnalizarCsvImportacionInput {
-    file_path: String,
-    column_indexes: HashMap<String, usize>,
-    #[serde(default)]
-    delimiter: String,
-}
-
-#[derive(Debug, Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct CsvImportIssue {
-    fila: usize,
-    motivo: String,
-    codigo: String,
-    descripcion: String,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AnalizarCsvImportacionResult {
-    total_filas: usize,
-    unique_values: HashMap<String, Vec<String>>,
-    preview_rows: Vec<HashMap<String, String>>,
-    warnings: Vec<String>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CsvArchivoSeleccionado {
-    file_path: String,
-    file_name: String,
-    headers: Vec<String>,
-    delimiter: String,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ImportarCsvProductosMapeadoResult {
-    total_leidos: usize,
-    productos_upsertados: usize,
-    inventario_upsertado: usize,
-    filas_omitidas: usize,
-    errores: Vec<CsvImportIssue>,
+    precio_empresa: f64,
 }
 
 #[derive(Debug, Serialize)]
@@ -439,13 +437,6 @@ struct HistorialVentasPage {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct FacturasEmitidasPage {
-    rows: Vec<FacturaEmitida>,
-    total: i64,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
 struct HistorialTraspasosPage {
     rows: Vec<HistorialTraspaso>,
     total: i64,
@@ -463,58 +454,6 @@ struct HistorialMermasPage {
 struct ProductosBajoStockPage {
     rows: Vec<ProductoBajoStock>,
     total: i64,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct ProductoConStock {
-    id: String,
-    codigo_barras: String,
-    codigo_proveedor: String,
-    proveedor_id: String,
-    clave_producto: String,
-    descripcion: String,
-    marca: String,
-    categoria: String,
-    unidad: String,
-    precio_costo: f64,
-    costo_promedio: f64,
-    precio_venta: f64,
-    sat_clave_prod_serv: String,
-    sat_clave_unidad: String,
-    sucursal_id: String,
-    stock: f64,
-    stock_minimo: f64,
-    precio_original: Option<f64>,
-    precio_descontado: Option<f64>,
-    nombre_promo: Option<String>,
-    promocion_id: Option<String>,
-    #[serde(default)]
-    promo_tipo_descuento: Option<String>,
-    #[serde(default)]
-    promo_valor: Option<f64>,
-    #[serde(default)]
-    precio_1: f64,
-    #[serde(default)]
-    precio_2: f64,
-    #[serde(default)]
-    precio_3: f64,
-    #[serde(default)]
-    precio_4: f64,
-    #[serde(default)]
-    mayoreo_apartir: f64,
-    #[serde(default)]
-    a_granel: bool,
-    #[serde(default)]
-    no_en_catalogo: bool,
-    #[serde(default)]
-    ventas_negativas: bool,
-    #[serde(default)]
-    caducidad: Option<String>,
-    #[serde(default)]
-    fotos: String,
-    #[serde(default)]
-    descripcion_catalogo: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -593,62 +532,6 @@ pub struct DetalleCompra {
     costo_promedio_resultante: Option<f64>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CompraDetalleInput {
-    id: String,
-    producto_id: String,
-    cantidad: f64,
-    precio_costo_pactado: f64,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RegistrarCompraInput {
-    id: String,
-    proveedor_id: String,
-    sucursal_id: String,
-    fecha: String,
-    detalles: Vec<CompraDetalleInput>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VentaDetalleInput {
-    id: String,
-    producto_id: String,
-    cantidad: f64,
-    precio_venta_pactado: f64,
-    #[serde(default)]
-    tipo_precio_vendido: Option<String>,
-    #[serde(default)]
-    precio_original: Option<f64>,
-    #[serde(default)]
-    descuento_aplicado: Option<f64>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RegistrarVentaInput {
-    id: String,
-    usuario_id: String,
-    sucursal_id: String,
-    fecha: String,
-    metodo_pago: String,
-    cliente_id: Option<String>,
-    #[serde(default)]
-    cliente_rapido_nombre: Option<String>,
-    #[serde(default)]
-    cliente_rapido_telefono: Option<String>,
-    #[serde(default)]
-    cliente_rapido_domicilio: Option<String>,
-    #[serde(default)]
-    requiere_factura: bool,
-    efectivo_recibido: Option<f64>,
-    cambio_entregado: Option<f64>,
-    detalles: Vec<VentaDetalleInput>,
-}
-
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Cliente {
@@ -658,7 +541,258 @@ pub struct Cliente {
     direccion: String,
     limite_credito: f64,
     saldo_deudor: f64,
+    #[serde(default = "default_tipo_cliente")]
+    tipo_cliente: String,
+    #[serde(default)]
+    dias_credito: i64,
 }
+
+fn default_tipo_cliente() -> String {
+    "CONSUMIDOR".to_string()
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Proyecto {
+    pub id: String,
+    pub cliente_id: String,
+    pub nombre: String,
+    pub descripcion: String,
+    pub ubicacion: String,
+    pub fecha_inicio: Option<String>,
+    pub fecha_fin_estimada: Option<String>,
+    pub presupuesto_total: f64,
+    pub estado: String,
+    #[serde(default)]
+    pub sync_uuid: String,
+    #[serde(default)]
+    pub sincronizado: bool,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProyectoInput {
+    pub id: Option<String>,
+    pub cliente_id: String,
+    pub nombre: String,
+    #[serde(default)]
+    pub descripcion: Option<String>,
+    #[serde(default)]
+    pub ubicacion: Option<String>,
+    #[serde(default)]
+    pub fecha_inicio: Option<String>,
+    #[serde(default)]
+    pub fecha_fin_estimada: Option<String>,
+    #[serde(default)]
+    pub presupuesto_total: Option<f64>,
+    #[serde(default)]
+    pub estado: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct PresupuestoObra {
+    pub id: String,
+    pub proyecto_id: String,
+    pub concepto: String,
+    pub categoria: String,
+    pub monto_presupuestado: f64,
+    pub monto_real: f64,
+    #[serde(default)]
+    pub sync_uuid: String,
+    #[serde(default)]
+    pub sincronizado: bool,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresupuestoObraInput {
+    pub id: Option<String>,
+    pub proyecto_id: String,
+    pub concepto: String,
+    #[serde(default)]
+    pub categoria: Option<String>,
+    pub monto_presupuestado: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ProyectoRentabilidadRow {
+    pub proyecto_id: String,
+    pub nombre_proyecto: String,
+    pub cliente_nombre: String,
+    pub presupuesto_total: f64,
+    pub total_ventas: f64,
+    pub total_compras: f64,
+    pub costo_materiales: f64,
+    pub margen_bruto: f64,
+    pub porcentaje_avance: f64,
+    pub estado: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ProyectoRentabilidad {
+    pub resumen: ProyectoRentabilidadRow,
+    pub partidas: Vec<PresupuestoObra>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Requisicion {
+    pub id: String,
+    pub sucursal_id: String,
+    pub sucursal_nombre: String,
+    pub sucursal_bodega_id: String,
+    pub sucursal_bodega_nombre: String,
+    pub usuario_id: String,
+    pub usuario_nombre: String,
+    pub fecha: String,
+    pub estado: String,
+    pub observaciones: String,
+    pub traspaso_id: Option<String>,
+    pub detalles: Vec<RequisicionDetalleRow>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct RequisicionDetalleRow {
+    pub id: String,
+    pub requisicion_id: String,
+    pub producto_id: String,
+    pub producto_descripcion: String,
+    pub cantidad_solicitada: f64,
+    pub cantidad_despachada: f64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequisicionInput {
+    pub id: Option<String>,
+    pub sucursal_id: String,
+    pub sucursal_bodega_id: String,
+    pub fecha: String,
+    #[serde(default)]
+    pub observaciones: Option<String>,
+    pub detalles: Vec<RequisicionDetalleInput>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct RequisicionDetalleInput {
+    pub id: Option<String>,
+    pub producto_id: String,
+    pub cantidad_solicitada: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct InventarioConsolidadoRow {
+    pub producto_id: String,
+    pub descripcion: String,
+    pub marca: String,
+    pub categoria: String,
+    pub unidad: String,
+    pub stock_total: f64,
+    pub stock_minimo_total: f64,
+    pub precio_costo: f64,
+    pub sucursales: Vec<StockPorSucursal>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct StockPorSucursal {
+    pub sucursal_id: String,
+    pub sucursal_nombre: String,
+    pub stock: f64,
+    pub stock_minimo: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct CotizacionRow {
+    pub id: String,
+    pub cliente_id: String,
+    pub cliente_nombre: String,
+    pub sucursal_id: String,
+    pub sucursal_nombre: String,
+    pub usuario_id: String,
+    pub usuario_nombre: String,
+    pub fecha: String,
+    pub vigencia_dias: i64,
+    pub fecha_vencimiento: String,
+    pub estado: String,
+    pub observaciones: String,
+    pub venta_id: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Cotizacion {
+    pub id: String,
+    pub cliente_id: String,
+    pub cliente_nombre: String,
+    pub sucursal_id: String,
+    pub sucursal_nombre: String,
+    pub usuario_id: String,
+    pub usuario_nombre: String,
+    pub fecha: String,
+    pub vigencia_dias: i64,
+    pub fecha_vencimiento: String,
+    pub estado: String,
+    pub observaciones: String,
+    pub venta_id: Option<String>,
+    pub detalles: Vec<CotizacionDetalleRow>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct CotizacionDetalleRow {
+    pub id: String,
+    pub cotizacion_id: String,
+    pub producto_id: String,
+    pub producto_descripcion: String,
+    pub cantidad: f64,
+    pub precio_unitario: f64,
+    pub tipo_precio: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CotizacionInput {
+    pub id: Option<String>,
+    pub cliente_id: String,
+    pub sucursal_id: String,
+    pub fecha: String,
+    #[serde(default = "default_vigencia_dias")]
+    pub vigencia_dias: i64,
+    #[serde(default)]
+    pub observaciones: Option<String>,
+    pub detalles: Vec<CotizacionDetalleInput>,
+}
+
+fn default_vigencia_dias() -> i64 { 15 }
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct CotizacionDetalleInput {
+    pub id: Option<String>,
+    pub producto_id: String,
+    pub cantidad: f64,
+    pub precio_unitario: f64,
+    #[serde(default = "default_tipo_precio")]
+    pub tipo_precio: String,
+}
+
+fn default_tipo_precio() -> String { "MOSTRADOR".to_string() }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -694,7 +828,65 @@ pub struct HistorialVentaDetalle {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct TraspasoDetalleInput {
+pub struct DevolucionDetalleInput {
+    id: String,
+    detalle_venta_id: String,
+    producto_id: String,
+    cantidad: f64,
+    #[serde(default)]
+    reintegrar_stock: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegistrarDevolucionInput {
+    id: String,
+    venta_id: String,
+    usuario_solicito_id: String,
+    usuario_autorizo_id: String,
+    usuario_autorizo_clave: String,
+    motivo: String,
+    fecha: String,
+    #[serde(default)]
+    detalles: Vec<DevolucionDetalleInput>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct DevolucionResumen {
+    id: String,
+    venta_id: String,
+    sucursal_id: String,
+    sucursal_nombre: String,
+    usuario_solicito_id: String,
+    usuario_solicito_nombre: String,
+    usuario_autorizo_id: String,
+    usuario_autorizo_nombre: String,
+    motivo: String,
+    fecha: String,
+    total_devuelto: f64,
+    metodo_pago_original: String,
+    estado: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct DetalleDevolucionResumen {
+    id: String,
+    devolucion_id: String,
+    detalle_venta_id: String,
+    producto_id: String,
+    descripcion: String,
+    marca: String,
+    cantidad: f64,
+    precio_venta_pactado: f64,
+    total: f64,
+    reintegrar_stock: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApartadoDetalleInput {
     id: String,
     producto_id: String,
     cantidad: f64,
@@ -702,22 +894,68 @@ pub struct TraspasoDetalleInput {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct RegistrarTraspasoInput {
+pub struct CrearApartadoInput {
     id: String,
-    sucursal_origen_id: String,
-    sucursal_destino_id: String,
+    cliente_id: Option<String>,
+    cliente_nombre_rapido: Option<String>,
+    sucursal_id: String,
     usuario_id: String,
     fecha: String,
-    detalles: Vec<TraspasoDetalleInput>,
+    fecha_vencimiento: Option<String>,
+    anticipo: f64,
+    detalles: Vec<ApartadoDetalleInput>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct RecibirTraspasoInput {
-    traspaso_id: String,
-    usuario_recibio_id: String,
-    fecha_recepcion: String,
-    observaciones_recepcion: Option<String>,
+pub struct PagoApartadoInput {
+    id: String,
+    apartado_id: String,
+    usuario_id: String,
+    fecha: String,
+    monto: f64,
+    metodo_pago: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelarApartadoInput {
+    apartado_id: String,
+    usuario_id: String,
+    fecha: String,
+    motivo: String,
+    devolver_anticipo: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ApartadoResumen {
+    id: String,
+    cliente_id: Option<String>,
+    cliente_nombre: String,
+    sucursal_id: String,
+    sucursal_nombre: String,
+    usuario_id: String,
+    usuario_nombre: String,
+    fecha: String,
+    fecha_vencimiento: Option<String>,
+    total: f64,
+    anticipo_total: f64,
+    saldo_pendiente: f64,
+    estado: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ApartadoDetalleResumen {
+    id: String,
+    apartado_id: String,
+    producto_id: String,
+    descripcion: String,
+    marca: String,
+    cantidad: f64,
+    precio_venta_pactado: f64,
+    total: f64,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -736,19 +974,7 @@ pub struct HistorialTraspaso {
     usuario_recibio_nombre: Option<String>,
     fecha_recepcion: Option<String>,
     observaciones_recepcion: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RegistrarMermaAjusteInput {
-    id: String,
-    producto_id: String,
-    sucursal_id: String,
-    usuario_id: String,
-    cantidad: f64,
-    tipo_movimiento: String,
-    motivo: String,
-    fecha: String,
+    requisicion_id: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -781,99 +1007,41 @@ pub struct HistorialVentasFiltro {
     estado: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AbonoCreditoInput {
-    id: String,
-    cliente_id: String,
-    monto: f64,
-    fecha: String,
-    usuario_id: String,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct CajaSesion {
+pub struct TurnoResumen {
     id: String,
     usuario_id: String,
+    usuario_nombre: String,
     sucursal_id: String,
+    sucursal_nombre: String,
     fecha_apertura: String,
-    monto_inicial: f64,
     fecha_cierre: Option<String>,
-    monto_final_real: Option<f64>,
-    monto_esperado: f64,
-    estado: String,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct CajaEstado {
-    sesion: CajaSesion,
+    monto_inicial: f64,
     ventas_efectivo: f64,
     ingresos: f64,
     egresos: f64,
-    monto_esperado_actual: f64,
+    monto_esperado: f64,
+    monto_final_real: Option<f64>,
+    diferencia: Option<f64>,
+    estado: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnosPage {
+    rows: Vec<TurnoResumen>,
+    total: i64,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AbrirCajaInput {
-    id: String,
-    usuario_id: String,
-    sucursal_id: String,
-    fecha_apertura: String,
-    monto_inicial: f64,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MovimientoCajaInput {
-    id: String,
-    sesion_id: String,
-    tipo: String,
-    monto: f64,
-    motivo: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CerrarCajaInput {
-    sesion_id: String,
-    fecha_cierre: String,
-    monto_final_real: f64,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TicketProductoInput {
-    descripcion: String,
-    marca: Option<String>,
-    cantidad: f64,
-    precio_unitario: f64,
-    importe: f64,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TicketPayloadInput {
-    folio: String,
-    fecha: String,
-    cajero: String,
-    sucursal: String,
-    logo_bytes: Option<Vec<u8>>,
-    empresa_nombre: Option<String>,
-    rfc: Option<String>,
-    regimen_fiscal: Option<String>,
-    codigo_postal: Option<String>,
-    metodo_pago: String,
+pub struct TurnosFiltro {
+    fecha_inicio: Option<String>,
+    fecha_fin: Option<String>,
+    sucursal_id: Option<String>,
+    usuario_id: Option<String>,
     estado: Option<String>,
-    productos: Vec<TicketProductoInput>,
-    subtotal: f64,
-    descuento: f64,
-    total: f64,
-    recibido: Option<f64>,
-    cambio: Option<f64>,
-    mensaje: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -881,6 +1049,10 @@ pub struct TicketPayloadInput {
 pub struct PerifericosConfig {
     impresora_tickets: String,
     impresora_etiquetas: String,
+    ticket_paper_width: i64,
+    ticket_density: i64,
+    ticket_logo_width_dots: i64,
+    mostrar_subtotal_iva: bool,
     updated_at: String,
 }
 
@@ -889,6 +1061,10 @@ pub struct PerifericosConfig {
 pub struct PerifericosConfigInput {
     impresora_tickets: String,
     impresora_etiquetas: String,
+    ticket_paper_width: Option<i64>,
+    ticket_density: Option<i64>,
+    ticket_logo_width_dots: Option<i64>,
+    mostrar_subtotal_iva: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -923,6 +1099,18 @@ pub struct DashboardStats {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
+pub struct ImportarCatalogoResult {
+    total_leidos: usize,
+    insertados: usize,
+    actualizados: usize,
+    dun_insertados: usize,
+    dun_actualizados: usize,
+    errores: Vec<String>,
+    duracion_ms: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
 pub struct ProductoBajoStock {
     producto_id: String,
     descripcion: String,
@@ -931,6 +1119,192 @@ pub struct ProductoBajoStock {
     sucursal_nombre: String,
     stock: f64,
     stock_minimo: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ReabastoSugeridoItem {
+    producto_id: String,
+    descripcion: String,
+    marca: String,
+    categoria: String,
+    unidad: String,
+    proveedor_id: String,
+    proveedor_nombre: String,
+    sucursal_id: String,
+    sucursal_nombre: String,
+    stock: f64,
+    stock_minimo: f64,
+    ventas_30_dias: f64,
+    sugerido: f64,
+    costo_promedio: f64,
+    precio_venta: f64,
+    costo_estimado: f64,
+    motivo: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReabastoSugeridoPage {
+    rows: Vec<ReabastoSugeridoItem>,
+    total: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReabastoOrdenDetalleInput {
+    id: String,
+    producto_id: String,
+    cantidad_sugerida: f64,
+    cantidad_confirmada: f64,
+    precio_costo_sugerido: f64,
+    costo_promedio_sugerido: f64,
+    ventas_30_dias: f64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CrearOrdenCompraSugeridaInput {
+    id: String,
+    sucursal_id: String,
+    proveedor_id: String,
+    fecha: String,
+    observaciones: String,
+    detalles: Vec<ReabastoOrdenDetalleInput>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActualizarOrdenCompraSugeridaInput {
+    id: String,
+    sucursal_id: String,
+    estado: String,
+    observaciones: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct OrdenCompraSugeridaResumen {
+    id: String,
+    sucursal_id: String,
+    sucursal_nombre: String,
+    proveedor_id: String,
+    proveedor_nombre: String,
+    usuario_id: String,
+    usuario_nombre: String,
+    fecha: String,
+    estado: String,
+    observaciones: String,
+    total_estimado: f64,
+    total_items: i64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrdenCompraSugeridaPage {
+    rows: Vec<OrdenCompraSugeridaResumen>,
+    total: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct BitacoraAuditoriaItem {
+    id: String,
+    entidad_tipo: String,
+    entidad_id: String,
+    accion: String,
+    descripcion: String,
+    usuario_id: String,
+    usuario_nombre: String,
+    sucursal_id: Option<String>,
+    sucursal_nombre: Option<String>,
+    fecha: String,
+    metadata_json: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BitacoraAuditoriaPage {
+    rows: Vec<BitacoraAuditoriaItem>,
+    total: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BitacoraAuditoriaFiltro {
+    fecha_inicio: Option<String>,
+    fecha_fin: Option<String>,
+    sucursal_id: Option<String>,
+    usuario_id: Option<String>,
+    entidad_tipo: Option<String>,
+    accion: Option<String>,
+    busqueda: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ProductoTrazabilidadItem {
+    id: String,
+    producto_id: String,
+    producto_descripcion: String,
+    sucursal_id: String,
+    sucursal_nombre: String,
+    tipo: String,
+    identificador: String,
+    cantidad: f64,
+    estado: String,
+    referencia_tipo: Option<String>,
+    referencia_id: Option<String>,
+    usuario_id: Option<String>,
+    usuario_nombre: Option<String>,
+    fecha: String,
+    observaciones: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProductoTrazabilidadPage {
+    rows: Vec<ProductoTrazabilidadItem>,
+    total: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProductoTrazabilidadFiltro {
+    sucursal_id: Option<String>,
+    producto_id: Option<String>,
+    tipo: Option<String>,
+    estado: Option<String>,
+    busqueda: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegistrarProductoTrazabilidadInput {
+    id: String,
+    producto_id: String,
+    sucursal_id: String,
+    tipo: String,
+    identificador: String,
+    cantidad: f64,
+    estado: String,
+    referencia_tipo: Option<String>,
+    referencia_id: Option<String>,
+    usuario_id: String,
+    fecha: String,
+    observaciones: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActualizarProductoTrazabilidadInput {
+    id: String,
+    sucursal_id: String,
+    estado: String,
+    referencia_tipo: Option<String>,
+    referencia_id: Option<String>,
+    observaciones: Option<String>,
+    usuario_id: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -977,7 +1351,9 @@ fn query_productos_bajo_stock(
         "
     );
     let total: i64 = conn
-        .query_row(&count_sql, params_from_iter(params_vec.iter()), |row| row.get(0))
+        .query_row(&count_sql, params_from_iter(params_vec.iter()), |row| {
+            row.get(0)
+        })
         .map_err(AppError::from)
         .map_err(to_command_error)?;
 
@@ -1020,6 +1396,246 @@ fn query_productos_bajo_stock(
     }
 
     Ok(ProductosBajoStockPage { rows, total })
+}
+
+fn calcular_reabasto_sugerido(stock: f64, stock_minimo: f64, ventas_30_dias: f64) -> f64 {
+    let por_minimo = (stock_minimo * 2.0 - stock).max(0.0);
+    let por_rotacion = ((ventas_30_dias / 30.0) * 15.0).max(1.0);
+    let sugerido = por_minimo.max(por_rotacion);
+    sugerido.ceil().max(1.0)
+}
+
+fn motivo_reabasto(stock: f64, stock_minimo: f64, ventas_30_dias: f64) -> String {
+    if stock <= 0.0 {
+        "Sin stock".to_string()
+    } else if stock <= stock_minimo {
+        if ventas_30_dias > 0.0 {
+            "Bajo stock y rotacion activa".to_string()
+        } else {
+            "Bajo stock".to_string()
+        }
+    } else {
+        "Rotacion recomendada".to_string()
+    }
+}
+
+fn query_reabasto_sugerido(
+    conn: &Connection,
+    user: &Usuario,
+    sucursal_id: Option<String>,
+    page: i64,
+    page_size: i64,
+) -> AppResult<ReabastoSugeridoPage> {
+    let sid = scoped_sucursal_for_read(user, sucursal_id);
+    let (page, page_size) = normalize_page_args(page, page_size);
+    let offset = page * page_size;
+    let mut where_sql = String::from(
+        "
+        WHERE i.stock_minimo > 0
+          AND i.stock <= i.stock_minimo
+          AND p.eliminado = 0
+          AND i.eliminado = 0
+          AND s.eliminado = 0
+        ",
+    );
+    let mut params_vec: Vec<String> = Vec::new();
+    if let Some(value) = sid {
+        where_sql.push_str(" AND i.sucursal_id = ?");
+        params_vec.push(value);
+    }
+
+    let count_sql = format!(
+        "
+        SELECT COUNT(*)
+        FROM inventario_sucursal i
+        INNER JOIN productos p ON p.id = i.producto_id
+        INNER JOIN sucursales s ON s.id = i.sucursal_id
+        {where_sql}
+        "
+    );
+    let total: i64 = conn
+        .query_row(&count_sql, params_from_iter(params_vec.iter()), |row| {
+            row.get(0)
+        })
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+
+    let mut select_params = params_vec.clone();
+    select_params.push(page_size.to_string());
+    select_params.push(offset.to_string());
+    let select_sql = format!(
+        "
+        SELECT
+            p.id,
+            p.descripcion,
+            p.marca,
+            p.categoria,
+            p.unidad,
+            p.proveedor_id,
+            COALESCE(pr.nombre, ''),
+            i.sucursal_id,
+            s.nombre,
+            i.stock,
+            i.stock_minimo,
+            COALESCE((
+                SELECT SUM(dv.cantidad)
+                FROM detalle_ventas dv
+                INNER JOIN ventas v ON v.id = dv.venta_id
+                WHERE v.estado = 'COMPLETADA'
+                  AND v.sucursal_id = i.sucursal_id
+                  AND dv.producto_id = p.id
+                  AND v.fecha >= datetime('now', '-30 day')
+            ), 0),
+            COALESCE(NULLIF(i.costo_promedio, 0), NULLIF(p.costo_promedio, 0), p.precio_costo),
+            COALESCE(NULLIF(i.precio_venta, 0), p.precio_venta),
+            COALESCE(NULLIF(i.costo_promedio, 0), NULLIF(p.costo_promedio, 0), p.precio_costo)
+        FROM inventario_sucursal i
+        INNER JOIN productos p ON p.id = i.producto_id
+        INNER JOIN sucursales s ON s.id = i.sucursal_id
+        LEFT JOIN proveedores pr ON pr.id = p.proveedor_id
+        {where_sql}
+        ORDER BY (i.stock_minimo - i.stock) DESC, p.descripcion
+        LIMIT ? OFFSET ?
+        "
+    );
+    let mut stmt = conn
+        .prepare(&select_sql)
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let iter = stmt
+        .query_map(params_from_iter(select_params.iter()), |row| {
+            let stock: f64 = row.get(9)?;
+            let stock_minimo: f64 = row.get(10)?;
+            let ventas_30_dias: f64 = row.get(11)?;
+            let costo_promedio: f64 = row.get(12)?;
+            let precio_venta: f64 = row.get(13)?;
+            let sugerido = calcular_reabasto_sugerido(stock, stock_minimo, ventas_30_dias);
+            let costo_estimado = round_money(costo_promedio * sugerido);
+            Ok(ReabastoSugeridoItem {
+                producto_id: row.get(0)?,
+                descripcion: row.get(1)?,
+                marca: row.get(2)?,
+                categoria: row.get(3)?,
+                unidad: row.get(4)?,
+                proveedor_id: row.get(5)?,
+                proveedor_nombre: row.get(6)?,
+                sucursal_id: row.get(7)?,
+                sucursal_nombre: row.get(8)?,
+                stock,
+                stock_minimo,
+                ventas_30_dias,
+                sugerido,
+                costo_promedio,
+                precio_venta,
+                costo_estimado,
+                motivo: motivo_reabasto(stock, stock_minimo, ventas_30_dias),
+            })
+        })
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+
+    let mut rows = Vec::new();
+    for item in iter {
+        rows.push(item.map_err(AppError::from).map_err(to_command_error)?);
+    }
+
+    Ok(ReabastoSugeridoPage { rows, total })
+}
+
+fn query_ordenes_compra_sugeridas(
+    conn: &Connection,
+    user: &Usuario,
+    sucursal_id: Option<String>,
+    page: i64,
+    page_size: i64,
+) -> AppResult<OrdenCompraSugeridaPage> {
+    let sid = scoped_sucursal_for_read(user, sucursal_id);
+    let (page, page_size) = normalize_page_args(page, page_size);
+    let offset = page * page_size;
+    let mut where_sql = String::from(" WHERE o.eliminado = 0 ");
+    let mut params_vec: Vec<String> = Vec::new();
+    if let Some(value) = sid {
+        where_sql.push_str(" AND o.sucursal_id = ?");
+        params_vec.push(value);
+    }
+
+    let count_sql = format!(
+        "
+        SELECT COUNT(*)
+        FROM ordenes_compra_sugeridas o
+        {where_sql}
+        "
+    );
+    let total: i64 = conn
+        .query_row(&count_sql, params_from_iter(params_vec.iter()), |row| {
+            row.get(0)
+        })
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+
+    let mut select_params = params_vec.clone();
+    select_params.push(page_size.to_string());
+    select_params.push(offset.to_string());
+    let select_sql = format!(
+        "
+        SELECT
+            o.id,
+            o.sucursal_id,
+            s.nombre,
+            o.proveedor_id,
+            COALESCE(pr.nombre, ''),
+            o.usuario_id,
+            COALESCE(u.nombre, ''),
+            o.fecha,
+            o.estado,
+            o.observaciones,
+            o.total_estimado,
+            COALESCE((
+                SELECT COUNT(*)
+                FROM detalle_ordenes_compra_sugeridas d
+                WHERE d.orden_id = o.id
+                  AND d.sucursal_id = o.sucursal_id
+                  AND d.eliminado = 0
+            ), 0)
+        FROM ordenes_compra_sugeridas o
+        INNER JOIN sucursales s ON s.id = o.sucursal_id
+        LEFT JOIN proveedores pr ON pr.id = o.proveedor_id
+        INNER JOIN usuarios u ON u.id = o.usuario_id
+        {where_sql}
+        ORDER BY o.fecha DESC, o.updated_at DESC
+        LIMIT ? OFFSET ?
+        "
+    );
+    let mut stmt = conn
+        .prepare(&select_sql)
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let iter = stmt
+        .query_map(params_from_iter(select_params.iter()), |row| {
+            Ok(OrdenCompraSugeridaResumen {
+                id: row.get(0)?,
+                sucursal_id: row.get(1)?,
+                sucursal_nombre: row.get(2)?,
+                proveedor_id: row.get(3)?,
+                proveedor_nombre: row.get(4)?,
+                usuario_id: row.get(5)?,
+                usuario_nombre: row.get(6)?,
+                fecha: row.get(7)?,
+                estado: row.get(8)?,
+                observaciones: row.get(9)?,
+                total_estimado: row.get(10)?,
+                total_items: row.get(11)?,
+            })
+        })
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+
+    let mut rows = Vec::new();
+    for item in iter {
+        rows.push(item.map_err(AppError::from).map_err(to_command_error)?);
+    }
+
+    Ok(OrdenCompraSugeridaPage { rows, total })
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -1089,7 +1705,34 @@ pub struct IndicadorFinancieroResumen {
     ventas_credito: f64,
     compras: f64,
     cuentas_por_cobrar: f64,
+    cuentas_por_pagar: f64,
     flujo_neto_estimado: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ArAgingRow {
+    pub cliente_id: String,
+    pub cliente_nombre: String,
+    pub total_deuda: f64,
+    pub deuda_0_30: f64,
+    pub deuda_31_60: f64,
+    pub deuda_61_90: f64,
+    pub deuda_90_plus: f64,
+    pub limite_credito: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct CxPAgingRow {
+    pub proveedor_id: String,
+    pub proveedor_nombre: String,
+    pub total_deuda: f64,
+    pub deuda_0_30: f64,
+    pub deuda_31_60: f64,
+    pub deuda_61_90: f64,
+    pub deuda_90_plus: f64,
+    pub compras_pendientes: i64,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -1104,117 +1747,10 @@ pub struct ClienteDatosFiscales {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
-pub struct FacturaEmitida {
-    id: String,
-    venta_id: String,
-    uuid: Option<String>,
-    rfc_receptor: String,
-    monto_total: f64,
-    estado: String,
-    fecha_emision: String,
-    pdf_path: Option<String>,
-    xml_path: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct CfdiEmisor {
-    rfc: String,
-    nombre: String,
-    regimen_fiscal: String,
-    lugar_expedicion: String,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct CfdiReceptor {
-    cliente_id: String,
-    rfc: String,
-    nombre: String,
-    regimen_fiscal: String,
-    domicilio_fiscal_receptor: String,
-    uso_cfdi: String,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct CfdiImpuestoTraslado {
-    base: f64,
-    impuesto: String,
-    tipo_factor: String,
-    tasa_o_cuota: String,
-    importe: f64,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct CfdiConcepto {
-    producto_id: String,
-    clave_prod_serv: String,
-    no_identificacion: String,
-    cantidad: f64,
-    clave_unidad: String,
-    unidad: String,
-    descripcion: String,
-    valor_unitario: f64,
-    importe: f64,
-    objeto_imp: String,
-    impuestos: Vec<CfdiImpuestoTraslado>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct FacturaPayload {
-    version: String,
-    serie: String,
-    folio: String,
-    fecha: String,
-    moneda: String,
-    tipo_de_comprobante: String,
-    exportacion: String,
-    metodo_pago: String,
-    forma_pago: String,
-    subtotal: f64,
-    total_impuestos_trasladados: f64,
-    total: f64,
-    emisor: CfdiEmisor,
-    receptor: CfdiReceptor,
-    conceptos: Vec<CfdiConcepto>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ActualizarEstadoFacturaInput {
-    factura_id: String,
-    uuid: String,
-    pdf_path: Option<String>,
-    xml_path: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct EmpresaConfigFiscal {
-    rfc: String,
-    razon_social: String,
-    regimen_fiscal: String,
-    registro_patronal: Option<String>,
-    actualizado_at: String,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
 pub struct SupabaseConfig {
     url: String,
     anon_key: String,
     is_connected: bool,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BackupLocal {
-    version: String,
-    generado_at: String,
-    tablas: HashMap<String, Vec<JsonValue>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1231,42 +1767,7 @@ pub struct SyncUploadResult {
     por_tabla: HashMap<String, usize>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncTableStatus {
-    tabla: String,
-    pendientes: i64,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncStatus {
-    pendientes: i64,
-    ventas_pendientes: i64,
-    tablas_pendientes: Vec<SyncTableStatus>,
-    ultimo_intento_at: Option<String>,
-    ultimo_exito_at: Option<String>,
-    ultimo_error_at: Option<String>,
-    ultimo_error: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct Notificacion {
-    id: String,
-    categoria: String,
-    severidad: String,
-    titulo: String,
-    mensaje: String,
-    entidad_tipo: Option<String>,
-    entidad_id: Option<String>,
-    event_key: String,
-    leida: bool,
-    creada_at: String,
-}
-
 pub struct SesionActual(Mutex<Option<Usuario>>);
-pub struct DbState(DbPool);
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1277,68 +1778,6 @@ pub struct PerfilUpdate {
     email: String,
     password_actual: String,
     nueva_password: Option<String>,
-}
-
-fn get_conn(state_db: &tauri::State<DbState>) -> Result<r2d2::PooledConnection<SqliteConnectionManager>, AppError> {
-    Ok(state_db.0.get()?)
-}
-
-fn normalize_email(email: &str) -> String {
-    email.trim().to_lowercase()
-}
-
-fn build_full_name(nombres: &str, apellido_paterno: &str, apellido_materno: &str) -> String {
-    [nombres.trim(), apellido_paterno.trim(), apellido_materno.trim()]
-        .into_iter()
-        .filter(|value| !value.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn is_valid_role(role: &str) -> bool {
-    matches!(role, "SUPERADMIN" | "ADMIN" | "USUARIO")
-}
-
-fn is_bcrypt_hash(value: &str) -> bool {
-    value.starts_with("$2a$") || value.starts_with("$2b$") || value.starts_with("$2y$")
-}
-
-fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, AppError> {
-    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-    let columns_iter = stmt.query_map([], |row| row.get::<_, String>(1))?;
-
-    for col in columns_iter {
-        if col? == column {
-            return Ok(true);
-        }
-    }
-
-    Ok(false)
-}
-
-fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>, AppError> {
-    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-    let columns_iter = stmt.query_map([], |row| row.get::<_, String>(1))?;
-    let mut columns = Vec::new();
-    for col in columns_iter {
-        columns.push(col?);
-    }
-    Ok(columns)
-}
-
-fn generate_uuid_like() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_else(|_| Duration::from_secs(0))
-        .as_nanos();
-    format!(
-        "{:08x}-{:04x}-4{:03x}-a{:03x}-{:012x}",
-        (nanos & 0xffff_ffff) as u64,
-        ((nanos >> 32) & 0xffff) as u64,
-        ((nanos >> 48) & 0x0fff) as u64,
-        ((nanos >> 60) & 0x0fff) as u64,
-        ((nanos >> 72) & 0xffff_ffff_ffff) as u64
-    )
 }
 
 fn inventario_costo_promedio(
@@ -1370,43 +1809,32 @@ fn inventario_costo_promedio(
     Ok(inventario.unwrap_or((0.0, costo_producto)))
 }
 
-fn insertar_movimiento_inventario(
+fn registrar_bitacora_tx(
     tx: &Transaction<'_>,
-    producto_id: &str,
-    sucursal_id: &str,
-    tipo: &str,
-    referencia_tipo: &str,
-    referencia_id: &str,
-    cantidad: f64,
-    costo_unitario: Option<f64>,
-    usuario_id: Option<&str>,
-    fecha: &str,
+    entidad_tipo: &str,
+    entidad_id: &str,
+    accion: &str,
+    descripcion: &str,
+    usuario_id: &str,
+    sucursal_id: Option<&str>,
+    metadata_json: &str,
 ) -> Result<(), AppError> {
-    tx.execute(
-        "
-        INSERT INTO movimientos_inventario (
-            uuid, producto_id, sucursal_id, tipo, referencia_tipo, referencia_id,
-            cantidad, costo_unitario, usuario_id, fecha, sincronizado, updated_at
-        )
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, datetime('now'))
-        ",
-        params![
-            generate_uuid_like(),
-            producto_id,
-            sucursal_id,
-            tipo,
-            referencia_tipo,
-            referencia_id,
-            cantidad,
-            costo_unitario,
-            usuario_id,
-            fecha
-        ],
-    )?;
-    Ok(())
+    audit::record(
+        tx,
+        entidad_tipo,
+        entidad_id,
+        accion,
+        descripcion,
+        usuario_id,
+        sucursal_id,
+        metadata_json,
+    )
 }
 
-fn resolve_valid_producto_proveedor_id(conn: &Connection, proveedor_id: &str) -> Result<String, AppError> {
+fn resolve_valid_producto_proveedor_id(
+    conn: &Connection,
+    proveedor_id: &str,
+) -> Result<String, AppError> {
     let candidate = proveedor_id.trim();
     if candidate.is_empty() || candidate.eq_ignore_ascii_case("null") {
         return Err(AppError::Validation(
@@ -1435,7 +1863,9 @@ fn ensure_sync_uuids(conn: &Connection) -> Result<(), AppError> {
             continue;
         }
 
-        let mut stmt = conn.prepare(&format!("SELECT id FROM {table} WHERE sync_uuid IS NULL OR sync_uuid = ''"))?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id FROM {table} WHERE sync_uuid IS NULL OR sync_uuid = ''"
+        ))?;
         let ids_iter = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut ids = Vec::new();
         for id in ids_iter {
@@ -1478,19 +1908,27 @@ fn verify_password_and_migrate(
 
 fn validate_usuario(usuario: &Usuario, require_admin_role: bool) -> Result<(), AppError> {
     if usuario.id.trim().is_empty() {
-        return Err(AppError::Validation("El usuario necesita un identificador interno.".to_string()));
+        return Err(AppError::Validation(
+            "El usuario necesita un identificador interno.".to_string(),
+        ));
     }
 
     if usuario.nombre.trim().is_empty() {
-        return Err(AppError::Validation("El usuario necesita nombre.".to_string()));
+        return Err(AppError::Validation(
+            "El usuario necesita nombre.".to_string(),
+        ));
     }
 
     if usuario.email.trim().is_empty() {
-        return Err(AppError::Validation("El usuario necesita correo electrónico.".to_string()));
+        return Err(AppError::Validation(
+            "El usuario necesita correo electrónico.".to_string(),
+        ));
     }
 
     if !is_valid_role(&usuario.role) {
-        return Err(AppError::Validation("El rol del usuario no es válido.".to_string()));
+        return Err(AppError::Validation(
+            "El rol del usuario no es válido.".to_string(),
+        ));
     }
 
     if require_admin_role && usuario.role != "SUPERADMIN" && usuario.role != "ADMIN" {
@@ -1500,7 +1938,9 @@ fn validate_usuario(usuario: &Usuario, require_admin_role: bool) -> Result<(), A
     }
 
     if usuario.sucursal_id.trim().is_empty() {
-        return Err(AppError::Validation("El usuario debe estar asociado a una sucursal.".to_string()));
+        return Err(AppError::Validation(
+            "El usuario debe estar asociado a una sucursal.".to_string(),
+        ));
     }
 
     Ok(())
@@ -1512,20 +1952,28 @@ fn validate_perfil_update(perfil: &PerfilUpdate) -> Result<(), AppError> {
     }
 
     if perfil.apellido_paterno.trim().is_empty() {
-        return Err(AppError::Validation("Ingresa tu apellido paterno.".to_string()));
+        return Err(AppError::Validation(
+            "Ingresa tu apellido paterno.".to_string(),
+        ));
     }
 
     if perfil.email.trim().is_empty() {
-        return Err(AppError::Validation("Ingresa tu correo electrónico.".to_string()));
+        return Err(AppError::Validation(
+            "Ingresa tu correo electrónico.".to_string(),
+        ));
     }
 
     if perfil.password_actual.trim().is_empty() {
-        return Err(AppError::Validation("Ingresa tu contraseña actual para guardar cambios.".to_string()));
+        return Err(AppError::Validation(
+            "Ingresa tu contraseña actual para guardar cambios.".to_string(),
+        ));
     }
 
     if let Some(nueva_password) = &perfil.nueva_password {
         if !nueva_password.trim().is_empty() && nueva_password.trim().len() < 4 {
-            return Err(AppError::Validation("La nueva contraseña debe tener al menos 4 caracteres.".to_string()));
+            return Err(AppError::Validation(
+                "La nueva contraseña debe tener al menos 4 caracteres.".to_string(),
+            ));
         }
     }
 
@@ -1534,19 +1982,27 @@ fn validate_perfil_update(perfil: &PerfilUpdate) -> Result<(), AppError> {
 
 fn validate_sucursal(sucursal: &Sucursal) -> Result<(), AppError> {
     if sucursal.id.trim().is_empty() {
-        return Err(AppError::Validation("La sucursal necesita un identificador interno.".to_string()));
+        return Err(AppError::Validation(
+            "La sucursal necesita un identificador interno.".to_string(),
+        ));
     }
 
     if sucursal.nombre.trim().is_empty() {
-        return Err(AppError::Validation("La sucursal necesita nombre.".to_string()));
+        return Err(AppError::Validation(
+            "La sucursal necesita nombre.".to_string(),
+        ));
     }
 
     if sucursal.direccion.trim().is_empty() {
-        return Err(AppError::Validation("La sucursal necesita dirección.".to_string()));
+        return Err(AppError::Validation(
+            "La sucursal necesita dirección.".to_string(),
+        ));
     }
 
     if !sucursal.codigo_postal.trim().is_empty() && sucursal.codigo_postal.trim().len() != 5 {
-        return Err(AppError::Validation("El código postal de la sucursal debe tener 5 dígitos.".to_string()));
+        return Err(AppError::Validation(
+            "El código postal de la sucursal debe tener 5 dígitos.".to_string(),
+        ));
     }
 
     Ok(())
@@ -1554,11 +2010,15 @@ fn validate_sucursal(sucursal: &Sucursal) -> Result<(), AppError> {
 
 fn validate_proveedor(proveedor: &Proveedor) -> Result<(), AppError> {
     if proveedor.id.trim().is_empty() {
-        return Err(AppError::Validation("El proveedor necesita identificador interno.".to_string()));
+        return Err(AppError::Validation(
+            "El proveedor necesita identificador interno.".to_string(),
+        ));
     }
 
     if proveedor.nombre.trim().is_empty() {
-        return Err(AppError::Validation("El proveedor necesita nombre.".to_string()));
+        return Err(AppError::Validation(
+            "El proveedor necesita nombre.".to_string(),
+        ));
     }
 
     Ok(())
@@ -1566,30 +2026,42 @@ fn validate_proveedor(proveedor: &Proveedor) -> Result<(), AppError> {
 
 fn validate_marca(marca: &Marca) -> Result<(), AppError> {
     if marca.id.trim().is_empty() {
-        return Err(AppError::Validation("La marca necesita identificador interno.".to_string()));
+        return Err(AppError::Validation(
+            "La marca necesita identificador interno.".to_string(),
+        ));
     }
     if marca.nombre.trim().is_empty() {
-        return Err(AppError::Validation("La marca necesita nombre.".to_string()));
+        return Err(AppError::Validation(
+            "La marca necesita nombre.".to_string(),
+        ));
     }
     Ok(())
 }
 
 fn validate_categoria(categoria: &Categoria) -> Result<(), AppError> {
     if categoria.id.trim().is_empty() {
-        return Err(AppError::Validation("La categoría necesita identificador interno.".to_string()));
+        return Err(AppError::Validation(
+            "La categoría necesita identificador interno.".to_string(),
+        ));
     }
     if categoria.nombre.trim().is_empty() {
-        return Err(AppError::Validation("La categoría necesita nombre.".to_string()));
+        return Err(AppError::Validation(
+            "La categoría necesita nombre.".to_string(),
+        ));
     }
     Ok(())
 }
 
 fn validate_unidad(unidad: &UnidadMedida) -> Result<(), AppError> {
     if unidad.id.trim().is_empty() {
-        return Err(AppError::Validation("La unidad necesita identificador interno.".to_string()));
+        return Err(AppError::Validation(
+            "La unidad necesita identificador interno.".to_string(),
+        ));
     }
     if unidad.nombre.trim().is_empty() {
-        return Err(AppError::Validation("La unidad necesita nombre.".to_string()));
+        return Err(AppError::Validation(
+            "La unidad necesita nombre.".to_string(),
+        ));
     }
     if !unidad.clave_sat.trim().is_empty() {
         validate_exact_len(
@@ -1597,216 +2069,6 @@ fn validate_unidad(unidad: &UnidadMedida) -> Result<(), AppError> {
             3,
             "La Clave de Unidad SAT debe tener exactamente 3 caracteres (Ej: H87).",
         )?;
-    }
-    Ok(())
-}
-
-fn normalize_upper_trim(value: &str) -> String {
-    value.trim().to_uppercase()
-}
-
-fn normalize_title_trim(value: &str) -> String {
-    normalize_spaces(value).to_uppercase()
-}
-
-fn normalize_spaces(value: &str) -> String {
-    value.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn normalize_email_trim(value: &str) -> String {
-    value.trim().to_lowercase()
-}
-
-fn normalize_plain_trim(value: &str) -> String {
-    normalize_spaces(value)
-}
-
-fn legacy_catalog_id(prefix: &str, raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.trim().chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_uppercase());
-        } else if ch == ' ' || ch == '-' || ch == '_' || ch == '/' {
-            out.push('_');
-        }
-    }
-    while out.contains("__") {
-        out = out.replace("__", "_");
-    }
-    let out = out.trim_matches('_');
-    if out.is_empty() {
-        format!("{prefix}-GEN")
-    } else {
-        format!("{prefix}-{out}")
-    }
-}
-
-fn optional_normalized_name(value: Option<&String>) -> Option<String> {
-    value
-        .map(|v| normalize_title_trim(v))
-        .filter(|v| !v.is_empty())
-}
-
-fn find_catalog_by_legacy_id(
-    tx: &Transaction<'_>,
-    table: &str,
-    prefixes: &[&str],
-    legacy_id: i64,
-) -> Result<Option<(String, String)>, AppError> {
-    for prefix in prefixes {
-        let candidate_id = format!("{prefix}-{legacy_id}");
-        let found = tx
-            .query_row(
-                &format!("SELECT id, TRIM(COALESCE(nombre, '')) FROM {table} WHERE id = ?1 AND eliminado = 0"),
-                [&candidate_id],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            )
-            .optional()?;
-        if let Some((id, name)) = found {
-            let normalized_name = normalize_title_trim(&name);
-            if !normalized_name.is_empty() {
-                return Ok(Some((id, normalized_name)));
-            }
-        }
-    }
-    Ok(None)
-}
-
-fn find_proveedor_id_by_legacy_id(
-    tx: &Transaction<'_>,
-    prefixes: &[&str],
-    legacy_id: i64,
-) -> Result<Option<String>, AppError> {
-    for prefix in prefixes {
-        let candidate_id = format!("{prefix}-{legacy_id}");
-        let found = tx
-            .query_row(
-                "SELECT id FROM proveedores WHERE id = ?1 AND eliminado = 0",
-                [&candidate_id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
-        if found.is_some() {
-            return Ok(found);
-        }
-    }
-    Ok(None)
-}
-
-fn legacy_truthy(value: Option<&String>) -> i64 {
-    let normalized = value
-        .map(|v| normalize_upper_trim(v))
-        .unwrap_or_default()
-        .replace('Í', "I");
-    matches!(
-        normalized.as_str(),
-        "1" | "SI" | "S" | "TRUE" | "VERDADERO" | "YES" | "Y" | "X"
-    ) as i64
-}
-
-fn normalize_import_key(value: &str) -> String {
-    value
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric())
-        .flat_map(|ch| ch.to_lowercase())
-        .collect()
-}
-
-fn json_value_text(row: &HashMap<String, JsonValue>, aliases: &[&str]) -> String {
-    for alias in aliases {
-        if let Some(value) = row.get(*alias) {
-            let text = match value {
-                JsonValue::String(text) => text.trim().to_string(),
-                JsonValue::Number(number) => number.to_string(),
-                JsonValue::Bool(flag) => flag.to_string(),
-                _ => String::new(),
-            };
-            if !text.is_empty() {
-                return text;
-            }
-        }
-    }
-    for alias in aliases {
-        let normalized_alias = normalize_import_key(alias);
-        for (key, value) in row {
-            if normalize_import_key(key) == normalized_alias {
-                let text = match value {
-                    JsonValue::String(text) => text.trim().to_string(),
-                    JsonValue::Number(number) => number.to_string(),
-                    JsonValue::Bool(flag) => flag.to_string(),
-                    _ => String::new(),
-                };
-                if !text.is_empty() {
-                    return text;
-                }
-            }
-        }
-    }
-    String::new()
-}
-
-fn json_value_number(row: &HashMap<String, JsonValue>, aliases: &[&str]) -> f64 {
-    let text = json_value_text(row, aliases);
-    if text.is_empty() {
-        return 0.0;
-    }
-    let mut clean = text.replace('$', "").replace(' ', "");
-    let last_comma = clean.rfind(',');
-    let last_dot = clean.rfind('.');
-    if last_comma > last_dot {
-        clean = clean.replace('.', "").replace(',', ".");
-    } else {
-        clean = clean.replace(',', "");
-    }
-    clean.parse::<f64>().unwrap_or(0.0)
-}
-
-fn validate_exact_len(value: &str, expected: usize, message: &str) -> Result<(), AppError> {
-    if value.chars().count() != expected {
-        return Err(AppError::Validation(message.to_string()));
-    }
-    Ok(())
-}
-
-fn validate_digits_exact(value: &str, expected: usize, message: &str) -> Result<(), AppError> {
-    validate_exact_len(value, expected, message)?;
-    if !value.chars().all(|ch| ch.is_ascii_digit()) {
-        return Err(AppError::Validation(message.to_string()));
-    }
-    Ok(())
-}
-
-fn validate_rfc_sat(rfc: &str) -> Result<(), AppError> {
-    let len = rfc.chars().count();
-    if !(12..=13).contains(&len) {
-        return Err(AppError::Validation("El RFC debe tener entre 12 y 13 caracteres.".to_string()));
-    }
-    Ok(())
-}
-
-fn validate_regimen_fiscal_sat(regimen_fiscal: &str) -> Result<(), AppError> {
-    validate_digits_exact(
-        regimen_fiscal,
-        3,
-        "El Régimen Fiscal debe tener exactamente 3 dígitos.",
-    )
-}
-
-fn validate_codigo_postal_sat(codigo_postal: &str) -> Result<(), AppError> {
-    validate_digits_exact(
-        codigo_postal,
-        5,
-        "El Código Postal fiscal debe tener exactamente 5 dígitos.",
-    )
-}
-
-fn validate_uuid_sat_like(uuid: &str) -> Result<(), AppError> {
-    let uuid = uuid.trim();
-    if uuid.len() < 10 || uuid.len() > 64 {
-        return Err(AppError::Validation("El UUID de la factura no tiene una longitud válida.".to_string()));
-    }
-    if !uuid.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-') {
-        return Err(AppError::Validation("El UUID de la factura contiene caracteres inválidos.".to_string()));
     }
     Ok(())
 }
@@ -1853,11 +2115,15 @@ fn sanitize_producto(mut producto: Producto) -> Producto {
 
 fn validate_producto(producto: &Producto) -> Result<(), AppError> {
     if producto.id.trim().is_empty() {
-        return Err(AppError::Validation("El producto necesita identificador interno.".to_string()));
+        return Err(AppError::Validation(
+            "El producto necesita identificador interno.".to_string(),
+        ));
     }
 
     if producto.descripcion.trim().is_empty() {
-        return Err(AppError::Validation("El producto necesita descripción.".to_string()));
+        return Err(AppError::Validation(
+            "El producto necesita descripción.".to_string(),
+        ));
     }
 
     let proveedor_id = producto.proveedor_id.trim();
@@ -1868,24 +2134,34 @@ fn validate_producto(producto: &Producto) -> Result<(), AppError> {
     }
 
     if producto.marca.trim().is_empty() {
-        return Err(AppError::Validation("Selecciona una marca válida de la lista.".to_string()));
+        return Err(AppError::Validation(
+            "Selecciona una marca válida de la lista.".to_string(),
+        ));
     }
     if producto.categoria.trim().is_empty() {
-        return Err(AppError::Validation("Selecciona una categoría válida de la lista.".to_string()));
+        return Err(AppError::Validation(
+            "Selecciona una categoría válida de la lista.".to_string(),
+        ));
     }
     if producto.unidad.trim().is_empty() {
-        return Err(AppError::Validation("Selecciona una unidad válida de la lista.".to_string()));
+        return Err(AppError::Validation(
+            "Selecciona una unidad válida de la lista.".to_string(),
+        ));
     }
 
     if !producto.precio_costo.is_finite()
         || !producto.costo_promedio.is_finite()
         || !producto.precio_venta.is_finite()
     {
-        return Err(AppError::Validation("Los precios deben ser números válidos.".to_string()));
+        return Err(AppError::Validation(
+            "Los precios deben ser números válidos.".to_string(),
+        ));
     }
 
     if producto.precio_costo < 0.0 || producto.precio_venta < 0.0 {
-        return Err(AppError::Validation("Los precios no pueden ser negativos.".to_string()));
+        return Err(AppError::Validation(
+            "Los precios no pueden ser negativos.".to_string(),
+        ));
     }
 
     validate_producto_sat_claves(producto)?;
@@ -1895,205 +2171,54 @@ fn validate_producto(producto: &Producto) -> Result<(), AppError> {
 
 fn validate_inventario_input(inventario: &InventarioSucursalInput) -> Result<(), AppError> {
     if inventario.sucursal_id.trim().is_empty() {
-        return Err(AppError::Validation("La sucursal del inventario es obligatoria.".to_string()));
+        return Err(AppError::Validation(
+            "La sucursal del inventario es obligatoria.".to_string(),
+        ));
     }
 
     if inventario.stock < 0.0 || inventario.stock_minimo < 0.0 {
-        return Err(AppError::Validation("Stock y stock mínimo no pueden ser negativos.".to_string()));
+        return Err(AppError::Validation(
+            "Stock y stock mínimo no pueden ser negativos.".to_string(),
+        ));
     }
 
     Ok(())
-}
-
-fn validate_registrar_compra_input(compra: &RegistrarCompraInput) -> Result<(), AppError> {
-    if compra.id.trim().is_empty() {
-        return Err(AppError::Validation("La compra necesita identificador interno.".to_string()));
-    }
-
-    if compra.proveedor_id.trim().is_empty() {
-        return Err(AppError::Validation("Selecciona un proveedor.".to_string()));
-    }
-
-    if compra.sucursal_id.trim().is_empty() {
-        return Err(AppError::Validation("Falta la sucursal de la compra.".to_string()));
-    }
-
-    if compra.fecha.trim().is_empty() {
-        return Err(AppError::Validation("La compra necesita fecha.".to_string()));
-    }
-
-    if compra.detalles.is_empty() {
-        return Err(AppError::Validation("Agrega al menos un producto al detalle de compra.".to_string()));
-    }
-
-    for detalle in &compra.detalles {
-        if detalle.id.trim().is_empty() {
-            return Err(AppError::Validation("Un detalle de compra no tiene identificador.".to_string()));
-        }
-        if detalle.producto_id.trim().is_empty() {
-            return Err(AppError::Validation("Un detalle de compra no tiene producto.".to_string()));
-        }
-        if !detalle.cantidad.is_finite() || detalle.cantidad <= 0.0 {
-            return Err(AppError::Validation("La cantidad debe ser mayor que cero.".to_string()));
-        }
-        if !detalle.precio_costo_pactado.is_finite() || detalle.precio_costo_pactado <= 0.0 {
-            return Err(AppError::Validation("El precio costo pactado debe ser mayor que cero.".to_string()));
-        }
-    }
-
-    Ok(())
-}
-
-fn validate_registrar_venta_input(venta: &RegistrarVentaInput) -> Result<(), AppError> {
-    if venta.id.trim().is_empty() {
-        return Err(AppError::Validation("La venta necesita identificador interno.".to_string()));
-    }
-    if venta.usuario_id.trim().is_empty() {
-        return Err(AppError::Validation("La venta necesita usuario.".to_string()));
-    }
-    if venta.sucursal_id.trim().is_empty() {
-        return Err(AppError::Validation("La venta necesita sucursal.".to_string()));
-    }
-    if venta.fecha.trim().is_empty() {
-        return Err(AppError::Validation("La venta necesita fecha.".to_string()));
-    }
-    if venta.metodo_pago.trim().is_empty() {
-        return Err(AppError::Validation("Selecciona un método de pago.".to_string()));
-    }
-    if !matches!(
-        venta.metodo_pago.as_str(),
-        "EFECTIVO" | "TARJETA" | "TRANSFERENCIA" | "CREDITO"
-    ) {
-        return Err(AppError::Validation("Método de pago inválido.".to_string()));
-    }
-    if venta.metodo_pago == "CREDITO"
-        && venta
-            .cliente_id
-            .as_ref()
-            .map(|id| id.trim().is_empty())
-            .unwrap_or(true)
-    {
-        return Err(AppError::Validation("Selecciona un cliente para venta a crédito.".to_string()));
-    }
-    if venta.detalles.is_empty() {
-        return Err(AppError::Validation("Agrega al menos un producto al carrito.".to_string()));
-    }
-
-    for detalle in &venta.detalles {
-        if detalle.id.trim().is_empty() {
-            return Err(AppError::Validation("Un detalle de venta no tiene identificador.".to_string()));
-        }
-        if detalle.producto_id.trim().is_empty() {
-            return Err(AppError::Validation("Un detalle de venta no tiene producto.".to_string()));
-        }
-        if detalle.cantidad <= 0.0 {
-            return Err(AppError::Validation("La cantidad de venta debe ser mayor a cero.".to_string()));
-        }
-        if detalle.precio_venta_pactado < 0.0 {
-            return Err(AppError::Validation("El precio de venta pactado no puede ser negativo.".to_string()));
-        }
-    }
-
-    Ok(())
-}
-
-fn consolidar_detalles_venta(detalles: &[VentaDetalleInput]) -> Result<Vec<VentaDetalleInput>, AppError> {
-    let mut index_by_producto: HashMap<String, usize> = HashMap::new();
-    let mut consolidados: Vec<VentaDetalleInput> = Vec::new();
-
-    for detalle in detalles {
-        let producto_id = detalle.producto_id.trim().to_string();
-        if let Some(index) = index_by_producto.get(&producto_id).copied() {
-            let existente = &mut consolidados[index];
-            if (existente.precio_venta_pactado - detalle.precio_venta_pactado).abs() > f64::EPSILON {
-                return Err(AppError::Validation(
-                    "No se puede repetir un producto con precios de venta distintos.".to_string(),
-                ));
-            }
-            existente.cantidad += detalle.cantidad;
-        } else {
-            index_by_producto.insert(producto_id.clone(), consolidados.len());
-            consolidados.push(VentaDetalleInput {
-                id: detalle.id.clone(),
-                producto_id,
-                cantidad: detalle.cantidad,
-                precio_venta_pactado: detalle.precio_venta_pactado,
-                tipo_precio_vendido: detalle.tipo_precio_vendido.clone(),
-                precio_original: detalle.precio_original,
-                descuento_aplicado: detalle.descuento_aplicado,
-            });
-        }
-    }
-
-    Ok(consolidados)
-}
-
-fn consolidar_detalles_compra(detalles: &[CompraDetalleInput]) -> Vec<CompraDetalleInput> {
-    let mut index_by_producto: HashMap<String, usize> = HashMap::new();
-    let mut consolidados: Vec<CompraDetalleInput> = Vec::new();
-
-    for detalle in detalles {
-        let producto_id = detalle.producto_id.trim().to_string();
-        if let Some(index) = index_by_producto.get(&producto_id).copied() {
-            let existente = &mut consolidados[index];
-            let total_cantidad = existente.cantidad + detalle.cantidad;
-            let total_costo = (existente.cantidad * existente.precio_costo_pactado)
-                + (detalle.cantidad * detalle.precio_costo_pactado);
-            existente.cantidad = total_cantidad;
-            existente.precio_costo_pactado = if total_cantidad > 0.0 {
-                round_money(total_costo / total_cantidad)
-            } else {
-                detalle.precio_costo_pactado
-            };
-        } else {
-            index_by_producto.insert(producto_id.clone(), consolidados.len());
-            consolidados.push(CompraDetalleInput {
-                id: detalle.id.trim().to_string(),
-                producto_id,
-                cantidad: detalle.cantidad,
-                precio_costo_pactado: detalle.precio_costo_pactado,
-            });
-        }
-    }
-
-    consolidados
-}
-
-fn consolidar_detalles_traspaso(detalles: &[TraspasoDetalleInput]) -> Vec<TraspasoDetalleInput> {
-    let mut index_by_producto: HashMap<String, usize> = HashMap::new();
-    let mut consolidados: Vec<TraspasoDetalleInput> = Vec::new();
-
-    for detalle in detalles {
-        let producto_id = detalle.producto_id.trim().to_string();
-        if let Some(index) = index_by_producto.get(&producto_id).copied() {
-            consolidados[index].cantidad += detalle.cantidad;
-        } else {
-            index_by_producto.insert(producto_id.clone(), consolidados.len());
-            consolidados.push(TraspasoDetalleInput {
-                id: detalle.id.clone(),
-                producto_id,
-                cantidad: detalle.cantidad,
-            });
-        }
-    }
-
-    consolidados
 }
 
 fn validate_cliente(cliente: &Cliente) -> Result<(), AppError> {
     if cliente.id.trim().is_empty() {
-        return Err(AppError::Validation("El cliente necesita identificador interno.".to_string()));
+        return Err(AppError::Validation(
+            "El cliente necesita identificador interno.".to_string(),
+        ));
     }
     if cliente.nombre.trim().is_empty() {
-        return Err(AppError::Validation("El cliente necesita nombre.".to_string()));
+        return Err(AppError::Validation(
+            "El cliente necesita nombre.".to_string(),
+        ));
+    }
+    if !valid_tipo_cliente(&cliente.tipo_cliente) {
+        return Err(AppError::Validation(
+            "Tipo de cliente inválido. Usa: CONSUMIDOR, CONTRATISTA, CONSTRUCTOR, EMPRESA.".to_string(),
+        ));
     }
     if !cliente.limite_credito.is_finite() || !cliente.saldo_deudor.is_finite() {
-        return Err(AppError::Validation("Límite de crédito y saldo deben ser números válidos.".to_string()));
+        return Err(AppError::Validation(
+            "Límite de crédito y saldo deben ser números válidos.".to_string(),
+        ));
     }
     if cliente.limite_credito < 0.0 || cliente.saldo_deudor < 0.0 {
-        return Err(AppError::Validation("Límite de crédito y saldo no pueden ser negativos.".to_string()));
+        return Err(AppError::Validation(
+            "Límite de crédito y saldo no pueden ser negativos.".to_string(),
+        ));
     }
     Ok(())
+}
+
+fn valid_tipo_cliente(tipo: &str) -> bool {
+    matches!(
+        tipo.trim(),
+        "CONSUMIDOR" | "CONTRATISTA" | "CONSTRUCTOR" | "EMPRESA"
+    )
 }
 
 fn validate_cliente_datos_fiscales(input: &ClienteDatosFiscales) -> Result<(), AppError> {
@@ -2103,7 +2228,9 @@ fn validate_cliente_datos_fiscales(input: &ClienteDatosFiscales) -> Result<(), A
         || input.regimen_fiscal.trim().is_empty()
         || input.codigo_postal.trim().is_empty()
     {
-        return Err(AppError::Validation("Completa todos los datos fiscales del cliente.".to_string()));
+        return Err(AppError::Validation(
+            "Completa todos los datos fiscales del cliente.".to_string(),
+        ));
     }
 
     validate_rfc_sat(&normalize_upper_trim(&input.rfc))?;
@@ -2111,132 +2238,6 @@ fn validate_cliente_datos_fiscales(input: &ClienteDatosFiscales) -> Result<(), A
     validate_codigo_postal_sat(&input.codigo_postal.trim())?;
 
     Ok(())
-}
-
-fn validate_abono_credito(input: &AbonoCreditoInput) -> Result<(), AppError> {
-    if input.id.trim().is_empty()
-        || input.cliente_id.trim().is_empty()
-        || input.fecha.trim().is_empty()
-        || input.usuario_id.trim().is_empty()
-    {
-        return Err(AppError::Validation("Datos incompletos para registrar abono.".to_string()));
-    }
-    if !input.monto.is_finite() || input.monto <= 0.0 {
-        return Err(AppError::Validation("El abono debe ser mayor que cero.".to_string()));
-    }
-    Ok(())
-}
-
-fn validate_registrar_traspaso_input(input: &RegistrarTraspasoInput) -> Result<(), AppError> {
-    if input.id.trim().is_empty()
-        || input.sucursal_origen_id.trim().is_empty()
-        || input.sucursal_destino_id.trim().is_empty()
-        || input.usuario_id.trim().is_empty()
-        || input.fecha.trim().is_empty()
-    {
-        return Err(AppError::Validation("Datos incompletos para registrar traspaso.".to_string()));
-    }
-    if input.sucursal_origen_id == input.sucursal_destino_id {
-        return Err(AppError::Validation("La sucursal origen y destino no pueden ser la misma.".to_string()));
-    }
-    if input.detalles.is_empty() {
-        return Err(AppError::Validation("Agrega al menos un producto al traspaso.".to_string()));
-    }
-    for detalle in &input.detalles {
-        if detalle.id.trim().is_empty() || detalle.producto_id.trim().is_empty() {
-            return Err(AppError::Validation("Un detalle de traspaso está incompleto.".to_string()));
-        }
-        if !detalle.cantidad.is_finite() || detalle.cantidad <= 0.0 {
-            return Err(AppError::Validation("La cantidad de traspaso debe ser mayor que cero.".to_string()));
-        }
-    }
-    Ok(())
-}
-
-fn validate_registrar_merma_ajuste_input(input: &RegistrarMermaAjusteInput) -> Result<(), AppError> {
-    if input.id.trim().is_empty()
-        || input.producto_id.trim().is_empty()
-        || input.sucursal_id.trim().is_empty()
-        || input.usuario_id.trim().is_empty()
-        || input.motivo.trim().is_empty()
-        || input.fecha.trim().is_empty()
-    {
-        return Err(AppError::Validation("Datos incompletos para registrar merma/ajuste.".to_string()));
-    }
-    if !matches!(
-        input.tipo_movimiento.as_str(),
-        "MERMA" | "AJUSTE" | "AJUSTE_ENTRADA" | "AJUSTE_SALIDA"
-    ) {
-        return Err(AppError::Validation(
-            "Tipo de movimiento inválido. Usa MERMA, AJUSTE_ENTRADA o AJUSTE_SALIDA.".to_string(),
-        ));
-    }
-    if !input.cantidad.is_finite() || input.cantidad <= 0.0 {
-        return Err(AppError::Validation("La cantidad debe ser mayor que cero.".to_string()));
-    }
-    Ok(())
-}
-
-fn validate_abrir_caja_input(input: &AbrirCajaInput) -> Result<(), AppError> {
-    if input.id.trim().is_empty()
-        || input.usuario_id.trim().is_empty()
-        || input.sucursal_id.trim().is_empty()
-        || input.fecha_apertura.trim().is_empty()
-    {
-        return Err(AppError::Validation("Datos incompletos para abrir caja.".to_string()));
-    }
-    if !input.monto_inicial.is_finite() || input.monto_inicial < 0.0 {
-        return Err(AppError::Validation("El fondo inicial no puede ser negativo.".to_string()));
-    }
-    Ok(())
-}
-
-fn normalize_money(value: f64, field_name: &str, allow_zero: bool) -> Result<f64, AppError> {
-    if !value.is_finite() {
-        return Err(AppError::Validation(format!("{field_name} debe ser un número válido.")));
-    }
-    if value < 0.0 || (!allow_zero && value <= 0.0) {
-        let message = if allow_zero {
-            format!("{field_name} no puede ser negativo.")
-        } else {
-            format!("{field_name} debe ser mayor que cero.")
-        };
-        return Err(AppError::Validation(message));
-    }
-    Ok((value * 100.0).round() / 100.0)
-}
-
-fn validate_movimiento_caja_input(input: &MovimientoCajaInput) -> Result<(), AppError> {
-    if input.id.trim().is_empty() || input.sesion_id.trim().is_empty() {
-        return Err(AppError::Validation("Datos incompletos para el movimiento de caja.".to_string()));
-    }
-    if input.tipo != "INGRESO" && input.tipo != "EGRESO" {
-        return Err(AppError::Validation("El tipo de movimiento debe ser INGRESO o EGRESO.".to_string()));
-    }
-    if !input.monto.is_finite() || input.monto <= 0.0 {
-        return Err(AppError::Validation("El monto del movimiento debe ser mayor que cero.".to_string()));
-    }
-    if input.motivo.trim().is_empty() {
-        return Err(AppError::Validation("El motivo del movimiento es obligatorio.".to_string()));
-    }
-    Ok(())
-}
-
-fn validate_cerrar_caja_input(input: &CerrarCajaInput) -> Result<(), AppError> {
-    if input.sesion_id.trim().is_empty() || input.fecha_cierre.trim().is_empty() {
-        return Err(AppError::Validation("Datos incompletos para cerrar caja.".to_string()));
-    }
-    if !input.monto_final_real.is_finite() || input.monto_final_real < 0.0 {
-        return Err(AppError::Validation("El monto final real no puede ser negativo.".to_string()));
-    }
-    Ok(())
-}
-
-fn normalize_filter(value: &Option<String>) -> Option<String> {
-    value
-        .as_ref()
-        .map(|item| item.trim().to_string())
-        .filter(|item| !item.is_empty())
 }
 
 fn current_session_user(state_sesion: &tauri::State<SesionActual>) -> AppResult<Usuario> {
@@ -2262,6 +2263,12 @@ fn ensure_admin_or_superadmin(user: &Usuario) -> AppResult<()> {
     } else {
         Err("No tienes permisos para realizar esta operación.".to_string())
     }
+}
+
+fn ensure_active_user_tx(tx: &Transaction<'_>, user_id: &str) -> AppResult<()> {
+    authorization::require_active_user(tx, user_id)
+        .map(|_| ())
+        .map_err(to_command_error)
 }
 
 fn ensure_unique_catalog_name(
@@ -2336,11 +2343,8 @@ fn ensure_catalog_value_exists(
         )
         .optional()?;
 
-    stored.ok_or_else(|| {
-        AppError::Validation(format!(
-            "Selecciona una {label} válida de la lista."
-        ))
-    })
+    stored
+        .ok_or_else(|| AppError::Validation(format!("Selecciona una {label} válida de la lista.")))
 }
 
 fn ensure_superadmin(user: &Usuario) -> AppResult<()> {
@@ -2363,21 +2367,20 @@ fn require_superadmin(state_sesion: &tauri::State<SesionActual>) -> AppResult<Us
     Ok(user)
 }
 
-fn require_superadmin_or_initial_setup(
+fn require_superadmin_or_initial_setup_user(
     conn: &Connection,
-    state_sesion: &tauri::State<SesionActual>,
+    session_user: Option<&Usuario>,
 ) -> AppResult<()> {
-    let sesion = state_sesion
-        .0
-        .lock()
-        .map_err(|_| "No se pudo leer la sesión actual.".to_string())?;
-
-    if let Some(user) = sesion.as_ref() {
+    if let Some(user) = session_user {
         return ensure_superadmin(user);
     }
 
     let user_count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM usuarios WHERE eliminado = 0", [], |row| row.get(0))
+        .query_row(
+            "SELECT COUNT(*) FROM usuarios WHERE eliminado = 0",
+            [],
+            |row| row.get(0),
+        )
         .map_err(AppError::from)
         .map_err(to_command_error)?;
 
@@ -2388,7 +2391,10 @@ fn require_superadmin_or_initial_setup(
     }
 }
 
-fn scoped_sucursal_for_read(user: &Usuario, requested_sucursal_id: Option<String>) -> Option<String> {
+fn scoped_sucursal_for_read(
+    user: &Usuario,
+    requested_sucursal_id: Option<String>,
+) -> Option<String> {
     if is_superadmin(user) {
         requested_sucursal_id
     } else {
@@ -2406,7 +2412,7 @@ fn ensure_can_read_sucursal(user: &Usuario, sucursal_id: &str) -> AppResult<()> 
 
 fn get_active_usuario_by_id(conn: &Connection, id: &str) -> AppResult<Usuario> {
     conn.query_row(
-        "SELECT id, email, nombre, role, sucursal_id FROM usuarios WHERE id = ?1 AND eliminado = 0",
+        "SELECT id, email, nombre, role, sucursal_id, COALESCE(activo, 1) FROM usuarios WHERE id = ?1 AND eliminado = 0",
         [id],
         |row| {
             Ok(Usuario {
@@ -2415,6 +2421,7 @@ fn get_active_usuario_by_id(conn: &Connection, id: &str) -> AppResult<Usuario> {
                 nombre: row.get(2)?,
                 role: row.get(3)?,
                 sucursal_id: row.get(4)?,
+                activo: row.get::<_, i64>(5)? == 1,
             })
         },
     )
@@ -2426,7 +2433,7 @@ fn get_active_usuario_by_id(conn: &Connection, id: &str) -> AppResult<Usuario> {
 
 fn count_active_superadmins(conn: &Connection) -> AppResult<i64> {
     conn.query_row(
-        "SELECT COUNT(*) FROM usuarios WHERE role = 'SUPERADMIN' AND eliminado = 0",
+        "SELECT COUNT(*) FROM usuarios WHERE role = 'SUPERADMIN' AND eliminado = 0 AND COALESCE(activo, 1) = 1",
         [],
         |row| row.get(0),
     )
@@ -2442,7 +2449,9 @@ fn ensure_can_manage_usuario(
 ) -> AppResult<()> {
     if let Some(target_user) = target {
         if actor.id == target_user.id {
-            return Err("Operación inválida: No puedes eliminar ni modificar tu propia cuenta.".to_string());
+            return Err(
+                "Operación inválida: No puedes eliminar ni modificar tu propia cuenta.".to_string(),
+            );
         }
     }
 
@@ -2454,20 +2463,36 @@ fn ensure_can_manage_usuario(
         }
 
         if let Some(target_user) = target {
-            if target_user.role == "SUPERADMIN" && new_user.role != "SUPERADMIN" && count_active_superadmins(conn)? <= 1 {
-                return Err("Operación inválida: El sistema no puede quedarse sin un Superadmin activo.".to_string());
+            if target_user.role == "SUPERADMIN"
+                && target_user.activo
+                && (new_user.role != "SUPERADMIN" || !new_user.activo)
+                && count_active_superadmins(conn)? <= 1
+            {
+                return Err(
+                    "Operación inválida: El sistema no puede quedarse sin un Superadmin activo."
+                        .to_string(),
+                );
             }
         }
     } else if let Some(target_user) = target {
-        if target_user.role == "SUPERADMIN" && count_active_superadmins(conn)? <= 1 {
-            return Err("Operación inválida: El sistema no puede quedarse sin un Superadmin activo.".to_string());
+        if target_user.role == "SUPERADMIN"
+            && target_user.activo
+            && count_active_superadmins(conn)? <= 1
+        {
+            return Err(
+                "Operación inválida: El sistema no puede quedarse sin un Superadmin activo."
+                    .to_string(),
+            );
         }
     }
 
     if !is_superadmin(actor) {
         if let Some(target_user) = target {
             if target_user.sucursal_id != actor.sucursal_id {
-                return Err("Operación inválida: Solo puedes administrar usuarios de tu sucursal.".to_string());
+                return Err(
+                    "Operación inválida: Solo puedes administrar usuarios de tu sucursal."
+                        .to_string(),
+                );
             }
             if target_user.role != "USUARIO" {
                 return Err("Operación inválida: Un administrador solo puede modificar usuarios operativos.".to_string());
@@ -2480,18 +2505,6 @@ fn ensure_can_manage_usuario(
     Ok(())
 }
 
-fn map_write_error(error: SqliteError, entity: &str) -> AppError {
-    match error {
-        SqliteError::SqliteFailure(_, Some(message)) if message.contains("UNIQUE") => {
-            AppError::Conflict(format!("Ya existe un registro de {entity} con esos datos."))
-        }
-        SqliteError::SqliteFailure(_, Some(message)) if message.contains("FOREIGN KEY") => {
-            AppError::Conflict("La operación viola la relación entre sucursales y usuarios.".to_string())
-        }
-        other => AppError::from(other),
-    }
-}
-
 fn init_db(conn: &Connection) -> Result<(), AppError> {
     conn.execute_batch(
         "
@@ -2499,7 +2512,7 @@ fn init_db(conn: &Connection) -> Result<(), AppError> {
         PRAGMA synchronous = NORMAL;
         PRAGMA busy_timeout = 5000;
         PRAGMA foreign_keys = ON;
-        "
+        ",
     )?;
 
     conn.execute_batch(
@@ -2540,6 +2553,10 @@ fn init_db(conn: &Connection) -> Result<(), AppError> {
             id INTEGER PRIMARY KEY CHECK(id = 1),
             impresora_tickets TEXT NOT NULL DEFAULT '',
             impresora_etiquetas TEXT NOT NULL DEFAULT '',
+            ticket_paper_width INTEGER NOT NULL DEFAULT 42,
+            ticket_density INTEGER NOT NULL DEFAULT 2,
+            ticket_logo_width_dots INTEGER NOT NULL DEFAULT 384,
+            mostrar_subtotal_iva INTEGER NOT NULL DEFAULT 1,
             updated_at TEXT NOT NULL DEFAULT (datetime('now'))
         );
 
@@ -2563,6 +2580,8 @@ fn init_db(conn: &Connection) -> Result<(), AppError> {
             role TEXT NOT NULL CHECK(role IN ('SUPERADMIN', 'ADMIN', 'USUARIO')),
             sucursal_id TEXT NOT NULL,
             password_hash TEXT NOT NULL,
+            activo INTEGER NOT NULL DEFAULT 1 CHECK(activo IN (0, 1)),
+            eliminado INTEGER NOT NULL DEFAULT 0 CHECK(eliminado IN (0, 1)),
             FOREIGN KEY (sucursal_id) REFERENCES sucursales(id) ON UPDATE CASCADE ON DELETE RESTRICT
         );
 
@@ -2614,9 +2633,13 @@ fn init_db(conn: &Connection) -> Result<(), AppError> {
             a_granel INTEGER NOT NULL DEFAULT 0 CHECK(a_granel IN (0, 1)),
             no_en_catalogo INTEGER NOT NULL DEFAULT 0 CHECK(no_en_catalogo IN (0, 1)),
             ventas_negativas INTEGER NOT NULL DEFAULT 0 CHECK(ventas_negativas IN (0, 1)),
+            requiere_trazabilidad INTEGER NOT NULL DEFAULT 0 CHECK(requiere_trazabilidad IN (0, 1)),
             caducidad TEXT NULL,
             fotos TEXT NOT NULL DEFAULT '',
             descripcion_catalogo TEXT NOT NULL DEFAULT '',
+            precio_contratista REAL NOT NULL DEFAULT 0,
+            precio_constructor REAL NOT NULL DEFAULT 0,
+            precio_empresa REAL NOT NULL DEFAULT 0,
             FOREIGN KEY (proveedor_id) REFERENCES proveedores(id) ON UPDATE CASCADE ON DELETE RESTRICT
         );
 
@@ -2624,12 +2647,24 @@ fn init_db(conn: &Connection) -> Result<(), AppError> {
             producto_id TEXT NOT NULL,
             sucursal_id TEXT NOT NULL,
             stock REAL NOT NULL DEFAULT 0,
-            stock_minimo REAL NOT NULL DEFAULT 0,
+            stock_minimo REAL NOT NULL DEFAULT 5,
             costo_promedio REAL NOT NULL DEFAULT 0,
             precio_venta REAL NOT NULL DEFAULT 0,
+            precio_contratista REAL NOT NULL DEFAULT 0,
+            precio_constructor REAL NOT NULL DEFAULT 0,
+            precio_empresa REAL NOT NULL DEFAULT 0,
             PRIMARY KEY (producto_id, sucursal_id),
             FOREIGN KEY (producto_id) REFERENCES productos(id) ON UPDATE CASCADE ON DELETE CASCADE,
             FOREIGN KEY (sucursal_id) REFERENCES sucursales(id) ON UPDATE CASCADE ON DELETE RESTRICT
+        );
+
+        CREATE TABLE IF NOT EXISTS catalogo_dun (
+            codigo TEXT NOT NULL PRIMARY KEY,
+            dun14_inner TEXT NOT NULL DEFAULT '',
+            dun14_master TEXT NOT NULL DEFAULT '',
+            sincronizado INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            eliminado INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS promociones (
@@ -2665,6 +2700,10 @@ fn init_db(conn: &Connection) -> Result<(), AppError> {
             sucursal_id TEXT NOT NULL,
             fecha TEXT NOT NULL,
             total REAL NOT NULL DEFAULT 0,
+            condicion_pago TEXT NOT NULL DEFAULT 'CONTADO',
+            fecha_vencimiento TEXT NULL,
+            estado_pago TEXT NOT NULL DEFAULT 'PENDIENTE',
+            proyecto_id TEXT NULL,
             FOREIGN KEY (proveedor_id) REFERENCES proveedores(id) ON UPDATE CASCADE ON DELETE RESTRICT,
             FOREIGN KEY (sucursal_id) REFERENCES sucursales(id) ON UPDATE CASCADE ON DELETE RESTRICT
         );
@@ -2698,6 +2737,8 @@ fn init_db(conn: &Connection) -> Result<(), AppError> {
             motivo_cancelacion TEXT NULL,
             fecha_cancelacion TEXT NULL,
             estado TEXT NOT NULL DEFAULT 'COMPLETADA' CHECK(estado IN ('COMPLETADA', 'CANCELADA')),
+            fecha_vencimiento TEXT NULL,
+            proyecto_id TEXT NULL,
             FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON UPDATE CASCADE ON DELETE RESTRICT,
             FOREIGN KEY (sucursal_id) REFERENCES sucursales(id) ON UPDATE CASCADE ON DELETE RESTRICT,
             FOREIGN KEY (cliente_id) REFERENCES clientes(id) ON UPDATE CASCADE ON DELETE RESTRICT,
@@ -2718,13 +2759,185 @@ fn init_db(conn: &Connection) -> Result<(), AppError> {
             FOREIGN KEY (producto_id) REFERENCES productos(id) ON UPDATE CASCADE ON DELETE RESTRICT
         );
 
+        CREATE TABLE IF NOT EXISTS devoluciones (
+            id TEXT PRIMARY KEY,
+            venta_id TEXT NOT NULL,
+            sucursal_id TEXT NOT NULL,
+            usuario_solicito_id TEXT NOT NULL,
+            usuario_autorizo_id TEXT NOT NULL,
+            motivo TEXT NOT NULL,
+            fecha TEXT NOT NULL,
+            total_devuelto REAL NOT NULL DEFAULT 0,
+            metodo_pago_original TEXT NOT NULL,
+            estado TEXT NOT NULL DEFAULT 'REGISTRADA' CHECK(estado IN ('REGISTRADA', 'ANULADA')),
+            sync_uuid TEXT NOT NULL UNIQUE,
+            sincronizado INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            eliminado INTEGER NOT NULL DEFAULT 0 CHECK(eliminado IN (0, 1)),
+            FOREIGN KEY (venta_id) REFERENCES ventas(id) ON UPDATE CASCADE ON DELETE RESTRICT,
+            FOREIGN KEY (sucursal_id) REFERENCES sucursales(id) ON UPDATE CASCADE ON DELETE RESTRICT,
+            FOREIGN KEY (usuario_solicito_id) REFERENCES usuarios(id) ON UPDATE CASCADE ON DELETE RESTRICT,
+            FOREIGN KEY (usuario_autorizo_id) REFERENCES usuarios(id) ON UPDATE CASCADE ON DELETE RESTRICT
+        );
+
+        CREATE TABLE IF NOT EXISTS detalle_devoluciones (
+            id TEXT PRIMARY KEY,
+            devolucion_id TEXT NOT NULL,
+            detalle_venta_id TEXT NOT NULL,
+            venta_id TEXT NOT NULL,
+            producto_id TEXT NOT NULL,
+            sucursal_id TEXT NOT NULL,
+            cantidad REAL NOT NULL DEFAULT 0,
+            precio_venta_pactado REAL NOT NULL DEFAULT 0,
+            costo_unitario_pactado REAL NOT NULL DEFAULT 0,
+            reintegrar_stock INTEGER NOT NULL DEFAULT 1 CHECK(reintegrar_stock IN (0, 1)),
+            sync_uuid TEXT NOT NULL UNIQUE,
+            sincronizado INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            eliminado INTEGER NOT NULL DEFAULT 0 CHECK(eliminado IN (0, 1)),
+            FOREIGN KEY (devolucion_id) REFERENCES devoluciones(id) ON UPDATE CASCADE ON DELETE CASCADE,
+            FOREIGN KEY (detalle_venta_id) REFERENCES detalle_ventas(id) ON UPDATE CASCADE ON DELETE RESTRICT,
+            FOREIGN KEY (venta_id) REFERENCES ventas(id) ON UPDATE CASCADE ON DELETE RESTRICT,
+            FOREIGN KEY (producto_id) REFERENCES productos(id) ON UPDATE CASCADE ON DELETE RESTRICT,
+            FOREIGN KEY (sucursal_id) REFERENCES sucursales(id) ON UPDATE CASCADE ON DELETE RESTRICT
+        );
+
+        CREATE TABLE IF NOT EXISTS garantias (
+            id TEXT PRIMARY KEY,
+            venta_id TEXT NOT NULL,
+            detalle_venta_id TEXT NOT NULL,
+            producto_id TEXT NOT NULL,
+            sucursal_id TEXT NOT NULL,
+            cliente_id TEXT NULL,
+            usuario_registro_id TEXT NOT NULL,
+            usuario_resolvio_id TEXT NULL,
+            fecha_registro TEXT NOT NULL,
+            fecha_resolucion TEXT NULL,
+            motivo TEXT NOT NULL,
+            diagnostico TEXT NULL,
+            solucion TEXT NULL,
+            estado TEXT NOT NULL DEFAULT 'ABIERTA' CHECK(estado IN ('ABIERTA', 'RESUELTA', 'RECHAZADA')),
+            sync_uuid TEXT NOT NULL UNIQUE,
+            sincronizado INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            eliminado INTEGER NOT NULL DEFAULT 0 CHECK(eliminado IN (0, 1)),
+            FOREIGN KEY (venta_id) REFERENCES ventas(id) ON UPDATE CASCADE ON DELETE RESTRICT,
+            FOREIGN KEY (detalle_venta_id) REFERENCES detalle_ventas(id) ON UPDATE CASCADE ON DELETE RESTRICT,
+            FOREIGN KEY (producto_id) REFERENCES productos(id) ON UPDATE CASCADE ON DELETE RESTRICT,
+            FOREIGN KEY (sucursal_id) REFERENCES sucursales(id) ON UPDATE CASCADE ON DELETE RESTRICT,
+            FOREIGN KEY (cliente_id) REFERENCES clientes(id) ON UPDATE CASCADE ON DELETE RESTRICT,
+            FOREIGN KEY (usuario_registro_id) REFERENCES usuarios(id) ON UPDATE CASCADE ON DELETE RESTRICT,
+            FOREIGN KEY (usuario_resolvio_id) REFERENCES usuarios(id) ON UPDATE CASCADE ON DELETE RESTRICT
+        );
+
+        CREATE TABLE IF NOT EXISTS bitacora_auditoria (
+            id TEXT PRIMARY KEY,
+            entidad_tipo TEXT NOT NULL,
+            entidad_id TEXT NOT NULL,
+            accion TEXT NOT NULL,
+            descripcion TEXT NOT NULL,
+            usuario_id TEXT NOT NULL,
+            sucursal_id TEXT NULL,
+            fecha TEXT NOT NULL DEFAULT (datetime('now')),
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            sync_uuid TEXT NOT NULL UNIQUE,
+            sincronizado INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            eliminado INTEGER NOT NULL DEFAULT 0 CHECK(eliminado IN (0, 1)),
+            FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON UPDATE CASCADE ON DELETE RESTRICT,
+            FOREIGN KEY (sucursal_id) REFERENCES sucursales(id) ON UPDATE CASCADE ON DELETE RESTRICT
+        );
+
+        CREATE TABLE IF NOT EXISTS producto_trazabilidad (
+            id TEXT PRIMARY KEY,
+            producto_id TEXT NOT NULL,
+            sucursal_id TEXT NOT NULL,
+            tipo TEXT NOT NULL CHECK(tipo IN ('SERIAL', 'LOTE')),
+            identificador TEXT NOT NULL,
+            cantidad REAL NOT NULL DEFAULT 1,
+            estado TEXT NOT NULL DEFAULT 'DISPONIBLE' CHECK(estado IN ('DISPONIBLE', 'VENDIDO', 'DEVUELTO', 'GARANTIA', 'BAJA')),
+            referencia_tipo TEXT NULL,
+            referencia_id TEXT NULL,
+            usuario_id TEXT NULL,
+            fecha TEXT NOT NULL DEFAULT (datetime('now')),
+            observaciones TEXT NOT NULL DEFAULT '',
+            sync_uuid TEXT NOT NULL UNIQUE,
+            sincronizado INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            eliminado INTEGER NOT NULL DEFAULT 0 CHECK(eliminado IN (0, 1)),
+            FOREIGN KEY (producto_id) REFERENCES productos(id) ON UPDATE CASCADE ON DELETE RESTRICT,
+            FOREIGN KEY (sucursal_id) REFERENCES sucursales(id) ON UPDATE CASCADE ON DELETE RESTRICT,
+            FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON UPDATE CASCADE ON DELETE SET NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS apartados (
+            id TEXT PRIMARY KEY,
+            cliente_id TEXT NULL,
+            cliente_nombre_rapido TEXT NOT NULL DEFAULT '',
+            sucursal_id TEXT NOT NULL,
+            usuario_id TEXT NOT NULL,
+            fecha TEXT NOT NULL,
+            fecha_vencimiento TEXT NULL,
+            total REAL NOT NULL DEFAULT 0,
+            anticipo_total REAL NOT NULL DEFAULT 0,
+            saldo_pendiente REAL NOT NULL DEFAULT 0,
+            estado TEXT NOT NULL DEFAULT 'ABIERTO' CHECK(estado IN ('ABIERTO', 'LIQUIDADO', 'CANCELADO')),
+            motivo_cancelacion TEXT NULL,
+            fecha_cancelacion TEXT NULL,
+            sync_uuid TEXT NOT NULL UNIQUE,
+            sincronizado INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            eliminado INTEGER NOT NULL DEFAULT 0 CHECK(eliminado IN (0, 1)),
+            FOREIGN KEY (cliente_id) REFERENCES clientes(id) ON UPDATE CASCADE ON DELETE RESTRICT,
+            FOREIGN KEY (sucursal_id) REFERENCES sucursales(id) ON UPDATE CASCADE ON DELETE RESTRICT,
+            FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON UPDATE CASCADE ON DELETE RESTRICT
+        );
+
+        CREATE TABLE IF NOT EXISTS detalle_apartados (
+            id TEXT PRIMARY KEY,
+            apartado_id TEXT NOT NULL,
+            producto_id TEXT NOT NULL,
+            sucursal_id TEXT NOT NULL,
+            cantidad REAL NOT NULL DEFAULT 0,
+            precio_venta_pactado REAL NOT NULL DEFAULT 0,
+            costo_unitario_pactado REAL NOT NULL DEFAULT 0,
+            sync_uuid TEXT NOT NULL UNIQUE,
+            sincronizado INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            eliminado INTEGER NOT NULL DEFAULT 0 CHECK(eliminado IN (0, 1)),
+            FOREIGN KEY (apartado_id) REFERENCES apartados(id) ON UPDATE CASCADE ON DELETE CASCADE,
+            FOREIGN KEY (producto_id) REFERENCES productos(id) ON UPDATE CASCADE ON DELETE RESTRICT,
+            FOREIGN KEY (sucursal_id) REFERENCES sucursales(id) ON UPDATE CASCADE ON DELETE RESTRICT
+        );
+
+        CREATE TABLE IF NOT EXISTS apartados_pagos (
+            id TEXT PRIMARY KEY,
+            apartado_id TEXT NOT NULL,
+            sucursal_id TEXT NOT NULL,
+            usuario_id TEXT NOT NULL,
+            fecha TEXT NOT NULL,
+            monto REAL NOT NULL DEFAULT 0,
+            metodo_pago TEXT NOT NULL CHECK(metodo_pago IN ('EFECTIVO', 'TARJETA', 'TRANSFERENCIA')),
+            caja_movimiento_id TEXT NULL,
+            sync_uuid TEXT NOT NULL UNIQUE,
+            sincronizado INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            eliminado INTEGER NOT NULL DEFAULT 0 CHECK(eliminado IN (0, 1)),
+            FOREIGN KEY (apartado_id) REFERENCES apartados(id) ON UPDATE CASCADE ON DELETE CASCADE,
+            FOREIGN KEY (sucursal_id) REFERENCES sucursales(id) ON UPDATE CASCADE ON DELETE RESTRICT,
+            FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON UPDATE CASCADE ON DELETE RESTRICT,
+            FOREIGN KEY (caja_movimiento_id) REFERENCES caja_movimientos(id) ON UPDATE CASCADE ON DELETE SET NULL
+        );
+
         CREATE TABLE IF NOT EXISTS clientes (
             id TEXT PRIMARY KEY,
             nombre TEXT NOT NULL,
             telefono TEXT NOT NULL DEFAULT '',
             direccion TEXT NOT NULL DEFAULT '',
             limite_credito REAL NOT NULL DEFAULT 0,
-            saldo_deudor REAL NOT NULL DEFAULT 0
+            saldo_deudor REAL NOT NULL DEFAULT 0,
+            tipo_cliente TEXT NOT NULL DEFAULT 'CONSUMIDOR',
+            dias_credito INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS clientes_datos_fiscales (
@@ -2744,6 +2957,37 @@ fn init_db(conn: &Connection) -> Result<(), AppError> {
             usuario_id TEXT NOT NULL,
             FOREIGN KEY (cliente_id) REFERENCES clientes(id) ON UPDATE CASCADE ON DELETE RESTRICT,
             FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON UPDATE CASCADE ON DELETE RESTRICT
+        );
+
+        CREATE TABLE IF NOT EXISTS proyectos (
+            id TEXT PRIMARY KEY,
+            cliente_id TEXT NOT NULL,
+            nombre TEXT NOT NULL,
+            descripcion TEXT NOT NULL DEFAULT '',
+            ubicacion TEXT NOT NULL DEFAULT '',
+            fecha_inicio TEXT NULL,
+            fecha_fin_estimada TEXT NULL,
+            presupuesto_total REAL NOT NULL DEFAULT 0,
+            estado TEXT NOT NULL DEFAULT 'ACTIVO' CHECK(estado IN ('ACTIVO', 'COMPLETADO', 'CANCELADO')),
+            sync_uuid TEXT NOT NULL DEFAULT '',
+            sincronizado INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (cliente_id) REFERENCES clientes(id) ON UPDATE CASCADE ON DELETE RESTRICT
+        );
+
+        CREATE TABLE IF NOT EXISTS presupuestos_obra (
+            id TEXT PRIMARY KEY,
+            proyecto_id TEXT NOT NULL,
+            concepto TEXT NOT NULL,
+            categoria TEXT NOT NULL DEFAULT 'MATERIALES' CHECK(categoria IN ('MATERIALES', 'MANO_OBRA', 'EQUIPO', 'OTROS')),
+            monto_presupuestado REAL NOT NULL DEFAULT 0,
+            monto_real REAL NOT NULL DEFAULT 0,
+            sync_uuid TEXT NOT NULL DEFAULT '',
+            sincronizado INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (proyecto_id) REFERENCES proyectos(id) ON UPDATE CASCADE ON DELETE CASCADE
         );
 
         CREATE TABLE IF NOT EXISTS cajas_sesiones (
@@ -2766,6 +3010,7 @@ fn init_db(conn: &Connection) -> Result<(), AppError> {
             tipo TEXT NOT NULL CHECK(tipo IN ('INGRESO', 'EGRESO')),
             monto REAL NOT NULL DEFAULT 0,
             motivo TEXT NOT NULL DEFAULT '',
+            afecta_efectivo INTEGER NOT NULL DEFAULT 1 CHECK(afecta_efectivo IN (0, 1)),
             FOREIGN KEY (sesion_id) REFERENCES cajas_sesiones(id) ON UPDATE CASCADE ON DELETE CASCADE
         );
 
@@ -2791,6 +3036,39 @@ fn init_db(conn: &Connection) -> Result<(), AppError> {
             producto_id TEXT NOT NULL,
             cantidad REAL NOT NULL DEFAULT 0,
             FOREIGN KEY (traspaso_id) REFERENCES traspasos(id) ON UPDATE CASCADE ON DELETE CASCADE,
+            FOREIGN KEY (producto_id) REFERENCES productos(id) ON UPDATE CASCADE ON DELETE RESTRICT
+        );
+
+        CREATE TABLE IF NOT EXISTS requisiciones (
+            id TEXT PRIMARY KEY,
+            sucursal_id TEXT NOT NULL,
+            sucursal_bodega_id TEXT NOT NULL,
+            usuario_id TEXT NOT NULL,
+            fecha TEXT NOT NULL,
+            estado TEXT NOT NULL DEFAULT 'PENDIENTE' CHECK(estado IN ('PENDIENTE', 'APROBADA', 'DESPACHADA', 'RECIBIDA', 'CANCELADA', 'DEVUELTA')),
+            observaciones TEXT NOT NULL DEFAULT '',
+            traspaso_id TEXT NULL,
+            sync_uuid TEXT NOT NULL DEFAULT '',
+            sincronizado INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (sucursal_id) REFERENCES sucursales(id) ON UPDATE CASCADE ON DELETE RESTRICT,
+            FOREIGN KEY (sucursal_bodega_id) REFERENCES sucursales(id) ON UPDATE CASCADE ON DELETE RESTRICT,
+            FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON UPDATE CASCADE ON DELETE RESTRICT,
+            FOREIGN KEY (traspaso_id) REFERENCES traspasos(id) ON UPDATE CASCADE ON DELETE SET NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS requisicion_detalles (
+            id TEXT PRIMARY KEY,
+            requisicion_id TEXT NOT NULL,
+            producto_id TEXT NOT NULL,
+            cantidad_solicitada REAL NOT NULL DEFAULT 0,
+            cantidad_despachada REAL NOT NULL DEFAULT 0,
+            sync_uuid TEXT NOT NULL DEFAULT '',
+            sincronizado INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (requisicion_id) REFERENCES requisiciones(id) ON UPDATE CASCADE ON DELETE CASCADE,
             FOREIGN KEY (producto_id) REFERENCES productos(id) ON UPDATE CASCADE ON DELETE RESTRICT
         );
 
@@ -2859,6 +3137,20 @@ fn init_db(conn: &Connection) -> Result<(), AppError> {
         CREATE INDEX IF NOT EXISTS idx_ventas_sucursal_fecha ON ventas(sucursal_id, fecha);
         CREATE INDEX IF NOT EXISTS idx_ventas_cancelacion_usuario ON ventas(usuario_autorizo_cancelacion_id);
         CREATE INDEX IF NOT EXISTS idx_detalle_ventas_venta ON detalle_ventas(venta_id);
+        CREATE INDEX IF NOT EXISTS idx_devoluciones_venta ON devoluciones(venta_id);
+        CREATE INDEX IF NOT EXISTS idx_devoluciones_sucursal_fecha ON devoluciones(sucursal_id, fecha);
+        CREATE INDEX IF NOT EXISTS idx_detalle_devoluciones_devolucion ON detalle_devoluciones(devolucion_id);
+        CREATE INDEX IF NOT EXISTS idx_detalle_devoluciones_venta_detalle ON detalle_devoluciones(venta_id, detalle_venta_id);
+        CREATE INDEX IF NOT EXISTS idx_garantias_sucursal_estado ON garantias(sucursal_id, estado, fecha_registro);
+        CREATE INDEX IF NOT EXISTS idx_garantias_venta ON garantias(venta_id);
+        CREATE INDEX IF NOT EXISTS idx_bitacora_entidad ON bitacora_auditoria(entidad_tipo, entidad_id);
+        CREATE INDEX IF NOT EXISTS idx_bitacora_sucursal_fecha ON bitacora_auditoria(sucursal_id, fecha);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_producto_trazabilidad_unico_activo ON producto_trazabilidad(producto_id, sucursal_id, tipo, identificador) WHERE eliminado = 0;
+        CREATE INDEX IF NOT EXISTS idx_producto_trazabilidad_sucursal_estado ON producto_trazabilidad(sucursal_id, estado, fecha);
+        CREATE INDEX IF NOT EXISTS idx_producto_trazabilidad_producto ON producto_trazabilidad(producto_id, fecha);
+        CREATE INDEX IF NOT EXISTS idx_apartados_sucursal_estado ON apartados(sucursal_id, estado, fecha);
+        CREATE INDEX IF NOT EXISTS idx_detalle_apartados_apartado ON detalle_apartados(apartado_id);
+        CREATE INDEX IF NOT EXISTS idx_apartados_pagos_apartado ON apartados_pagos(apartado_id, fecha);
         CREATE INDEX IF NOT EXISTS idx_clientes_nombre ON clientes(nombre);
         CREATE INDEX IF NOT EXISTS idx_abonos_cliente_fecha ON creditos_abonos(cliente_id, fecha);
         CREATE INDEX IF NOT EXISTS idx_cajas_sesiones_usuario_estado ON cajas_sesiones(usuario_id, sucursal_id, estado);
@@ -2878,9 +3170,11 @@ fn init_db(conn: &Connection) -> Result<(), AppError> {
     )?;
 
     migrate_user_role_schema(conn)?;
+    migrate_usuarios_activo(conn)?;
     migrate_sucursales_add_codigo_postal(conn)?;
     migrate_productos_add_proveedor(conn)?;
     migrate_productos_add_sat_claves(conn)?;
+    migrate_productos_add_trazabilidad(conn)?;
     migrate_ventas_add_estado_cliente(conn)?;
     migrate_ventas_add_pago_efectivo(conn)?;
     migrate_ventas_add_cancelacion_auditoria(conn)?;
@@ -2893,15 +3187,17 @@ fn init_db(conn: &Connection) -> Result<(), AppError> {
     migrate_inventario_empresarial(conn)?;
     migrate_promociones(conn)?;
     migrate_legacy_business_fields(conn)?;
+    migrate_modulos_alto_valor(conn)?;
+    migrate_ferremateriales_phase1(conn)?;
+    migrate_ferremateriales_phase2(conn)?;
+    migrate_ferremateriales_phase3(conn)?;
+    migrate_ferremateriales_phase4(conn)?;
+    migrate_ferremateriales_phase5(conn)?;
+    migrate_consolidacion_catalogo(conn)?;
+    migrate_remove_catalogo_dun_fk(conn)?;
     migrate_add_sincronizacion_fields(conn)?;
+    migrate_caja_movimientos_afecta_efectivo(conn)?;
     migrate_performance_indexes(conn)?;
-    Ok(())
-}
-
-fn add_column_if_missing(conn: &Connection, table: &str, column: &str, definition: &str) -> Result<(), AppError> {
-    if !table_has_column(conn, table, column)? {
-        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"), [])?;
-    }
     Ok(())
 }
 
@@ -2987,6 +3283,207 @@ fn migrate_promociones(conn: &Connection) -> Result<(), AppError> {
     Ok(())
 }
 
+fn migrate_modulos_alto_valor(conn: &Connection) -> Result<(), AppError> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS devoluciones (
+            id TEXT PRIMARY KEY,
+            venta_id TEXT NOT NULL,
+            sucursal_id TEXT NOT NULL,
+            usuario_solicito_id TEXT NOT NULL,
+            usuario_autorizo_id TEXT NOT NULL,
+            motivo TEXT NOT NULL,
+            fecha TEXT NOT NULL,
+            total_devuelto REAL NOT NULL DEFAULT 0,
+            metodo_pago_original TEXT NOT NULL,
+            estado TEXT NOT NULL DEFAULT 'REGISTRADA' CHECK(estado IN ('REGISTRADA', 'ANULADA')),
+            sync_uuid TEXT NOT NULL UNIQUE,
+            sincronizado INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            eliminado INTEGER NOT NULL DEFAULT 0 CHECK(eliminado IN (0, 1))
+        );
+
+        CREATE TABLE IF NOT EXISTS apartados (
+            id TEXT PRIMARY KEY,
+            cliente_id TEXT NULL,
+            cliente_nombre_rapido TEXT NOT NULL DEFAULT '',
+            sucursal_id TEXT NOT NULL,
+            usuario_id TEXT NOT NULL,
+            fecha TEXT NOT NULL,
+            fecha_vencimiento TEXT NULL,
+            total REAL NOT NULL DEFAULT 0,
+            anticipo_total REAL NOT NULL DEFAULT 0,
+            saldo_pendiente REAL NOT NULL DEFAULT 0,
+            estado TEXT NOT NULL DEFAULT 'ABIERTO' CHECK(estado IN ('ABIERTO', 'LIQUIDADO', 'CANCELADO')),
+            motivo_cancelacion TEXT NULL,
+            fecha_cancelacion TEXT NULL,
+            sync_uuid TEXT NOT NULL UNIQUE,
+            sincronizado INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            eliminado INTEGER NOT NULL DEFAULT 0 CHECK(eliminado IN (0, 1))
+        );
+
+        CREATE TABLE IF NOT EXISTS detalle_apartados (
+            id TEXT PRIMARY KEY,
+            apartado_id TEXT NOT NULL,
+            producto_id TEXT NOT NULL,
+            sucursal_id TEXT NOT NULL,
+            cantidad REAL NOT NULL DEFAULT 0,
+            precio_venta_pactado REAL NOT NULL DEFAULT 0,
+            costo_unitario_pactado REAL NOT NULL DEFAULT 0,
+            sync_uuid TEXT NOT NULL UNIQUE,
+            sincronizado INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            eliminado INTEGER NOT NULL DEFAULT 0 CHECK(eliminado IN (0, 1))
+        );
+
+        CREATE TABLE IF NOT EXISTS apartados_pagos (
+            id TEXT PRIMARY KEY,
+            apartado_id TEXT NOT NULL,
+            sucursal_id TEXT NOT NULL,
+            usuario_id TEXT NOT NULL,
+            fecha TEXT NOT NULL,
+            monto REAL NOT NULL DEFAULT 0,
+            metodo_pago TEXT NOT NULL DEFAULT 'EFECTIVO',
+            caja_movimiento_id TEXT NULL,
+            sync_uuid TEXT NOT NULL UNIQUE,
+            sincronizado INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            eliminado INTEGER NOT NULL DEFAULT 0 CHECK(eliminado IN (0, 1))
+        );
+
+        CREATE TABLE IF NOT EXISTS ordenes_compra_sugeridas (
+            id TEXT PRIMARY KEY,
+            sucursal_id TEXT NOT NULL,
+            proveedor_id TEXT NOT NULL,
+            usuario_id TEXT NOT NULL,
+            fecha TEXT NOT NULL,
+            estado TEXT NOT NULL DEFAULT 'SUGERIDA' CHECK(estado IN ('SUGERIDA', 'CONFIRMADA', 'RECIBIDA', 'CANCELADA')),
+            observaciones TEXT NOT NULL DEFAULT '',
+            total_estimado REAL NOT NULL DEFAULT 0,
+            sync_uuid TEXT NOT NULL UNIQUE,
+            sincronizado INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            eliminado INTEGER NOT NULL DEFAULT 0 CHECK(eliminado IN (0, 1)),
+            FOREIGN KEY (sucursal_id) REFERENCES sucursales(id) ON UPDATE CASCADE ON DELETE RESTRICT,
+            FOREIGN KEY (proveedor_id) REFERENCES proveedores(id) ON UPDATE CASCADE ON DELETE RESTRICT,
+            FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON UPDATE CASCADE ON DELETE RESTRICT
+        );
+
+        CREATE TABLE IF NOT EXISTS detalle_ordenes_compra_sugeridas (
+            id TEXT PRIMARY KEY,
+            orden_id TEXT NOT NULL,
+            producto_id TEXT NOT NULL,
+            sucursal_id TEXT NOT NULL,
+            cantidad_sugerida REAL NOT NULL DEFAULT 0,
+            cantidad_confirmada REAL NOT NULL DEFAULT 0,
+            precio_costo_sugerido REAL NOT NULL DEFAULT 0,
+            costo_promedio_sugerido REAL NOT NULL DEFAULT 0,
+            ventas_30_dias REAL NOT NULL DEFAULT 0,
+            sync_uuid TEXT NOT NULL UNIQUE,
+            sincronizado INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            eliminado INTEGER NOT NULL DEFAULT 0 CHECK(eliminado IN (0, 1)),
+            FOREIGN KEY (orden_id) REFERENCES ordenes_compra_sugeridas(id) ON UPDATE CASCADE ON DELETE CASCADE,
+            FOREIGN KEY (producto_id) REFERENCES productos(id) ON UPDATE CASCADE ON DELETE RESTRICT,
+            FOREIGN KEY (sucursal_id) REFERENCES sucursales(id) ON UPDATE CASCADE ON DELETE RESTRICT
+        );
+
+        CREATE TABLE IF NOT EXISTS detalle_devoluciones (
+            id TEXT PRIMARY KEY,
+            devolucion_id TEXT NOT NULL,
+            detalle_venta_id TEXT NOT NULL,
+            venta_id TEXT NOT NULL,
+            producto_id TEXT NOT NULL,
+            sucursal_id TEXT NOT NULL,
+            cantidad REAL NOT NULL DEFAULT 0,
+            precio_venta_pactado REAL NOT NULL DEFAULT 0,
+            costo_unitario_pactado REAL NOT NULL DEFAULT 0,
+            reintegrar_stock INTEGER NOT NULL DEFAULT 1 CHECK(reintegrar_stock IN (0, 1)),
+            sync_uuid TEXT NOT NULL UNIQUE,
+            sincronizado INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            eliminado INTEGER NOT NULL DEFAULT 0 CHECK(eliminado IN (0, 1))
+        );
+
+        CREATE TABLE IF NOT EXISTS garantias (
+            id TEXT PRIMARY KEY,
+            venta_id TEXT NOT NULL,
+            detalle_venta_id TEXT NOT NULL,
+            producto_id TEXT NOT NULL,
+            sucursal_id TEXT NOT NULL,
+            cliente_id TEXT NULL,
+            usuario_registro_id TEXT NOT NULL,
+            usuario_resolvio_id TEXT NULL,
+            fecha_registro TEXT NOT NULL,
+            fecha_resolucion TEXT NULL,
+            motivo TEXT NOT NULL,
+            diagnostico TEXT NULL,
+            solucion TEXT NULL,
+            estado TEXT NOT NULL DEFAULT 'ABIERTA' CHECK(estado IN ('ABIERTA', 'RESUELTA', 'RECHAZADA')),
+            sync_uuid TEXT NOT NULL UNIQUE,
+            sincronizado INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            eliminado INTEGER NOT NULL DEFAULT 0 CHECK(eliminado IN (0, 1))
+        );
+
+        CREATE TABLE IF NOT EXISTS bitacora_auditoria (
+            id TEXT PRIMARY KEY,
+            entidad_tipo TEXT NOT NULL,
+            entidad_id TEXT NOT NULL,
+            accion TEXT NOT NULL,
+            descripcion TEXT NOT NULL,
+            usuario_id TEXT NOT NULL,
+            sucursal_id TEXT NULL,
+            fecha TEXT NOT NULL DEFAULT (datetime('now')),
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            sync_uuid TEXT NOT NULL UNIQUE,
+            sincronizado INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            eliminado INTEGER NOT NULL DEFAULT 0 CHECK(eliminado IN (0, 1))
+        );
+
+        CREATE TABLE IF NOT EXISTS producto_trazabilidad (
+            id TEXT PRIMARY KEY,
+            producto_id TEXT NOT NULL,
+            sucursal_id TEXT NOT NULL,
+            tipo TEXT NOT NULL CHECK(tipo IN ('SERIAL', 'LOTE')),
+            identificador TEXT NOT NULL,
+            cantidad REAL NOT NULL DEFAULT 1,
+            estado TEXT NOT NULL DEFAULT 'DISPONIBLE' CHECK(estado IN ('DISPONIBLE', 'VENDIDO', 'DEVUELTO', 'GARANTIA', 'BAJA')),
+            referencia_tipo TEXT NULL,
+            referencia_id TEXT NULL,
+            usuario_id TEXT NULL,
+            fecha TEXT NOT NULL DEFAULT (datetime('now')),
+            observaciones TEXT NOT NULL DEFAULT '',
+            sync_uuid TEXT NOT NULL UNIQUE,
+            sincronizado INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            eliminado INTEGER NOT NULL DEFAULT 0 CHECK(eliminado IN (0, 1))
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_devoluciones_venta ON devoluciones(venta_id);
+        CREATE INDEX IF NOT EXISTS idx_devoluciones_sucursal_fecha ON devoluciones(sucursal_id, fecha);
+        CREATE INDEX IF NOT EXISTS idx_detalle_devoluciones_devolucion ON detalle_devoluciones(devolucion_id);
+        CREATE INDEX IF NOT EXISTS idx_detalle_devoluciones_venta_detalle ON detalle_devoluciones(venta_id, detalle_venta_id);
+        CREATE INDEX IF NOT EXISTS idx_garantias_sucursal_estado ON garantias(sucursal_id, estado, fecha_registro);
+        CREATE INDEX IF NOT EXISTS idx_garantias_venta ON garantias(venta_id);
+        CREATE INDEX IF NOT EXISTS idx_bitacora_entidad ON bitacora_auditoria(entidad_tipo, entidad_id);
+        CREATE INDEX IF NOT EXISTS idx_bitacora_sucursal_fecha ON bitacora_auditoria(sucursal_id, fecha);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_producto_trazabilidad_unico_activo ON producto_trazabilidad(producto_id, sucursal_id, tipo, identificador) WHERE eliminado = 0;
+        CREATE INDEX IF NOT EXISTS idx_producto_trazabilidad_sucursal_estado ON producto_trazabilidad(sucursal_id, estado, fecha);
+        CREATE INDEX IF NOT EXISTS idx_producto_trazabilidad_producto ON producto_trazabilidad(producto_id, fecha);
+        CREATE INDEX IF NOT EXISTS idx_apartados_sucursal_estado ON apartados(sucursal_id, estado, fecha);
+        CREATE INDEX IF NOT EXISTS idx_detalle_apartados_apartado ON detalle_apartados(apartado_id);
+        CREATE INDEX IF NOT EXISTS idx_apartados_pagos_apartado ON apartados_pagos(apartado_id, fecha);
+        CREATE INDEX IF NOT EXISTS idx_ordenes_compra_sugeridas_sucursal_estado ON ordenes_compra_sugeridas(sucursal_id, estado, fecha);
+        CREATE INDEX IF NOT EXISTS idx_ordenes_compra_sugeridas_proveedor ON ordenes_compra_sugeridas(proveedor_id, fecha);
+        CREATE INDEX IF NOT EXISTS idx_detalle_ordenes_compra_sugeridas_orden ON detalle_ordenes_compra_sugeridas(orden_id);
+        ",
+    )?;
+    Ok(())
+}
+
 fn migrate_marcas_unidades(conn: &Connection) -> Result<(), AppError> {
     conn.execute_batch(
         "
@@ -3009,7 +3506,8 @@ fn migrate_marcas_unidades(conn: &Connection) -> Result<(), AppError> {
         ",
     )?;
 
-    let mut stmt = conn.prepare("SELECT DISTINCT TRIM(marca) FROM productos WHERE TRIM(marca) <> ''")?;
+    let mut stmt =
+        conn.prepare("SELECT DISTINCT TRIM(marca) FROM productos WHERE TRIM(marca) <> ''")?;
     let marcas = stmt.query_map([], |row| row.get::<_, String>(0))?;
     let mut marcas_existentes = Vec::new();
     for marca in marcas {
@@ -3022,11 +3520,15 @@ fn migrate_marcas_unidades(conn: &Connection) -> Result<(), AppError> {
             INSERT OR IGNORE INTO marcas (id, nombre)
             VALUES (?1, ?2)
             ",
-            params![format!("MARCA-{}", normalize_upper_trim(&marca).replace(' ', "-")), marca],
+            params![
+                format!("MARCA-{}", normalize_upper_trim(&marca).replace(' ', "-")),
+                marca
+            ],
         )?;
     }
 
-    let mut stmt = conn.prepare("SELECT DISTINCT TRIM(categoria) FROM productos WHERE TRIM(categoria) <> ''")?;
+    let mut stmt =
+        conn.prepare("SELECT DISTINCT TRIM(categoria) FROM productos WHERE TRIM(categoria) <> ''")?;
     let categorias = stmt.query_map([], |row| row.get::<_, String>(0))?;
     let mut categorias_existentes = Vec::new();
     for categoria in categorias {
@@ -3039,14 +3541,22 @@ fn migrate_marcas_unidades(conn: &Connection) -> Result<(), AppError> {
             INSERT OR IGNORE INTO categorias (id, nombre)
             VALUES (?1, ?2)
             ",
-            params![format!("CATEGORIA-{}", normalize_upper_trim(&categoria).replace(' ', "-")), categoria],
+            params![
+                format!(
+                    "CATEGORIA-{}",
+                    normalize_upper_trim(&categoria).replace(' ', "-")
+                ),
+                categoria
+            ],
         )?;
     }
 
     let mut stmt = conn.prepare(
         "SELECT DISTINCT TRIM(unidad), TRIM(sat_clave_unidad) FROM productos WHERE TRIM(unidad) <> ''",
     )?;
-    let unidades = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+    let unidades = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
     let mut unidades_existentes = Vec::new();
     for unidad in unidades {
         unidades_existentes.push(unidad?);
@@ -3071,7 +3581,10 @@ fn migrate_marcas_unidades(conn: &Connection) -> Result<(), AppError> {
 
 fn migrate_inventario_empresarial(conn: &Connection) -> Result<(), AppError> {
     if !table_has_column(conn, "productos", "costo_promedio")? {
-        conn.execute("ALTER TABLE productos ADD COLUMN costo_promedio REAL NOT NULL DEFAULT 0", [])?;
+        conn.execute(
+            "ALTER TABLE productos ADD COLUMN costo_promedio REAL NOT NULL DEFAULT 0",
+            [],
+        )?;
         conn.execute(
             "UPDATE productos SET costo_promedio = precio_costo WHERE costo_promedio = 0 AND precio_costo > 0",
             [],
@@ -3136,7 +3649,10 @@ fn migrate_inventario_empresarial(conn: &Connection) -> Result<(), AppError> {
         ("observaciones_recepcion", "TEXT NULL"),
     ] {
         if !table_has_column(conn, "traspasos", column)? {
-            conn.execute(&format!("ALTER TABLE traspasos ADD COLUMN {column} {definition}"), [])?;
+            conn.execute(
+                &format!("ALTER TABLE traspasos ADD COLUMN {column} {definition}"),
+                [],
+            )?;
         }
     }
     conn.execute(
@@ -3230,6 +3746,27 @@ fn migrate_notificaciones(conn: &Connection) -> Result<(), AppError> {
     Ok(())
 }
 
+fn migrate_caja_movimientos_afecta_efectivo(conn: &Connection) -> Result<(), AppError> {
+    add_column_if_missing(
+        conn,
+        "caja_movimientos",
+        "afecta_efectivo",
+        "INTEGER NOT NULL DEFAULT 1 CHECK(afecta_efectivo IN (0, 1))",
+    )?;
+    conn.execute(
+        "
+        UPDATE caja_movimientos
+        SET afecta_efectivo = 0,
+            sincronizado = CASE WHEN COALESCE(sincronizado, 0) = 1 THEN 0 ELSE sincronizado END,
+            updated_at = datetime('now')
+        WHERE motivo LIKE 'DEVOLUCIÓN EN VENTA #%'
+          AND afecta_efectivo <> 0
+        ",
+        [],
+    )?;
+    Ok(())
+}
+
 fn migrate_add_sincronizacion_fields(conn: &Connection) -> Result<(), AppError> {
     for table in SYNC_TABLES {
         if !table_has_column(conn, table, "sincronizado")? {
@@ -3262,7 +3799,10 @@ fn migrate_add_sincronizacion_fields(conn: &Connection) -> Result<(), AppError> 
 
     for table in UUID_SYNC_TABLES {
         if !table_has_column(conn, table, "sync_uuid")? {
-            conn.execute(&format!("ALTER TABLE {table} ADD COLUMN sync_uuid TEXT NULL"), [])?;
+            conn.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN sync_uuid TEXT NULL"),
+                [],
+            )?;
             conn.execute(
                 &format!("CREATE UNIQUE INDEX IF NOT EXISTS idx_{table}_sync_uuid ON {table}(sync_uuid) WHERE sync_uuid IS NOT NULL"),
                 [],
@@ -3278,6 +3818,7 @@ fn migrate_add_sincronizacion_fields(conn: &Connection) -> Result<(), AppError> 
         )?;
     }
 
+    repair_duplicate_open_sessions(conn)?;
     conn.execute(
         "
         CREATE UNIQUE INDEX IF NOT EXISTS idx_cajas_sesiones_abierta_unica
@@ -3294,11 +3835,16 @@ fn migrate_add_sincronizacion_fields(conn: &Connection) -> Result<(), AppError> 
 
 fn sync_dirty_predicate(table: &str) -> Option<&'static str> {
     match table {
-        "inventario_sucursal" => Some("producto_id = NEW.producto_id AND sucursal_id = NEW.sucursal_id"),
-        "promocion_sucursales" => Some("promocion_id = NEW.promocion_id AND sucursal_id = NEW.sucursal_id"),
+        "inventario_sucursal" => {
+            Some("producto_id = NEW.producto_id AND sucursal_id = NEW.sucursal_id")
+        }
+        "promocion_sucursales" => {
+            Some("promocion_id = NEW.promocion_id AND sucursal_id = NEW.sucursal_id")
+        }
         "clientes_datos_fiscales" => Some("cliente_id = NEW.cliente_id"),
         "empresa_config_fiscal" => Some("id = NEW.id"),
         "movimientos_inventario" => Some("uuid = NEW.uuid"),
+        "catalogo_dun" => Some("codigo = NEW.codigo"),
         _ => Some("id = NEW.id"),
     }
 }
@@ -3351,10 +3897,280 @@ fn migrate_performance_indexes(conn: &Connection) -> Result<(), AppError> {
         CREATE INDEX IF NOT EXISTS idx_facturas_emitidas_fecha ON facturas_emitidas(fecha_emision);
         CREATE INDEX IF NOT EXISTS idx_facturas_emitidas_venta_fecha ON facturas_emitidas(venta_id, fecha_emision);
 
-        CREATE INDEX IF NOT EXISTS idx_caja_movimientos_sesion_tipo_fecha ON caja_movimientos(sesion_id, tipo, fecha);
+        CREATE INDEX IF NOT EXISTS idx_caja_movimientos_sesion_tipo_updated_at ON caja_movimientos(sesion_id, tipo, updated_at);
         CREATE INDEX IF NOT EXISTS idx_compras_fecha ON compras(fecha);
         ",
     )?;
+    Ok(())
+}
+
+fn migrate_ferremateriales_phase1(conn: &Connection) -> Result<(), AppError> {
+    if !table_has_column(conn, "clientes", "tipo_cliente")? {
+        conn.execute("ALTER TABLE clientes ADD COLUMN tipo_cliente TEXT NOT NULL DEFAULT 'CONSUMIDOR'", [])?;
+    }
+    if !table_has_column(conn, "clientes", "dias_credito")? {
+        conn.execute("ALTER TABLE clientes ADD COLUMN dias_credito INTEGER NOT NULL DEFAULT 0", [])?;
+    }
+
+    if !table_has_column(conn, "inventario_sucursal", "precio_contratista")? {
+        conn.execute("ALTER TABLE inventario_sucursal ADD COLUMN precio_contratista REAL NOT NULL DEFAULT 0", [])?;
+    }
+    if !table_has_column(conn, "inventario_sucursal", "precio_constructor")? {
+        conn.execute("ALTER TABLE inventario_sucursal ADD COLUMN precio_constructor REAL NOT NULL DEFAULT 0", [])?;
+    }
+    if !table_has_column(conn, "inventario_sucursal", "precio_empresa")? {
+        conn.execute("ALTER TABLE inventario_sucursal ADD COLUMN precio_empresa REAL NOT NULL DEFAULT 0", [])?;
+    }
+
+    if !table_has_column(conn, "productos", "precio_contratista")? {
+        conn.execute("ALTER TABLE productos ADD COLUMN precio_contratista REAL NOT NULL DEFAULT 0", [])?;
+    }
+    if !table_has_column(conn, "productos", "precio_constructor")? {
+        conn.execute("ALTER TABLE productos ADD COLUMN precio_constructor REAL NOT NULL DEFAULT 0", [])?;
+    }
+    if !table_has_column(conn, "productos", "precio_empresa")? {
+        conn.execute("ALTER TABLE productos ADD COLUMN precio_empresa REAL NOT NULL DEFAULT 0", [])?;
+    }
+
+    if !table_has_column(conn, "ventas", "fecha_vencimiento")? {
+        conn.execute("ALTER TABLE ventas ADD COLUMN fecha_vencimiento TEXT NULL", [])?;
+    }
+
+    if !table_has_column(conn, "compras", "condicion_pago")? {
+        conn.execute("ALTER TABLE compras ADD COLUMN condicion_pago TEXT NOT NULL DEFAULT 'CONTADO'", [])?;
+    }
+    if !table_has_column(conn, "compras", "fecha_vencimiento")? {
+        conn.execute("ALTER TABLE compras ADD COLUMN fecha_vencimiento TEXT NULL", [])?;
+    }
+    if !table_has_column(conn, "compras", "estado_pago")? {
+        conn.execute("ALTER TABLE compras ADD COLUMN estado_pago TEXT NOT NULL DEFAULT 'PENDIENTE'", [])?;
+    }
+
+    Ok(())
+}
+
+fn migrate_ferremateriales_phase2(conn: &Connection) -> Result<(), AppError> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS proyectos (
+            id TEXT PRIMARY KEY,
+            cliente_id TEXT NOT NULL,
+            nombre TEXT NOT NULL,
+            descripcion TEXT NOT NULL DEFAULT '',
+            ubicacion TEXT NOT NULL DEFAULT '',
+            fecha_inicio TEXT NULL,
+            fecha_fin_estimada TEXT NULL,
+            presupuesto_total REAL NOT NULL DEFAULT 0,
+            estado TEXT NOT NULL DEFAULT 'ACTIVO' CHECK(estado IN ('ACTIVO', 'COMPLETADO', 'CANCELADO')),
+            sync_uuid TEXT NOT NULL DEFAULT '',
+            sincronizado INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (cliente_id) REFERENCES clientes(id) ON UPDATE CASCADE ON DELETE RESTRICT
+        );
+
+        CREATE TABLE IF NOT EXISTS presupuestos_obra (
+            id TEXT PRIMARY KEY,
+            proyecto_id TEXT NOT NULL,
+            concepto TEXT NOT NULL,
+            categoria TEXT NOT NULL DEFAULT 'MATERIALES' CHECK(categoria IN ('MATERIALES', 'MANO_OBRA', 'EQUIPO', 'OTROS')),
+            monto_presupuestado REAL NOT NULL DEFAULT 0,
+            monto_real REAL NOT NULL DEFAULT 0,
+            sync_uuid TEXT NOT NULL DEFAULT '',
+            sincronizado INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (proyecto_id) REFERENCES proyectos(id) ON UPDATE CASCADE ON DELETE CASCADE
+        );
+        ",
+    )?;
+
+    if !table_has_column(conn, "ventas", "proyecto_id")? {
+        conn.execute("ALTER TABLE ventas ADD COLUMN proyecto_id TEXT NULL REFERENCES proyectos(id) ON UPDATE CASCADE ON DELETE SET NULL", [])?;
+    }
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_ventas_proyecto_id ON ventas(proyecto_id)", [])?;
+    if !table_has_column(conn, "compras", "proyecto_id")? {
+        conn.execute("ALTER TABLE compras ADD COLUMN proyecto_id TEXT NULL REFERENCES proyectos(id) ON UPDATE CASCADE ON DELETE SET NULL", [])?;
+    }
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_compras_proyecto_id ON compras(proyecto_id)", [])?;
+
+    Ok(())
+}
+
+fn migrate_ferremateriales_phase3(conn: &Connection) -> Result<(), AppError> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS requisiciones (
+            id TEXT PRIMARY KEY,
+            sucursal_id TEXT NOT NULL,
+            sucursal_bodega_id TEXT NOT NULL,
+            usuario_id TEXT NOT NULL,
+            fecha TEXT NOT NULL,
+            estado TEXT NOT NULL DEFAULT 'PENDIENTE' CHECK(estado IN ('PENDIENTE', 'APROBADA', 'DESPACHADA', 'RECIBIDA', 'CANCELADA', 'DEVUELTA')),
+            observaciones TEXT NOT NULL DEFAULT '',
+            traspaso_id TEXT NULL,
+            sync_uuid TEXT NOT NULL DEFAULT '',
+            sincronizado INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (sucursal_id) REFERENCES sucursales(id) ON UPDATE CASCADE ON DELETE RESTRICT,
+            FOREIGN KEY (sucursal_bodega_id) REFERENCES sucursales(id) ON UPDATE CASCADE ON DELETE RESTRICT,
+            FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON UPDATE CASCADE ON DELETE RESTRICT,
+            FOREIGN KEY (traspaso_id) REFERENCES traspasos(id) ON UPDATE CASCADE ON DELETE SET NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS requisicion_detalles (
+            id TEXT PRIMARY KEY,
+            requisicion_id TEXT NOT NULL,
+            producto_id TEXT NOT NULL,
+            cantidad_solicitada REAL NOT NULL DEFAULT 0,
+            cantidad_despachada REAL NOT NULL DEFAULT 0,
+            sync_uuid TEXT NOT NULL DEFAULT '',
+            sincronizado INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (requisicion_id) REFERENCES requisiciones(id) ON UPDATE CASCADE ON DELETE CASCADE,
+            FOREIGN KEY (producto_id) REFERENCES productos(id) ON UPDATE CASCADE ON DELETE RESTRICT
+        );
+        ",
+    )?;
+
+    if !table_has_column(conn, "traspasos", "requisicion_id")? {
+        conn.execute("ALTER TABLE traspasos ADD COLUMN requisicion_id TEXT NULL", [])?;
+    }
+
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_requisiciones_sucursal_id ON requisiciones(sucursal_id)", [])?;
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_requisiciones_estado ON requisiciones(estado)", [])?;
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_requisicion_detalles_req ON requisicion_detalles(requisicion_id)", [])?;
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_traspasos_requisicion_id ON traspasos(requisicion_id)", [])?;
+
+    Ok(())
+}
+
+fn migrate_ferremateriales_phase4(conn: &Connection) -> Result<(), AppError> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS cotizaciones (
+            id TEXT PRIMARY KEY,
+            cliente_id TEXT NOT NULL,
+            sucursal_id TEXT NOT NULL,
+            usuario_id TEXT NOT NULL,
+            fecha TEXT NOT NULL,
+            vigencia_dias INTEGER NOT NULL DEFAULT 15,
+            fecha_vencimiento TEXT NOT NULL,
+            estado TEXT NOT NULL DEFAULT 'BORRADOR' CHECK(estado IN ('BORRADOR', 'ENVIADA', 'ACEPTADA', 'VENCIDA', 'CANCELADA')),
+            observaciones TEXT NOT NULL DEFAULT '',
+            venta_id TEXT NULL,
+            sync_uuid TEXT NOT NULL DEFAULT '',
+            sincronizado INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (cliente_id) REFERENCES clientes(id) ON UPDATE CASCADE ON DELETE RESTRICT,
+            FOREIGN KEY (sucursal_id) REFERENCES sucursales(id) ON UPDATE CASCADE ON DELETE RESTRICT,
+            FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON UPDATE CASCADE ON DELETE RESTRICT,
+            FOREIGN KEY (venta_id) REFERENCES ventas(id) ON UPDATE CASCADE ON DELETE SET NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS cotizacion_detalles (
+            id TEXT PRIMARY KEY,
+            cotizacion_id TEXT NOT NULL,
+            producto_id TEXT NOT NULL,
+            cantidad REAL NOT NULL DEFAULT 0,
+            precio_unitario REAL NOT NULL DEFAULT 0,
+            tipo_precio TEXT NOT NULL DEFAULT 'MOSTRADOR',
+            sync_uuid TEXT NOT NULL DEFAULT '',
+            sincronizado INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (cotizacion_id) REFERENCES cotizaciones(id) ON UPDATE CASCADE ON DELETE CASCADE,
+            FOREIGN KEY (producto_id) REFERENCES productos(id) ON UPDATE CASCADE ON DELETE RESTRICT
+        );
+        ",
+    )?;
+
+    if !table_has_column(conn, "ventas", "cotizacion_id")? {
+        conn.execute("ALTER TABLE ventas ADD COLUMN cotizacion_id TEXT NULL", [])?;
+    }
+
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_cotizaciones_cliente_id ON cotizaciones(cliente_id)", [])?;
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_cotizaciones_estado ON cotizaciones(estado)", [])?;
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_cotizacion_detalles_cot ON cotizacion_detalles(cotizacion_id)", [])?;
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_ventas_cotizacion_id ON ventas(cotizacion_id)", [])?;
+
+    Ok(())
+}
+
+fn migrate_ferremateriales_phase5(conn: &Connection) -> Result<(), AppError> {
+    if !table_has_column(conn, "productos", "unidad_compra")? {
+        conn.execute("ALTER TABLE productos ADD COLUMN unidad_compra TEXT NOT NULL DEFAULT ''", [])?;
+    }
+    if !table_has_column(conn, "productos", "unidad_venta")? {
+        conn.execute("ALTER TABLE productos ADD COLUMN unidad_venta TEXT NOT NULL DEFAULT ''", [])?;
+    }
+    if !table_has_column(conn, "productos", "factor_conversion")? {
+        conn.execute("ALTER TABLE productos ADD COLUMN factor_conversion REAL NOT NULL DEFAULT 1.0", [])?;
+    }
+    if !table_has_column(conn, "detalle_ventas", "unidad_venta")? {
+        conn.execute("ALTER TABLE detalle_ventas ADD COLUMN unidad_venta TEXT NOT NULL DEFAULT ''", [])?;
+    }
+    Ok(())
+}
+
+fn migrate_consolidacion_catalogo(conn: &Connection) -> Result<(), AppError> {
+    for (col, def) in [
+        ("margen_mercado", "TEXT NOT NULL DEFAULT ''"),
+        ("caja_inner", "REAL NOT NULL DEFAULT 0"),
+        ("caja_master", "REAL NOT NULL DEFAULT 0"),
+        ("precio_base", "REAL NOT NULL DEFAULT 0"),
+        ("precio_minimo_venta", "REAL NOT NULL DEFAULT 0"),
+        ("es_alta_rotacion", "INTEGER NOT NULL DEFAULT 0"),
+        ("precio_distribuidor_con_iva", "REAL NOT NULL DEFAULT 0"),
+        ("precio_mayoreo_con_iva", "REAL NOT NULL DEFAULT 0"),
+        ("precio_publico_con_iva", "REAL NOT NULL DEFAULT 0"),
+        ("precio_medio_mayoreo_con_iva", "REAL NOT NULL DEFAULT 0"),
+        ("precio_distribuidor_sin_iva", "REAL NOT NULL DEFAULT 0"),
+        ("precio_mayoreo_sin_iva", "REAL NOT NULL DEFAULT 0"),
+        ("precio_publico_sin_iva", "REAL NOT NULL DEFAULT 0"),
+        ("precio_medio_mayoreo_sin_iva", "REAL NOT NULL DEFAULT 0"),
+        ("familia_codigo", "TEXT NOT NULL DEFAULT ''"),
+        ("familia_descripcion", "TEXT NOT NULL DEFAULT ''"),
+        ("peso_kg", "REAL NOT NULL DEFAULT 0"),
+        ("volumen_cm3", "REAL NOT NULL DEFAULT 0"),
+    ] {
+        if !table_has_column(conn, "productos", col)? {
+            conn.execute(&format!("ALTER TABLE productos ADD COLUMN {col} {def}"), [])?;
+        }
+    }
+    Ok(())
+}
+
+fn migrate_remove_catalogo_dun_fk(conn: &Connection) -> Result<(), AppError> {
+    let ddl: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='catalogo_dun'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or_default();
+    if ddl.contains("FOREIGN KEY") {
+        conn.execute_batch(
+            "
+            PRAGMA foreign_keys=OFF;
+            CREATE TABLE IF NOT EXISTS catalogo_dun_new (
+                codigo TEXT NOT NULL PRIMARY KEY,
+                dun14_inner TEXT NOT NULL DEFAULT '',
+                dun14_master TEXT NOT NULL DEFAULT '',
+                sincronizado INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                eliminado INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT OR IGNORE INTO catalogo_dun_new SELECT codigo, dun14_inner, dun14_master, sincronizado, updated_at, eliminado FROM catalogo_dun;
+            DROP TABLE IF EXISTS catalogo_dun;
+            ALTER TABLE catalogo_dun_new RENAME TO catalogo_dun;
+            PRAGMA foreign_keys=ON;
+            ",
+        )?;
+    }
     Ok(())
 }
 
@@ -3395,9 +4211,37 @@ fn migrate_perifericos_config(conn: &Connection) -> Result<(), AppError> {
             id INTEGER PRIMARY KEY CHECK(id = 1),
             impresora_tickets TEXT NOT NULL DEFAULT '',
             impresora_etiquetas TEXT NOT NULL DEFAULT '',
+            ticket_paper_width INTEGER NOT NULL DEFAULT 42,
+            ticket_density INTEGER NOT NULL DEFAULT 2,
+            ticket_logo_width_dots INTEGER NOT NULL DEFAULT 384,
+            mostrar_subtotal_iva INTEGER NOT NULL DEFAULT 1,
             updated_at TEXT NOT NULL DEFAULT (datetime('now'))
         );
         ",
+    )?;
+    add_column_if_missing(
+        conn,
+        "perifericos_config",
+        "ticket_paper_width",
+        "INTEGER NOT NULL DEFAULT 42",
+    )?;
+    add_column_if_missing(
+        conn,
+        "perifericos_config",
+        "ticket_density",
+        "INTEGER NOT NULL DEFAULT 2",
+    )?;
+    add_column_if_missing(
+        conn,
+        "perifericos_config",
+        "ticket_logo_width_dots",
+        "INTEGER NOT NULL DEFAULT 384",
+    )?;
+    add_column_if_missing(
+        conn,
+        "perifericos_config",
+        "mostrar_subtotal_iva",
+        "INTEGER NOT NULL DEFAULT 1",
     )?;
     Ok(())
 }
@@ -3437,7 +4281,10 @@ fn migrate_sucursales_add_codigo_postal(conn: &Connection) -> Result<(), AppErro
     }
 
     if !has_codigo_postal {
-        conn.execute("ALTER TABLE sucursales ADD COLUMN codigo_postal TEXT NOT NULL DEFAULT ''", [])?;
+        conn.execute(
+            "ALTER TABLE sucursales ADD COLUMN codigo_postal TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
     }
 
     Ok(())
@@ -3458,12 +4305,29 @@ fn migrate_productos_add_sat_claves(conn: &Connection) -> Result<(), AppError> {
     }
 
     if !has_sat_clave_prod_serv {
-        conn.execute("ALTER TABLE productos ADD COLUMN sat_clave_prod_serv TEXT NOT NULL DEFAULT ''", [])?;
+        conn.execute(
+            "ALTER TABLE productos ADD COLUMN sat_clave_prod_serv TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
     }
     if !has_sat_clave_unidad {
-        conn.execute("ALTER TABLE productos ADD COLUMN sat_clave_unidad TEXT NOT NULL DEFAULT ''", [])?;
+        conn.execute(
+            "ALTER TABLE productos ADD COLUMN sat_clave_unidad TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
     }
 
+    Ok(())
+}
+
+fn migrate_productos_add_trazabilidad(conn: &Connection) -> Result<(), AppError> {
+    if !table_has_column(conn, "productos", "requiere_trazabilidad")? {
+        conn.execute(
+            "ALTER TABLE productos ADD COLUMN requiere_trazabilidad INTEGER NOT NULL DEFAULT 0 CHECK(requiere_trazabilidad IN (0, 1))",
+            [],
+        )
+        .map_err(AppError::from)?;
+    }
     Ok(())
 }
 
@@ -3540,10 +4404,16 @@ fn migrate_ventas_add_estado_cliente(conn: &Connection) -> Result<(), AppError> 
 
 fn migrate_ventas_add_pago_efectivo(conn: &Connection) -> Result<(), AppError> {
     if !table_has_column(conn, "ventas", "efectivo_recibido")? {
-        conn.execute("ALTER TABLE ventas ADD COLUMN efectivo_recibido REAL NULL", [])?;
+        conn.execute(
+            "ALTER TABLE ventas ADD COLUMN efectivo_recibido REAL NULL",
+            [],
+        )?;
     }
     if !table_has_column(conn, "ventas", "cambio_entregado")? {
-        conn.execute("ALTER TABLE ventas ADD COLUMN cambio_entregado REAL NULL", [])?;
+        conn.execute(
+            "ALTER TABLE ventas ADD COLUMN cambio_entregado REAL NULL",
+            [],
+        )?;
     }
 
     Ok(())
@@ -3566,13 +4436,22 @@ fn migrate_ventas_add_cancelacion_auditoria(conn: &Connection) -> Result<(), App
     }
 
     if !has_usuario_autorizo {
-        conn.execute("ALTER TABLE ventas ADD COLUMN usuario_autorizo_cancelacion_id TEXT NULL", [])?;
+        conn.execute(
+            "ALTER TABLE ventas ADD COLUMN usuario_autorizo_cancelacion_id TEXT NULL",
+            [],
+        )?;
     }
     if !has_motivo {
-        conn.execute("ALTER TABLE ventas ADD COLUMN motivo_cancelacion TEXT NULL", [])?;
+        conn.execute(
+            "ALTER TABLE ventas ADD COLUMN motivo_cancelacion TEXT NULL",
+            [],
+        )?;
     }
     if !has_fecha {
-        conn.execute("ALTER TABLE ventas ADD COLUMN fecha_cancelacion TEXT NULL", [])?;
+        conn.execute(
+            "ALTER TABLE ventas ADD COLUMN fecha_cancelacion TEXT NULL",
+            [],
+        )?;
     }
 
     conn.execute(
@@ -3626,19 +4505,53 @@ fn migrate_user_role_schema(conn: &Connection) -> Result<(), AppError> {
     Ok(())
 }
 
+fn migrate_usuarios_activo(conn: &Connection) -> Result<(), AppError> {
+    if !table_has_column(conn, "usuarios", "activo")? {
+        conn.execute(
+            "ALTER TABLE usuarios ADD COLUMN activo INTEGER NOT NULL DEFAULT 1 CHECK(activo IN (0, 1))",
+            [],
+        )
+        .map_err(AppError::from)?;
+    }
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_usuarios_activo ON usuarios(activo, eliminado)",
+        [],
+    )?;
+    Ok(())
+}
+
 #[tauri::command]
-fn iniciar_sesion(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn iniciar_sesion(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     email: String,
     clave: String,
 ) -> AppResult<Usuario> {
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
-    let email_normalizado = normalize_email(&email);
+    let pool = state_db.0.clone();
+    let usuario = run_blocking_task("El inicio de sesión", move || {
+        iniciar_sesion_blocking(pool, email, clave)
+    })
+    .await?;
+
+    let mut sesion = state_sesion
+        .0
+        .lock()
+        .map_err(|_| "No se pudo actualizar la sesión actual.".to_string())?;
+    *sesion = Some(usuario.clone());
+
+    Ok(usuario)
+}
+
+fn iniciar_sesion_blocking(pool: DbPool, email: String, clave: String) -> AppResult<Usuario> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let email_normalizado = normalize_email_trim(&email);
 
     let (usuario, stored_password): (Usuario, String) = conn
         .query_row(
-            "SELECT id, email, nombre, role, sucursal_id, password_hash FROM usuarios WHERE email = ?1 AND eliminado = 0",
+            "SELECT id, email, nombre, role, sucursal_id, COALESCE(activo, 1), password_hash FROM usuarios WHERE email = ?1 AND eliminado = 0",
             [&email_normalizado],
             |row| {
                 Ok((
@@ -3648,25 +4561,31 @@ fn iniciar_sesion(
                         nombre: row.get(2)?,
                         role: row.get(3)?,
                         sucursal_id: row.get(4)?,
+                        activo: row.get::<_, i64>(5)? == 1,
                     },
-                    row.get(5)?,
+                    row.get(6)?,
                 ))
             },
         )
         .map_err(|_| to_command_error(AppError::Auth("Credenciales inválidas o usuario no encontrado.".to_string())))?;
 
+    if !usuario.activo {
+        return Err(to_command_error(AppError::Auth(
+            "Tu cuenta está bloqueada temporalmente. Solicita reactivación a un administrador."
+                .to_string(),
+        )));
+    }
+
     let password_ok = verify_password_and_migrate(&conn, &usuario.id, &clave, &stored_password)
-        .map_err(|_| to_command_error(AppError::Auth("Credenciales inválidas o usuario no encontrado.".to_string())))?;
+        .map_err(|_| {
+            to_command_error(AppError::Auth(
+                "Credenciales inválidas o usuario no encontrado.".to_string(),
+            ))
+        })?;
 
     if !password_ok {
         return Err("Credenciales inválidas o usuario no encontrado.".to_string());
     }
-
-    let mut sesion = state_sesion
-        .0
-        .lock()
-        .map_err(|_| "No se pudo actualizar la sesión actual.".to_string())?;
-    *sesion = Some(usuario.clone());
 
     Ok(usuario)
 }
@@ -3681,9 +4600,9 @@ fn get_sesion_actual(state_sesion: tauri::State<SesionActual>) -> AppResult<Opti
 }
 
 #[tauri::command]
-fn cerrar_sesion_local(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn cerrar_sesion_local(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
 ) -> AppResult<()> {
     let usuario_actual = {
         let sesion = state_sesion
@@ -3694,25 +4613,11 @@ fn cerrar_sesion_local(
     };
 
     if let Some(usuario) = usuario_actual {
-        let conn = get_conn(&state_db).map_err(to_command_error)?;
-        let cajas_abiertas: i64 = conn
-            .query_row(
-                "
-                SELECT COUNT(*)
-                FROM cajas_sesiones
-                WHERE usuario_id = ?1
-                  AND sucursal_id = ?2
-                  AND estado = 'ABIERTA'
-                ",
-                params![usuario.id, usuario.sucursal_id],
-                |row| row.get(0),
-            )
-            .map_err(AppError::from)
-            .map_err(to_command_error)?;
-
-        if cajas_abiertas > 0 {
-            return Err("No puedes cerrar sesión mientras tu caja esté ABIERTA. Realiza el corte de caja primero.".to_string());
-        }
+        let pool = state_db.0.clone();
+        run_blocking_task("La validación de cierre de sesión", move || {
+            cerrar_sesion_local_blocking(pool, usuario)
+        })
+        .await?;
     }
 
     let mut sesion = state_sesion
@@ -3723,10 +4628,36 @@ fn cerrar_sesion_local(
     Ok(())
 }
 
+fn cerrar_sesion_local_blocking(pool: DbPool, usuario: Usuario) -> AppResult<()> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let cajas_abiertas: i64 = conn
+        .query_row(
+            "
+            SELECT COUNT(*)
+            FROM cajas_sesiones
+            WHERE usuario_id = ?1
+              AND sucursal_id = ?2
+              AND estado = 'ABIERTA'
+            ",
+            params![usuario.id, usuario.sucursal_id],
+            |row| row.get(0),
+        )
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+
+    if cajas_abiertas > 0 {
+        return Err("No puedes cerrar sesión mientras tu caja esté ABIERTA. Realiza el corte de caja primero.".to_string());
+    }
+    Ok(())
+}
+
 #[tauri::command]
-fn update_mi_perfil(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn update_mi_perfil(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     perfil: PerfilUpdate,
 ) -> AppResult<Usuario> {
     validate_perfil_update(&perfil).map_err(to_command_error)?;
@@ -3741,7 +4672,30 @@ fn update_mi_perfil(
             .ok_or_else(|| "No hay una sesión activa para actualizar el perfil.".to_string())?
     };
 
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
+    let pool = state_db.0.clone();
+    let usuario_actualizado = run_blocking_task("La actualización de perfil", move || {
+        update_mi_perfil_blocking(pool, usuario_actual, perfil)
+    })
+    .await?;
+
+    let mut sesion = state_sesion
+        .0
+        .lock()
+        .map_err(|_| "No se pudo actualizar la sesión actual.".to_string())?;
+    *sesion = Some(usuario_actualizado.clone());
+
+    Ok(usuario_actualizado)
+}
+
+fn update_mi_perfil_blocking(
+    pool: DbPool,
+    usuario_actual: Usuario,
+    perfil: PerfilUpdate,
+) -> AppResult<Usuario> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let stored_password: String = conn
         .query_row(
             "SELECT password_hash FROM usuarios WHERE id = ?1",
@@ -3757,7 +4711,11 @@ fn update_mi_perfil(
         &perfil.password_actual,
         &stored_password,
     )
-    .map_err(|_| to_command_error(AppError::Auth("La contraseña actual no es correcta.".to_string())))?;
+    .map_err(|_| {
+        to_command_error(AppError::Auth(
+            "La contraseña actual no es correcta.".to_string(),
+        ))
+    })?;
 
     if !password_ok {
         return Err("La contraseña actual no es correcta.".to_string());
@@ -3768,7 +4726,7 @@ fn update_mi_perfil(
         &perfil.apellido_paterno,
         &perfil.apellido_materno,
     );
-    let email = normalize_email(&perfil.email);
+    let email = normalize_email_trim(&perfil.email);
     let nueva_password_limpia = perfil
         .nueva_password
         .as_deref()
@@ -3796,7 +4754,7 @@ fn update_mi_perfil(
 
     let usuario_actualizado = conn
         .query_row(
-            "SELECT id, email, nombre, role, sucursal_id FROM usuarios WHERE id = ?1 AND eliminado = 0",
+            "SELECT id, email, nombre, role, sucursal_id, COALESCE(activo, 1) FROM usuarios WHERE id = ?1 AND eliminado = 0",
             [&usuario_actual.id],
             |row| {
                 Ok(Usuario {
@@ -3805,26 +4763,36 @@ fn update_mi_perfil(
                     nombre: row.get(2)?,
                     role: row.get(3)?,
                     sucursal_id: row.get(4)?,
+                    activo: row.get::<_, i64>(5)? == 1,
                 })
             },
         )
         .map_err(AppError::from)
         .map_err(to_command_error)?;
 
-    let mut sesion = state_sesion
-        .0
-        .lock()
-        .map_err(|_| "No se pudo actualizar la sesión actual.".to_string())?;
-    *sesion = Some(usuario_actualizado.clone());
-
     Ok(usuario_actualizado)
 }
 
 #[tauri::command]
-fn necesita_configuracion_inicial(state_db: tauri::State<DbState>) -> AppResult<bool> {
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
+async fn necesita_configuracion_inicial(state_db: tauri::State<'_, DbState>) -> AppResult<bool> {
+    let pool = state_db.0.clone();
+    run_blocking_task("La verificación de configuración inicial", move || {
+        necesita_configuracion_inicial_blocking(pool)
+    })
+    .await
+}
+
+fn necesita_configuracion_inicial_blocking(pool: DbPool) -> AppResult<bool> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let user_count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM usuarios WHERE eliminado = 0", [], |row| row.get(0))
+        .query_row(
+            "SELECT COUNT(*) FROM usuarios WHERE eliminado = 0",
+            [],
+            |row| row.get(0),
+        )
         .map_err(AppError::from)
         .map_err(to_command_error)?;
 
@@ -3832,8 +4800,8 @@ fn necesita_configuracion_inicial(state_db: tauri::State<DbState>) -> AppResult<
 }
 
 #[tauri::command]
-fn crear_configuracion_inicial(
-    state_db: tauri::State<DbState>,
+async fn crear_configuracion_inicial(
+    state_db: tauri::State<'_, DbState>,
     sucursal: Sucursal,
     usuario: Usuario,
     password: String,
@@ -3849,9 +4817,29 @@ fn crear_configuracion_inicial(
         return Err("El usuario inicial debe estar asociado a la sucursal creada.".to_string());
     }
 
-    let mut conn = get_conn(&state_db).map_err(to_command_error)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La configuración inicial", move || {
+        crear_configuracion_inicial_blocking(pool, sucursal, usuario, password)
+    })
+    .await
+}
+
+fn crear_configuracion_inicial_blocking(
+    pool: DbPool,
+    sucursal: Sucursal,
+    usuario: Usuario,
+    password: String,
+) -> AppResult<()> {
+    let mut conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let user_count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM usuarios WHERE eliminado = 0", [], |row| row.get(0))
+        .query_row(
+            "SELECT COUNT(*) FROM usuarios WHERE eliminado = 0",
+            [],
+            |row| row.get(0),
+        )
         .map_err(AppError::from)
         .map_err(to_command_error)?;
 
@@ -3859,12 +4847,28 @@ fn crear_configuracion_inicial(
         return Err("El sistema ya tiene usuarios registrados.".to_string());
     }
 
-    let password_hash = hash(password, DEFAULT_COST).map_err(AppError::from).map_err(to_command_error)?;
-    let tx = conn.transaction().map_err(AppError::from).map_err(to_command_error)?;
+    let password_hash = hash(password, DEFAULT_COST)
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let tx = conn
+        .transaction()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
 
     tx.execute(
-        "INSERT INTO sucursales (id, nombre, direccion, telefono, codigo_postal) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![sucursal.id, sucursal.nombre, sucursal.direccion, sucursal.telefono, sucursal.codigo_postal],
+        "
+        INSERT INTO sucursales (
+            id, nombre, direccion, telefono, codigo_postal,
+            eliminado, sincronizado, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, datetime('now'))
+        ",
+        params![
+            sucursal.id,
+            sucursal.nombre,
+            sucursal.direccion,
+            sucursal.telefono,
+            sucursal.codigo_postal
+        ],
     )
     .map_err(|error| map_write_error(error, "sucursal"))
     .map_err(to_command_error)?;
@@ -3873,7 +4877,7 @@ fn crear_configuracion_inicial(
         "INSERT INTO usuarios (id, email, nombre, role, sucursal_id, password_hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             usuario.id,
-            normalize_email(&usuario.email),
+            normalize_email_trim(&usuario.email),
             usuario.nombre,
             usuario.role,
             usuario.sucursal_id,
@@ -3883,19 +4887,32 @@ fn crear_configuracion_inicial(
     .map_err(|error| map_write_error(error, "usuario"))
     .map_err(to_command_error)?;
 
-    tx.commit().map_err(AppError::from).map_err(to_command_error)?;
+    tx.commit()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     Ok(())
 }
 
 #[tauri::command]
-fn get_usuarios(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn get_usuarios(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
 ) -> AppResult<Vec<Usuario>> {
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
-    let actor = current_session_user(&state_sesion)?;
+    let actor = require_admin_or_superadmin(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de usuarios", move || {
+        get_usuarios_blocking(pool, actor)
+    })
+    .await
+}
+
+fn get_usuarios_blocking(pool: DbPool, actor: Usuario) -> AppResult<Vec<Usuario>> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let sucursal_scope = scoped_sucursal_for_read(&actor, None);
-    let mut sql = String::from("SELECT id, email, nombre, role, sucursal_id FROM usuarios WHERE eliminado = 0");
+    let mut sql = String::from("SELECT id, email, nombre, role, sucursal_id, COALESCE(activo, 1) FROM usuarios WHERE eliminado = 0");
     let mut params_vec: Vec<String> = Vec::new();
     if let Some(sucursal_id) = sucursal_scope {
         sql.push_str(" AND sucursal_id = ?1");
@@ -3903,7 +4920,10 @@ fn get_usuarios(
     }
     sql.push_str(" ORDER BY nombre");
 
-    let mut stmt = conn.prepare(&sql).map_err(AppError::from).map_err(to_command_error)?;
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
 
     let usuarios_iter = stmt
         .query_map(params_from_iter(params_vec.iter()), |row| {
@@ -3913,6 +4933,7 @@ fn get_usuarios(
                 nombre: row.get(2)?,
                 role: row.get(3)?,
                 sucursal_id: row.get(4)?,
+                activo: row.get::<_, i64>(5)? == 1,
             })
         })
         .map_err(AppError::from)
@@ -3926,9 +4947,9 @@ fn get_usuarios(
 }
 
 #[tauri::command]
-fn create_usuario(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn create_usuario(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     usuario: Usuario,
     password: String,
 ) -> AppResult<()> {
@@ -3938,21 +4959,45 @@ fn create_usuario(
         return Err("El usuario necesita contraseña.".to_string());
     }
 
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
     let actor = current_session_user(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La creación de usuario", move || {
+        create_usuario_blocking(pool, actor, usuario, password)
+    })
+    .await
+}
+
+fn create_usuario_blocking(
+    pool: DbPool,
+    actor: Usuario,
+    usuario: Usuario,
+    password: String,
+) -> AppResult<()> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     ensure_can_manage_usuario(&conn, &actor, None, Some(&usuario))?;
 
-    let password_hash = hash(password, DEFAULT_COST).map_err(AppError::from).map_err(to_command_error)?;
+    let password_hash = hash(password, DEFAULT_COST)
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
 
     conn.execute(
-        "INSERT INTO usuarios (id, email, nombre, role, sucursal_id, password_hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "
+        INSERT INTO usuarios (
+            id, email, nombre, role, sucursal_id, password_hash,
+            activo, sincronizado, updated_at, eliminado
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, datetime('now'), 0)
+        ",
         params![
             usuario.id,
-            normalize_email(&usuario.email),
+            normalize_email_trim(&usuario.email),
             usuario.nombre,
             usuario.role,
             usuario.sucursal_id,
-            password_hash
+            password_hash,
+            if usuario.activo { 1 } else { 0 }
         ],
     )
     .map_err(|error| map_write_error(error, "usuario"))
@@ -3962,16 +5007,32 @@ fn create_usuario(
 }
 
 #[tauri::command]
-fn update_usuario(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn update_usuario(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     id: String,
     usuario: Usuario,
 ) -> AppResult<()> {
     validate_usuario(&usuario, false).map_err(to_command_error)?;
 
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
     let actor = current_session_user(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La actualización de usuario", move || {
+        update_usuario_blocking(pool, actor, id, usuario)
+    })
+    .await
+}
+
+fn update_usuario_blocking(
+    pool: DbPool,
+    actor: Usuario,
+    id: String,
+    usuario: Usuario,
+) -> AppResult<()> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let target = get_active_usuario_by_id(&conn, &id)?;
     ensure_can_manage_usuario(&conn, &actor, Some(&target), Some(&usuario))?;
 
@@ -3983,15 +5044,17 @@ fn update_usuario(
                 nombre = ?2,
                 role = ?3,
                 sucursal_id = ?4,
+                activo = ?5,
                 sincronizado = 0,
                 updated_at = datetime('now')
-            WHERE id = ?5 AND eliminado = 0
+            WHERE id = ?6 AND eliminado = 0
             ",
             params![
-                normalize_email(&usuario.email),
+                normalize_email_trim(&usuario.email),
                 usuario.nombre,
                 usuario.role,
                 usuario.sucursal_id,
+                if usuario.activo { 1 } else { 0 },
                 id
             ],
         )
@@ -4006,13 +5069,24 @@ fn update_usuario(
 }
 
 #[tauri::command]
-fn delete_usuario(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn delete_usuario(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     id: String,
 ) -> AppResult<()> {
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
     let actor = current_session_user(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La eliminación de usuario", move || {
+        delete_usuario_blocking(pool, actor, id)
+    })
+    .await
+}
+
+fn delete_usuario_blocking(pool: DbPool, actor: Usuario, id: String) -> AppResult<()> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let target = get_active_usuario_by_id(&conn, &id)?;
     ensure_can_manage_usuario(&conn, &actor, Some(&target), None)?;
 
@@ -4032,40 +5106,158 @@ fn delete_usuario(
 }
 
 #[tauri::command]
-fn get_sucursales(state_db: tauri::State<DbState>) -> AppResult<Vec<Sucursal>> {
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
+async fn set_usuario_activo(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    id: String,
+    activo: bool,
+) -> AppResult<()> {
+    let actor = current_session_user(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("El cambio de estado de usuario", move || {
+        set_usuario_activo_blocking(pool, actor, id, activo)
+    })
+    .await
+}
+
+fn set_usuario_activo_blocking(
+    pool: DbPool,
+    actor: Usuario,
+    id: String,
+    activo: bool,
+) -> AppResult<()> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let target = get_active_usuario_by_id(&conn, &id)?;
+    let mut next = target.clone();
+    next.activo = activo;
+    ensure_can_manage_usuario(&conn, &actor, Some(&target), Some(&next))?;
+
+    let affected = conn
+        .execute(
+            "
+            UPDATE usuarios
+            SET activo = ?1,
+                sincronizado = 0,
+                updated_at = datetime('now')
+            WHERE id = ?2 AND eliminado = 0
+            ",
+            params![if activo { 1 } else { 0 }, id],
+        )
+        .map_err(|error| map_write_error(error, "usuario"))
+        .map_err(to_command_error)?;
+
+    if affected == 0 {
+        return Err("No se encontró el usuario indicado.".to_string());
+    }
+
+    Ok(())
+}
+
+fn query_sucursales(conn: &Connection, sucursal_scope: Option<&str>) -> AppResult<Vec<Sucursal>> {
+    let mut sql = String::from(
+        "SELECT id, nombre, direccion, telefono, codigo_postal FROM sucursales WHERE eliminado = 0",
+    );
+    let mut params_vec: Vec<String> = Vec::new();
+    if let Some(sucursal_id) = sucursal_scope {
+        sql.push_str(" AND id = ?1");
+        params_vec.push(sucursal_id.to_string());
+    }
+    sql.push_str(" ORDER BY nombre");
+
     let mut stmt = conn
-        .prepare("SELECT id, nombre, direccion, telefono, codigo_postal FROM sucursales WHERE eliminado = 0 ORDER BY nombre")
+        .prepare(&sql)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
-
-    let sucursales_iter = stmt
-        .query_map([], |row| {
-            Ok(Sucursal {
-                id: row.get(0)?,
-                nombre: row.get(1)?,
-                direccion: row.get(2)?,
-                telefono: row.get(3)?,
-                codigo_postal: row.get(4)?,
-            })
-        })
+    let mut rows = stmt
+        .query(params_from_iter(params_vec.iter()))
         .map_err(AppError::from)
         .map_err(to_command_error)?;
-
     let mut sucursales = Vec::new();
-    for sucursal in sucursales_iter {
-        sucursales.push(sucursal.map_err(AppError::from).map_err(to_command_error)?);
+    while let Some(row) = rows
+        .next()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?
+    {
+        sucursales.push(Sucursal {
+            id: row
+                .get(0)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+            nombre: row
+                .get(1)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+            direccion: row
+                .get(2)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+            telefono: row
+                .get(3)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+            codigo_postal: row
+                .get(4)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+        });
     }
     Ok(sucursales)
 }
 
 #[tauri::command]
-fn get_proveedores(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn get_sucursales(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+) -> AppResult<Vec<Sucursal>> {
+    let actor = current_session_user(&state_sesion)?;
+    let scope = scoped_sucursal_for_read(&actor, None);
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de sucursales", move || {
+        let conn = pool
+            .get()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        query_sucursales(&conn, scope.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn get_sucursales_configuracion_inicial(
+    state_db: tauri::State<'_, DbState>,
+) -> AppResult<Vec<Sucursal>> {
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta inicial de sucursales", move || {
+        let conn = pool
+            .get()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        query_sucursales(&conn, None)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn get_proveedores(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
 ) -> AppResult<Vec<Proveedor>> {
     require_admin_or_superadmin(&state_sesion)?;
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de proveedores", move || {
+        get_proveedores_blocking(pool)
+    })
+    .await
+}
+
+fn get_proveedores_blocking(pool: DbPool) -> AppResult<Vec<Proveedor>> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let mut stmt = conn
         .prepare("SELECT id, TRIM(COALESCE(nombre, '')), TRIM(COALESCE(contacto_nombre, '')), TRIM(COALESCE(telefono, '')), TRIM(COALESCE(email, '')), TRIM(COALESCE(direccion, '')) FROM proveedores WHERE eliminado = 0 ORDER BY TRIM(nombre)")
         .map_err(AppError::from)
@@ -4093,9 +5285,9 @@ fn get_proveedores(
 }
 
 #[tauri::command]
-fn create_proveedor(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn create_proveedor(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     proveedor: Proveedor,
 ) -> AppResult<()> {
     require_admin_or_superadmin(&state_sesion)?;
@@ -4108,7 +5300,18 @@ fn create_proveedor(
         direccion: normalize_title_trim(&proveedor.direccion),
     };
     validate_proveedor(&proveedor).map_err(to_command_error)?;
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La creación de proveedor", move || {
+        create_proveedor_blocking(pool, proveedor)
+    })
+    .await
+}
+
+fn create_proveedor_blocking(pool: DbPool, proveedor: Proveedor) -> AppResult<()> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     ensure_unique_catalog_name(&conn, "proveedores", "proveedor", None, &proveedor.nombre)
         .map_err(to_command_error)?;
     conn.execute(
@@ -4133,9 +5336,9 @@ fn create_proveedor(
 }
 
 #[tauri::command]
-fn update_proveedor(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn update_proveedor(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     id: String,
     proveedor: Proveedor,
 ) -> AppResult<()> {
@@ -4149,9 +5352,26 @@ fn update_proveedor(
         direccion: normalize_title_trim(&proveedor.direccion),
     };
     validate_proveedor(&proveedor).map_err(to_command_error)?;
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
-    ensure_unique_catalog_name(&conn, "proveedores", "proveedor", Some(&id), &proveedor.nombre)
+    let pool = state_db.0.clone();
+    run_blocking_task("La actualización de proveedor", move || {
+        update_proveedor_blocking(pool, id, proveedor)
+    })
+    .await
+}
+
+fn update_proveedor_blocking(pool: DbPool, id: String, proveedor: Proveedor) -> AppResult<()> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
         .map_err(to_command_error)?;
+    ensure_unique_catalog_name(
+        &conn,
+        "proveedores",
+        "proveedor",
+        Some(&id),
+        &proveedor.nombre,
+    )
+    .map_err(to_command_error)?;
     let affected = conn
         .execute(
             "
@@ -4184,13 +5404,24 @@ fn update_proveedor(
 }
 
 #[tauri::command]
-fn delete_provider(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn delete_provider(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     id: String,
 ) -> AppResult<()> {
     require_admin_or_superadmin(&state_sesion)?;
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La eliminación de proveedor", move || {
+        delete_provider_blocking(pool, id)
+    })
+    .await
+}
+
+fn delete_provider_blocking(pool: DbPool, id: String) -> AppResult<()> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let active_products: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM productos WHERE proveedor_id = ?1 AND eliminado = 0",
@@ -4201,7 +5432,9 @@ fn delete_provider(
         .map_err(to_command_error)?;
 
     if active_products > 0 {
-        return Err("No se puede eliminar el proveedor porque tiene productos asociados.".to_string());
+        return Err(
+            "No se puede eliminar el proveedor porque tiene productos asociados.".to_string(),
+        );
     }
 
     let affected = conn
@@ -4217,19 +5450,119 @@ fn delete_provider(
     Ok(())
 }
 
+fn create_named_catalog_blocking(
+    pool: DbPool,
+    table: &'static str,
+    entity: &'static str,
+    id: String,
+    nombre: String,
+) -> AppResult<()> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    ensure_unique_catalog_name(&conn, table, entity, None, &nombre).map_err(to_command_error)?;
+    let sql = format!(
+        "INSERT INTO {table} (id, nombre, sincronizado, updated_at, eliminado) VALUES (?1, ?2, 0, datetime('now'), 0)"
+    );
+    conn.execute(&sql, params![id, nombre])
+        .map_err(|error| map_write_error(error, entity))
+        .map_err(to_command_error)?;
+    Ok(())
+}
+
+fn update_named_catalog_blocking(
+    pool: DbPool,
+    table: &'static str,
+    entity: &'static str,
+    id: String,
+    nombre: String,
+) -> AppResult<()> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    ensure_unique_catalog_name(&conn, table, entity, Some(&id), &nombre)
+        .map_err(to_command_error)?;
+    let sql = format!(
+        "UPDATE {table} SET nombre = ?1, sincronizado = 0, updated_at = datetime('now') WHERE id = ?2 AND eliminado = 0"
+    );
+    let affected = conn
+        .execute(&sql, params![nombre, id])
+        .map_err(|error| map_write_error(error, entity))
+        .map_err(to_command_error)?;
+    if affected == 0 {
+        return Err(format!(
+            "No se encontró la {entity} que intentas actualizar."
+        ));
+    }
+    Ok(())
+}
+
+fn delete_named_catalog_blocking(
+    pool: DbPool,
+    table: &'static str,
+    entity: &'static str,
+    product_column: &'static str,
+    id: String,
+) -> AppResult<()> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let select_sql = format!("SELECT nombre FROM {table} WHERE id = ?1 AND eliminado = 0");
+    let nombre: String = conn
+        .query_row(&select_sql, [&id], |row| row.get(0))
+        .optional()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?
+        .ok_or_else(|| format!("No se encontró la {entity} que intentas eliminar."))?;
+    let count_sql =
+        format!("SELECT COUNT(*) FROM productos WHERE {product_column} = ?1 AND eliminado = 0");
+    let active_products: i64 = conn
+        .query_row(&count_sql, [&nombre], |row| row.get(0))
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    if active_products > 0 {
+        return Err(format!(
+            "No se puede eliminar la {entity} porque tiene productos asociados."
+        ));
+    }
+    let update_sql = format!(
+        "UPDATE {table} SET eliminado = 1, sincronizado = 0, updated_at = datetime('now') WHERE id = ?1 AND eliminado = 0"
+    );
+    conn.execute(&update_sql, [&id])
+        .map_err(|error| map_write_error(error, entity))
+        .map_err(to_command_error)?;
+    Ok(())
+}
+
 #[tauri::command]
-fn get_marcas(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn get_marcas(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
 ) -> AppResult<Vec<Marca>> {
     require_admin_or_superadmin(&state_sesion)?;
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de marcas", move || get_marcas_blocking(pool)).await
+}
+
+fn get_marcas_blocking(pool: DbPool) -> AppResult<Vec<Marca>> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let mut stmt = conn
         .prepare("SELECT id, TRIM(COALESCE(nombre, '')) FROM marcas WHERE eliminado = 0 ORDER BY TRIM(nombre)")
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let iter = stmt
-        .query_map([], |row| Ok(Marca { id: row.get(0)?, nombre: row.get(1)? }))
+        .query_map([], |row| {
+            Ok(Marca {
+                id: row.get(0)?,
+                nombre: row.get(1)?,
+            })
+        })
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let mut marcas = Vec::new();
@@ -4240,99 +5573,87 @@ fn get_marcas(
 }
 
 #[tauri::command]
-fn create_marca(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn create_marca(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     marca: Marca,
 ) -> AppResult<()> {
     require_admin_or_superadmin(&state_sesion)?;
-    let marca = Marca { id: marca.id.trim().to_string(), nombre: normalize_title_trim(&marca.nombre) };
+    let marca = Marca {
+        id: marca.id.trim().to_string(),
+        nombre: normalize_title_trim(&marca.nombre),
+    };
     validate_marca(&marca).map_err(to_command_error)?;
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
-    ensure_unique_catalog_name(&conn, "marcas", "marca", None, &marca.nombre)
-        .map_err(to_command_error)?;
-    conn.execute(
-        "INSERT INTO marcas (id, nombre, sincronizado, updated_at, eliminado) VALUES (?1, ?2, 0, datetime('now'), 0)",
-        params![marca.id, marca.nombre],
-    )
-    .map_err(|error| map_write_error(error, "marca"))
-    .map_err(to_command_error)?;
-    Ok(())
+    let pool = state_db.0.clone();
+    run_blocking_task("La creación de marca", move || {
+        create_named_catalog_blocking(pool, "marcas", "marca", marca.id, marca.nombre)
+    })
+    .await
 }
 
 #[tauri::command]
-fn update_marca(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn update_marca(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     id: String,
     marca: Marca,
 ) -> AppResult<()> {
     require_admin_or_superadmin(&state_sesion)?;
-    let marca = Marca { id: id.trim().to_string(), nombre: normalize_title_trim(&marca.nombre) };
+    let marca = Marca {
+        id: id.trim().to_string(),
+        nombre: normalize_title_trim(&marca.nombre),
+    };
     validate_marca(&marca).map_err(to_command_error)?;
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
-    ensure_unique_catalog_name(&conn, "marcas", "marca", Some(&id), &marca.nombre)
-        .map_err(to_command_error)?;
-    let affected = conn
-        .execute(
-            "UPDATE marcas SET nombre = ?1, sincronizado = 0, updated_at = datetime('now') WHERE id = ?2 AND eliminado = 0",
-            params![marca.nombre, id],
-        )
-        .map_err(|error| map_write_error(error, "marca"))
-        .map_err(to_command_error)?;
-    if affected == 0 {
-        return Err("No se encontró la marca que intentas actualizar.".to_string());
-    }
-    Ok(())
+    let pool = state_db.0.clone();
+    run_blocking_task("La actualización de marca", move || {
+        update_named_catalog_blocking(pool, "marcas", "marca", id, marca.nombre)
+    })
+    .await
 }
 
 #[tauri::command]
-fn delete_marca(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn delete_marca(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     id: String,
 ) -> AppResult<()> {
     require_admin_or_superadmin(&state_sesion)?;
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
-    let marca_nombre: String = conn
-        .query_row("SELECT nombre FROM marcas WHERE id = ?1 AND eliminado = 0", [&id], |row| row.get(0))
-        .optional()
-        .map_err(AppError::from)
-        .map_err(to_command_error)?
-        .ok_or_else(|| "No se encontró la marca que intentas eliminar.".to_string())?;
-    let active_products: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM productos WHERE marca = ?1 AND eliminado = 0",
-            [&marca_nombre],
-            |row| row.get(0),
-        )
-        .map_err(AppError::from)
-        .map_err(to_command_error)?;
-    if active_products > 0 {
-        return Err("No se puede eliminar la marca porque tiene productos asociados.".to_string());
-    }
-    conn.execute(
-        "UPDATE marcas SET eliminado = 1, sincronizado = 0, updated_at = datetime('now') WHERE id = ?1 AND eliminado = 0",
-        [&id],
-    )
-    .map_err(|error| map_write_error(error, "marca"))
-    .map_err(to_command_error)?;
-    Ok(())
+    let pool = state_db.0.clone();
+    run_blocking_task("La eliminación de marca", move || {
+        delete_named_catalog_blocking(pool, "marcas", "marca", "marca", id)
+    })
+    .await
 }
 
 #[tauri::command]
-fn get_categorias(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn get_categorias(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
 ) -> AppResult<Vec<Categoria>> {
     require_admin_or_superadmin(&state_sesion)?;
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de categorías", move || {
+        get_categorias_blocking(pool)
+    })
+    .await
+}
+
+fn get_categorias_blocking(pool: DbPool) -> AppResult<Vec<Categoria>> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let mut stmt = conn
         .prepare("SELECT id, TRIM(COALESCE(nombre, '')) FROM categorias WHERE eliminado = 0 ORDER BY TRIM(nombre)")
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let iter = stmt
-        .query_map([], |row| Ok(Categoria { id: row.get(0)?, nombre: row.get(1)? }))
+        .query_map([], |row| {
+            Ok(Categoria {
+                id: row.get(0)?,
+                nombre: row.get(1)?,
+            })
+        })
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let mut categorias = Vec::new();
@@ -4343,93 +5664,82 @@ fn get_categorias(
 }
 
 #[tauri::command]
-fn create_categoria(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn create_categoria(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     categoria: Categoria,
 ) -> AppResult<()> {
     require_admin_or_superadmin(&state_sesion)?;
-    let categoria = Categoria { id: categoria.id.trim().to_string(), nombre: normalize_title_trim(&categoria.nombre) };
+    let categoria = Categoria {
+        id: categoria.id.trim().to_string(),
+        nombre: normalize_title_trim(&categoria.nombre),
+    };
     validate_categoria(&categoria).map_err(to_command_error)?;
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
-    ensure_unique_catalog_name(&conn, "categorias", "categoría", None, &categoria.nombre)
-        .map_err(to_command_error)?;
-    conn.execute(
-        "INSERT INTO categorias (id, nombre, sincronizado, updated_at, eliminado) VALUES (?1, ?2, 0, datetime('now'), 0)",
-        params![categoria.id, categoria.nombre],
-    )
-    .map_err(|error| map_write_error(error, "categoría"))
-    .map_err(to_command_error)?;
-    Ok(())
+    let pool = state_db.0.clone();
+    run_blocking_task("La creación de categoría", move || {
+        create_named_catalog_blocking(
+            pool,
+            "categorias",
+            "categoría",
+            categoria.id,
+            categoria.nombre,
+        )
+    })
+    .await
 }
 
 #[tauri::command]
-fn update_categoria(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn update_categoria(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     id: String,
     categoria: Categoria,
 ) -> AppResult<()> {
     require_admin_or_superadmin(&state_sesion)?;
-    let categoria = Categoria { id: id.trim().to_string(), nombre: normalize_title_trim(&categoria.nombre) };
+    let categoria = Categoria {
+        id: id.trim().to_string(),
+        nombre: normalize_title_trim(&categoria.nombre),
+    };
     validate_categoria(&categoria).map_err(to_command_error)?;
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
-    ensure_unique_catalog_name(&conn, "categorias", "categoría", Some(&id), &categoria.nombre)
-        .map_err(to_command_error)?;
-    let affected = conn
-        .execute(
-            "UPDATE categorias SET nombre = ?1, sincronizado = 0, updated_at = datetime('now') WHERE id = ?2 AND eliminado = 0",
-            params![categoria.nombre, id],
-        )
-        .map_err(|error| map_write_error(error, "categoría"))
-        .map_err(to_command_error)?;
-    if affected == 0 {
-        return Err("No se encontró la categoría que intentas actualizar.".to_string());
-    }
-    Ok(())
+    let pool = state_db.0.clone();
+    run_blocking_task("La actualización de categoría", move || {
+        update_named_catalog_blocking(pool, "categorias", "categoría", id, categoria.nombre)
+    })
+    .await
 }
 
 #[tauri::command]
-fn delete_categoria(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn delete_categoria(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     id: String,
 ) -> AppResult<()> {
     require_admin_or_superadmin(&state_sesion)?;
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
-    let categoria_nombre: String = conn
-        .query_row("SELECT nombre FROM categorias WHERE id = ?1 AND eliminado = 0", [&id], |row| row.get(0))
-        .optional()
-        .map_err(AppError::from)
-        .map_err(to_command_error)?
-        .ok_or_else(|| "No se encontró la categoría que intentas eliminar.".to_string())?;
-    let active_products: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM productos WHERE categoria = ?1 AND eliminado = 0",
-            [&categoria_nombre],
-            |row| row.get(0),
-        )
-        .map_err(AppError::from)
-        .map_err(to_command_error)?;
-    if active_products > 0 {
-        return Err("No se puede eliminar la categoría porque tiene productos asociados.".to_string());
-    }
-    conn.execute(
-        "UPDATE categorias SET eliminado = 1, sincronizado = 0, updated_at = datetime('now') WHERE id = ?1 AND eliminado = 0",
-        [&id],
-    )
-    .map_err(|error| map_write_error(error, "categoría"))
-    .map_err(to_command_error)?;
-    Ok(())
+    let pool = state_db.0.clone();
+    run_blocking_task("La eliminación de categoría", move || {
+        delete_named_catalog_blocking(pool, "categorias", "categoría", "categoria", id)
+    })
+    .await
 }
 
 #[tauri::command]
-fn get_unidades(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn get_unidades(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
 ) -> AppResult<Vec<UnidadMedida>> {
     require_admin_or_superadmin(&state_sesion)?;
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de unidades", move || {
+        get_unidades_blocking(pool)
+    })
+    .await
+}
+
+fn get_unidades_blocking(pool: DbPool) -> AppResult<Vec<UnidadMedida>> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let mut stmt = conn
         .prepare("SELECT id, TRIM(COALESCE(nombre, '')), TRIM(COALESCE(clave_sat, '')) FROM unidades WHERE eliminado = 0 ORDER BY TRIM(nombre)")
         .map_err(AppError::from)
@@ -4452,9 +5762,9 @@ fn get_unidades(
 }
 
 #[tauri::command]
-fn create_unidad(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn create_unidad(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     unidad: UnidadMedida,
 ) -> AppResult<()> {
     require_admin_or_superadmin(&state_sesion)?;
@@ -4464,7 +5774,18 @@ fn create_unidad(
         clave_sat: normalize_upper_trim(&unidad.clave_sat),
     };
     validate_unidad(&unidad).map_err(to_command_error)?;
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La creación de unidad", move || {
+        create_unidad_blocking(pool, unidad)
+    })
+    .await
+}
+
+fn create_unidad_blocking(pool: DbPool, unidad: UnidadMedida) -> AppResult<()> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     ensure_unique_catalog_name(&conn, "unidades", "unidad", None, &unidad.nombre)
         .map_err(to_command_error)?;
     conn.execute(
@@ -4477,9 +5798,9 @@ fn create_unidad(
 }
 
 #[tauri::command]
-fn update_unidad(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn update_unidad(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     id: String,
     unidad: UnidadMedida,
 ) -> AppResult<()> {
@@ -4490,7 +5811,18 @@ fn update_unidad(
         clave_sat: normalize_upper_trim(&unidad.clave_sat),
     };
     validate_unidad(&unidad).map_err(to_command_error)?;
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La actualización de unidad", move || {
+        update_unidad_blocking(pool, id, unidad)
+    })
+    .await
+}
+
+fn update_unidad_blocking(pool: DbPool, id: String, unidad: UnidadMedida) -> AppResult<()> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     ensure_unique_catalog_name(&conn, "unidades", "unidad", Some(&id), &unidad.nombre)
         .map_err(to_command_error)?;
     let affected = conn
@@ -4514,48 +5846,28 @@ fn update_unidad(
 }
 
 #[tauri::command]
-fn delete_unidad(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn delete_unidad(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     id: String,
 ) -> AppResult<()> {
     require_admin_or_superadmin(&state_sesion)?;
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
-    let unidad_nombre: String = conn
-        .query_row("SELECT nombre FROM unidades WHERE id = ?1 AND eliminado = 0", [&id], |row| row.get(0))
-        .optional()
-        .map_err(AppError::from)
-        .map_err(to_command_error)?
-        .ok_or_else(|| "No se encontró la unidad que intentas eliminar.".to_string())?;
-    let active_products: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM productos WHERE unidad = ?1 AND eliminado = 0",
-            [&unidad_nombre],
-            |row| row.get(0),
-        )
-        .map_err(AppError::from)
-        .map_err(to_command_error)?;
-    if active_products > 0 {
-        return Err("No se puede eliminar la unidad porque tiene productos asociados.".to_string());
-    }
-    conn.execute(
-        "UPDATE unidades SET eliminado = 1, sincronizado = 0, updated_at = datetime('now') WHERE id = ?1 AND eliminado = 0",
-        [&id],
-    )
-    .map_err(|error| map_write_error(error, "unidad"))
-    .map_err(to_command_error)?;
-    Ok(())
+    let pool = state_db.0.clone();
+    run_blocking_task("La eliminación de unidad", move || {
+        delete_named_catalog_blocking(pool, "unidades", "unidad", "unidad", id)
+    })
+    .await
 }
 
 #[tauri::command]
 fn get_clientes(
     state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+    state_sesion: tauri::State<'_, SesionActual>,
 ) -> AppResult<Vec<Cliente>> {
     require_admin_or_superadmin(&state_sesion)?;
     let conn = get_conn(&state_db).map_err(to_command_error)?;
     let mut stmt = conn
-        .prepare("SELECT id, TRIM(COALESCE(nombre, '')), TRIM(COALESCE(telefono, '')), TRIM(COALESCE(direccion, '')), limite_credito, saldo_deudor FROM clientes WHERE eliminado = 0 ORDER BY TRIM(nombre)")
+        .prepare("SELECT id, TRIM(COALESCE(nombre, '')), TRIM(COALESCE(telefono, '')), TRIM(COALESCE(direccion, '')), limite_credito, saldo_deudor, COALESCE(tipo_cliente, 'CONSUMIDOR'), COALESCE(dias_credito, 0) FROM clientes WHERE eliminado = 0 ORDER BY TRIM(nombre)")
         .map_err(AppError::from)
         .map_err(to_command_error)?;
 
@@ -4568,6 +5880,8 @@ fn get_clientes(
                 direccion: row.get(3)?,
                 limite_credito: row.get(4)?,
                 saldo_deudor: row.get(5)?,
+                tipo_cliente: row.get(6)?,
+                dias_credito: row.get(7)?,
             })
         })
         .map_err(AppError::from)
@@ -4581,9 +5895,9 @@ fn get_clientes(
 }
 
 #[tauri::command]
-fn create_cliente(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn create_cliente(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     cliente: Cliente,
 ) -> AppResult<()> {
     require_admin_or_superadmin(&state_sesion)?;
@@ -4595,22 +5909,38 @@ fn create_cliente(
         limite_credito: normalize_money(cliente.limite_credito, "El límite de crédito", true)
             .map_err(to_command_error)?,
         saldo_deudor: 0.0,
+        tipo_cliente: normalize_upper_trim(&cliente.tipo_cliente),
+        dias_credito: cliente.dias_credito.max(0),
     };
     validate_cliente(&cliente).map_err(to_command_error)?;
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La creación de cliente", move || {
+        create_cliente_blocking(pool, cliente)
+    })
+    .await
+}
+
+fn create_cliente_blocking(pool: DbPool, cliente: Cliente) -> AppResult<()> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     conn.execute(
         "
         INSERT INTO clientes (
             id, nombre, telefono, direccion, limite_credito, saldo_deudor,
+            tipo_cliente, dias_credito,
             sincronizado, updated_at, eliminado
-        ) VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, datetime('now'), 0)
+        ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, 0, datetime('now'), 0)
         ",
         params![
             cliente.id,
             cliente.nombre,
             cliente.telefono,
             cliente.direccion,
-            cliente.limite_credito
+            cliente.limite_credito,
+            cliente.tipo_cliente,
+            cliente.dias_credito
         ],
     )
     .map_err(|error| map_write_error(error, "cliente"))
@@ -4619,9 +5949,9 @@ fn create_cliente(
 }
 
 #[tauri::command]
-fn update_cliente(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn update_cliente(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     id: String,
     cliente: Cliente,
 ) -> AppResult<()> {
@@ -4634,9 +5964,22 @@ fn update_cliente(
         limite_credito: normalize_money(cliente.limite_credito, "El límite de crédito", true)
             .map_err(to_command_error)?,
         saldo_deudor: cliente.saldo_deudor,
+        tipo_cliente: normalize_upper_trim(&cliente.tipo_cliente),
+        dias_credito: cliente.dias_credito.max(0),
     };
     validate_cliente(&cliente).map_err(to_command_error)?;
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La actualización de cliente", move || {
+        update_cliente_blocking(pool, cliente)
+    })
+    .await
+}
+
+fn update_cliente_blocking(pool: DbPool, cliente: Cliente) -> AppResult<()> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let saldo_actual: f64 = conn
         .query_row(
             "SELECT COALESCE(saldo_deudor, 0) FROM clientes WHERE id = ?1 AND eliminado = 0",
@@ -4647,7 +5990,9 @@ fn update_cliente(
         .map_err(AppError::from)
         .map_err(to_command_error)?
         .ok_or_else(|| "No se encontró el cliente que intentas actualizar.".to_string())?;
-    if cliente.limite_credito > 0.0 && round_money(cliente.limite_credito) < round_money(saldo_actual) {
+    if cliente.limite_credito > 0.0
+        && round_money(cliente.limite_credito) < round_money(saldo_actual)
+    {
         return Err(format!(
             "El límite de crédito no puede ser menor al saldo deudor actual (${:.2}).",
             saldo_actual
@@ -4662,9 +6007,11 @@ fn update_cliente(
                 telefono = ?2,
                 direccion = ?3,
                 limite_credito = ?4,
+                tipo_cliente = ?5,
+                dias_credito = ?6,
                 sincronizado = 0,
                 updated_at = datetime('now')
-            WHERE id = ?5
+            WHERE id = ?7
               AND eliminado = 0
               AND (?4 = 0 OR ROUND(?4, 2) >= ROUND(COALESCE(saldo_deudor, 0), 2))
             ",
@@ -4673,6 +6020,8 @@ fn update_cliente(
                 cliente.telefono,
                 cliente.direccion,
                 cliente.limite_credito,
+                cliente.tipo_cliente,
+                cliente.dias_credito,
                 cliente.id
             ],
         )
@@ -4686,13 +6035,24 @@ fn update_cliente(
 }
 
 #[tauri::command]
-fn delete_cliente(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn delete_cliente(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     id: String,
 ) -> AppResult<()> {
     require_admin_or_superadmin(&state_sesion)?;
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La eliminación de cliente", move || {
+        delete_cliente_blocking(pool, id)
+    })
+    .await
+}
+
+fn delete_cliente_blocking(pool: DbPool, id: String) -> AppResult<()> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let saldo: f64 = conn
         .query_row(
             "SELECT COALESCE(saldo_deudor, 0) FROM clientes WHERE id = ?1 AND eliminado = 0",
@@ -4753,9 +6113,9 @@ fn get_cliente_datos_fiscales(
 }
 
 #[tauri::command]
-fn guardar_cliente_datos_fiscales(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn guardar_cliente_datos_fiscales(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     datos: ClienteDatosFiscales,
 ) -> AppResult<ClienteDatosFiscales> {
     require_admin_or_superadmin(&state_sesion)?;
@@ -4767,7 +6127,21 @@ fn guardar_cliente_datos_fiscales(
         codigo_postal: datos.codigo_postal.trim().to_string(),
     };
     validate_cliente_datos_fiscales(&datos).map_err(to_command_error)?;
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("El guardado de datos fiscales del cliente", move || {
+        guardar_cliente_datos_fiscales_blocking(pool, datos)
+    })
+    .await
+}
+
+fn guardar_cliente_datos_fiscales_blocking(
+    pool: DbPool,
+    datos: ClienteDatosFiscales,
+) -> AppResult<ClienteDatosFiscales> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
 
     let cliente_exists: i64 = conn
         .query_row(
@@ -4810,354 +6184,50 @@ fn guardar_cliente_datos_fiscales(
 }
 
 #[tauri::command]
-fn registrar_abono(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
-    abono: AbonoCreditoInput,
+async fn registrar_abono(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    abono: credit::CreditPaymentInput,
 ) -> AppResult<()> {
     let actor = current_session_user(&state_sesion)?;
     require_admin_or_superadmin(&state_sesion)?;
-    if actor.id != abono.usuario_id {
-        return Err("No puedes registrar abonos a nombre de otro usuario.".to_string());
-    }
-
-    validate_abono_credito(&abono).map_err(to_command_error)?;
-    let monto = normalize_money(abono.monto, "El abono", false).map_err(to_command_error)?;
-    let mut conn = get_conn(&state_db).map_err(to_command_error)?;
-    let tx = conn.transaction().map_err(AppError::from).map_err(to_command_error)?;
-
-    let caja_id: String = tx
-        .query_row(
-            "
-            SELECT id
-            FROM cajas_sesiones
-            WHERE usuario_id = ?1
-              AND sucursal_id = ?2
-              AND estado = 'ABIERTA'
-            ORDER BY fecha_apertura DESC
-            LIMIT 1
-            ",
-            params![&actor.id, &actor.sucursal_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(AppError::from)
-        .map_err(to_command_error)?
-        .ok_or_else(|| "No puedes registrar abonos sin una caja ABIERTA.".to_string())?;
-
-    let saldo_actual: f64 = tx
-        .query_row(
-            "SELECT saldo_deudor FROM clientes WHERE id = ?1 AND eliminado = 0",
-            [&abono.cliente_id],
-            |row| row.get(0),
-        )
-        .map_err(AppError::from)
-        .map_err(to_command_error)?;
-
-    if monto > round_money(saldo_actual) {
-        return Err("El abono no puede ser mayor al saldo deudor actual.".to_string());
-    }
-
-    tx.execute(
-        "
-        INSERT INTO creditos_abonos (
-            id, cliente_id, monto, fecha, usuario_id,
-            sync_uuid, sincronizado, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, datetime('now'))
-        ",
-        params![
-            abono.id,
-            abono.cliente_id,
-            monto,
-            abono.fecha,
-            abono.usuario_id,
-            generate_uuid_like()
-        ],
-    )
-    .map_err(|error| map_write_error(error, "abono"))
-    .map_err(to_command_error)?;
-
-    let affected = tx.execute(
-        "
-        UPDATE clientes
-        SET saldo_deudor = ROUND(saldo_deudor - ?1, 2),
-            sincronizado = 0,
-            updated_at = datetime('now')
-        WHERE id = ?2
-          AND eliminado = 0
-          AND saldo_deudor + 0.0001 >= ?1
-        ",
-        params![monto, abono.cliente_id],
-    )
-    .map_err(|error| map_write_error(error, "cliente"))
-    .map_err(to_command_error)?;
-    if affected != 1 {
-        return Err("No se pudo aplicar el abono porque el saldo del cliente cambió. Actualiza e intenta de nuevo.".to_string());
-    }
-
-    tx.execute(
-        "
-        INSERT INTO caja_movimientos (id, sesion_id, tipo, monto, motivo, sync_uuid, sincronizado, updated_at)
-        VALUES (?1, ?2, 'INGRESO', ?3, ?4, ?5, 0, datetime('now'))
-        ",
-        params![
-            format!("ABONO-{}", abono.id),
-            caja_id,
-            monto,
-            format!("ABONO A CRÉDITO CLIENTE #{}", abono.cliente_id),
-            generate_uuid_like()
-        ],
-    )
-    .map_err(|error| map_write_error(error, "movimiento de caja"))
-    .map_err(to_command_error)?;
-
-    tx.commit().map_err(AppError::from).map_err(to_command_error)?;
-    Ok(())
-}
-
-#[derive(Debug)]
-struct ActivePromotion {
-    id: String,
-    nombre: String,
-    tipo_descuento: String,
-    valor: f64,
-}
-
-fn discounted_price(precio: f64, tipo_descuento: &str, valor: f64) -> f64 {
-    let result = match tipo_descuento {
-        "PORCENTAJE" => precio * (1.0 - (valor / 100.0)),
-        "MONTO_FIJO" => precio - valor,
-        _ => precio,
-    };
-    round_money(result.max(0.0))
-}
-
-fn precio_base_por_cantidad(product: &ProductoConStock, cantidad: f64) -> (f64, String) {
-    let mostrador = round_money(product.precio_venta);
-    if product.mayoreo_apartir > 0.0 && cantidad >= product.mayoreo_apartir {
-        for (precio, tipo) in [
-            (product.precio_1, "MAYOREO_1"),
-            (product.precio_2, "MAYOREO_2"),
-            (product.precio_3, "MAYOREO_3"),
-            (product.precio_4, "MAYOREO_4"),
-        ] {
-            let precio = round_money(precio);
-            if precio > 0.0 && precio < mostrador {
-                return (precio, tipo.to_string());
-            }
-        }
-    }
-    (mostrador, "MOSTRADOR".to_string())
-}
-
-fn find_active_promotion(
-    conn: &Connection,
-    producto_id: &str,
-    categoria: &str,
-    marca: &str,
-    sucursal_id: &str,
-    precio_venta: f64,
-    costo_unitario: f64,
-) -> Result<Option<ActivePromotion>, AppError> {
-    let mut stmt = conn.prepare(
-        "
-        SELECT pr.id, pr.nombre, pr.tipo_descuento, pr.valor
-        FROM promociones pr
-        INNER JOIN promocion_sucursales ps ON ps.promocion_id = pr.id
-        WHERE ps.sucursal_id = ?1
-          AND ps.eliminado = 0
-          AND pr.activo = 1
-          AND pr.eliminado = 0
-          AND datetime('now') >= datetime(pr.fecha_inicio)
-          AND datetime('now') <= datetime(pr.fecha_fin)
-          AND (
-            pr.producto_id = ?2
-            OR (
-              pr.producto_id IS NULL
-              AND COALESCE(NULLIF(pr.categoria_id, ''), '') = ?3
-            )
-            OR (
-              pr.producto_id IS NULL
-              AND pr.categoria_id IS NULL
-              AND COALESCE(NULLIF(pr.marca, ''), '') = ?4
-            )
-          )
-        ORDER BY pr.updated_at DESC
-        ",
-    )?;
-
-    let rows = stmt.query_map(params![sucursal_id, producto_id, categoria, marca], |row| {
-        Ok(ActivePromotion {
-            id: row.get(0)?,
-            nombre: row.get(1)?,
-            tipo_descuento: row.get(2)?,
-            valor: row.get(3)?,
-        })
-    })?;
-
-    let mut best: Option<ActivePromotion> = None;
-    let mut best_price = f64::MAX;
-    for item in rows {
-        let promo = item?;
-        let price = discounted_price(precio_venta, &promo.tipo_descuento, promo.valor);
-        if price + 0.0001 < costo_unitario {
-            continue;
-        }
-        if price < best_price {
-            best_price = price;
-            best = Some(promo);
-        }
-    }
-    Ok(best)
-}
-
-fn apply_active_promotion(conn: &Connection, product: &mut ProductoConStock) -> Result<(), AppError> {
-    let Some(promo) = find_active_promotion(
-        conn,
-        &product.id,
-        &product.categoria,
-        &product.marca,
-        &product.sucursal_id,
-        product.precio_venta,
-        product.costo_promedio,
-    )? else {
-        return Ok(());
-    };
-
-    let original = round_money(product.precio_venta);
-    let discounted = discounted_price(original, &promo.tipo_descuento, promo.valor);
-    if discounted < original && discounted + 0.0001 >= product.costo_promedio {
-        product.precio_original = Some(original);
-        product.precio_descontado = Some(discounted);
-        product.nombre_promo = Some(promo.nombre);
-        product.promocion_id = Some(promo.id);
-        product.promo_tipo_descuento = Some(promo.tipo_descuento);
-        product.promo_valor = Some(promo.valor);
-        product.precio_venta = discounted;
-    }
-    Ok(())
+    let pool = state_db.0.clone();
+    run_blocking_task("El registro de abono de crédito", move || {
+        credit::register_payment(pool, actor.id, actor.sucursal_id, abono).map_err(to_command_error)
+    })
+    .await
 }
 
 #[tauri::command]
-fn get_productos_por_sucursal(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
-    sucursal_id: String,
-) -> AppResult<Vec<ProductoConStock>> {
-    let actor = current_session_user(&state_sesion)?;
-    ensure_can_read_sucursal(&actor, &sucursal_id)?;
-
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
-    let mut stmt = conn
-        .prepare(
-            "
-            SELECT
-                p.id,
-                TRIM(COALESCE(p.codigo_barras, '')),
-                TRIM(COALESCE(p.codigo_proveedor, '')),
-                TRIM(COALESCE(p.proveedor_id, '')),
-                TRIM(COALESCE(p.clave_producto, '')),
-                TRIM(COALESCE(p.descripcion, '')),
-                TRIM(COALESCE(p.marca, '')),
-                TRIM(COALESCE(p.categoria, '')),
-                TRIM(COALESCE(p.unidad, '')),
-                COALESCE(NULLIF(i.costo_promedio, 0), NULLIF(p.costo_promedio, 0), p.precio_costo) AS precio_costo_local,
-                COALESCE(NULLIF(i.costo_promedio, 0), NULLIF(p.costo_promedio, 0), p.precio_costo) AS costo_promedio,
-                COALESCE(NULLIF(i.precio_venta, 0), p.precio_venta) AS precio_venta_local,
-                TRIM(COALESCE(p.sat_clave_prod_serv, '')),
-                TRIM(COALESCE(p.sat_clave_unidad, '')),
-                i.sucursal_id,
-                i.stock,
-                i.stock_minimo,
-                COALESCE(p.precio_1, 0),
-                COALESCE(p.precio_2, 0),
-                COALESCE(p.precio_3, 0),
-                COALESCE(p.precio_4, 0),
-                COALESCE(p.mayoreo_apartir, 0),
-                COALESCE(p.a_granel, 0),
-                COALESCE(p.no_en_catalogo, 0),
-                COALESCE(p.ventas_negativas, 0),
-                p.caducidad,
-                TRIM(COALESCE(p.fotos, '')),
-                TRIM(COALESCE(p.descripcion_catalogo, ''))
-            FROM productos p
-            INNER JOIN inventario_sucursal i ON i.producto_id = p.id
-            WHERE i.sucursal_id = ?1
-              AND p.eliminado = 0
-              AND i.eliminado = 0
-            ORDER BY p.descripcion
-            ",
-        )
-        .map_err(AppError::from)
-        .map_err(to_command_error)?;
-
-    let iter = stmt
-        .query_map([sucursal_id], |row| {
-            Ok(ProductoConStock {
-                id: row.get(0)?,
-                codigo_barras: row.get(1)?,
-                codigo_proveedor: row.get(2)?,
-                proveedor_id: row.get(3)?,
-                clave_producto: row.get(4)?,
-                descripcion: row.get(5)?,
-                marca: row.get(6)?,
-                categoria: row.get(7)?,
-                unidad: row.get(8)?,
-                precio_costo: row.get(9)?,
-                costo_promedio: row.get(10)?,
-                precio_venta: row.get(11)?,
-                sat_clave_prod_serv: row.get(12)?,
-                sat_clave_unidad: row.get(13)?,
-                sucursal_id: row.get(14)?,
-                stock: row.get(15)?,
-                stock_minimo: row.get(16)?,
-                precio_original: None,
-                precio_descontado: None,
-                nombre_promo: None,
-                promocion_id: None,
-                promo_tipo_descuento: None,
-                promo_valor: None,
-                precio_1: row.get(17)?,
-                precio_2: row.get(18)?,
-                precio_3: row.get(19)?,
-                precio_4: row.get(20)?,
-                mayoreo_apartir: row.get(21)?,
-                a_granel: row.get::<_, i64>(22)? == 1,
-                no_en_catalogo: row.get::<_, i64>(23)? == 1,
-                ventas_negativas: row.get::<_, i64>(24)? == 1,
-                caducidad: row.get(25)?,
-                fotos: row.get(26)?,
-                descripcion_catalogo: row.get(27)?,
-            })
-        })
-        .map_err(AppError::from)
-        .map_err(to_command_error)?;
-
-    let mut productos = Vec::new();
-    for item in iter {
-        let mut product = item.map_err(AppError::from).map_err(to_command_error)?;
-        apply_active_promotion(&conn, &mut product).map_err(to_command_error)?;
-        productos.push(product);
-    }
-
-    Ok(productos)
-}
-
-#[tauri::command]
-fn buscar_productos_para_compra(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn buscar_productos_para_compra(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     sucursal_id: String,
     query: String,
 ) -> AppResult<Vec<ProductoConStock>> {
     let actor = require_admin_or_superadmin(&state_sesion)?;
     ensure_can_read_sucursal(&actor, &sucursal_id)?;
-
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
-    let exact_query = query.trim().to_string();
-    if exact_query.is_empty() {
+    let query = query.trim().to_string();
+    if query.is_empty() {
         return Ok(Vec::new());
     }
+
+    let pool = state_db.0.clone();
+    run_blocking_task("La búsqueda de productos para compra", move || {
+        buscar_productos_para_compra_blocking(pool, sucursal_id, query)
+    })
+    .await
+}
+
+fn buscar_productos_para_compra_blocking(
+    pool: DbPool,
+    sucursal_id: String,
+    exact_query: String,
+) -> AppResult<Vec<ProductoConStock>> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let prefix_pattern = format!("{}%", exact_query);
     let contains_pattern = format!("%{}%", exact_query);
 
@@ -5181,7 +6251,43 @@ fn buscar_productos_para_compra(
                 TRIM(COALESCE(p.sat_clave_unidad, '')),
                 COALESCE(i.sucursal_id, ?1) AS sucursal_id,
                 COALESCE(i.stock, 0) AS stock,
-                COALESCE(i.stock_minimo, 0) AS stock_minimo
+                COALESCE(i.stock_minimo, 0) AS stock_minimo,
+                COALESCE(p.precio_1, 0),
+                COALESCE(p.precio_2, 0),
+                COALESCE(p.precio_3, 0),
+                COALESCE(p.precio_4, 0),
+                COALESCE(p.mayoreo_apartir, 0),
+                COALESCE(p.a_granel, 0),
+                COALESCE(p.no_en_catalogo, 0),
+                COALESCE(p.ventas_negativas, 0),
+                COALESCE(p.requiere_trazabilidad, 0),
+                p.caducidad,
+                TRIM(COALESCE(p.fotos, '')),
+                TRIM(COALESCE(p.descripcion_catalogo, '')),
+                COALESCE(NULLIF(i.precio_contratista, 0), p.precio_contratista),
+                COALESCE(NULLIF(i.precio_constructor, 0), p.precio_constructor),
+                COALESCE(NULLIF(i.precio_empresa, 0), p.precio_empresa),
+                TRIM(COALESCE(p.unidad_compra, '')),
+                TRIM(COALESCE(p.unidad_venta, '')),
+                COALESCE(NULLIF(p.factor_conversion, 0), 1.0),
+                TRIM(COALESCE(p.margen_mercado, '')),
+                COALESCE(p.caja_inner, 0),
+                COALESCE(p.caja_master, 0),
+                COALESCE(p.precio_base, 0),
+                COALESCE(p.precio_minimo_venta, 0),
+                COALESCE(p.es_alta_rotacion, 0),
+                COALESCE(p.precio_distribuidor_con_iva, 0),
+                COALESCE(p.precio_mayoreo_con_iva, 0),
+                COALESCE(p.precio_publico_con_iva, 0),
+                COALESCE(p.precio_medio_mayoreo_con_iva, 0),
+                COALESCE(p.precio_distribuidor_sin_iva, 0),
+                COALESCE(p.precio_mayoreo_sin_iva, 0),
+                COALESCE(p.precio_publico_sin_iva, 0),
+                COALESCE(p.precio_medio_mayoreo_sin_iva, 0),
+                TRIM(COALESCE(p.familia_codigo, '')),
+                TRIM(COALESCE(p.familia_descripcion, '')),
+                COALESCE(p.peso_kg, 0),
+                COALESCE(p.volumen_cm3, 0)
             FROM productos p
             LEFT JOIN inventario_sucursal i ON i.producto_id = p.id AND i.sucursal_id = ?1 AND i.eliminado = 0
             WHERE p.eliminado = 0
@@ -5220,44 +6326,10 @@ fn buscar_productos_para_compra(
         .map_err(to_command_error)?;
 
     let iter = stmt
-        .query_map(params![sucursal_id, exact_query, prefix_pattern, contains_pattern], |row| {
-            Ok(ProductoConStock {
-                id: row.get(0)?,
-                codigo_barras: row.get(1)?,
-                codigo_proveedor: row.get(2)?,
-                proveedor_id: row.get(3)?,
-                clave_producto: row.get(4)?,
-                descripcion: row.get(5)?,
-                marca: row.get(6)?,
-                categoria: row.get(7)?,
-                unidad: row.get(8)?,
-                precio_costo: row.get(9)?,
-                costo_promedio: row.get(10)?,
-                precio_venta: row.get(11)?,
-                sat_clave_prod_serv: row.get(12)?,
-                sat_clave_unidad: row.get(13)?,
-                sucursal_id: row.get(14)?,
-                stock: row.get(15)?,
-                stock_minimo: row.get(16)?,
-                precio_original: None,
-                precio_descontado: None,
-                nombre_promo: None,
-                promocion_id: None,
-                promo_tipo_descuento: None,
-                promo_valor: None,
-                precio_1: 0.0,
-                precio_2: 0.0,
-                precio_3: 0.0,
-                precio_4: 0.0,
-                mayoreo_apartir: 0.0,
-                a_granel: false,
-                no_en_catalogo: false,
-                ventas_negativas: false,
-                caducidad: None,
-                fotos: String::new(),
-                descripcion_catalogo: String::new(),
-            })
-        })
+        .query_map(
+            params![sucursal_id, exact_query, prefix_pattern, contains_pattern],
+            map_producto_con_stock,
+        )
         .map_err(AppError::from)
         .map_err(to_command_error)?;
 
@@ -5270,20 +6342,35 @@ fn buscar_productos_para_compra(
 }
 
 #[tauri::command]
-fn buscar_productos_por_sucursal(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn buscar_productos_por_sucursal(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     sucursal_id: String,
     query: String,
 ) -> AppResult<Vec<ProductoConStock>> {
     let actor = current_session_user(&state_sesion)?;
     ensure_can_read_sucursal(&actor, &sucursal_id)?;
-
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
-    let exact_query = query.trim().to_string();
-    if exact_query.is_empty() {
+    let query = query.trim().to_string();
+    if query.is_empty() {
         return Ok(Vec::new());
     }
+
+    let pool = state_db.0.clone();
+    run_blocking_task("La búsqueda de productos por sucursal", move || {
+        buscar_productos_por_sucursal_blocking(pool, sucursal_id, query)
+    })
+    .await
+}
+
+fn buscar_productos_por_sucursal_blocking(
+    pool: DbPool,
+    sucursal_id: String,
+    exact_query: String,
+) -> AppResult<Vec<ProductoConStock>> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let prefix_pattern = format!("{}%", exact_query);
     let contains_pattern = format!("%{}%", exact_query);
 
@@ -5316,9 +6403,34 @@ fn buscar_productos_por_sucursal(
                 COALESCE(p.a_granel, 0),
                 COALESCE(p.no_en_catalogo, 0),
                 COALESCE(p.ventas_negativas, 0),
+                COALESCE(p.requiere_trazabilidad, 0),
                 p.caducidad,
                 TRIM(COALESCE(p.fotos, '')),
-                TRIM(COALESCE(p.descripcion_catalogo, ''))
+                TRIM(COALESCE(p.descripcion_catalogo, '')),
+                COALESCE(NULLIF(i.precio_contratista, 0), p.precio_contratista),
+                COALESCE(NULLIF(i.precio_constructor, 0), p.precio_constructor),
+                COALESCE(NULLIF(i.precio_empresa, 0), p.precio_empresa),
+                TRIM(COALESCE(p.unidad_compra, '')),
+                TRIM(COALESCE(p.unidad_venta, '')),
+                COALESCE(NULLIF(p.factor_conversion, 0), 1.0),
+                TRIM(COALESCE(p.margen_mercado, '')),
+                COALESCE(p.caja_inner, 0),
+                COALESCE(p.caja_master, 0),
+                COALESCE(p.precio_base, 0),
+                COALESCE(p.precio_minimo_venta, 0),
+                COALESCE(p.es_alta_rotacion, 0),
+                COALESCE(p.precio_distribuidor_con_iva, 0),
+                COALESCE(p.precio_mayoreo_con_iva, 0),
+                COALESCE(p.precio_publico_con_iva, 0),
+                COALESCE(p.precio_medio_mayoreo_con_iva, 0),
+                COALESCE(p.precio_distribuidor_sin_iva, 0),
+                COALESCE(p.precio_mayoreo_sin_iva, 0),
+                COALESCE(p.precio_publico_sin_iva, 0),
+                COALESCE(p.precio_medio_mayoreo_sin_iva, 0),
+                TRIM(COALESCE(p.familia_codigo, '')),
+                TRIM(COALESCE(p.familia_descripcion, '')),
+                COALESCE(p.peso_kg, 0),
+                COALESCE(p.volumen_cm3, 0)
             FROM productos p
             INNER JOIN inventario_sucursal i ON i.producto_id = p.id
             WHERE i.sucursal_id = ?1
@@ -5355,44 +6467,10 @@ fn buscar_productos_por_sucursal(
         .map_err(to_command_error)?;
 
     let iter = stmt
-        .query_map(params![sucursal_id, exact_query, prefix_pattern, contains_pattern], |row| {
-            Ok(ProductoConStock {
-                id: row.get(0)?,
-                codigo_barras: row.get(1)?,
-                codigo_proveedor: row.get(2)?,
-                proveedor_id: row.get(3)?,
-                clave_producto: row.get(4)?,
-                descripcion: row.get(5)?,
-                marca: row.get(6)?,
-                categoria: row.get(7)?,
-                unidad: row.get(8)?,
-                precio_costo: row.get(9)?,
-                costo_promedio: row.get(10)?,
-                precio_venta: row.get(11)?,
-                sat_clave_prod_serv: row.get(12)?,
-                sat_clave_unidad: row.get(13)?,
-                sucursal_id: row.get(14)?,
-                stock: row.get(15)?,
-                stock_minimo: row.get(16)?,
-                precio_original: None,
-                precio_descontado: None,
-                nombre_promo: None,
-                promocion_id: None,
-                promo_tipo_descuento: None,
-                promo_valor: None,
-                precio_1: row.get(17)?,
-                precio_2: row.get(18)?,
-                precio_3: row.get(19)?,
-                precio_4: row.get(20)?,
-                mayoreo_apartir: row.get(21)?,
-                a_granel: row.get::<_, i64>(22)? == 1,
-                no_en_catalogo: row.get::<_, i64>(23)? == 1,
-                ventas_negativas: row.get::<_, i64>(24)? == 1,
-                caducidad: row.get(25)?,
-                fotos: row.get(26)?,
-                descripcion_catalogo: row.get(27)?,
-            })
-        })
+        .query_map(
+            params![sucursal_id, exact_query, prefix_pattern, contains_pattern],
+            map_producto_con_stock,
+        )
         .map_err(AppError::from)
         .map_err(to_command_error)?;
 
@@ -5407,9 +6485,9 @@ fn buscar_productos_por_sucursal(
 }
 
 #[tauri::command]
-fn get_productos_por_sucursal_page(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn get_productos_por_sucursal_page(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     sucursal_id: String,
     query: String,
     page: i64,
@@ -5417,11 +6495,29 @@ fn get_productos_por_sucursal_page(
 ) -> AppResult<ProductoInventarioPage> {
     let actor = current_session_user(&state_sesion)?;
     ensure_can_read_sucursal(&actor, &sucursal_id)?;
-
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
     let (page, page_size) = normalize_page_args(page, page_size);
+    let query = query.trim().to_string();
+    let pool = state_db.0.clone();
+    run_blocking_task(
+        "La consulta paginada de inventario por sucursal",
+        move || get_productos_por_sucursal_page_blocking(pool, sucursal_id, query, page, page_size),
+    )
+    .await
+}
+
+fn get_productos_por_sucursal_page_blocking(
+    pool: DbPool,
+    sucursal_id: String,
+    query: String,
+    page: i64,
+    page_size: i64,
+) -> AppResult<ProductoInventarioPage> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let offset = page * page_size;
-    let exact_query = query.trim().to_string();
+    let exact_query = query;
     let prefix_pattern = format!("{}%", exact_query);
     let contains_pattern = format!("%{}%", exact_query);
 
@@ -5491,7 +6587,43 @@ fn get_productos_por_sucursal_page(
             TRIM(COALESCE(p.sat_clave_unidad, '')),
             i.sucursal_id,
             i.stock,
-            i.stock_minimo
+            i.stock_minimo,
+            COALESCE(p.precio_1, 0),
+            COALESCE(p.precio_2, 0),
+            COALESCE(p.precio_3, 0),
+            COALESCE(p.precio_4, 0),
+            COALESCE(p.mayoreo_apartir, 0),
+            COALESCE(p.a_granel, 0),
+            COALESCE(p.no_en_catalogo, 0),
+            COALESCE(p.ventas_negativas, 0),
+            COALESCE(p.requiere_trazabilidad, 0),
+            p.caducidad,
+            TRIM(COALESCE(p.fotos, '')),
+            TRIM(COALESCE(p.descripcion_catalogo, '')),
+            COALESCE(NULLIF(i.precio_contratista, 0), p.precio_contratista),
+            COALESCE(NULLIF(i.precio_constructor, 0), p.precio_constructor),
+            COALESCE(NULLIF(i.precio_empresa, 0), p.precio_empresa),
+            TRIM(COALESCE(p.unidad_compra, '')),
+            TRIM(COALESCE(p.unidad_venta, '')),
+            COALESCE(NULLIF(p.factor_conversion, 0), 1.0),
+            TRIM(COALESCE(p.margen_mercado, '')),
+            COALESCE(p.caja_inner, 0),
+            COALESCE(p.caja_master, 0),
+            COALESCE(p.precio_base, 0),
+            COALESCE(p.precio_minimo_venta, 0),
+            COALESCE(p.es_alta_rotacion, 0),
+            COALESCE(p.precio_distribuidor_con_iva, 0),
+            COALESCE(p.precio_mayoreo_con_iva, 0),
+            COALESCE(p.precio_publico_con_iva, 0),
+            COALESCE(p.precio_medio_mayoreo_con_iva, 0),
+            COALESCE(p.precio_distribuidor_sin_iva, 0),
+            COALESCE(p.precio_mayoreo_sin_iva, 0),
+            COALESCE(p.precio_publico_sin_iva, 0),
+            COALESCE(p.precio_medio_mayoreo_sin_iva, 0),
+            TRIM(COALESCE(p.familia_codigo, '')),
+            TRIM(COALESCE(p.familia_descripcion, '')),
+            COALESCE(p.peso_kg, 0),
+            COALESCE(p.volumen_cm3, 0)
         FROM productos p
         INNER JOIN inventario_sucursal i ON i.producto_id = p.id
         WHERE i.sucursal_id = ?1
@@ -5519,7 +6651,43 @@ fn get_productos_por_sucursal_page(
             TRIM(COALESCE(p.sat_clave_unidad, '')),
             i.sucursal_id,
             i.stock,
-            i.stock_minimo
+            i.stock_minimo,
+            COALESCE(p.precio_1, 0),
+            COALESCE(p.precio_2, 0),
+            COALESCE(p.precio_3, 0),
+            COALESCE(p.precio_4, 0),
+            COALESCE(p.mayoreo_apartir, 0),
+            COALESCE(p.a_granel, 0),
+            COALESCE(p.no_en_catalogo, 0),
+            COALESCE(p.ventas_negativas, 0),
+            COALESCE(p.requiere_trazabilidad, 0),
+            p.caducidad,
+            TRIM(COALESCE(p.fotos, '')),
+            TRIM(COALESCE(p.descripcion_catalogo, '')),
+            COALESCE(NULLIF(i.precio_contratista, 0), p.precio_contratista),
+            COALESCE(NULLIF(i.precio_constructor, 0), p.precio_constructor),
+            COALESCE(NULLIF(i.precio_empresa, 0), p.precio_empresa),
+            TRIM(COALESCE(p.unidad_compra, '')),
+            TRIM(COALESCE(p.unidad_venta, '')),
+            COALESCE(NULLIF(p.factor_conversion, 0), 1.0),
+            TRIM(COALESCE(p.margen_mercado, '')),
+            COALESCE(p.caja_inner, 0),
+            COALESCE(p.caja_master, 0),
+            COALESCE(p.precio_base, 0),
+            COALESCE(p.precio_minimo_venta, 0),
+            COALESCE(p.es_alta_rotacion, 0),
+            COALESCE(p.precio_distribuidor_con_iva, 0),
+            COALESCE(p.precio_mayoreo_con_iva, 0),
+            COALESCE(p.precio_publico_con_iva, 0),
+            COALESCE(p.precio_medio_mayoreo_con_iva, 0),
+            COALESCE(p.precio_distribuidor_sin_iva, 0),
+            COALESCE(p.precio_mayoreo_sin_iva, 0),
+            COALESCE(p.precio_publico_sin_iva, 0),
+            COALESCE(p.precio_medio_mayoreo_sin_iva, 0),
+            TRIM(COALESCE(p.familia_codigo, '')),
+            TRIM(COALESCE(p.familia_descripcion, '')),
+            COALESCE(p.peso_kg, 0),
+            COALESCE(p.volumen_cm3, 0)
         FROM productos p
         INNER JOIN inventario_sucursal i ON i.producto_id = p.id
         WHERE i.sucursal_id = ?1
@@ -5557,51 +6725,26 @@ fn get_productos_por_sucursal_page(
         "
     };
 
-    let mut stmt = conn.prepare(sql).map_err(AppError::from).map_err(to_command_error)?;
-    let mapper = |row: &rusqlite::Row<'_>| {
-        Ok(ProductoConStock {
-            id: row.get(0)?,
-            codigo_barras: row.get(1)?,
-            codigo_proveedor: row.get(2)?,
-            proveedor_id: row.get(3)?,
-            clave_producto: row.get(4)?,
-            descripcion: row.get(5)?,
-            marca: row.get(6)?,
-            categoria: row.get(7)?,
-            unidad: row.get(8)?,
-            precio_costo: row.get(9)?,
-            costo_promedio: row.get(10)?,
-            precio_venta: row.get(11)?,
-            sat_clave_prod_serv: row.get(12)?,
-            sat_clave_unidad: row.get(13)?,
-            sucursal_id: row.get(14)?,
-            stock: row.get(15)?,
-            stock_minimo: row.get(16)?,
-            precio_original: None,
-            precio_descontado: None,
-            nombre_promo: None,
-            promocion_id: None,
-            promo_tipo_descuento: None,
-            promo_valor: None,
-            precio_1: 0.0,
-            precio_2: 0.0,
-            precio_3: 0.0,
-            precio_4: 0.0,
-            mayoreo_apartir: 0.0,
-            a_granel: false,
-            no_en_catalogo: false,
-            ventas_negativas: false,
-            caducidad: None,
-            fotos: String::new(),
-            descripcion_catalogo: String::new(),
-        })
-    };
+    let mut stmt = conn
+        .prepare(sql)
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let iter = if exact_query.is_empty() {
-        stmt.query_map(params![sucursal_id, page_size, offset], mapper)
+        stmt.query_map(
+            params![sucursal_id, page_size, offset],
+            map_producto_con_stock,
+        )
     } else {
         stmt.query_map(
-            params![sucursal_id, exact_query, prefix_pattern, contains_pattern, page_size, offset],
-            mapper,
+            params![
+                sucursal_id,
+                exact_query,
+                prefix_pattern,
+                contains_pattern,
+                page_size,
+                offset
+            ],
+            map_producto_con_stock,
         )
     }
     .map_err(AppError::from)
@@ -5618,43 +6761,69 @@ fn get_productos_por_sucursal_page(
 }
 
 #[tauri::command]
-fn asegurar_producto_venta_diversa(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn asegurar_producto_venta_diversa(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     sucursal_id: String,
 ) -> AppResult<ProductoConStock> {
     let user = require_admin_or_superadmin(&state_sesion)?;
     if !is_superadmin(&user) && user.sucursal_id != sucursal_id {
         return Err("No puedes crear venta rápida para otra sucursal.".to_string());
     }
+    let pool = state_db.0.clone();
+    run_blocking_task("La preparación del producto de venta diversa", move || {
+        asegurar_producto_venta_diversa_blocking(pool, sucursal_id)
+    })
+    .await
+}
 
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
-    conn.execute(
+fn asegurar_producto_venta_diversa_blocking(
+    pool: DbPool,
+    sucursal_id: String,
+) -> AppResult<ProductoConStock> {
+    let mut conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let tx = conn
+        .transaction()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    tx.execute(
         "
-        INSERT OR IGNORE INTO proveedores (
+        INSERT INTO proveedores (
             id, nombre, contacto_nombre, telefono, email, direccion, eliminado, sincronizado, updated_at
         ) VALUES (
             'PROVEEDOR-VENTA-DIVERSA', 'Proveedor interno venta diversa', '', '', '', '',
             0, 0, datetime('now')
         )
+        ON CONFLICT(id) DO UPDATE SET
+            eliminado = 0,
+            sincronizado = 0,
+            updated_at = datetime('now')
         ",
         [],
     )
     .map_err(|error| map_write_error(error, "proveedor interno"))
     .map_err(to_command_error)?;
 
-    conn.execute(
+    tx.execute(
         "
         INSERT INTO productos (
             id, codigo_barras, codigo_proveedor, proveedor_id, clave_producto, descripcion,
             marca, categoria, unidad, precio_costo, costo_promedio, precio_venta,
-            sat_clave_prod_serv, sat_clave_unidad, eliminado, sincronizado, updated_at
+            sat_clave_prod_serv, sat_clave_unidad, a_granel, no_en_catalogo,
+            ventas_negativas, requiere_trazabilidad, eliminado, sincronizado, updated_at
         ) VALUES (
             'VENTA-DIVERSA', 'VENTA-DIVERSA', 'VENTA-DIVERSA', 'PROVEEDOR-VENTA-DIVERSA',
             'VENTA_DIVERSA', 'Artículo diverso', 'Sin marca', 'Venta rápida', 'Pieza',
-            0, 0, 0, '01010101', 'H87', 0, 0, datetime('now')
+            0, 0, 0, '01010101', 'H87', 1, 1, 1, 0, 0, 0, datetime('now')
         )
         ON CONFLICT(id) DO UPDATE SET
+            a_granel = 1,
+            no_en_catalogo = 1,
+            ventas_negativas = 1,
+            requiere_trazabilidad = 0,
             eliminado = 0,
             sincronizado = 0,
             updated_at = datetime('now')
@@ -5664,16 +6833,17 @@ fn asegurar_producto_venta_diversa(
     .map_err(|error| map_write_error(error, "producto de venta diversa"))
     .map_err(to_command_error)?;
 
-    conn.execute(
+    tx.execute(
         "
         INSERT INTO inventario_sucursal (
             producto_id, sucursal_id, stock, stock_minimo, costo_promedio, precio_venta,
-            sincronizado, updated_at
+            eliminado, sincronizado, updated_at
         ) VALUES (
-            'VENTA-DIVERSA', ?1, 1000000, 0, 0, 0, 0, datetime('now')
+            'VENTA-DIVERSA', ?1, 1000000, 5, 0, 0, 0, 0, datetime('now')
         )
         ON CONFLICT(producto_id, sucursal_id) DO UPDATE SET
             stock = CASE WHEN inventario_sucursal.stock < 100000 THEN 1000000 ELSE inventario_sucursal.stock END,
+            eliminado = 0,
             sincronizado = 0,
             updated_at = datetime('now')
         ",
@@ -5681,6 +6851,9 @@ fn asegurar_producto_venta_diversa(
     )
     .map_err(|error| map_write_error(error, "inventario de venta diversa"))
     .map_err(to_command_error)?;
+    tx.commit()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
 
     Ok(ProductoConStock {
         id: "VENTA-DIVERSA".to_string(),
@@ -5699,7 +6872,8 @@ fn asegurar_producto_venta_diversa(
         sat_clave_unidad: "H87".to_string(),
         sucursal_id,
         stock: 1000000.0,
-        stock_minimo: 0.0,
+        stock_minimo: 5.0,
+        requiere_trazabilidad: false,
         precio_original: None,
         precio_descontado: None,
         nombre_promo: None,
@@ -5712,11 +6886,35 @@ fn asegurar_producto_venta_diversa(
         precio_4: 0.0,
         mayoreo_apartir: 0.0,
         a_granel: true,
-        no_en_catalogo: false,
+        no_en_catalogo: true,
         ventas_negativas: true,
         caducidad: None,
         fotos: String::new(),
         descripcion_catalogo: String::new(),
+        precio_contratista: 0.0,
+        precio_constructor: 0.0,
+        precio_empresa: 0.0,
+        unidad_compra: String::new(),
+        unidad_venta: String::new(),
+        factor_conversion: 1.0,
+        margen_mercado: String::new(),
+        caja_inner: 0.0,
+        caja_master: 0.0,
+        precio_base: 0.0,
+        precio_minimo_venta: 0.0,
+        es_alta_rotacion: false,
+        precio_distribuidor_con_iva: 0.0,
+        precio_mayoreo_con_iva: 0.0,
+        precio_publico_con_iva: 0.0,
+        precio_medio_mayoreo_con_iva: 0.0,
+        precio_distribuidor_sin_iva: 0.0,
+        precio_mayoreo_sin_iva: 0.0,
+        precio_publico_sin_iva: 0.0,
+        precio_medio_mayoreo_sin_iva: 0.0,
+        familia_codigo: String::new(),
+        familia_descripcion: String::new(),
+        peso_kg: 0.0,
+        volumen_cm3: 0.0,
     })
 }
 
@@ -5776,20 +6974,30 @@ fn validate_promocion_input(input: &PromocionInput) -> AppResult<()> {
         return Err("Las fechas de la promoción deben incluir fecha y hora.".to_string());
     }
     if input.fecha_fin <= input.fecha_inicio {
-        return Err("La fecha fin de la promoción debe ser posterior a la fecha de inicio.".to_string());
+        return Err(
+            "La fecha fin de la promoción debe ser posterior a la fecha de inicio.".to_string(),
+        );
     }
-    
+
     let has_producto = input.producto_id.is_some();
     let has_categoria = input.categoria_id.is_some();
     let has_marca = input.marca.is_some();
-    
+
     if !has_producto && !has_categoria && !has_marca {
-        return Err("Selecciona un producto, una categoría o una marca para la promoción.".to_string());
+        return Err(
+            "Selecciona un producto, una categoría o una marca para la promoción.".to_string(),
+        );
     }
-    
-    let active_targets = [has_producto, has_categoria, has_marca].iter().filter(|&&b| b).count();
+
+    let active_targets = [has_producto, has_categoria, has_marca]
+        .iter()
+        .filter(|&&b| b)
+        .count();
     if active_targets > 1 {
-        return Err("La promoción debe aplicar a producto, categoría o marca, pero solo a uno a la vez.".to_string());
+        return Err(
+            "La promoción debe aplicar a producto, categoría o marca, pero solo a uno a la vez."
+                .to_string(),
+        );
     }
 
     if input.sucursal_ids.is_empty() {
@@ -5817,7 +7025,9 @@ fn ensure_sucursales_exist(conn: &Connection, sucursal_ids: &[String]) -> AppRes
             .map_err(AppError::from)
             .map_err(to_command_error)?;
         if exists == 0 {
-            return Err(format!("La sucursal {sucursal_id} no existe o está eliminada."));
+            return Err(format!(
+                "La sucursal {sucursal_id} no existe o está eliminada."
+            ));
         }
     }
     Ok(())
@@ -5860,18 +7070,37 @@ fn validate_promocion_no_loss(
             .unwrap_or_default(),
     ));
 
-    let mut stmt = conn.prepare(&sql).map_err(AppError::from).map_err(to_command_error)?;
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let mut rows = stmt
         .query(params_from_iter(values.iter()))
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let mut checked = 0;
-    while let Some(row) = rows.next().map_err(AppError::from).map_err(to_command_error)? {
+    while let Some(row) = rows
+        .next()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?
+    {
         checked += 1;
-        let descripcion: String = row.get(0).map_err(AppError::from).map_err(to_command_error)?;
-        let sucursal: String = row.get(1).map_err(AppError::from).map_err(to_command_error)?;
-        let precio: f64 = row.get(2).map_err(AppError::from).map_err(to_command_error)?;
-        let costo: f64 = row.get(3).map_err(AppError::from).map_err(to_command_error)?;
+        let descripcion: String = row
+            .get(0)
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        let sucursal: String = row
+            .get(1)
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        let precio: f64 = row
+            .get(2)
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        let costo: f64 = row
+            .get(3)
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
         let precio_final = discounted_price(precio, &input.tipo_descuento, input.valor);
         if precio_final + 0.0001 < costo {
             return Err(format!(
@@ -5882,7 +7111,10 @@ fn validate_promocion_no_loss(
     }
 
     if checked == 0 {
-        return Err("La promoción no coincide con productos activos en las sucursales seleccionadas.".to_string());
+        return Err(
+            "La promoción no coincide con productos activos en las sucursales seleccionadas."
+                .to_string(),
+        );
     }
     Ok(())
 }
@@ -5904,12 +7136,23 @@ fn get_promocion_sucursal_ids(conn: &Connection, promocion_id: &str) -> AppResul
 }
 
 #[tauri::command]
-fn get_promociones(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn get_promociones(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
 ) -> AppResult<Vec<Promocion>> {
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
     let actor = require_admin_or_superadmin(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de promociones", move || {
+        get_promociones_blocking(pool, actor)
+    })
+    .await
+}
+
+fn get_promociones_blocking(pool: DbPool, actor: Usuario) -> AppResult<Vec<Promocion>> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let mut sql = String::from(
         "
         SELECT DISTINCT pr.id, pr.nombre, pr.tipo_descuento, pr.valor, pr.fecha_inicio, pr.fecha_fin,
@@ -5927,7 +7170,10 @@ fn get_promociones(
     }
     sql.push_str(" ORDER BY pr.fecha_inicio DESC, pr.nombre");
 
-    let mut stmt = conn.prepare(&sql).map_err(AppError::from).map_err(to_command_error)?;
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let iter = stmt
         .query_map(params_from_iter(params_vec.iter()), |row| {
             let activo_int: i64 = row.get(6)?;
@@ -5953,21 +7199,75 @@ fn get_promociones(
 
     let mut promociones = Vec::new();
     for item in iter {
-        let mut promo = item.map_err(AppError::from).map_err(to_command_error)?;
-        promo.sucursal_ids = get_promocion_sucursal_ids(&conn, &promo.id)?;
-        promociones.push(promo);
+        promociones.push(item.map_err(AppError::from).map_err(to_command_error)?);
+    }
+    drop(stmt);
+
+    let mut sucursales_por_promocion = std::collections::HashMap::<String, Vec<String>>::new();
+    let mut relation_sql = String::from(
+        "
+        SELECT ps.promocion_id, ps.sucursal_id
+        FROM promocion_sucursales ps
+        INNER JOIN promociones pr ON pr.id = ps.promocion_id
+        WHERE ps.eliminado = 0
+          AND pr.eliminado = 0
+        ",
+    );
+    let mut relation_params: Vec<String> = Vec::new();
+    if !is_superadmin(&actor) {
+        relation_sql.push_str(" AND ps.sucursal_id = ?1");
+        relation_params.push(actor.sucursal_id);
+    }
+    relation_sql.push_str(" ORDER BY ps.promocion_id, ps.sucursal_id");
+    let mut relation_stmt = conn
+        .prepare(&relation_sql)
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let relation_iter = relation_stmt
+        .query_map(params_from_iter(relation_params.iter()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    for relation in relation_iter {
+        let (promocion_id, sucursal_id) =
+            relation.map_err(AppError::from).map_err(to_command_error)?;
+        sucursales_por_promocion
+            .entry(promocion_id)
+            .or_default()
+            .push(sucursal_id);
+    }
+    for promocion in &mut promociones {
+        promocion.sucursal_ids = sucursales_por_promocion
+            .remove(&promocion.id)
+            .unwrap_or_default();
     }
     Ok(promociones)
 }
 
 #[tauri::command]
-fn get_productos_para_promociones(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn get_productos_para_promociones(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     sucursal_ids: Vec<String>,
 ) -> AppResult<Vec<ProductoPromocionPrecio>> {
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
     let actor = require_admin_or_superadmin(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de productos para promociones", move || {
+        get_productos_para_promociones_blocking(pool, actor, sucursal_ids)
+    })
+    .await
+}
+
+fn get_productos_para_promociones_blocking(
+    pool: DbPool,
+    actor: Usuario,
+    sucursal_ids: Vec<String>,
+) -> AppResult<Vec<ProductoPromocionPrecio>> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let scoped_ids = if is_superadmin(&actor) {
         if sucursal_ids.is_empty() {
             let mut stmt = conn
@@ -6000,13 +7300,13 @@ fn get_productos_para_promociones(
         "
         SELECT
             p.id,
-            p.codigo_barras,
-            p.codigo_proveedor,
-            p.clave_producto,
+            TRIM(COALESCE(p.codigo_barras, '')),
+            TRIM(COALESCE(p.codigo_proveedor, '')),
+            TRIM(COALESCE(p.clave_producto, '')),
             p.descripcion,
-            p.marca,
-            p.categoria,
-            p.unidad,
+            TRIM(COALESCE(p.marca, '')),
+            TRIM(COALESCE(p.categoria, '')),
+            TRIM(COALESCE(p.unidad, '')),
             MIN(COALESCE(NULLIF(i.costo_promedio, 0), NULLIF(p.costo_promedio, 0), p.precio_costo)) AS precio_costo_min,
             MAX(COALESCE(NULLIF(i.costo_promedio, 0), NULLIF(p.costo_promedio, 0), p.precio_costo)) AS precio_costo_max,
             MIN(COALESCE(NULLIF(i.precio_venta, 0), p.precio_venta)) AS precio_venta_min,
@@ -6023,7 +7323,10 @@ fn get_productos_para_promociones(
         "
     );
 
-    let mut stmt = conn.prepare(&sql).map_err(AppError::from).map_err(to_command_error)?;
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let iter = stmt
         .query_map(params_from_iter(scoped_ids.iter()), |row| {
             let precio_costo_min: f64 = row.get(8)?;
@@ -6059,27 +7362,45 @@ fn get_productos_para_promociones(
 }
 
 #[tauri::command]
-fn guardar_promocion(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn guardar_promocion(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     promocion: PromocionInput,
 ) -> AppResult<()> {
     let promocion = normalize_promocion_input(promocion);
     validate_promocion_input(&promocion)?;
     let actor = require_admin_or_superadmin(&state_sesion)?;
     let sucursal_ids = scoped_promocion_sucursales(&actor, &promocion.sucursal_ids);
-    let mut conn = get_conn(&state_db).map_err(to_command_error)?;
-    ensure_sucursales_exist(&conn, &sucursal_ids)?;
-    validate_promocion_no_loss(&conn, &promocion, &sucursal_ids)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("El guardado de promoción", move || {
+        guardar_promocion_blocking(pool, actor, promocion, sucursal_ids)
+    })
+    .await
+}
 
+fn guardar_promocion_blocking(
+    pool: DbPool,
+    actor: Usuario,
+    promocion: PromocionInput,
+    sucursal_ids: Vec<String>,
+) -> AppResult<()> {
+    let mut conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let tx = conn
+        .transaction()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    ensure_sucursales_exist(&tx, &sucursal_ids)?;
+    validate_promocion_no_loss(&tx, &promocion, &sucursal_ids)?;
     if !is_superadmin(&actor) {
-        let current_ids = get_promocion_sucursal_ids(&conn, &promocion.id).unwrap_or_default();
+        let current_ids = get_promocion_sucursal_ids(&tx, &promocion.id)?;
         if !current_ids.is_empty() && !current_ids.iter().all(|id| id == &actor.sucursal_id) {
             return Err("Operación inválida: un administrador solo puede modificar promociones de su sucursal.".to_string());
         }
     }
 
-    let tx = conn.transaction().map_err(AppError::from).map_err(to_command_error)?;
     tx.execute(
         "
         INSERT INTO promociones (
@@ -6144,25 +7465,45 @@ fn guardar_promocion(
         .map_err(to_command_error)?;
     }
 
-    tx.commit().map_err(AppError::from).map_err(to_command_error)?;
+    tx.commit()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     Ok(())
 }
 
 #[tauri::command]
-fn eliminar_promocion(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn eliminar_promocion(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     id: String,
 ) -> AppResult<()> {
-    let mut conn = get_conn(&state_db).map_err(to_command_error)?;
     let actor = require_admin_or_superadmin(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La eliminación de promoción", move || {
+        eliminar_promocion_blocking(pool, actor, id)
+    })
+    .await
+}
+
+fn eliminar_promocion_blocking(pool: DbPool, actor: Usuario, id: String) -> AppResult<()> {
+    let mut conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let tx = conn
+        .transaction()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     if !is_superadmin(&actor) {
-        let current_ids = get_promocion_sucursal_ids(&conn, &id)?;
-        if current_ids.is_empty() || !current_ids.iter().all(|sucursal_id| sucursal_id == &actor.sucursal_id) {
+        let current_ids = get_promocion_sucursal_ids(&tx, &id)?;
+        if current_ids.is_empty()
+            || !current_ids
+                .iter()
+                .all(|sucursal_id| sucursal_id == &actor.sucursal_id)
+        {
             return Err("Operación inválida: un administrador solo puede eliminar promociones de su sucursal.".to_string());
         }
     }
-    let tx = conn.transaction().map_err(AppError::from).map_err(to_command_error)?;
     let affected = tx
         .execute(
             "UPDATE promociones SET eliminado = 1, activo = 0, sincronizado = 0, updated_at = datetime('now') WHERE id = ?1 AND eliminado = 0",
@@ -6186,14 +7527,380 @@ fn eliminar_promocion(
     )
     .map_err(|error| map_write_error(error, "sucursales de promoción"))
     .map_err(to_command_error)?;
-    tx.commit().map_err(AppError::from).map_err(to_command_error)?;
+    tx.commit()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     Ok(())
 }
 
 #[tauri::command]
-fn importar_datos_universal_visual(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn importar_catalogo_truper(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    ruta_catalogo: String,
+    ruta_catalogo_dun: Option<String>,
+    sucursal_id: String,
+) -> AppResult<ImportarCatalogoResult> {
+    require_admin_or_superadmin(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La importación del catálogo Truper", move || {
+        importar_catalogo_truper_blocking(pool, ruta_catalogo, ruta_catalogo_dun, sucursal_id)
+    })
+    .await
+}
+
+fn importar_catalogo_truper_blocking(
+    pool: DbPool,
+    ruta_catalogo: String,
+    ruta_catalogo_dun: Option<String>,
+    sucursal_id: String,
+) -> AppResult<ImportarCatalogoResult> {
+    use std::collections::HashMap;
+    let inicio = std::time::Instant::now();
+
+    let mut conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+
+    let catalogo_content = read_csv_file_to_utf8(&ruta_catalogo)
+        .map_err(|e| format!("{e}"))?;
+    let mut reader = csv::ReaderBuilder::new()
+        .flexible(true)
+        .delimiter(b',')
+        .from_reader(catalogo_content.as_bytes());
+
+    let headers: Vec<String> = reader
+        .headers()
+        .map_err(|e| format!("No se pudieron leer encabezados: {e}"))?
+        .iter()
+        .map(|h| h.trim().to_string())
+        .collect();
+
+    let col: HashMap<String, usize> = headers.iter().enumerate().map(|(i, h)| (h.clone(), i)).collect();
+
+    for required in &["código", "descripción"] {
+        if !col.contains_key(*required) {
+            return Err(format!(
+                "Columna requerida '{}' no encontrada en catalogo.csv. Encabezados: {:?}",
+                required, headers
+            ));
+        }
+    }
+
+    let tx = conn.transaction()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+
+    let branch_exists: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM sucursales WHERE id = ?1 AND eliminado = 0",
+        [&sucursal_id],
+        |row| row.get(0),
+    ).map_err(AppError::from).map_err(to_command_error)?;
+    if branch_exists == 0 {
+        return Err("La sucursal seleccionada no existe o está eliminada.".to_string());
+    }
+
+    let truper_provider_id = ensure_import_catalog(&tx, "proveedores", "PROV", "Truper")
+        .map_err(|e| format!("No se pudo asegurar el proveedor Truper: {e}"))?;
+
+    let mut prod_stmt = tx.prepare(
+        "INSERT INTO productos (
+            id, codigo_barras, codigo_proveedor, proveedor_id, clave_producto,
+            descripcion, marca, categoria, unidad, precio_costo, costo_promedio,
+            precio_venta, precio_1, precio_2, precio_3, precio_4, mayoreo_apartir,
+            unidad_compra, unidad_venta, factor_conversion,
+            margen_mercado, caja_inner, caja_master, precio_base, precio_minimo_venta, es_alta_rotacion,
+            precio_distribuidor_con_iva, precio_mayoreo_con_iva, precio_publico_con_iva, precio_medio_mayoreo_con_iva,
+            precio_distribuidor_sin_iva, precio_mayoreo_sin_iva, precio_publico_sin_iva, precio_medio_mayoreo_sin_iva,
+            familia_codigo, familia_descripcion, peso_kg, volumen_cm3,
+            sat_clave_prod_serv, sat_clave_unidad,
+            requiere_trazabilidad, descripcion_catalogo, sincronizado, updated_at, eliminado
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+            ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32,
+            ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, 0, ?41, 0, datetime('now'), 0
+        ) ON CONFLICT(id) DO UPDATE SET
+            codigo_barras = excluded.codigo_barras,
+            codigo_proveedor = excluded.codigo_proveedor,
+            proveedor_id = excluded.proveedor_id,
+            clave_producto = excluded.clave_producto,
+            descripcion = excluded.descripcion,
+            marca = excluded.marca,
+            categoria = excluded.categoria,
+            unidad = excluded.unidad,
+            precio_costo = excluded.precio_costo,
+            costo_promedio = excluded.costo_promedio,
+            precio_venta = excluded.precio_venta,
+            precio_1 = excluded.precio_1,
+            precio_2 = excluded.precio_2,
+            precio_3 = excluded.precio_3,
+            precio_4 = excluded.precio_4,
+            mayoreo_apartir = excluded.mayoreo_apartir,
+            unidad_compra = excluded.unidad_compra,
+            unidad_venta = excluded.unidad_venta,
+            factor_conversion = excluded.factor_conversion,
+            margen_mercado = excluded.margen_mercado,
+            caja_inner = excluded.caja_inner,
+            caja_master = excluded.caja_master,
+            precio_base = excluded.precio_base,
+            precio_minimo_venta = excluded.precio_minimo_venta,
+            es_alta_rotacion = excluded.es_alta_rotacion,
+            precio_distribuidor_con_iva = excluded.precio_distribuidor_con_iva,
+            precio_mayoreo_con_iva = excluded.precio_mayoreo_con_iva,
+            precio_publico_con_iva = excluded.precio_publico_con_iva,
+            precio_medio_mayoreo_con_iva = excluded.precio_medio_mayoreo_con_iva,
+            precio_distribuidor_sin_iva = excluded.precio_distribuidor_sin_iva,
+            precio_mayoreo_sin_iva = excluded.precio_mayoreo_sin_iva,
+            precio_publico_sin_iva = excluded.precio_publico_sin_iva,
+            precio_medio_mayoreo_sin_iva = excluded.precio_medio_mayoreo_sin_iva,
+            familia_codigo = excluded.familia_codigo,
+            familia_descripcion = excluded.familia_descripcion,
+            peso_kg = excluded.peso_kg,
+            volumen_cm3 = excluded.volumen_cm3,
+            sat_clave_prod_serv = excluded.sat_clave_prod_serv,
+            sat_clave_unidad = excluded.sat_clave_unidad,
+            requiere_trazabilidad = excluded.requiere_trazabilidad,
+            descripcion_catalogo = excluded.descripcion_catalogo,
+            eliminado = 0, sincronizado = 0, updated_at = datetime('now')"
+    ).map_err(AppError::from).map_err(to_command_error)?;
+
+    let mut total_leidos = 0usize;
+    let mut insertados = 0usize;
+    let mut actualizados = 0usize;
+    let mut errores: Vec<String> = Vec::new();
+
+    for result in reader.records() {
+        total_leidos += 1;
+        let record = match result {
+            Ok(r) => r,
+            Err(e) => {
+                errores.push(format!("Fila {}: error de lectura: {e}", total_leidos + 1));
+                continue;
+            }
+        };
+
+        let codigo = csv_value(&record, &col, "código");
+        if codigo.is_empty() {
+            errores.push(format!("Fila {}: código vacío", total_leidos + 1));
+            continue;
+        }
+
+        let descripcion = csv_value(&record, &col, "descripción");
+        if descripcion.is_empty() {
+            errores.push(format!("Fila {} ({}): descripción vacía", total_leidos + 1, codigo));
+            continue;
+        }
+
+        let c_val = |field: &str| -> f64 {
+            col.get(field)
+                .and_then(|&i| record.get(i))
+                .and_then(|v| {
+                    let t = v.trim();
+                    if t.is_empty() { None } else { t.replace(',', ".").parse::<f64>().ok() }
+                })
+                .unwrap_or(0.0)
+        };
+
+        let s_val = |field: &str| -> String {
+            col.get(field)
+                .and_then(|&i| record.get(i))
+                .map(|v| v.trim().to_string())
+                .unwrap_or_default()
+        };
+
+        let i_val = |field: &str| -> i64 {
+            let v = s_val(field);
+            v.parse::<i64>().unwrap_or(0)
+        };
+
+        let marca_name = s_val("Marca");
+        let categoria_name = s_val("Descripción Familia");
+        let unidad_name = s_val("unidad");
+        let _ = ensure_import_catalog(&tx, "marcas", "IMPORT-MARCA", &marca_name)
+            .map_err(|e| errores.push(format!("Marca ({marca_name}): {e}")));
+        let _ = ensure_import_catalog(&tx, "categorias", "IMPORT-CAT", &categoria_name)
+            .map_err(|e| errores.push(format!("Categoría ({categoria_name}): {e}")));
+        let unidad_id = ensure_import_catalog(&tx, "unidades", "IMPORT-UNI", &unidad_name)
+            .map_err(|e| errores.push(format!("Unidad ({unidad_name}): {e}")))
+            .unwrap_or_else(|_| String::new());
+        let unidad_sat = if unidad_id.is_empty() {
+            "H87".to_string()
+        } else {
+            tx.query_row(
+                "SELECT clave_sat FROM unidades WHERE id = ?1 AND eliminado = 0",
+                [&unidad_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?
+            .filter(|v| v.len() == 3)
+            .unwrap_or_else(|| "H87".to_string())
+        };
+
+        let producto_id = catalog_id("CSV-PROD", &codigo);
+        let precio_dci = c_val("precio distribuidor con IVA");
+        let precio_pci = c_val("precio público con IVA");
+        let precio_mm = c_val("Precio Medio Mayoreo con IVA");
+        let precio_may = c_val("precio mayoreo con IVA");
+        let mut tier: Vec<f64> = vec![precio_mm, precio_may, precio_dci]
+            .into_iter()
+            .filter(|&p| p > 0.0 && (p - precio_pci).abs() > 0.001)
+            .collect();
+        tier.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let p1 = tier.first().copied().unwrap_or(0.0);
+        let p2 = tier.get(1).copied().unwrap_or(0.0);
+        let p3 = tier.get(2).copied().unwrap_or(0.0);
+        let p4 = 0.0;
+        let inner_qty = c_val("caja");
+        let master_qty = c_val("master");
+        let mayoreo_apartir_val = if inner_qty > 0.0 { inner_qty }
+            else if master_qty > 0.0 { (master_qty / 2.0).max(1.0) }
+            else { 12.0 };
+        let (unidad_compra_val, factor_conversion_val) = if master_qty > 0.0 {
+            ("Master".to_string(), master_qty)
+        } else if inner_qty > 0.0 {
+            ("Inner".to_string(), inner_qty)
+        } else {
+            (unidad_name.clone(), 1.0)
+        };
+        let prod_res = prod_stmt.execute(params![
+            producto_id,
+            if s_val("ean").is_empty() { None::<String> } else { Some(s_val("ean")) },
+            codigo.as_str(),
+            truper_provider_id.as_str(),
+            s_val("clave"),
+            descripcion.as_str(),
+            marca_name,
+            categoria_name,
+            unidad_name,
+            precio_dci,
+            precio_dci,
+            precio_pci,
+            p1, p2, p3, p4,
+            mayoreo_apartir_val,
+            unidad_compra_val,
+            unidad_name.clone(),
+            factor_conversion_val,
+            s_val("margen de mercado"),
+            c_val("caja"),
+            c_val("master"),
+            c_val("precio"),
+            c_val("precio mínimo de venta"),
+            i_val("alta rotación"),
+            c_val("precio distribuidor con IVA"),
+            c_val("precio mayoreo con IVA"),
+            c_val("precio público con IVA"),
+            c_val("Precio Medio Mayoreo con IVA"),
+            c_val("precio distribuidor sin IVA"),
+            c_val("precio mayoreo sin IVA"),
+            c_val("precio público sin IVA"),
+            c_val("Precio Medio Mayoreo sin IVA"),
+            s_val("Familia"),
+            s_val("Descripción Familia"),
+            c_val("Peso[Kg]"),
+            c_val("Volumen[cm3]"),
+            s_val("Codigo SAT"),
+            unidad_sat,
+            s_val("Descripcion SAT"),
+        ])
+        .map_err(|e| errores.push(format!("Producto {}: error BD: {e}", codigo)));
+        match prod_res {
+            Ok(1) => insertados += 1,
+            Ok(_) => actualizados += 1,
+            Err(_) => {}
+        }
+    }
+
+    drop(prod_stmt);
+
+    let mut dun_insertados = 0usize;
+    let mut dun_actualizados = 0usize;
+
+    if let Some(ref dun_path) = ruta_catalogo_dun {
+        let dun_content = read_csv_file_to_utf8(dun_path)
+            .map_err(|e| format!("{e}"))?;
+        let mut dun_reader = csv::ReaderBuilder::new()
+            .flexible(true)
+            .delimiter(b',')
+            .from_reader(dun_content.as_bytes());
+
+        let dun_headers: Vec<String> = dun_reader
+            .headers()
+            .map_err(|e| format!("Error leyendo encabezados catalogoDun.csv: {e}"))?
+            .iter()
+            .map(|h| h.trim().to_string())
+            .collect();
+
+        let dun_cols: HashMap<String, usize> = dun_headers.iter().enumerate().map(|(i, h)| (h.clone(), i)).collect();
+
+        if dun_cols.contains_key("codigo") || dun_cols.contains_key("Código") {
+            let mut dun_stmt = tx.prepare(
+                "INSERT INTO catalogo_dun (codigo, dun14_inner, dun14_master,
+                    sincronizado, updated_at, eliminado
+                ) VALUES (?1, ?2, ?3, 0, datetime('now'), 0)
+                ON CONFLICT(codigo) DO UPDATE SET
+                    dun14_inner = excluded.dun14_inner,
+                    dun14_master = excluded.dun14_master,
+                    eliminado = 0, sincronizado = 0, updated_at = datetime('now')"
+            ).map_err(AppError::from).map_err(to_command_error)?;
+
+            let mut check_stmt = tx.prepare(
+                "SELECT 1 FROM catalogo_dun WHERE codigo = ?1"
+            ).map_err(AppError::from).map_err(to_command_error)?;
+
+            for result in dun_reader.records() {
+                let record = match result {
+                    Ok(r) => r,
+                    Err(_) => continue,
+                };
+                let codigo = csv_value(&record, &dun_cols, "codigo");
+                let (code, inner, master) = if codigo.is_empty() {
+                    let codigo_alt = csv_value(&record, &dun_cols, "Código");
+                    if codigo_alt.is_empty() { continue; }
+                    (codigo_alt,
+                        csv_value(&record, &dun_cols, "DUN-14 Inner"),
+                        csv_value(&record, &dun_cols, "DUN-14 Master"))
+                } else {
+                    (codigo,
+                        csv_value(&record, &dun_cols, "DUN-14 Inner"),
+                        csv_value(&record, &dun_cols, "DUN-14 Master"))
+                };
+                let exists = check_stmt.query_row(params![&code], |_| Ok(()),).is_ok();
+                let _ = dun_stmt.execute(params![&code, inner, master]);
+                if exists {
+                    dun_actualizados += 1;
+                } else {
+                    dun_insertados += 1;
+                }
+            }
+            drop(dun_stmt);
+            drop(check_stmt);
+        }
+    }
+
+    tx.commit()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+
+    let duracion_ms = inicio.elapsed().as_millis() as u64;
+
+    Ok(ImportarCatalogoResult {
+        total_leidos,
+        insertados,
+        actualizados,
+        dun_insertados,
+        dun_actualizados,
+        errores,
+        duracion_ms,
+    })
+}
+
+#[tauri::command]
+async fn importar_datos_universal_visual(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     payload: ImportarDatosUniversalInput,
 ) -> AppResult<ImportarDatosUniversalResult> {
     require_admin_or_superadmin(&state_sesion)?;
@@ -6201,632 +7908,46 @@ fn importar_datos_universal_visual(
         return Err("No hay filas para importar.".to_string());
     }
 
-    let destino = normalize_upper_trim(&payload.destino);
-    let mut conn = get_conn(&state_db).map_err(to_command_error)?;
-    let tx = conn.transaction().map_err(AppError::from).map_err(to_command_error)?;
-    let mut registros_upsertados = 0usize;
-    let mut omitidos = 0usize;
-
-    for (index, row) in payload.rows.iter().enumerate() {
-        match destino.as_str() {
-            "CLIENTES" => {
-                let nombre = json_value_text(row, &["nombre", "cliente", "razonSocial", "razon_social"]);
-                if nombre.trim().is_empty() {
-                    omitidos += 1;
-                    continue;
-                }
-                let id_raw = json_value_text(row, &["id", "clienteId", "cliente_id", "clave"]);
-                let id = if id_raw.trim().is_empty() {
-                    legacy_catalog_id("IMPORT-CLI", &format!("{}-{}", nombre, index + 1))
-                } else {
-                    legacy_catalog_id("IMPORT-CLI", &id_raw)
-                };
-                let telefono = normalize_plain_trim(&json_value_text(row, &["telefono", "tel", "celular", "phone"]));
-                let direccion = normalize_title_trim(&json_value_text(row, &["direccion", "domicilio", "address"]));
-                let limite_credito = json_value_number(row, &["limiteCredito", "limite_credito", "credito"]);
-                let saldo_deudor = json_value_number(row, &["saldoDeudor", "saldo_deudor", "saldo"]);
-                tx.execute(
-                    "
-                    INSERT INTO clientes (id, nombre, telefono, direccion, limite_credito, saldo_deudor, sincronizado, updated_at, eliminado)
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, datetime('now'), 0)
-                    ON CONFLICT(id) DO UPDATE SET
-                        nombre = excluded.nombre,
-                        telefono = excluded.telefono,
-                        direccion = excluded.direccion,
-                        limite_credito = excluded.limite_credito,
-                        saldo_deudor = excluded.saldo_deudor,
-                        eliminado = 0,
-                        sincronizado = 0,
-                        updated_at = datetime('now')
-                    ",
-                    params![id, normalize_title_trim(&nombre), telefono, direccion, limite_credito.max(0.0), saldo_deudor.max(0.0)],
-                )
-                .map_err(|error| map_write_error(error, "cliente"))
-                .map_err(to_command_error)?;
-                registros_upsertados += 1;
-            }
-            "PROVEEDORES" => {
-                let nombre = json_value_text(row, &["nombre", "proveedor", "razonSocial", "razon_social"]);
-                if nombre.trim().is_empty() {
-                    omitidos += 1;
-                    continue;
-                }
-                let id_raw = json_value_text(row, &["id", "proveedorId", "proveedor_id", "clave"]);
-                let id = if id_raw.trim().is_empty() {
-                    legacy_catalog_id("IMPORT-PROV", &format!("{}-{}", nombre, index + 1))
-                } else {
-                    legacy_catalog_id("IMPORT-PROV", &id_raw)
-                };
-                let contacto = normalize_title_trim(&json_value_text(row, &["contactoNombre", "contacto_nombre", "contacto", "encargado"]));
-                let telefono = normalize_plain_trim(&json_value_text(row, &["telefono", "tel", "celular", "phone"]));
-                let email = normalize_email_trim(&json_value_text(row, &["email", "correo", "mail"]));
-                let direccion = normalize_title_trim(&json_value_text(row, &["direccion", "domicilio", "address"]));
-                tx.execute(
-                    "
-                    INSERT INTO proveedores (id, nombre, contacto_nombre, telefono, email, direccion, sincronizado, updated_at, eliminado)
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, datetime('now'), 0)
-                    ON CONFLICT(id) DO UPDATE SET
-                        nombre = excluded.nombre,
-                        contacto_nombre = excluded.contacto_nombre,
-                        telefono = excluded.telefono,
-                        email = excluded.email,
-                        direccion = excluded.direccion,
-                        eliminado = 0,
-                        sincronizado = 0,
-                        updated_at = datetime('now')
-                    ",
-                    params![id, normalize_title_trim(&nombre), contacto, telefono, email, direccion],
-                )
-                .map_err(|error| map_write_error(error, "proveedor"))
-                .map_err(to_command_error)?;
-                registros_upsertados += 1;
-            }
-            "MARCAS" | "CATEGORIAS" => {
-                let nombre = json_value_text(row, &["nombre", "marca", "categoria", "descripcion"]);
-                if nombre.trim().is_empty() {
-                    omitidos += 1;
-                    continue;
-                }
-                let table = if destino == "MARCAS" { "marcas" } else { "categorias" };
-                let prefix = if destino == "MARCAS" { "IMPORT-MARCA" } else { "IMPORT-CAT" };
-                let id_raw = json_value_text(row, &["id", "clave"]);
-                let id = if id_raw.trim().is_empty() {
-                    legacy_catalog_id(prefix, &nombre)
-                } else {
-                    legacy_catalog_id(prefix, &id_raw)
-                };
-                tx.execute(
-                    &format!(
-                        "
-                        INSERT INTO {table} (id, nombre, sincronizado, updated_at, eliminado)
-                        VALUES (?1, ?2, 0, datetime('now'), 0)
-                        ON CONFLICT(id) DO UPDATE SET
-                            nombre = excluded.nombre,
-                            eliminado = 0,
-                            sincronizado = 0,
-                            updated_at = datetime('now')
-                        "
-                    ),
-                    params![id, normalize_title_trim(&nombre)],
-                )
-                .map_err(|error| map_write_error(error, table))
-                .map_err(to_command_error)?;
-                registros_upsertados += 1;
-            }
-            "UNIDADES" => {
-                let nombre = json_value_text(row, &["nombre", "unidad", "descripcion"]);
-                if nombre.trim().is_empty() {
-                    omitidos += 1;
-                    continue;
-                }
-                let id_raw = json_value_text(row, &["id", "clave"]);
-                let id = if id_raw.trim().is_empty() {
-                    legacy_catalog_id("IMPORT-UNI", &nombre)
-                } else {
-                    legacy_catalog_id("IMPORT-UNI", &id_raw)
-                };
-                let clave_sat = normalize_upper_trim(&json_value_text(row, &["claveSat", "clave_sat", "satClaveUnidad", "sat_clave_unidad"]));
-                let clave_sat = if clave_sat.len() == 3 { clave_sat } else { "H87".to_string() };
-                tx.execute(
-                    "
-                    INSERT INTO unidades (id, nombre, clave_sat, sincronizado, updated_at, eliminado)
-                    VALUES (?1, ?2, ?3, 0, datetime('now'), 0)
-                    ON CONFLICT(id) DO UPDATE SET
-                        nombre = excluded.nombre,
-                        clave_sat = excluded.clave_sat,
-                        eliminado = 0,
-                        sincronizado = 0,
-                        updated_at = datetime('now')
-                    ",
-                    params![id, normalize_title_trim(&nombre), clave_sat],
-                )
-                .map_err(|error| map_write_error(error, "unidad"))
-                .map_err(to_command_error)?;
-                registros_upsertados += 1;
-            }
-            _ => {
-                return Err("Destino no soportado por el importador universal.".to_string());
-            }
-        }
-    }
-
-    tx.commit().map_err(AppError::from).map_err(to_command_error)?;
-    Ok(ImportarDatosUniversalResult {
-        destino,
-        total_leidos: payload.rows.len(),
-        registros_upsertados,
-        omitidos,
+    let pool = state_db.0.clone();
+    run_blocking_task("La importación de datos", move || {
+        importar_datos_universal_visual_blocking(pool, payload)
     })
+    .await
 }
 
-fn csv_value(record: &csv::StringRecord, column_indexes: &HashMap<String, usize>, field: &str) -> String {
-    column_indexes
-        .get(field)
-        .and_then(|index| record.get(*index))
-        .map(normalize_plain_trim)
-        .unwrap_or_default()
-}
-
-fn csv_money_value(record: &csv::StringRecord, column_indexes: &HashMap<String, usize>, field: &str) -> f64 {
-    let raw = csv_value(record, column_indexes, field);
-    if raw.is_empty() {
-        return 0.0;
-    }
-    let clean = if raw.rfind(',') > raw.rfind('.') {
-        raw.replace('.', "").replace(',', ".")
-    } else {
-        raw.replace(',', "")
-    }
-    .replace('$', "")
-    .trim()
-    .to_string();
-    clean.parse::<f64>().unwrap_or(0.0).max(0.0)
-}
-
-fn csv_relation_value(
-    record: &csv::StringRecord,
-    column_indexes: &HashMap<String, usize>,
-    relation_maps: &HashMap<String, HashMap<String, String>>,
-    field: &str,
-) -> String {
-    let raw = csv_value(record, column_indexes, field);
-    relation_maps
-        .get(field)
-        .and_then(|map| map.get(&raw))
-        .cloned()
-        .unwrap_or(raw)
-}
-
-fn sniff_csv_delimiter(file_path: &str) -> u8 {
-    let mut buffer = String::new();
-    if let Ok(mut file) = File::open(file_path) {
-        let mut bytes = vec![0u8; 8192];
-        if let Ok(size) = file.read(&mut bytes) {
-            buffer = String::from_utf8_lossy(&bytes[..size]).to_string();
-        }
-    }
-    let first_line = buffer
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or_default();
-    let comma = first_line.matches(',').count();
-    let semicolon = first_line.matches(';').count();
-    let tab = first_line.matches('\t').count();
-    if semicolon >= comma && semicolon >= tab && semicolon > 0 {
-        b';'
-    } else if tab >= comma && tab >= semicolon && tab > 0 {
-        b'\t'
-    } else {
-        b','
-    }
-}
-
-fn resolve_csv_delimiter(file_path: &str, delimiter: &str) -> u8 {
-    match delimiter.trim().to_uppercase().as_str() {
-        "PUNTO_COMA" | "SEMICOLON" | ";" => b';',
-        "TAB" | "TABULADOR" => b'\t',
-        "COMA" | "COMMA" | "," => b',',
-        _ => sniff_csv_delimiter(file_path),
-    }
-}
-
-fn delimiter_label(delimiter: u8) -> String {
-    match delimiter {
-        b';' => "PUNTO_COMA".to_string(),
-        b'\t' => "TAB".to_string(),
-        _ => "COMA".to_string(),
-    }
-}
-
-fn ensure_import_catalog(tx: &Transaction<'_>, table: &str, prefix: &str, name: &str) -> Result<String, AppError> {
-    let clean_name = normalize_title_trim(name);
-    let final_name = if clean_name.is_empty() {
-        match table {
-            "marcas" => "SIN MARCA".to_string(),
-            "categorias" => "GENERAL".to_string(),
-            "unidades" => "PIEZA".to_string(),
-            _ => "GENERAL".to_string(),
-        }
-    } else {
-        clean_name
-    };
-    let existing = tx
-        .query_row(
-            &format!("SELECT id FROM {table} WHERE nombre = ?1 COLLATE NOCASE AND eliminado = 0 LIMIT 1"),
-            [&final_name],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?;
-    if let Some(id) = existing {
-        return Ok(id);
-    }
-    let id = legacy_catalog_id(prefix, &final_name);
-    tx.execute(
-        &format!(
-            "
-            INSERT INTO {table} (id, nombre, sincronizado, updated_at, eliminado)
-            VALUES (?1, ?2, 0, datetime('now'), 0)
-            ON CONFLICT(id) DO UPDATE SET
-                nombre = excluded.nombre,
-                eliminado = 0,
-                sincronizado = 0,
-                updated_at = datetime('now')
-            "
-        ),
-        params![id, final_name],
-    )?;
-    Ok(id)
-}
-
-#[tauri::command]
-fn seleccionar_archivo_csv_importacion() -> AppResult<Option<CsvArchivoSeleccionado>> {
-    let Some(path) = rfd::FileDialog::new()
-        .set_title("Seleccionar CSV para importar")
-        .add_filter("CSV", &["csv"])
-        .pick_file()
-    else {
-        return Ok(None);
-    };
-
-    let file_path = path.to_string_lossy().to_string();
-    let file_name = path
-        .file_name()
-        .map(|value| value.to_string_lossy().to_string())
-        .unwrap_or_else(|| "archivo.csv".to_string());
-    let delimiter = sniff_csv_delimiter(&file_path);
-    let mut reader = csv::ReaderBuilder::new()
-        .flexible(true)
-        .delimiter(delimiter)
-        .from_path(&file_path)
-        .map_err(|error| format!("No se pudo leer encabezados del CSV seleccionado: {error}"))?;
-    let headers = reader
-        .headers()
-        .map_err(|error| format!("No se detectaron encabezados válidos en el CSV: {error}"))?
-        .iter()
-        .map(|header| header.trim().to_string())
-        .collect::<Vec<_>>();
-
-    if headers.is_empty() {
-        return Err("El CSV seleccionado no tiene encabezados.".to_string());
-    }
-
-    Ok(Some(CsvArchivoSeleccionado {
-        file_path,
-        file_name,
-        headers,
-        delimiter: delimiter_label(delimiter),
-    }))
-}
-
-#[tauri::command]
-fn analizar_csv_importacion(payload: AnalizarCsvImportacionInput) -> AppResult<AnalizarCsvImportacionResult> {
-    let file_path = payload.file_path.trim().to_string();
-    if file_path.is_empty() {
-        return Err("Falta la ruta local del CSV para analizarlo por streaming.".to_string());
-    }
-
-    let relation_fields = ["proveedorId", "marca", "categoria", "unidad"];
-    let delimiter = resolve_csv_delimiter(&file_path, &payload.delimiter);
-    let mut reader = csv::ReaderBuilder::new()
-        .flexible(true)
-        .delimiter(delimiter)
-        .from_path(&file_path)
-        .map_err(|error| format!("No se pudo abrir el CSV para análisis: {error}"))?;
-
-    let mut total_filas = 0usize;
-    let mut preview_rows = Vec::new();
-    let mut warnings = Vec::new();
-    let mut unique_sets: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut unique_values: HashMap<String, Vec<String>> = HashMap::new();
-    for field in relation_fields {
-        unique_sets.insert(field.to_string(), HashSet::new());
-        unique_values.insert(field.to_string(), Vec::new());
-    }
-
-    for record_result in reader.records() {
-        let record = match record_result {
-            Ok(record) => record,
-            Err(error) => {
-                warnings.push(format!("Fila {} no se pudo leer: {}", total_filas + 2, error));
-                continue;
-            }
-        };
-        total_filas += 1;
-
-        if preview_rows.len() < 20 {
-            let mut row = HashMap::new();
-            for (field, index) in &payload.column_indexes {
-                row.insert(field.clone(), record.get(*index).unwrap_or_default().to_string());
-            }
-            preview_rows.push(row);
-        }
-
-        for field in relation_fields {
-            if !payload.column_indexes.contains_key(field) {
-                continue;
-            }
-            let value = csv_value(&record, &payload.column_indexes, field);
-            if value.is_empty() {
-                continue;
-            }
-            let set = unique_sets.entry(field.to_string()).or_default();
-            if set.insert(value.clone()) {
-                let values = unique_values.entry(field.to_string()).or_default();
-                if values.len() < 500 {
-                    values.push(value);
-                }
-            }
-        }
-    }
-
-    for field in relation_fields {
-        let total_unique = unique_sets.get(field).map(|set| set.len()).unwrap_or(0);
-        let shown = unique_values.get(field).map(|values| values.len()).unwrap_or(0);
-        if total_unique > shown {
-            warnings.push(format!(
-                "{field}: se detectaron {total_unique} valores únicos; se muestran {shown}. Divide el archivo o depura catálogos para una homologación más segura."
-            ));
-        }
-    }
-
-    Ok(AnalizarCsvImportacionResult {
-        total_filas,
-        unique_values,
-        preview_rows,
-        warnings,
-    })
-}
-
-#[tauri::command]
-fn importar_csv_productos_mapeado(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
-    payload: ImportarCsvProductosMapeadoInput,
-) -> AppResult<ImportarCsvProductosMapeadoResult> {
-    let actor = require_admin_or_superadmin(&state_sesion)?;
-    let file_path = payload.file_path.trim().to_string();
-    let sucursal_id = payload.sucursal_id.trim().to_string();
-    ensure_can_read_sucursal(&actor, &sucursal_id)?;
-
-    if file_path.is_empty() {
-        return Err("Selecciona un archivo CSV válido para importar.".to_string());
-    }
-    for required in ["codigo", "descripcion", "precioVenta", "proveedorId"] {
-        if !payload.column_indexes.contains_key(required) {
-            return Err(format!("Falta mapear el campo obligatorio: {required}."));
-        }
-    }
-
-    let delimiter = resolve_csv_delimiter(&file_path, &payload.delimiter);
-    let mut reader = csv::ReaderBuilder::new()
-        .flexible(true)
-        .delimiter(delimiter)
-        .from_path(&file_path)
-        .map_err(|error| format!("No se pudo abrir el CSV: {error}"))?;
-
-    let mut conn = get_conn(&state_db).map_err(to_command_error)?;
-    let tx = conn.transaction().map_err(AppError::from).map_err(to_command_error)?;
-
-    let sucursal_exists: i64 = tx
-        .query_row(
-            "SELECT COUNT(*) FROM sucursales WHERE id = ?1 AND eliminado = 0",
-            [&sucursal_id],
-            |row| row.get(0),
-        )
+fn importar_datos_universal_visual_blocking(
+    pool: DbPool,
+    payload: ImportarDatosUniversalInput,
+) -> AppResult<ImportarDatosUniversalResult> {
+    let mut conn = pool
+        .get()
         .map_err(AppError::from)
         .map_err(to_command_error)?;
-    if sucursal_exists == 0 {
-        return Err("La sucursal seleccionada no existe o está eliminada.".to_string());
-    }
-
-    let mut total_leidos = 0usize;
-    let mut productos_upsertados = 0usize;
-    let mut inventario_upsertado = 0usize;
-    let mut filas_omitidas = 0usize;
-    let mut errores = Vec::new();
-
-    for record_result in reader.records() {
-        total_leidos += 1;
-        let fila = total_leidos + 1;
-        let record = match record_result {
-            Ok(record) => record,
-            Err(_) => {
-                filas_omitidas += 1;
-                if errores.len() < 50 {
-                    errores.push(CsvImportIssue {
-                        fila,
-                        motivo: "No se pudo leer la fila CSV.".to_string(),
-                        codigo: String::new(),
-                        descripcion: String::new(),
-                    });
-                }
-                continue;
-            }
-        };
-
-        let codigo = normalize_upper_trim(&csv_value(&record, &payload.column_indexes, "codigo"));
-        let descripcion = normalize_title_trim(&csv_value(&record, &payload.column_indexes, "descripcion"));
-        if codigo.is_empty() || descripcion.is_empty() {
-            filas_omitidas += 1;
-            if errores.len() < 50 {
-                errores.push(CsvImportIssue {
-                    fila,
-                    motivo: "Falta código o descripción.".to_string(),
-                    codigo,
-                    descripcion,
-                });
-            }
-            continue;
-        }
-
-        let proveedor_id = csv_relation_value(&record, &payload.column_indexes, &payload.foreign_key_map, "proveedorId");
-        let proveedor_id = if proveedor_id.trim().is_empty() || proveedor_id.eq_ignore_ascii_case("null") {
-            filas_omitidas += 1;
-            if errores.len() < 50 {
-                errores.push(CsvImportIssue {
-                    fila,
-                    motivo: "Proveedor vacío o sin homologar.".to_string(),
-                    codigo,
-                    descripcion,
-                });
-            }
-            continue;
-        } else {
-            proveedor_id.trim().to_string()
-        };
-        let proveedor_exists: i64 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM proveedores WHERE id = ?1 AND eliminado = 0",
-                [&proveedor_id],
-                |row| row.get(0),
-            )
-            .unwrap_or(0);
-        if proveedor_exists == 0 {
-            filas_omitidas += 1;
-            if errores.len() < 50 {
-                errores.push(CsvImportIssue {
-                    fila,
-                    motivo: format!("El proveedor homologado no existe o está eliminado: {proveedor_id}."),
-                    codigo,
-                    descripcion,
-                });
-            }
-            continue;
-        }
-
-        let marca = csv_relation_value(&record, &payload.column_indexes, &payload.foreign_key_map, "marca");
-        let categoria = csv_relation_value(&record, &payload.column_indexes, &payload.foreign_key_map, "categoria");
-        let unidad = csv_relation_value(&record, &payload.column_indexes, &payload.foreign_key_map, "unidad");
-        let marca_nombre = normalize_title_trim(&marca);
-        let categoria_nombre = normalize_title_trim(&categoria);
-        let unidad_nombre = normalize_title_trim(&unidad);
-
-        ensure_import_catalog(&tx, "marcas", "IMPORT-MARCA", &marca_nombre).map_err(to_command_error)?;
-        ensure_import_catalog(&tx, "categorias", "IMPORT-CAT", &categoria_nombre).map_err(to_command_error)?;
-        let unidad_id = ensure_import_catalog(&tx, "unidades", "IMPORT-UNI", &unidad_nombre).map_err(to_command_error)?;
-        let unidad_sat: String = tx
-            .query_row("SELECT clave_sat FROM unidades WHERE id = ?1 AND eliminado = 0", [&unidad_id], |row| row.get(0))
-            .unwrap_or_else(|_| "H87".to_string());
-
-        let precio_costo = round_money(csv_money_value(&record, &payload.column_indexes, "precioCosto"));
-        let precio_venta = round_money(csv_money_value(&record, &payload.column_indexes, "precioVenta"));
-        if precio_venta <= 0.0 {
-            filas_omitidas += 1;
-            if errores.len() < 50 {
-                errores.push(CsvImportIssue {
-                    fila,
-                    motivo: "Precio de venta inválido o en cero.".to_string(),
-                    codigo,
-                    descripcion,
-                });
-            }
-            continue;
-        }
-        let stock = csv_money_value(&record, &payload.column_indexes, "stock");
-        let stock_minimo = csv_money_value(&record, &payload.column_indexes, "stockMinimo");
-        let codigo_barras = normalize_upper_trim(&csv_value(&record, &payload.column_indexes, "codigoBarras"));
-        let producto_id = legacy_catalog_id("CSV-PROD", &codigo);
-
-        tx.execute(
-            "
-            INSERT INTO productos (
-                id, codigo_barras, codigo_proveedor, proveedor_id, clave_producto, descripcion,
-                marca, categoria, unidad, precio_costo, costo_promedio, precio_venta,
-                sat_clave_prod_serv, sat_clave_unidad, sincronizado, updated_at, eliminado
-            )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, '01010101', ?12, 0, datetime('now'), 0)
-            ON CONFLICT(id) DO UPDATE SET
-                codigo_barras = excluded.codigo_barras,
-                codigo_proveedor = excluded.codigo_proveedor,
-                proveedor_id = excluded.proveedor_id,
-                clave_producto = excluded.clave_producto,
-                descripcion = excluded.descripcion,
-                marca = excluded.marca,
-                categoria = excluded.categoria,
-                unidad = excluded.unidad,
-                precio_costo = excluded.precio_costo,
-                costo_promedio = excluded.costo_promedio,
-                precio_venta = excluded.precio_venta,
-                sat_clave_unidad = excluded.sat_clave_unidad,
-                eliminado = 0,
-                sincronizado = 0,
-                updated_at = datetime('now')
-            ",
-            params![
-                producto_id,
-                if codigo_barras.is_empty() { None::<String> } else { Some(codigo_barras) },
-                codigo,
-                proveedor_id,
-                codigo,
-                descripcion,
-                if marca_nombre.is_empty() { "SIN MARCA".to_string() } else { marca_nombre },
-                if categoria_nombre.is_empty() { "GENERAL".to_string() } else { categoria_nombre },
-                if unidad_nombre.is_empty() { "PIEZA".to_string() } else { unidad_nombre },
-                precio_costo,
-                precio_venta,
-                if unidad_sat.len() == 3 { unidad_sat } else { "H87".to_string() },
-            ],
-        )
-        .map_err(|error| map_write_error(error, "producto"))
-        .map_err(to_command_error)?;
-        productos_upsertados += 1;
-
-        tx.execute(
-            "
-            INSERT INTO inventario_sucursal (
-                producto_id, sucursal_id, stock, stock_minimo, costo_promedio, precio_venta, sincronizado, updated_at, eliminado
-            )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, datetime('now'), 0)
-            ON CONFLICT(producto_id, sucursal_id) DO UPDATE SET
-                stock = excluded.stock,
-                stock_minimo = excluded.stock_minimo,
-                costo_promedio = excluded.costo_promedio,
-                precio_venta = excluded.precio_venta,
-                eliminado = 0,
-                sincronizado = 0,
-                updated_at = datetime('now')
-            ",
-            params![producto_id, sucursal_id, stock, stock_minimo, precio_costo, precio_venta],
-        )
-        .map_err(|error| map_write_error(error, "inventario"))
-        .map_err(to_command_error)?;
-        inventario_upsertado += 1;
-    }
-
-    tx.commit().map_err(AppError::from).map_err(to_command_error)?;
-    Ok(ImportarCsvProductosMapeadoResult {
-        total_leidos,
-        productos_upsertados,
-        inventario_upsertado,
-        filas_omitidas,
-        errores,
-    })
+    import_universal(&mut conn, payload).map_err(to_command_error)
 }
 
 #[tauri::command]
-fn importar_articulos_legacy_visual(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn seleccionar_archivo_csv_importacion(
+    state_sesion: tauri::State<'_, SesionActual>,
+) -> AppResult<Option<CsvArchivoSeleccionado>> {
+    require_admin_or_superadmin(&state_sesion)?;
+    run_blocking_task("La selección del archivo CSV", move || {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Seleccionar CSV para importar")
+            .add_filter("CSV", &["csv"])
+            .pick_file()
+        else {
+            return Ok(None);
+        };
+        inspect_csv_file(&path).map(Some).map_err(to_command_error)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn importar_articulos_legacy_visual(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     payload: ImportarArticulosLegacyInput,
 ) -> AppResult<ImportarArticulosLegacyResult> {
     let actor = require_admin_or_superadmin(&state_sesion)?;
@@ -6836,12 +7957,29 @@ fn importar_articulos_legacy_visual(
         return Err("No hay filas para importar.".to_string());
     }
 
+    let pool = state_db.0.clone();
+    run_blocking_task("La importación de artículos legacy", move || {
+        importar_articulos_legacy_visual_blocking(pool, payload)
+    })
+    .await
+}
+
+fn importar_articulos_legacy_visual_blocking(
+    pool: DbPool,
+    payload: ImportarArticulosLegacyInput,
+) -> AppResult<ImportarArticulosLegacyResult> {
+    let mut conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    return import_legacy_articles(&mut conn, payload).map_err(to_command_error);
+    /*
     let mut proveedor_default_id = payload.proveedor_default_id.trim().to_string();
     if proveedor_default_id.is_empty() {
         proveedor_default_id = "PROV-SIN-ASIGNAR".to_string();
     }
 
-    let mut conn = get_conn(&state_db).map_err(to_command_error)?;
+    let mut conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
     let tx = conn.transaction().map_err(AppError::from).map_err(to_command_error)?;
 
     let sucursal_exists: i64 = tx
@@ -6871,30 +8009,7 @@ fn importar_articulos_legacy_visual(
     .map_err(|error| map_write_error(error, "proveedor"))
     .map_err(to_command_error)?;
 
-    tx.execute(
-        "
-        CREATE TABLE IF NOT EXISTS productos_legacy_meta (
-            producto_id TEXT PRIMARY KEY,
-            legacy_id INTEGER,
-            caducidad TEXT,
-            fotos TEXT,
-            descripcion_catalogo TEXT,
-            mayoreo_apartir REAL,
-            a_granel TEXT,
-            no_en_catalogo TEXT,
-            ventas_negativas TEXT,
-            created_at_legacy TEXT,
-            updated_at_legacy TEXT,
-            sincronizado INTEGER NOT NULL DEFAULT 0,
-            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-            eliminado INTEGER NOT NULL DEFAULT 0 CHECK(eliminado IN (0, 1)),
-            FOREIGN KEY (producto_id) REFERENCES productos(id) ON UPDATE CASCADE ON DELETE CASCADE
-        )
-        ",
-        [],
-    )
-    .map_err(AppError::from)
-    .map_err(to_command_error)?;
+    ensure_legacy_metadata_schema(&tx).map_err(to_command_error)?;
 
     let mut productos_upsertados = 0usize;
     let mut inventario_upsertado = 0usize;
@@ -7080,11 +8195,11 @@ fn importar_articulos_legacy_visual(
                 id, codigo_barras, codigo_proveedor, proveedor_id, clave_producto, descripcion,
                 marca, categoria, unidad, precio_costo, costo_promedio, precio_venta,
                 sat_clave_prod_serv, sat_clave_unidad, precio_1, precio_2, precio_3, precio_4,
-                mayoreo_apartir, a_granel, no_en_catalogo, ventas_negativas, caducidad, fotos,
+                mayoreo_apartir, a_granel, no_en_catalogo, ventas_negativas, requiere_trazabilidad, caducidad, fotos,
                 descripcion_catalogo, sincronizado, updated_at, eliminado
             )
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, '01010101', 'H87',
-                    ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, 0, datetime('now'), 0)
+                    ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, 0, datetime('now'), 0)
             ON CONFLICT(id) DO UPDATE SET
                 codigo_barras = excluded.codigo_barras,
                 codigo_proveedor = excluded.codigo_proveedor,
@@ -7138,6 +8253,7 @@ fn importar_articulos_legacy_visual(
                 legacy_truthy(row.a_granel.as_ref()),
                 legacy_truthy(row.no_en_catalogo.as_ref()),
                 legacy_truthy(row.ventas_negativas.as_ref()),
+                0,
                 row.caducidad.as_ref().map(|v| normalize_plain_trim(v)).filter(|v| !v.is_empty()),
                 row.fotos.as_ref().map(|v| normalize_plain_trim(v)).filter(|v| !v.is_empty()),
                 row.descripcion_catalogo.as_ref().map(|v| normalize_title_trim(v)).filter(|v| !v.is_empty())
@@ -7179,10 +8295,11 @@ fn importar_articulos_legacy_visual(
             "
             INSERT INTO productos_legacy_meta (
                 producto_id, legacy_id, caducidad, fotos, descripcion_catalogo, mayoreo_apartir,
-                a_granel, no_en_catalogo, ventas_negativas, created_at_legacy, updated_at_legacy,
+                a_granel, no_en_catalogo, ventas_negativas, requiere_trazabilidad,
+                created_at_legacy, updated_at_legacy,
                 sincronizado, updated_at, eliminado
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, datetime('now'), 0)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, datetime('now'), 0)
             ON CONFLICT(producto_id) DO UPDATE SET
                 legacy_id = excluded.legacy_id,
                 caducidad = excluded.caducidad,
@@ -7192,6 +8309,7 @@ fn importar_articulos_legacy_visual(
                 a_granel = excluded.a_granel,
                 no_en_catalogo = excluded.no_en_catalogo,
                 ventas_negativas = excluded.ventas_negativas,
+                requiere_trazabilidad = excluded.requiere_trazabilidad,
                 created_at_legacy = excluded.created_at_legacy,
                 updated_at_legacy = excluded.updated_at_legacy,
                 sincronizado = 0,
@@ -7208,6 +8326,7 @@ fn importar_articulos_legacy_visual(
                 row.a_granel.as_ref().map(|v| normalize_title_trim(v)),
                 row.no_en_catalogo.as_ref().map(|v| normalize_title_trim(v)),
                 row.ventas_negativas.as_ref().map(|v| normalize_title_trim(v)),
+                0,
                 row.created_at.as_ref().map(|v| normalize_plain_trim(v)),
                 row.updated_at.as_ref().map(|v| normalize_plain_trim(v))
             ],
@@ -7223,31 +8342,48 @@ fn importar_articulos_legacy_visual(
         inventario_upsertado,
         catalogos_actualizados,
     })
-}
-
-fn normalize_page_args(page: i64, page_size: i64) -> (i64, i64) {
-    let safe_page_size = page_size.clamp(10, 100);
-    let safe_page = page.max(0);
-    (safe_page, safe_page_size)
+    */
 }
 
 #[tauri::command]
-fn get_productos_catalogo_page(
-    state_db: tauri::State<DbState>,
+async fn get_productos_catalogo_page(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     query: String,
     page: i64,
     page_size: i64,
 ) -> AppResult<ProductoCatalogoPage> {
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
+    require_admin_or_superadmin(&state_sesion)?;
     let (page, page_size) = normalize_page_args(page, page_size);
-    let offset = page * page_size;
     let query = query.trim().to_string();
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta paginada de catalogo de productos", move || {
+        get_productos_catalogo_page_blocking(pool, query, page, page_size)
+    })
+    .await
+}
+
+fn get_productos_catalogo_page_blocking(
+    pool: DbPool,
+    query: String,
+    page: i64,
+    page_size: i64,
+) -> AppResult<ProductoCatalogoPage> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let offset = page * page_size;
     let pattern = format!("%{}%", query);
 
     let total: i64 = if query.is_empty() {
-        conn.query_row("SELECT COUNT(*) FROM productos WHERE eliminado = 0", [], |row| row.get(0))
-            .map_err(AppError::from)
-            .map_err(to_command_error)?
+        conn.query_row(
+            "SELECT COUNT(*) FROM productos WHERE eliminado = 0",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(AppError::from)
+        .map_err(to_command_error)?
     } else {
         conn.query_row(
             "
@@ -7280,9 +8416,31 @@ fn get_productos_catalogo_page(
                precio_costo, costo_promedio, precio_venta,
                TRIM(COALESCE(sat_clave_prod_serv, '')), TRIM(COALESCE(sat_clave_unidad, '')),
                COALESCE(precio_1, 0), COALESCE(precio_2, 0), COALESCE(precio_3, 0), COALESCE(precio_4, 0),
-               COALESCE(mayoreo_apartir, 0), COALESCE(a_granel, 0), COALESCE(no_en_catalogo, 0),
-               COALESCE(ventas_negativas, 0), caducidad, TRIM(COALESCE(fotos, '')),
-               TRIM(COALESCE(descripcion_catalogo, ''))
+                COALESCE(mayoreo_apartir, 0), COALESCE(a_granel, 0), COALESCE(no_en_catalogo, 0),
+                 COALESCE(ventas_negativas, 0), COALESCE(requiere_trazabilidad, 0), caducidad, TRIM(COALESCE(fotos, '')),
+                 TRIM(COALESCE(descripcion_catalogo, '')),
+                 COALESCE(precio_contratista, 0), COALESCE(precio_constructor, 0), COALESCE(precio_empresa, 0),
+                TRIM(COALESCE(unidad_compra, '')),
+                TRIM(COALESCE(unidad_venta, '')),
+                COALESCE(NULLIF(factor_conversion, 0), 1.0),
+                TRIM(COALESCE(margen_mercado, '')),
+                COALESCE(caja_inner, 0),
+                COALESCE(caja_master, 0),
+                COALESCE(precio_base, 0),
+                COALESCE(precio_minimo_venta, 0),
+                COALESCE(es_alta_rotacion, 0),
+                COALESCE(precio_distribuidor_con_iva, 0),
+                COALESCE(precio_mayoreo_con_iva, 0),
+                COALESCE(precio_publico_con_iva, 0),
+                COALESCE(precio_medio_mayoreo_con_iva, 0),
+                COALESCE(precio_distribuidor_sin_iva, 0),
+                COALESCE(precio_mayoreo_sin_iva, 0),
+                COALESCE(precio_publico_sin_iva, 0),
+                COALESCE(precio_medio_mayoreo_sin_iva, 0),
+                TRIM(COALESCE(familia_codigo, '')),
+                TRIM(COALESCE(familia_descripcion, '')),
+                COALESCE(peso_kg, 0),
+                COALESCE(volumen_cm3, 0)
         FROM productos
         WHERE eliminado = 0
         ORDER BY TRIM(descripcion)
@@ -7297,9 +8455,31 @@ fn get_productos_catalogo_page(
                precio_costo, costo_promedio, precio_venta,
                TRIM(COALESCE(sat_clave_prod_serv, '')), TRIM(COALESCE(sat_clave_unidad, '')),
                COALESCE(precio_1, 0), COALESCE(precio_2, 0), COALESCE(precio_3, 0), COALESCE(precio_4, 0),
-               COALESCE(mayoreo_apartir, 0), COALESCE(a_granel, 0), COALESCE(no_en_catalogo, 0),
-               COALESCE(ventas_negativas, 0), caducidad, TRIM(COALESCE(fotos, '')),
-               TRIM(COALESCE(descripcion_catalogo, ''))
+                COALESCE(mayoreo_apartir, 0), COALESCE(a_granel, 0), COALESCE(no_en_catalogo, 0),
+                COALESCE(ventas_negativas, 0), COALESCE(requiere_trazabilidad, 0), caducidad, TRIM(COALESCE(fotos, '')),
+                TRIM(COALESCE(descripcion_catalogo, '')),
+                 COALESCE(precio_contratista, 0), COALESCE(precio_constructor, 0), COALESCE(precio_empresa, 0),
+                 TRIM(COALESCE(unidad_compra, '')),
+                 TRIM(COALESCE(unidad_venta, '')),
+                 COALESCE(NULLIF(factor_conversion, 0), 1.0),
+                 TRIM(COALESCE(margen_mercado, '')),
+                 COALESCE(caja_inner, 0),
+                 COALESCE(caja_master, 0),
+                 COALESCE(precio_base, 0),
+                 COALESCE(precio_minimo_venta, 0),
+                 COALESCE(es_alta_rotacion, 0),
+                 COALESCE(precio_distribuidor_con_iva, 0),
+                 COALESCE(precio_mayoreo_con_iva, 0),
+                 COALESCE(precio_publico_con_iva, 0),
+                 COALESCE(precio_medio_mayoreo_con_iva, 0),
+                 COALESCE(precio_distribuidor_sin_iva, 0),
+                 COALESCE(precio_mayoreo_sin_iva, 0),
+                 COALESCE(precio_publico_sin_iva, 0),
+                 COALESCE(precio_medio_mayoreo_sin_iva, 0),
+                 TRIM(COALESCE(familia_codigo, '')),
+                 TRIM(COALESCE(familia_descripcion, '')),
+                 COALESCE(peso_kg, 0),
+                 COALESCE(volumen_cm3, 0)
         FROM productos
         WHERE eliminado = 0
           AND (
@@ -7315,40 +8495,14 @@ fn get_productos_catalogo_page(
         LIMIT ?2 OFFSET ?3
         "
     };
-    let mut stmt = conn.prepare(sql).map_err(AppError::from).map_err(to_command_error)?;
-    let mapper = |row: &rusqlite::Row<'_>| {
-        Ok(Producto {
-            id: row.get(0)?,
-            codigo_barras: row.get(1)?,
-            codigo_proveedor: row.get(2)?,
-            proveedor_id: row.get(3)?,
-            clave_producto: row.get(4)?,
-            descripcion: row.get(5)?,
-            marca: row.get(6)?,
-            categoria: row.get(7)?,
-            unidad: row.get(8)?,
-            precio_costo: row.get(9)?,
-            costo_promedio: row.get(10)?,
-            precio_venta: row.get(11)?,
-            sat_clave_prod_serv: row.get(12)?,
-            sat_clave_unidad: row.get(13)?,
-            precio_1: row.get(14)?,
-            precio_2: row.get(15)?,
-            precio_3: row.get(16)?,
-            precio_4: row.get(17)?,
-            mayoreo_apartir: row.get(18)?,
-            a_granel: row.get::<_, i64>(19)? == 1,
-            no_en_catalogo: row.get::<_, i64>(20)? == 1,
-            ventas_negativas: row.get::<_, i64>(21)? == 1,
-            caducidad: row.get(22)?,
-            fotos: row.get(23)?,
-            descripcion_catalogo: row.get(24)?,
-        })
-    };
+    let mut stmt = conn
+        .prepare(sql)
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let iter = if query.is_empty() {
-        stmt.query_map(params![page_size, offset], mapper)
+        stmt.query_map(params![page_size, offset], map_producto_catalogo)
     } else {
-        stmt.query_map(params![pattern, page_size, offset], mapper)
+        stmt.query_map(params![pattern, page_size, offset], map_producto_catalogo)
     }
     .map_err(AppError::from)
     .map_err(to_command_error)?;
@@ -7360,8 +8514,23 @@ fn get_productos_catalogo_page(
 }
 
 #[tauri::command]
-fn get_productos_catalogo(state_db: tauri::State<DbState>) -> AppResult<Vec<Producto>> {
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
+async fn get_productos_catalogo(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+) -> AppResult<Vec<Producto>> {
+    require_admin_or_superadmin(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de catalogo de productos", move || {
+        get_productos_catalogo_blocking(pool)
+    })
+    .await
+}
+
+fn get_productos_catalogo_blocking(pool: DbPool) -> AppResult<Vec<Producto>> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let mut stmt = conn
         .prepare(
             "
@@ -7373,9 +8542,31 @@ fn get_productos_catalogo(state_db: tauri::State<DbState>) -> AppResult<Vec<Prod
                    TRIM(COALESCE(sat_clave_prod_serv, '')), TRIM(COALESCE(sat_clave_unidad, '')),
                    COALESCE(precio_1, 0), COALESCE(precio_2, 0), COALESCE(precio_3, 0), COALESCE(precio_4, 0),
                    COALESCE(mayoreo_apartir, 0), COALESCE(a_granel, 0), COALESCE(no_en_catalogo, 0),
-                   COALESCE(ventas_negativas, 0), caducidad, TRIM(COALESCE(fotos, '')),
-                   TRIM(COALESCE(descripcion_catalogo, ''))
-            FROM productos
+                   COALESCE(ventas_negativas, 0), COALESCE(requiere_trazabilidad, 0), caducidad, TRIM(COALESCE(fotos, '')),
+                   TRIM(COALESCE(descripcion_catalogo, '')),
+                   COALESCE(precio_contratista, 0), COALESCE(precio_constructor, 0), COALESCE(precio_empresa, 0),
+                   TRIM(COALESCE(unidad_compra, '')),
+                   TRIM(COALESCE(unidad_venta, '')),
+                   COALESCE(NULLIF(factor_conversion, 0), 1.0),
+                   TRIM(COALESCE(margen_mercado, '')),
+                   COALESCE(caja_inner, 0),
+                   COALESCE(caja_master, 0),
+                   COALESCE(precio_base, 0),
+                   COALESCE(precio_minimo_venta, 0),
+                   COALESCE(es_alta_rotacion, 0),
+                   COALESCE(precio_distribuidor_con_iva, 0),
+                   COALESCE(precio_mayoreo_con_iva, 0),
+                   COALESCE(precio_publico_con_iva, 0),
+                   COALESCE(precio_medio_mayoreo_con_iva, 0),
+                   COALESCE(precio_distribuidor_sin_iva, 0),
+                   COALESCE(precio_mayoreo_sin_iva, 0),
+                   COALESCE(precio_publico_sin_iva, 0),
+                   COALESCE(precio_medio_mayoreo_sin_iva, 0),
+                   TRIM(COALESCE(familia_codigo, '')),
+                   TRIM(COALESCE(familia_descripcion, '')),
+                   COALESCE(peso_kg, 0),
+                   COALESCE(volumen_cm3, 0)
+             FROM productos
             WHERE eliminado = 0
             ORDER BY TRIM(descripcion)
             ",
@@ -7384,35 +8575,7 @@ fn get_productos_catalogo(state_db: tauri::State<DbState>) -> AppResult<Vec<Prod
         .map_err(to_command_error)?;
 
     let iter = stmt
-        .query_map([], |row| {
-            Ok(Producto {
-                id: row.get(0)?,
-                codigo_barras: row.get(1)?,
-                codigo_proveedor: row.get(2)?,
-                proveedor_id: row.get(3)?,
-                clave_producto: row.get(4)?,
-                descripcion: row.get(5)?,
-                marca: row.get(6)?,
-                categoria: row.get(7)?,
-                unidad: row.get(8)?,
-                precio_costo: row.get(9)?,
-                costo_promedio: row.get(10)?,
-                precio_venta: row.get(11)?,
-                sat_clave_prod_serv: row.get(12)?,
-                sat_clave_unidad: row.get(13)?,
-                precio_1: row.get(14)?,
-                precio_2: row.get(15)?,
-                precio_3: row.get(16)?,
-                precio_4: row.get(17)?,
-                mayoreo_apartir: row.get(18)?,
-                a_granel: row.get::<_, i64>(19)? == 1,
-                no_en_catalogo: row.get::<_, i64>(20)? == 1,
-                ventas_negativas: row.get::<_, i64>(21)? == 1,
-                caducidad: row.get(22)?,
-                fotos: row.get(23)?,
-                descripcion_catalogo: row.get(24)?,
-            })
-        })
+        .query_map([], map_producto_catalogo)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
 
@@ -7423,36 +8586,118 @@ fn get_productos_catalogo(state_db: tauri::State<DbState>) -> AppResult<Vec<Prod
     Ok(productos)
 }
 
+fn map_producto_catalogo(row: &rusqlite::Row<'_>) -> rusqlite::Result<Producto> {
+    Ok(Producto {
+        id: row.get(0)?,
+        codigo_barras: row.get(1)?,
+        codigo_proveedor: row.get(2)?,
+        proveedor_id: row.get(3)?,
+        clave_producto: row.get(4)?,
+        descripcion: row.get(5)?,
+        marca: row.get(6)?,
+        categoria: row.get(7)?,
+        unidad: row.get(8)?,
+        precio_costo: row.get(9)?,
+        costo_promedio: row.get(10)?,
+        precio_venta: row.get(11)?,
+        sat_clave_prod_serv: row.get(12)?,
+        sat_clave_unidad: row.get(13)?,
+        precio_1: row.get(14)?,
+        precio_2: row.get(15)?,
+        precio_3: row.get(16)?,
+        precio_4: row.get(17)?,
+        mayoreo_apartir: row.get(18)?,
+        a_granel: row.get::<_, i64>(19)? == 1,
+        no_en_catalogo: row.get::<_, i64>(20)? == 1,
+        ventas_negativas: row.get::<_, i64>(21)? == 1,
+        requiere_trazabilidad: row.get::<_, i64>(22)? == 1,
+        caducidad: row.get(23)?,
+        fotos: row.get(24)?,
+        descripcion_catalogo: row.get(25)?,
+        precio_contratista: row.get(26)?,
+        precio_constructor: row.get(27)?,
+        precio_empresa: row.get(28)?,
+        unidad_compra: row.get(29)?,
+        unidad_venta: row.get(30)?,
+        factor_conversion: row.get(31)?,
+        margen_mercado: row.get(32)?,
+        caja_inner: row.get(33)?,
+        caja_master: row.get(34)?,
+        precio_base: row.get(35)?,
+        precio_minimo_venta: row.get(36)?,
+        es_alta_rotacion: row.get::<_, i64>(37)? == 1,
+        precio_distribuidor_con_iva: row.get(38)?,
+        precio_mayoreo_con_iva: row.get(39)?,
+        precio_publico_con_iva: row.get(40)?,
+        precio_medio_mayoreo_con_iva: row.get(41)?,
+        precio_distribuidor_sin_iva: row.get(42)?,
+        precio_mayoreo_sin_iva: row.get(43)?,
+        precio_publico_sin_iva: row.get(44)?,
+        precio_medio_mayoreo_sin_iva: row.get(45)?,
+        familia_codigo: row.get(46)?,
+        familia_descripcion: row.get(47)?,
+        peso_kg: row.get(48)?,
+        volumen_cm3: row.get(49)?,
+    })
+}
+
 #[tauri::command]
-fn create_producto_catalogo(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn create_producto_catalogo(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     producto: Producto,
 ) -> AppResult<()> {
-    require_admin_or_superadmin(&state_sesion)?;
+    let actor = require_admin_or_superadmin(&state_sesion)?;
     let mut producto = sanitize_producto(producto);
     producto.precio_costo = 0.0;
     producto.costo_promedio = 0.0;
     producto.precio_venta = 0.0;
     validate_producto(&producto).map_err(to_command_error)?;
+    if producto.ventas_negativas && !is_superadmin(&actor) {
+        return Err(
+            "Solo un SUPERADMIN puede activar ventas negativas en un producto.".to_string(),
+        );
+    }
+    let pool = state_db.0.clone();
+    run_blocking_task("La creación de producto de catálogo", move || {
+        create_producto_catalogo_blocking(pool, producto)
+    })
+    .await
+}
 
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
-    let proveedor_id = resolve_valid_producto_proveedor_id(&conn, &producto.proveedor_id).map_err(to_command_error)?;
-    let marca = ensure_catalog_value_exists(&conn, "marcas", "marca", &producto.marca)
+fn create_producto_catalogo_blocking(pool: DbPool, producto: Producto) -> AppResult<()> {
+    let mut conn = pool
+        .get()
+        .map_err(AppError::from)
         .map_err(to_command_error)?;
-    let categoria = ensure_catalog_value_exists(&conn, "categorias", "categoría", &producto.categoria)
+    let tx = conn
+        .transaction()
+        .map_err(AppError::from)
         .map_err(to_command_error)?;
-    let unidad = ensure_catalog_value_exists(&conn, "unidades", "unidad", &producto.unidad)
+    let proveedor_id = resolve_valid_producto_proveedor_id(&tx, &producto.proveedor_id)
         .map_err(to_command_error)?;
-    conn.execute(
+    let marca = ensure_catalog_value_exists(&tx, "marcas", "marca", &producto.marca)
+        .map_err(to_command_error)?;
+    let categoria =
+        ensure_catalog_value_exists(&tx, "categorias", "categoría", &producto.categoria)
+            .map_err(to_command_error)?;
+    let unidad = ensure_catalog_value_exists(&tx, "unidades", "unidad", &producto.unidad)
+        .map_err(to_command_error)?;
+    tx.execute(
         "
         INSERT INTO productos (
             id, codigo_barras, codigo_proveedor, proveedor_id, clave_producto, descripcion,
             marca, categoria, unidad, precio_costo, costo_promedio, precio_venta,
             sat_clave_prod_serv, sat_clave_unidad, precio_1, precio_2, precio_3, precio_4,
-            mayoreo_apartir, a_granel, no_en_catalogo, ventas_negativas, caducidad, fotos,
-            descripcion_catalogo, sincronizado, updated_at, eliminado
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 0, 0, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, 0, datetime('now'), 0)
+            mayoreo_apartir, a_granel, no_en_catalogo, ventas_negativas, requiere_trazabilidad, caducidad, fotos,
+            descripcion_catalogo, precio_contratista, precio_constructor, precio_empresa,
+            unidad_compra, unidad_venta, factor_conversion,
+            margen_mercado, caja_inner, caja_master, precio_base, precio_minimo_venta, es_alta_rotacion,
+            precio_distribuidor_con_iva, precio_mayoreo_con_iva, precio_publico_con_iva, precio_medio_mayoreo_con_iva,
+            precio_distribuidor_sin_iva, precio_mayoreo_sin_iva, precio_publico_sin_iva, precio_medio_mayoreo_sin_iva,
+            familia_codigo, familia_descripcion, peso_kg, volumen_cm3,
+            sincronizado, updated_at, eliminado
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 0, 0, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46, ?47, 0, datetime('now'), 0)
         ",
         params![
             producto.id,
@@ -7478,42 +8723,95 @@ fn create_producto_catalogo(
             if producto.a_granel { 1 } else { 0 },
             if producto.no_en_catalogo { 1 } else { 0 },
             if producto.ventas_negativas { 1 } else { 0 },
+            if producto.requiere_trazabilidad { 1 } else { 0 },
             producto.caducidad,
             producto.fotos,
-            producto.descripcion_catalogo
+            producto.descripcion_catalogo,
+            producto.precio_contratista,
+            producto.precio_constructor,
+            producto.precio_empresa,
+            producto.unidad_compra,
+            producto.unidad_venta,
+            producto.factor_conversion,
+            producto.margen_mercado,
+            producto.caja_inner,
+            producto.caja_master,
+            producto.precio_base,
+            producto.precio_minimo_venta,
+            if producto.es_alta_rotacion { 1 } else { 0 },
+            producto.precio_distribuidor_con_iva,
+            producto.precio_mayoreo_con_iva,
+            producto.precio_publico_con_iva,
+            producto.precio_medio_mayoreo_con_iva,
+            producto.precio_distribuidor_sin_iva,
+            producto.precio_mayoreo_sin_iva,
+            producto.precio_publico_sin_iva,
+            producto.precio_medio_mayoreo_sin_iva,
+            producto.familia_codigo,
+            producto.familia_descripcion,
+            producto.peso_kg,
+            producto.volumen_cm3
         ],
     )
     .map_err(|error| map_write_error(error, "producto"))
     .map_err(to_command_error)?;
+    tx.commit()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     Ok(())
 }
 
 #[tauri::command]
-fn update_producto_catalogo(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn update_producto_catalogo(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     producto_id: String,
     producto: Producto,
 ) -> AppResult<()> {
-    require_admin_or_superadmin(&state_sesion)?;
+    let actor = require_admin_or_superadmin(&state_sesion)?;
     let mut producto = sanitize_producto(producto);
     producto.precio_costo = 0.0;
     producto.costo_promedio = 0.0;
     producto.precio_venta = 0.0;
     validate_producto(&producto).map_err(to_command_error)?;
+    if producto.ventas_negativas && !is_superadmin(&actor) {
+        return Err(
+            "Solo un SUPERADMIN puede activar ventas negativas en un producto.".to_string(),
+        );
+    }
     if producto_id.trim().is_empty() {
         return Err("Falta el identificador del producto a actualizar.".to_string());
     }
+    let pool = state_db.0.clone();
+    run_blocking_task("La actualización de producto de catálogo", move || {
+        update_producto_catalogo_blocking(pool, producto_id, producto)
+    })
+    .await
+}
 
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
-    let proveedor_id = resolve_valid_producto_proveedor_id(&conn, &producto.proveedor_id).map_err(to_command_error)?;
-    let marca = ensure_catalog_value_exists(&conn, "marcas", "marca", &producto.marca)
+fn update_producto_catalogo_blocking(
+    pool: DbPool,
+    producto_id: String,
+    producto: Producto,
+) -> AppResult<()> {
+    let mut conn = pool
+        .get()
+        .map_err(AppError::from)
         .map_err(to_command_error)?;
-    let categoria = ensure_catalog_value_exists(&conn, "categorias", "categoría", &producto.categoria)
+    let tx = conn
+        .transaction()
+        .map_err(AppError::from)
         .map_err(to_command_error)?;
-    let unidad = ensure_catalog_value_exists(&conn, "unidades", "unidad", &producto.unidad)
+    let proveedor_id = resolve_valid_producto_proveedor_id(&tx, &producto.proveedor_id)
         .map_err(to_command_error)?;
-    let affected = conn
+    let marca = ensure_catalog_value_exists(&tx, "marcas", "marca", &producto.marca)
+        .map_err(to_command_error)?;
+    let categoria =
+        ensure_catalog_value_exists(&tx, "categorias", "categoría", &producto.categoria)
+            .map_err(to_command_error)?;
+    let unidad = ensure_catalog_value_exists(&tx, "unidades", "unidad", &producto.unidad)
+        .map_err(to_command_error)?;
+    let affected = tx
         .execute(
             "
             UPDATE productos
@@ -7529,18 +8827,43 @@ fn update_producto_catalogo(
                 sat_clave_unidad = ?10,
                 precio_1 = ?11,
                 precio_2 = ?12,
-                precio_3 = ?13,
-                precio_4 = ?14,
-                mayoreo_apartir = ?15,
-                a_granel = ?16,
-                no_en_catalogo = ?17,
-                ventas_negativas = ?18,
-                caducidad = ?19,
-                fotos = ?20,
-                descripcion_catalogo = ?21,
-                sincronizado = 0,
-                updated_at = datetime('now')
-            WHERE id = ?22 AND eliminado = 0
+            precio_3 = ?13,
+            precio_4 = ?14,
+            mayoreo_apartir = ?15,
+            a_granel = ?16,
+            no_en_catalogo = ?17,
+            ventas_negativas = ?18,
+            requiere_trazabilidad = ?19,
+            caducidad = ?20,
+            fotos = ?21,
+            descripcion_catalogo = ?22,
+            precio_contratista = ?23,
+            precio_constructor = ?24,
+            precio_empresa = ?25,
+            unidad_compra = ?26,
+            unidad_venta = ?27,
+            factor_conversion = ?28,
+            margen_mercado = ?29,
+            caja_inner = ?30,
+            caja_master = ?31,
+            precio_base = ?32,
+            precio_minimo_venta = ?33,
+            es_alta_rotacion = ?34,
+            precio_distribuidor_con_iva = ?35,
+            precio_mayoreo_con_iva = ?36,
+            precio_publico_con_iva = ?37,
+            precio_medio_mayoreo_con_iva = ?38,
+            precio_distribuidor_sin_iva = ?39,
+            precio_mayoreo_sin_iva = ?40,
+            precio_publico_sin_iva = ?41,
+            precio_medio_mayoreo_sin_iva = ?42,
+            familia_codigo = ?43,
+            familia_descripcion = ?44,
+            peso_kg = ?45,
+            volumen_cm3 = ?46,
+            sincronizado = 0,
+            updated_at = datetime('now')
+            WHERE id = ?47 AND eliminado = 0
             ",
             params![
                 if producto.codigo_barras.trim().is_empty() {
@@ -7565,9 +8888,34 @@ fn update_producto_catalogo(
                 if producto.a_granel { 1 } else { 0 },
                 if producto.no_en_catalogo { 1 } else { 0 },
                 if producto.ventas_negativas { 1 } else { 0 },
+                if producto.requiere_trazabilidad { 1 } else { 0 },
                 producto.caducidad,
                 producto.fotos,
                 producto.descripcion_catalogo,
+                producto.precio_contratista,
+                producto.precio_constructor,
+                producto.precio_empresa,
+                producto.unidad_compra,
+                producto.unidad_venta,
+                producto.factor_conversion,
+                producto.margen_mercado,
+                producto.caja_inner,
+                producto.caja_master,
+                producto.precio_base,
+                producto.precio_minimo_venta,
+                if producto.es_alta_rotacion { 1 } else { 0 },
+                producto.precio_distribuidor_con_iva,
+                producto.precio_mayoreo_con_iva,
+                producto.precio_publico_con_iva,
+                producto.precio_medio_mayoreo_con_iva,
+                producto.precio_distribuidor_sin_iva,
+                producto.precio_mayoreo_sin_iva,
+                producto.precio_publico_sin_iva,
+                producto.precio_medio_mayoreo_sin_iva,
+                producto.familia_codigo,
+                producto.familia_descripcion,
+                producto.peso_kg,
+                producto.volumen_cm3,
                 producto_id
             ],
         )
@@ -7576,13 +8924,16 @@ fn update_producto_catalogo(
     if affected == 0 {
         return Err("No se encontró el producto que intentas actualizar.".to_string());
     }
+    tx.commit()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     Ok(())
 }
 
 #[tauri::command]
-fn guardar_inventario_sucursal(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn guardar_inventario_sucursal(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     producto_id: String,
     inventario: InventarioSucursalInput,
 ) -> AppResult<()> {
@@ -7592,9 +8943,27 @@ fn guardar_inventario_sucursal(
         return Err("Selecciona un producto válido.".to_string());
     }
     validate_inventario_input(&inventario).map_err(to_command_error)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("El guardado de inventario por sucursal", move || {
+        guardar_inventario_sucursal_blocking(pool, actor, producto_id, inventario)
+    })
+    .await
+}
 
-    let mut conn = get_conn(&state_db).map_err(to_command_error)?;
-    let tx = conn.transaction().map_err(AppError::from).map_err(to_command_error)?;
+fn guardar_inventario_sucursal_blocking(
+    pool: DbPool,
+    actor: Usuario,
+    producto_id: String,
+    inventario: InventarioSucursalInput,
+) -> AppResult<()> {
+    let mut conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let tx = conn
+        .transaction()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let producto_exists: i64 = tx
         .query_row(
             "SELECT COUNT(*) FROM productos WHERE id = ?1 AND eliminado = 0",
@@ -7634,14 +9003,17 @@ fn guardar_inventario_sucursal(
         "
         INSERT INTO inventario_sucursal (
             producto_id, sucursal_id, stock, stock_minimo, costo_promedio, precio_venta,
+            precio_contratista, precio_constructor, precio_empresa,
             sincronizado, updated_at
         )
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, datetime('now'))
+        VALUES (?1, ?2, COALESCE((SELECT stock FROM inventario_sucursal WHERE producto_id = ?1 AND sucursal_id = ?2), 0), ?3, ?4, ?5, ?6, ?7, ?8, 0, datetime('now'))
         ON CONFLICT(producto_id, sucursal_id) DO UPDATE SET
-          stock = excluded.stock,
           stock_minimo = excluded.stock_minimo,
           costo_promedio = excluded.costo_promedio,
           precio_venta = excluded.precio_venta,
+          precio_contratista = excluded.precio_contratista,
+          precio_constructor = excluded.precio_constructor,
+          precio_empresa = excluded.precio_empresa,
           eliminado = 0,
           sincronizado = 0,
           updated_at = datetime('now')
@@ -7649,10 +9021,12 @@ fn guardar_inventario_sucursal(
         params![
             &producto_id,
             &inventario.sucursal_id,
-            inventario.stock,
             inventario.stock_minimo,
             inventario.costo_promedio,
-            inventario.precio_venta
+            inventario.precio_venta,
+            inventario.precio_contratista,
+            inventario.precio_constructor,
+            inventario.precio_empresa
         ],
     )
     .map_err(|error| map_write_error(error, "inventario"))
@@ -7684,14 +9058,16 @@ fn guardar_inventario_sucursal(
         .map_err(to_command_error)?;
     }
 
-    tx.commit().map_err(AppError::from).map_err(to_command_error)?;
+    tx.commit()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     Ok(())
 }
 
 #[tauri::command]
-fn eliminar_inventario_sucursal(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn eliminar_inventario_sucursal(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     producto_id: String,
     sucursal_id: String,
 ) -> AppResult<()> {
@@ -7700,9 +9076,51 @@ fn eliminar_inventario_sucursal(
     if producto_id.trim().is_empty() || sucursal_id.trim().is_empty() {
         return Err("Falta el producto o la sucursal a eliminar del inventario.".to_string());
     }
+    let pool = state_db.0.clone();
+    run_blocking_task("La eliminación de inventario por sucursal", move || {
+        eliminar_inventario_sucursal_blocking(pool, producto_id, sucursal_id)
+    })
+    .await
+}
 
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
-    let affected = conn
+fn eliminar_inventario_sucursal_blocking(
+    pool: DbPool,
+    producto_id: String,
+    sucursal_id: String,
+) -> AppResult<()> {
+    let mut conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let tx = conn
+        .transaction()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let stock_actual: Option<f64> = tx
+        .query_row(
+            "
+            SELECT stock
+            FROM inventario_sucursal
+            WHERE producto_id = ?1
+              AND sucursal_id = ?2
+              AND eliminado = 0
+            ",
+            params![&producto_id, &sucursal_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+
+    let Some(stock_actual) = stock_actual else {
+        return Err("No se encontró el producto en el inventario de esta sucursal.".to_string());
+    };
+
+    if stock_actual.abs() > f64::EPSILON {
+        return Err("No puedes eliminar este producto del inventario porque todavía tiene stock. Ajusta, traspasa o merma la existencia antes de eliminarlo.".to_string());
+    }
+
+    let affected = tx
         .execute(
             "
             UPDATE inventario_sucursal
@@ -7722,13 +9140,16 @@ fn eliminar_inventario_sucursal(
         return Err("No se encontró el producto en el inventario de esta sucursal.".to_string());
     }
 
+    tx.commit()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     Ok(())
 }
 
 #[tauri::command]
-fn create_producto(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn create_producto(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     producto: Producto,
     inventario: InventarioSucursalInput,
 ) -> AppResult<()> {
@@ -7737,16 +9158,41 @@ fn create_producto(
     let producto = sanitize_producto(producto);
     validate_producto(&producto).map_err(to_command_error)?;
     validate_inventario_input(&inventario).map_err(to_command_error)?;
+    if producto.ventas_negativas && !is_superadmin(&actor) {
+        return Err(
+            "Solo un SUPERADMIN puede activar ventas negativas en un producto.".to_string(),
+        );
+    }
+    let pool = state_db.0.clone();
+    run_blocking_task("La creación heredada de producto", move || {
+        create_producto_blocking(pool, actor, producto, inventario)
+    })
+    .await
+}
 
-    let mut conn = get_conn(&state_db).map_err(to_command_error)?;
-    let proveedor_id = resolve_valid_producto_proveedor_id(&conn, &producto.proveedor_id).map_err(to_command_error)?;
-    let marca = ensure_catalog_value_exists(&conn, "marcas", "marca", &producto.marca)
+fn create_producto_blocking(
+    pool: DbPool,
+    actor: Usuario,
+    producto: Producto,
+    inventario: InventarioSucursalInput,
+) -> AppResult<()> {
+    let mut conn = pool
+        .get()
+        .map_err(AppError::from)
         .map_err(to_command_error)?;
-    let categoria = ensure_catalog_value_exists(&conn, "categorias", "categoría", &producto.categoria)
+    let tx = conn
+        .transaction()
+        .map_err(AppError::from)
         .map_err(to_command_error)?;
-    let unidad = ensure_catalog_value_exists(&conn, "unidades", "unidad", &producto.unidad)
+    let proveedor_id = resolve_valid_producto_proveedor_id(&tx, &producto.proveedor_id)
         .map_err(to_command_error)?;
-    let tx = conn.transaction().map_err(AppError::from).map_err(to_command_error)?;
+    let marca = ensure_catalog_value_exists(&tx, "marcas", "marca", &producto.marca)
+        .map_err(to_command_error)?;
+    let categoria =
+        ensure_catalog_value_exists(&tx, "categorias", "categoría", &producto.categoria)
+            .map_err(to_command_error)?;
+    let unidad = ensure_catalog_value_exists(&tx, "unidades", "unidad", &producto.unidad)
+        .map_err(to_command_error)?;
 
     tx.execute(
         "
@@ -7754,9 +9200,9 @@ fn create_producto(
             id, codigo_barras, codigo_proveedor, proveedor_id, clave_producto, descripcion,
             marca, categoria, unidad, precio_costo, costo_promedio, precio_venta,
             sat_clave_prod_serv, sat_clave_unidad, precio_1, precio_2, precio_3, precio_4,
-            mayoreo_apartir, a_granel, no_en_catalogo, ventas_negativas, caducidad, fotos,
+            mayoreo_apartir, a_granel, no_en_catalogo, ventas_negativas, requiere_trazabilidad, caducidad, fotos,
             descripcion_catalogo, sincronizado, updated_at, eliminado
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, 0, datetime('now'), 0)
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, 0, datetime('now'), 0)
         ",
         params![
             producto.id,
@@ -7785,6 +9231,7 @@ fn create_producto(
             if producto.a_granel { 1 } else { 0 },
             if producto.no_en_catalogo { 1 } else { 0 },
             if producto.ventas_negativas { 1 } else { 0 },
+            if producto.requiere_trazabilidad { 1 } else { 0 },
             producto.caducidad,
             producto.fotos,
             producto.descripcion_catalogo
@@ -7813,20 +9260,52 @@ fn create_producto(
             } else {
                 producto.precio_costo
             },
-            if inventario.precio_venta > 0.0 { inventario.precio_venta } else { producto.precio_venta }
+            if inventario.precio_venta > 0.0 {
+                inventario.precio_venta
+            } else {
+                producto.precio_venta
+            }
         ],
     )
     .map_err(|error| map_write_error(error, "inventario"))
     .map_err(to_command_error)?;
 
-    tx.commit().map_err(AppError::from).map_err(to_command_error)?;
+    if inventario.stock > 0.0 {
+        let fecha_movimiento: String = tx
+            .query_row("SELECT datetime('now')", [], |row| row.get(0))
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        insertar_movimiento_inventario(
+            &tx,
+            &producto.id,
+            &inventario.sucursal_id,
+            "ALTA_INICIAL",
+            "PRODUCTO",
+            &producto.id,
+            inventario.stock,
+            Some(if inventario.costo_promedio > 0.0 {
+                inventario.costo_promedio
+            } else if producto.costo_promedio > 0.0 {
+                producto.costo_promedio
+            } else {
+                producto.precio_costo
+            }),
+            Some(&actor.id),
+            &fecha_movimiento,
+        )
+        .map_err(to_command_error)?;
+    }
+
+    tx.commit()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     Ok(())
 }
 
 #[tauri::command]
-fn update_producto(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn update_producto(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     producto_id: String,
     producto: Producto,
     inventario: InventarioSucursalInput,
@@ -7836,21 +9315,59 @@ fn update_producto(
     let producto = sanitize_producto(producto);
     validate_producto(&producto).map_err(to_command_error)?;
     validate_inventario_input(&inventario).map_err(to_command_error)?;
+    if producto.ventas_negativas && !is_superadmin(&actor) {
+        return Err(
+            "Solo un SUPERADMIN puede activar ventas negativas en un producto.".to_string(),
+        );
+    }
 
     if producto_id.trim().is_empty() {
         return Err("Falta el identificador del producto a actualizar.".to_string());
     }
+    let pool = state_db.0.clone();
+    run_blocking_task("La actualización heredada de producto", move || {
+        update_producto_blocking(pool, actor, producto_id, producto, inventario)
+    })
+    .await
+}
 
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
-    let proveedor_id = resolve_valid_producto_proveedor_id(&conn, &producto.proveedor_id).map_err(to_command_error)?;
-    let marca = ensure_catalog_value_exists(&conn, "marcas", "marca", &producto.marca)
+fn update_producto_blocking(
+    pool: DbPool,
+    actor: Usuario,
+    producto_id: String,
+    producto: Producto,
+    inventario: InventarioSucursalInput,
+) -> AppResult<()> {
+    let mut conn = pool
+        .get()
+        .map_err(AppError::from)
         .map_err(to_command_error)?;
-    let categoria = ensure_catalog_value_exists(&conn, "categorias", "categoría", &producto.categoria)
+    let tx = conn
+        .transaction()
+        .map_err(AppError::from)
         .map_err(to_command_error)?;
-    let unidad = ensure_catalog_value_exists(&conn, "unidades", "unidad", &producto.unidad)
+    let proveedor_id = resolve_valid_producto_proveedor_id(&tx, &producto.proveedor_id)
         .map_err(to_command_error)?;
-    conn.execute(
-        "
+    let marca = ensure_catalog_value_exists(&tx, "marcas", "marca", &producto.marca)
+        .map_err(to_command_error)?;
+    let categoria =
+        ensure_catalog_value_exists(&tx, "categorias", "categoría", &producto.categoria)
+            .map_err(to_command_error)?;
+    let unidad = ensure_catalog_value_exists(&tx, "unidades", "unidad", &producto.unidad)
+        .map_err(to_command_error)?;
+    let stock_anterior: f64 = tx
+        .query_row(
+            "SELECT stock FROM inventario_sucursal WHERE producto_id = ?1 AND sucursal_id = ?2 AND eliminado = 0",
+            params![&producto_id, &inventario.sucursal_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?
+        .unwrap_or(0.0);
+    let affected = tx
+        .execute(
+            "
         UPDATE productos
         SET codigo_barras = ?1,
             codigo_proveedor = ?2,
@@ -7873,49 +9390,54 @@ fn update_producto(
             a_granel = ?19,
             no_en_catalogo = ?20,
             ventas_negativas = ?21,
-            caducidad = ?22,
-            fotos = ?23,
-            descripcion_catalogo = ?24,
+            requiere_trazabilidad = ?22,
+            caducidad = ?23,
+            fotos = ?24,
+            descripcion_catalogo = ?25,
             sincronizado = 0,
             updated_at = datetime('now')
-        WHERE id = ?25 AND eliminado = 0
+        WHERE id = ?26 AND eliminado = 0
         ",
-        params![
-            if producto.codigo_barras.trim().is_empty() {
-                None::<String>
-            } else {
-                Some(producto.codigo_barras)
-            },
-            producto.codigo_proveedor,
-            proveedor_id,
-            producto.clave_producto,
-            producto.descripcion,
-            marca,
-            categoria,
-            unidad,
-            producto.precio_costo,
-            producto.costo_promedio,
-            producto.precio_venta,
-            producto.sat_clave_prod_serv,
-            producto.sat_clave_unidad,
-            producto.precio_1,
-            producto.precio_2,
-            producto.precio_3,
-            producto.precio_4,
-            producto.mayoreo_apartir,
-            if producto.a_granel { 1 } else { 0 },
-            if producto.no_en_catalogo { 1 } else { 0 },
-            if producto.ventas_negativas { 1 } else { 0 },
-            producto.caducidad,
-            producto.fotos,
-            producto.descripcion_catalogo,
-            producto_id
-        ],
-    )
-    .map_err(|error| map_write_error(error, "producto"))
-    .map_err(to_command_error)?;
+            params![
+                if producto.codigo_barras.trim().is_empty() {
+                    None::<String>
+                } else {
+                    Some(producto.codigo_barras)
+                },
+                producto.codigo_proveedor,
+                proveedor_id,
+                producto.clave_producto,
+                producto.descripcion,
+                marca,
+                categoria,
+                unidad,
+                producto.precio_costo,
+                producto.costo_promedio,
+                producto.precio_venta,
+                producto.sat_clave_prod_serv,
+                producto.sat_clave_unidad,
+                producto.precio_1,
+                producto.precio_2,
+                producto.precio_3,
+                producto.precio_4,
+                producto.mayoreo_apartir,
+                if producto.a_granel { 1 } else { 0 },
+                if producto.no_en_catalogo { 1 } else { 0 },
+                if producto.ventas_negativas { 1 } else { 0 },
+                if producto.requiere_trazabilidad { 1 } else { 0 },
+                producto.caducidad,
+                producto.fotos,
+                producto.descripcion_catalogo,
+                &producto_id
+            ],
+        )
+        .map_err(|error| map_write_error(error, "producto"))
+        .map_err(to_command_error)?;
+    if affected == 0 {
+        return Err("No se encontró el producto que intentas actualizar.".to_string());
+    }
 
-    conn.execute(
+    tx.execute(
         "
         INSERT INTO inventario_sucursal (
             producto_id, sucursal_id, stock, stock_minimo, costo_promedio, precio_venta,
@@ -7931,8 +9453,8 @@ fn update_producto(
           updated_at = datetime('now')
         ",
         params![
-            producto_id,
-            inventario.sucursal_id,
+            &producto_id,
+            &inventario.sucursal_id,
             inventario.stock,
             inventario.stock_minimo,
             if inventario.costo_promedio > 0.0 { inventario.costo_promedio } else { producto.costo_promedio },
@@ -7942,22 +9464,85 @@ fn update_producto(
     .map_err(|error| map_write_error(error, "inventario"))
     .map_err(to_command_error)?;
 
+    let diferencia = ((inventario.stock - stock_anterior) * 1000.0).round() / 1000.0;
+    if diferencia.abs() > f64::EPSILON {
+        let fecha_movimiento: String = tx
+            .query_row("SELECT datetime('now')", [], |row| row.get(0))
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        insertar_movimiento_inventario(
+            &tx,
+            &producto_id,
+            &inventario.sucursal_id,
+            if diferencia > 0.0 {
+                "AJUSTE_ENTRADA"
+            } else {
+                "AJUSTE_SALIDA"
+            },
+            "PRODUCTO",
+            &producto_id,
+            diferencia,
+            Some(if inventario.costo_promedio > 0.0 {
+                inventario.costo_promedio
+            } else {
+                producto.costo_promedio
+            }),
+            Some(&actor.id),
+            &fecha_movimiento,
+        )
+        .map_err(to_command_error)?;
+    }
+
+    tx.commit()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     Ok(())
 }
 
 #[tauri::command]
-fn delete_producto(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn delete_producto(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     id: String,
 ) -> AppResult<()> {
     require_admin_or_superadmin(&state_sesion)?;
     if id.trim().is_empty() {
         return Err("Falta el identificador del producto.".to_string());
     }
+    let pool = state_db.0.clone();
+    run_blocking_task("La eliminación de producto", move || {
+        delete_producto_blocking(pool, id)
+    })
+    .await
+}
 
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
-    let affected = conn
+fn delete_producto_blocking(pool: DbPool, id: String) -> AppResult<()> {
+    let mut conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let tx = conn
+        .transaction()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let total_stock_activo: f64 = tx
+        .query_row(
+            "
+            SELECT COALESCE(SUM(stock), 0)
+            FROM inventario_sucursal
+            WHERE producto_id = ?1
+              AND eliminado = 0
+            ",
+            [&id],
+            |row| row.get(0),
+        )
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    if total_stock_activo.abs() > f64::EPSILON {
+        return Err("No puedes eliminar el producto porque todavía tiene stock activo en una o más sucursales. Ajusta, traspasa o merma las existencias antes de eliminarlo.".to_string());
+    }
+
+    let affected = tx
         .execute(
             "
             UPDATE productos
@@ -7975,222 +9560,96 @@ fn delete_producto(
         return Err("No se encontró el producto que intentas eliminar.".to_string());
     }
 
+    tx.execute(
+        "
+        UPDATE inventario_sucursal
+        SET eliminado = 1,
+            sincronizado = 0,
+            updated_at = datetime('now')
+        WHERE producto_id = ?1
+          AND eliminado = 0
+        ",
+        [&id],
+    )
+    .map_err(|error| map_write_error(error, "inventario"))
+    .map_err(to_command_error)?;
+
+    tx.commit()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     Ok(())
 }
 
 #[tauri::command]
-fn registrar_compra(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
-    compra: RegistrarCompraInput,
+async fn registrar_compra(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    mut compra: RegistrarCompraInput,
 ) -> AppResult<()> {
     let actor = require_admin_or_superadmin(&state_sesion)?;
     ensure_can_read_sucursal(&actor, &compra.sucursal_id)?;
-    validate_registrar_compra_input(&compra).map_err(to_command_error)?;
+    validate_purchase(&compra).map_err(to_command_error)?;
+    compra.detalles = consolidate_purchase_lines(&compra.detalles).map_err(to_command_error)?;
 
-    let mut conn = get_conn(&state_db).map_err(to_command_error)?;
-    let tx = conn.transaction().map_err(AppError::from).map_err(to_command_error)?;
-    let detalles = consolidar_detalles_compra(&compra.detalles);
+    let pool = state_db.0.clone();
+    run_blocking_task("El registro de compra", move || {
+        registrar_compra_blocking(pool, actor, compra)
+    })
+    .await
+}
 
-    let proveedor_exists: i64 = tx
-        .query_row(
-            "SELECT COUNT(*) FROM proveedores WHERE id = ?1 AND eliminado = 0",
-            [&compra.proveedor_id],
-            |row| row.get(0),
-        )
+fn registrar_compra_blocking(
+    pool: DbPool,
+    actor: Usuario,
+    compra: RegistrarCompraInput,
+) -> AppResult<()> {
+    let mut conn = pool
+        .get()
         .map_err(AppError::from)
         .map_err(to_command_error)?;
-    if proveedor_exists == 0 {
-        return Err("El proveedor seleccionado ya no existe.".to_string());
-    }
-
-    let sucursal_exists: i64 = tx
-        .query_row(
-            "SELECT COUNT(*) FROM sucursales WHERE id = ?1 AND eliminado = 0",
-            [&compra.sucursal_id],
-            |row| row.get(0),
-        )
+    let tx = conn
+        .transaction()
         .map_err(AppError::from)
         .map_err(to_command_error)?;
-    if sucursal_exists == 0 {
-        return Err("La sucursal seleccionada ya no existe.".to_string());
-    }
-
-    let mut total = 0.0_f64;
-    for detalle in &detalles {
-        total += detalle.cantidad * round_money(detalle.precio_costo_pactado);
-    }
-    total = round_money(total);
-
-    tx.execute(
-        "
-        INSERT INTO compras (
-            id, proveedor_id, sucursal_id, fecha, total,
-            sync_uuid, sincronizado, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, datetime('now'))
-        ",
-        params![
-            compra.id,
-            compra.proveedor_id.trim(),
-            compra.sucursal_id.trim(),
-            compra.fecha.trim(),
-            total,
-            generate_uuid_like()
-        ],
+    let result = post_purchase(
+        &tx,
+        &compra,
+        PurchasePosting {
+            actor_id: &actor.id,
+            movement_reference_type: "COMPRA",
+            movement_reference_id: &compra.id,
+            enforce_product_supplier: false,
+        },
     )
-    .map_err(|error| map_write_error(error, "compra"))
     .map_err(to_command_error)?;
 
-    for detalle in &detalles {
-        let precio_costo_pactado = round_money(detalle.precio_costo_pactado);
-        let producto_exists: i64 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM productos WHERE id = ?1 AND eliminado = 0",
-                [&detalle.producto_id],
-                |row| row.get(0),
-            )
-            .map_err(AppError::from)
-            .map_err(to_command_error)?;
-        if producto_exists == 0 {
-            return Err(format!("El producto {} no existe o fue eliminado.", detalle.producto_id));
-        }
+    registrar_bitacora_tx(
+        &tx,
+        "COMPRA",
+        &compra.id,
+        "REGISTRAR",
+        "Se registró una entrada de almacén por compra.",
+        &actor.id,
+        Some(&compra.sucursal_id),
+        &format!(
+            "{{\"proveedor_id\":\"{}\",\"total\":{:.2},\"productos\":{}}}",
+            compra.proveedor_id.trim(),
+            result.total,
+            result.line_count
+        ),
+    )
+    .map_err(to_command_error)?;
 
-        let (stock_actual, costo_actual) =
-            inventario_costo_promedio(&tx, &detalle.producto_id, &compra.sucursal_id)
-                .map_err(to_command_error)?;
-        let nuevo_stock = stock_actual + detalle.cantidad;
-        let nuevo_costo_promedio = round_money(if nuevo_stock > 0.0 {
-            ((stock_actual * costo_actual) + (detalle.cantidad * precio_costo_pactado)) / nuevo_stock
-        } else {
-            precio_costo_pactado
-        });
-
-        tx.execute(
-            "
-            INSERT INTO detalle_compras (
-                id, compra_id, producto_id, cantidad, precio_costo_pactado,
-                costo_promedio_resultante, sync_uuid, sincronizado, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, datetime('now'))
-            ",
-            params![
-                detalle.id,
-                compra.id,
-                detalle.producto_id,
-                detalle.cantidad,
-                precio_costo_pactado,
-                nuevo_costo_promedio,
-                generate_uuid_like()
-            ],
-        )
-        .map_err(|error| map_write_error(error, "detalle de compra"))
+    tx.commit()
+        .map_err(AppError::from)
         .map_err(to_command_error)?;
-
-        tx.execute(
-            "
-            INSERT INTO inventario_sucursal (
-                producto_id, sucursal_id, stock, stock_minimo, costo_promedio, precio_venta,
-                sincronizado, updated_at
-            )
-            VALUES (?1, ?2, ?3, 0, ?4, COALESCE((SELECT precio_venta FROM productos WHERE id = ?1), 0), 0, datetime('now'))
-            ON CONFLICT(producto_id, sucursal_id) DO UPDATE SET
-              stock = inventario_sucursal.stock + excluded.stock,
-              costo_promedio = excluded.costo_promedio,
-              sincronizado = 0,
-              updated_at = datetime('now')
-            ",
-            params![detalle.producto_id, compra.sucursal_id, detalle.cantidad, nuevo_costo_promedio],
-        )
-        .map_err(|error| map_write_error(error, "inventario"))
-        .map_err(to_command_error)?;
-
-        tx.execute(
-            "
-            UPDATE productos
-            SET precio_costo = CASE WHEN precio_costo <= 0 THEN ?1 ELSE precio_costo END,
-                costo_promedio = CASE WHEN costo_promedio <= 0 THEN ?2 ELSE costo_promedio END,
-                sincronizado = 0,
-                updated_at = datetime('now')
-            WHERE id = ?3
-              AND (precio_costo <= 0 OR costo_promedio <= 0)
-            ",
-            params![precio_costo_pactado, nuevo_costo_promedio, detalle.producto_id],
-        )
-        .map_err(|error| map_write_error(error, "producto"))
-        .map_err(to_command_error)?;
-
-        insertar_movimiento_inventario(
-            &tx,
-            &detalle.producto_id,
-            &compra.sucursal_id,
-            "COMPRA",
-            "COMPRA",
-            &compra.id,
-            detalle.cantidad,
-            Some(precio_costo_pactado),
-            None,
-            &compra.fecha,
-        )
-        .map_err(to_command_error)?;
-    }
-
-    tx.commit().map_err(AppError::from).map_err(to_command_error)?;
     Ok(())
 }
 
-fn calcular_resumen_caja(conn: &Connection, sesion: &CajaSesion) -> Result<CajaEstado, AppError> {
-    let ventas_efectivo: f64 = conn
-        .query_row(
-            "
-            SELECT COALESCE(SUM(total), 0)
-            FROM ventas
-            WHERE usuario_id = ?1
-              AND sucursal_id = ?2
-              AND metodo_pago = 'EFECTIVO'
-              AND estado = 'COMPLETADA'
-              AND fecha >= ?3
-            ",
-            params![sesion.usuario_id, sesion.sucursal_id, sesion.fecha_apertura],
-            |row| row.get(0),
-        )
-        .map_err(AppError::from)?;
-
-    let ingresos: f64 = conn
-        .query_row(
-            "SELECT COALESCE(SUM(monto), 0) FROM caja_movimientos WHERE sesion_id = ?1 AND tipo = 'INGRESO'",
-            [&sesion.id],
-            |row| row.get(0),
-        )
-        .map_err(AppError::from)?;
-
-    let egresos: f64 = conn
-        .query_row(
-            "
-            SELECT COALESCE(SUM(monto), 0)
-            FROM caja_movimientos
-            WHERE sesion_id = ?1
-              AND tipo = 'EGRESO'
-              AND motivo NOT LIKE 'DEVOLUCIÓN EN VENTA #%'
-            ",
-            [&sesion.id],
-            |row| row.get(0),
-        )
-        .map_err(AppError::from)?;
-
-    let monto_esperado_actual = sesion.monto_inicial + ventas_efectivo + ingresos - egresos;
-
-    Ok(CajaEstado {
-        sesion: sesion.clone(),
-        ventas_efectivo,
-        ingresos,
-        egresos,
-        monto_esperado_actual,
-    })
-}
-
 #[tauri::command]
-fn get_caja_actual(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn get_caja_actual(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     usuario_id: String,
     sucursal_id: String,
 ) -> AppResult<Option<CajaEstado>> {
@@ -8199,50 +9658,255 @@ fn get_caja_actual(
         return Err("No puedes consultar la caja de otro usuario o sucursal.".to_string());
     }
 
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de caja actual", move || {
+        get_caja_actual_blocking(pool, usuario_id, sucursal_id)
+    })
+    .await
+}
 
-    let mut stmt = conn
-        .prepare(
-            "
-            SELECT id, usuario_id, sucursal_id, fecha_apertura, monto_inicial, fecha_cierre, monto_final_real, monto_esperado, estado
-            FROM cajas_sesiones
-            WHERE usuario_id = ?1 AND sucursal_id = ?2 AND estado = 'ABIERTA'
-            ORDER BY fecha_apertura DESC
-            LIMIT 1
-            ",
-        )
+fn get_caja_actual_blocking(
+    pool: DbPool,
+    usuario_id: String,
+    sucursal_id: String,
+) -> AppResult<Option<CajaEstado>> {
+    let conn = pool
+        .get()
         .map_err(AppError::from)
         .map_err(to_command_error)?;
-
-    let sesion = stmt
-        .query_row(params![usuario_id, sucursal_id], |row| {
-            Ok(CajaSesion {
-                id: row.get(0)?,
-                usuario_id: row.get(1)?,
-                sucursal_id: row.get(2)?,
-                fecha_apertura: row.get(3)?,
-                monto_inicial: row.get(4)?,
-                fecha_cierre: row.get(5)?,
-                monto_final_real: row.get(6)?,
-                monto_esperado: row.get(7)?,
-                estado: row.get(8)?,
-            })
-        })
-        .ok();
-
-    match sesion {
-        Some(value) => {
-            let resumen = calcular_resumen_caja(&conn, &value).map_err(to_command_error)?;
-            Ok(Some(resumen))
-        }
-        None => Ok(None),
-    }
+    get_open_cash_state(&conn, &usuario_id, &sucursal_id).map_err(to_command_error)
 }
 
 #[tauri::command]
-fn abrir_caja(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn get_turnos_page(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    filtro: Option<TurnosFiltro>,
+    page: i64,
+    page_size: i64,
+) -> AppResult<TurnosPage> {
+    let actor = require_admin_or_superadmin(&state_sesion)?;
+    let filtro_ref = filtro.as_ref();
+    let fecha_inicio = filtro_ref
+        .and_then(|f| normalize_filter(&f.fecha_inicio))
+        .unwrap_or_else(|| "0001-01-01T00:00:00.000Z".to_string());
+    let fecha_fin = filtro_ref
+        .and_then(|f| normalize_filter(&f.fecha_fin))
+        .unwrap_or_else(|| "9999-12-31T23:59:59.999Z".to_string());
+    let sucursal_id = scoped_sucursal_for_read(
+        &actor,
+        filtro_ref.and_then(|f| normalize_filter(&f.sucursal_id)),
+    );
+    let usuario_id = filtro_ref.and_then(|f| normalize_filter(&f.usuario_id));
+    let estado = filtro_ref
+        .and_then(|f| normalize_filter(&f.estado))
+        .map(|value| value.to_ascii_uppercase())
+        .filter(|value| matches!(value.as_str(), "ABIERTA" | "CERRADA"));
+    let (page, page_size) = normalize_page_args(page, page_size);
+    let offset = page * page_size;
+
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de turnos", move || {
+        get_turnos_page_blocking(
+            pool,
+            fecha_inicio,
+            fecha_fin,
+            sucursal_id,
+            usuario_id,
+            estado,
+            page_size,
+            offset,
+        )
+    })
+    .await
+}
+
+fn get_turnos_page_blocking(
+    pool: DbPool,
+    fecha_inicio: String,
+    fecha_fin: String,
+    sucursal_id: Option<String>,
+    usuario_id: Option<String>,
+    estado: Option<String>,
+    page_size: i64,
+    offset: i64,
+) -> AppResult<TurnosPage> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let mut where_sql = String::from(" WHERE cs.fecha_apertura BETWEEN ? AND ?");
+    let mut params_vec = vec![fecha_inicio, fecha_fin];
+
+    if let Some(value) = sucursal_id {
+        where_sql.push_str(" AND cs.sucursal_id = ?");
+        params_vec.push(value);
+    }
+    if let Some(value) = usuario_id {
+        where_sql.push_str(" AND cs.usuario_id = ?");
+        params_vec.push(value);
+    }
+    if let Some(value) = estado {
+        where_sql.push_str(" AND cs.estado = ?");
+        params_vec.push(value);
+    }
+
+    let count_sql = format!(
+        "
+        SELECT COUNT(*)
+        FROM cajas_sesiones cs
+        INNER JOIN usuarios u ON u.id = cs.usuario_id
+        INNER JOIN sucursales s ON s.id = cs.sucursal_id
+        {where_sql}
+        "
+    );
+    let total: i64 = conn
+        .query_row(&count_sql, params_from_iter(params_vec.iter()), |row| {
+            row.get(0)
+        })
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+
+    let mut page_params = params_vec.clone();
+    page_params.push(page_size.to_string());
+    page_params.push(offset.to_string());
+
+    let sql = format!(
+        "
+        SELECT
+          cs.id,
+          cs.usuario_id,
+          u.nombre,
+          cs.sucursal_id,
+          s.nombre,
+          cs.fecha_apertura,
+          cs.fecha_cierre,
+          cs.monto_inicial,
+          COALESCE((
+            SELECT SUM(v.total)
+            FROM ventas v
+            WHERE v.usuario_id = cs.usuario_id
+              AND v.sucursal_id = cs.sucursal_id
+              AND v.metodo_pago = 'EFECTIVO'
+              AND v.estado = 'COMPLETADA'
+              AND v.fecha >= cs.fecha_apertura
+              AND (cs.fecha_cierre IS NULL OR v.fecha <= cs.fecha_cierre)
+          ), 0) AS ventas_efectivo,
+          COALESCE((
+            SELECT SUM(cm.monto)
+            FROM caja_movimientos cm
+            WHERE cm.sesion_id = cs.id
+              AND cm.tipo = 'INGRESO'
+              AND COALESCE(cm.afecta_efectivo, 1) = 1
+          ), 0) AS ingresos,
+          COALESCE((
+            SELECT SUM(cm.monto)
+            FROM caja_movimientos cm
+            WHERE cm.sesion_id = cs.id
+              AND cm.tipo = 'EGRESO'
+              AND COALESCE(cm.afecta_efectivo, 1) = 1
+          ), 0) AS egresos,
+          cs.monto_final_real,
+          cs.estado
+        FROM cajas_sesiones cs
+        INNER JOIN usuarios u ON u.id = cs.usuario_id
+        INNER JOIN sucursales s ON s.id = cs.sucursal_id
+        {where_sql}
+        ORDER BY cs.fecha_apertura DESC
+        LIMIT ? OFFSET ?
+        "
+    );
+
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let mut rows_iter = stmt
+        .query(params_from_iter(page_params.iter()))
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let mut rows = Vec::new();
+
+    while let Some(row) = rows_iter
+        .next()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?
+    {
+        let monto_inicial: f64 = row
+            .get(7)
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        let ventas_efectivo: f64 = row
+            .get(8)
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        let ingresos: f64 = row
+            .get(9)
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        let egresos: f64 = row
+            .get(10)
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        let monto_final_real: Option<f64> = row
+            .get(11)
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        let monto_esperado =
+            expected_cash_amount(monto_inicial, ventas_efectivo, ingresos, egresos);
+        let diferencia = monto_final_real
+            .map(|value| cents_to_money(money_to_cents(value) - money_to_cents(monto_esperado)));
+
+        rows.push(TurnoResumen {
+            id: row
+                .get(0)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+            usuario_id: row
+                .get(1)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+            usuario_nombre: row
+                .get(2)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+            sucursal_id: row
+                .get(3)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+            sucursal_nombre: row
+                .get(4)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+            fecha_apertura: row
+                .get(5)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+            fecha_cierre: row
+                .get(6)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+            monto_inicial,
+            ventas_efectivo,
+            ingresos,
+            egresos,
+            monto_esperado,
+            monto_final_real,
+            diferencia,
+            estado: row
+                .get(12)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+        });
+    }
+
+    Ok(TurnosPage { rows, total })
+}
+
+#[tauri::command]
+async fn abrir_caja(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     apertura: AbrirCajaInput,
 ) -> AppResult<CajaEstado> {
     let actor = current_session_user(&state_sesion)?;
@@ -8250,471 +9914,110 @@ fn abrir_caja(
         return Err("No puedes abrir caja para otro usuario o sucursal.".to_string());
     }
 
-    validate_abrir_caja_input(&apertura).map_err(to_command_error)?;
-    let monto_inicial = normalize_money(apertura.monto_inicial, "El fondo inicial", true)
-        .map_err(to_command_error)?;
-    let mut conn = get_conn(&state_db).map_err(to_command_error)?;
-    let tx = conn.transaction().map_err(AppError::from).map_err(to_command_error)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La apertura de caja", move || {
+        abrir_caja_blocking(pool, actor, apertura)
+    })
+    .await
+}
 
-    let abierta_actual: i64 = tx
-        .query_row(
-            "
-            SELECT COUNT(*)
-            FROM cajas_sesiones
-            WHERE usuario_id = ?1 AND sucursal_id = ?2 AND estado = 'ABIERTA'
-            ",
-            params![apertura.usuario_id, apertura.sucursal_id],
-            |row| row.get(0),
-        )
+fn abrir_caja_blocking(
+    pool: DbPool,
+    actor: Usuario,
+    apertura: AbrirCajaInput,
+) -> AppResult<CajaEstado> {
+    let mut conn = pool
+        .get()
         .map_err(AppError::from)
         .map_err(to_command_error)?;
-
-    if abierta_actual > 0 {
-        return Err("Ya existe una caja ABIERTA para este usuario en esta sucursal.".to_string());
-    }
-
-    tx.execute(
-        "
-        INSERT INTO cajas_sesiones (
-            id, usuario_id, sucursal_id, fecha_apertura, monto_inicial, fecha_cierre,
-            monto_final_real, monto_esperado, estado, sync_uuid, sincronizado, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, ?5, 'ABIERTA', ?6, 0, datetime('now'))
-        ",
-        params![
-            apertura.id,
-            apertura.usuario_id,
-            apertura.sucursal_id,
-            apertura.fecha_apertura,
-            monto_inicial,
-            generate_uuid_like()
-        ],
-    )
-    .map_err(|error| map_write_error(error, "sesión de caja"))
-    .map_err(to_command_error)?;
-
-    let sesion = CajaSesion {
-        id: apertura.id,
-        usuario_id: apertura.usuario_id,
-        sucursal_id: apertura.sucursal_id,
-        fecha_apertura: apertura.fecha_apertura,
-        monto_inicial,
-        fecha_cierre: None,
-        monto_final_real: None,
-        monto_esperado: monto_inicial,
-        estado: "ABIERTA".to_string(),
+    let cash_actor = CashActor {
+        id: actor.id,
+        branch_id: actor.sucursal_id,
     };
-
-    let resumen = calcular_resumen_caja(&tx, &sesion).map_err(to_command_error)?;
-    tx.commit().map_err(AppError::from).map_err(to_command_error)?;
-    Ok(resumen)
+    open_cash_transaction(&mut conn, &cash_actor, apertura).map_err(to_command_error)
 }
 
 #[tauri::command]
-fn registrar_movimiento_caja(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn registrar_movimiento_caja(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     movimiento: MovimientoCajaInput,
 ) -> AppResult<CajaEstado> {
     let actor = current_session_user(&state_sesion)?;
-    validate_movimiento_caja_input(&movimiento).map_err(to_command_error)?;
-    let monto = normalize_money(movimiento.monto, "El monto del movimiento", false)
-        .map_err(to_command_error)?;
-    let mut conn = get_conn(&state_db).map_err(to_command_error)?;
-    let tx = conn.transaction().map_err(AppError::from).map_err(to_command_error)?;
 
-    let sesion = tx
-        .query_row(
-            "
-            SELECT id, usuario_id, sucursal_id, fecha_apertura, monto_inicial, fecha_cierre, monto_final_real, monto_esperado, estado
-            FROM cajas_sesiones
-            WHERE id = ?1
-            ",
-            [&movimiento.sesion_id],
-            |row| {
-                Ok(CajaSesion {
-                    id: row.get(0)?,
-                    usuario_id: row.get(1)?,
-                    sucursal_id: row.get(2)?,
-                    fecha_apertura: row.get(3)?,
-                    monto_inicial: row.get(4)?,
-                    fecha_cierre: row.get(5)?,
-                    monto_final_real: row.get(6)?,
-                    monto_esperado: row.get(7)?,
-                    estado: row.get(8)?,
-                })
-            },
-        )
+    let pool = state_db.0.clone();
+    run_blocking_task("El movimiento de caja", move || {
+        registrar_movimiento_caja_blocking(pool, actor, movimiento)
+    })
+    .await
+}
+
+fn registrar_movimiento_caja_blocking(
+    pool: DbPool,
+    actor: Usuario,
+    movimiento: MovimientoCajaInput,
+) -> AppResult<CajaEstado> {
+    let mut conn = pool
+        .get()
         .map_err(AppError::from)
         .map_err(to_command_error)?;
-
-    if sesion.estado != "ABIERTA" {
-        return Err("Solo se pueden registrar movimientos en una caja ABIERTA.".to_string());
-    }
-    if sesion.usuario_id != actor.id || sesion.sucursal_id != actor.sucursal_id {
-        return Err("No puedes registrar movimientos en una caja que no pertenece a tu sesión.".to_string());
-    }
-
-    let resumen_antes = calcular_resumen_caja(&tx, &sesion).map_err(to_command_error)?;
-    if movimiento.tipo == "EGRESO"
-        && (monto * 100.0).round() > (resumen_antes.monto_esperado_actual * 100.0).round()
-    {
-        return Err(format!(
-            "No puedes registrar un egreso de ${monto:.2} porque el efectivo esperado en caja es ${:.2}.",
-            resumen_antes.monto_esperado_actual
-        ));
-    }
-
-    tx.execute(
-        "
-        INSERT INTO caja_movimientos (id, sesion_id, tipo, monto, motivo, sync_uuid, sincronizado, updated_at)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, datetime('now'))
-        ",
-        params![
-            movimiento.id,
-            movimiento.sesion_id,
-            movimiento.tipo,
-            monto,
-            movimiento.motivo.trim(),
-            generate_uuid_like()
-        ],
-    )
-    .map_err(|error| map_write_error(error, "movimiento de caja"))
-    .map_err(to_command_error)?;
-
-    let resumen = calcular_resumen_caja(&tx, &sesion).map_err(to_command_error)?;
-    let affected = tx
-        .execute(
-        "UPDATE cajas_sesiones SET monto_esperado = ?1, sincronizado = 0, updated_at = datetime('now') WHERE id = ?2 AND estado = 'ABIERTA'",
-        params![resumen.monto_esperado_actual, sesion.id],
-    )
-    .map_err(AppError::from)
-    .map_err(to_command_error)?;
-    if affected != 1 {
-        return Err("La caja cambió de estado antes de confirmar el movimiento. Intenta de nuevo.".to_string());
-    }
-
-    tx.commit().map_err(AppError::from).map_err(to_command_error)?;
-    Ok(resumen)
+    let cash_actor = CashActor {
+        id: actor.id,
+        branch_id: actor.sucursal_id,
+    };
+    register_cash_movement_transaction(&mut conn, &cash_actor, movimiento).map_err(to_command_error)
 }
 
 #[tauri::command]
-fn cerrar_caja(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn cerrar_caja(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     cierre: CerrarCajaInput,
 ) -> AppResult<CajaEstado> {
     let actor = current_session_user(&state_sesion)?;
-    validate_cerrar_caja_input(&cierre).map_err(to_command_error)?;
-    let monto_final_real = normalize_money(cierre.monto_final_real, "El monto final real", true)
-        .map_err(to_command_error)?;
-    let mut conn = get_conn(&state_db).map_err(to_command_error)?;
-    let tx = conn.transaction().map_err(AppError::from).map_err(to_command_error)?;
 
-    let sesion = tx
-        .query_row(
-            "
-            SELECT id, usuario_id, sucursal_id, fecha_apertura, monto_inicial, fecha_cierre, monto_final_real, monto_esperado, estado
-            FROM cajas_sesiones
-            WHERE id = ?1
-            ",
-            [&cierre.sesion_id],
-            |row| {
-                Ok(CajaSesion {
-                    id: row.get(0)?,
-                    usuario_id: row.get(1)?,
-                    sucursal_id: row.get(2)?,
-                    fecha_apertura: row.get(3)?,
-                    monto_inicial: row.get(4)?,
-                    fecha_cierre: row.get(5)?,
-                    monto_final_real: row.get(6)?,
-                    monto_esperado: row.get(7)?,
-                    estado: row.get(8)?,
-                })
-            },
-        )
+    let pool = state_db.0.clone();
+    run_blocking_task("El cierre de caja", move || {
+        cerrar_caja_blocking(pool, actor, cierre)
+    })
+    .await
+}
+
+fn cerrar_caja_blocking(
+    pool: DbPool,
+    actor: Usuario,
+    cierre: CerrarCajaInput,
+) -> AppResult<CajaEstado> {
+    let mut conn = pool
+        .get()
         .map_err(AppError::from)
         .map_err(to_command_error)?;
-
-    if sesion.estado != "ABIERTA" {
-        return Err("La caja seleccionada ya está cerrada.".to_string());
-    }
-    if sesion.usuario_id != actor.id || sesion.sucursal_id != actor.sucursal_id {
-        return Err("No puedes cerrar una caja que no pertenece a tu sesión.".to_string());
-    }
-
-    let resumen = calcular_resumen_caja(&tx, &sesion).map_err(to_command_error)?;
-    if resumen.monto_esperado_actual > 0.0 && monto_final_real <= 0.0 {
-        return Err("No puedes cerrar la caja en $0.00 cuando el monto esperado es mayor a cero.".to_string());
-    }
-
-    let affected = tx.execute(
-        "
-        UPDATE cajas_sesiones
-        SET fecha_cierre = ?1,
-            monto_final_real = ?2,
-            monto_esperado = ?3,
-            estado = 'CERRADA',
-            sincronizado = 0,
-            updated_at = datetime('now')
-        WHERE id = ?4 AND estado = 'ABIERTA'
-        ",
-        params![
-            cierre.fecha_cierre,
-            monto_final_real,
-            resumen.monto_esperado_actual,
-            cierre.sesion_id
-        ],
-    )
-    .map_err(|error| map_write_error(error, "cierre de caja"))
-    .map_err(to_command_error)?;
-    if affected != 1 {
-        return Err("La caja ya no está ABIERTA. No se aplicó el cierre.".to_string());
-    }
-
-    tx.commit().map_err(AppError::from).map_err(to_command_error)?;
-
-    Ok(CajaEstado {
-        sesion: CajaSesion {
-            fecha_cierre: Some(cierre.fecha_cierre),
-            monto_final_real: Some(monto_final_real),
-            monto_esperado: resumen.monto_esperado_actual,
-            estado: "CERRADA".to_string(),
-            ..sesion
-        },
-        ..resumen
-    })
-}
-
-fn cp850_byte(ch: char) -> u8 {
-    match ch {
-        'á' => 0xA0,
-        'é' => 0x82,
-        'í' => 0xA1,
-        'ó' => 0xA2,
-        'ú' => 0xA3,
-        'Á' => 0xB5,
-        'É' => 0x90,
-        'Í' => 0xD6,
-        'Ó' => 0xE0,
-        'Ú' => 0xE9,
-        'ñ' => 0xA4,
-        'Ñ' => 0xA5,
-        'ü' => 0x81,
-        'Ü' => 0x9A,
-        '¿' => 0xA8,
-        '¡' => 0xAD,
-        '°' => 0xF8,
-        'ç' => 0x87,
-        'Ç' => 0x80,
-        '$' => b'$',
-        ch if ch.is_ascii() => ch as u8,
-        _ => b' ',
-    }
-}
-
-fn encode_cp850(text: &str) -> Vec<u8> {
-    text.chars().map(cp850_byte).collect()
-}
-
-fn escpos_text_line(buffer: &mut Vec<u8>, text: &str) {
-    buffer.extend_from_slice(&encode_cp850(text));
-    buffer.push(b'\n');
-}
-
-fn money_text(value: f64) -> String {
-    format!("${:.2}", round_money(value))
-}
-
-fn fit_text(value: &str, width: usize) -> String {
-    let mut text = value.trim().replace('\n', " ");
-    if text.chars().count() > width {
-        text = text.chars().take(width.saturating_sub(3)).collect::<String>();
-        text.push_str("...");
-    }
-    text
-}
-
-fn ticket_two_columns(left: &str, right: &str, width: usize) -> String {
-    let right_len = right.chars().count();
-    let max_left = width.saturating_sub(right_len + 1);
-    let left = fit_text(left, max_left);
-    let left_len = left.chars().count();
-    let spaces = width.saturating_sub(left_len + right_len);
-    format!("{left}{}{right}", " ".repeat(spaces))
-}
-
-fn optional_ticket_text(value: &Option<String>, fallback: &str) -> String {
-    value
-        .as_ref()
-        .map(|item| item.trim())
-        .filter(|item| !item.is_empty())
-        .unwrap_or(fallback)
-        .to_string()
-}
-
-fn build_ticket_escpos(ticket: &TicketPayloadInput, paper_width: usize, abrir_cajon: bool) -> Result<Vec<u8>, String> {
-    let width = match paper_width {
-        32 | 42 | 48 => paper_width,
-        _ => return Err("El ancho de papel debe ser 32, 42 o 48 caracteres.".to_string()),
+    let cash_actor = CashActor {
+        id: actor.id,
+        branch_id: actor.sucursal_id,
     };
-    if ticket.productos.is_empty() {
-        return Err("El ticket no contiene productos.".to_string());
-    }
-
-    let separator = "-".repeat(width);
-    let mut buffer = Vec::new();
-
-    if abrir_cajon {
-        // Open the cash drawer connected to the printer: ESC p m t1 t2.
-        buffer.extend_from_slice(&[0x1B, 0x70, 0x00, 0x19, 0xFA]);
-    }
-    // Initialize printer.
-    buffer.extend_from_slice(&[0x1B, 0x40]);
-    // CP850 gives reliable accents/ñ on most ESC/POS printers configured for Latin America.
-    buffer.extend_from_slice(&[0x1B, 0x74, 0x02]);
-    // Double-strike improves apparent density on many thermal heads.
-    buffer.extend_from_slice(&[0x1B, 0x47, 0x01]);
-    buffer.extend_from_slice(&[0x1B, 0x21, 0x00]);
-    let _subtotal_recibido = ticket.subtotal;
-    let subtotal_iva_incluido = round_money(ticket.total / 1.16);
-    let iva_incluido = round_money(ticket.total - subtotal_iva_incluido);
-    let metodo_pago = ticket.metodo_pago.trim().to_uppercase();
-
-    // Centered header.
-    buffer.extend_from_slice(&[0x1B, 0x61, 0x01]);
-    if let Some(logo_bytes) = &ticket.logo_bytes {
-        if !logo_bytes.is_empty() {
-            buffer.extend_from_slice(logo_bytes);
-            buffer.push(b'\n');
-        }
-    }
-    escpos_text_line(
-        &mut buffer,
-        &fit_text(&optional_ticket_text(&ticket.empresa_nombre, "FERRE-POS"), width),
-    );
-    escpos_text_line(
-        &mut buffer,
-        &fit_text(&format!("RFC: {}", optional_ticket_text(&ticket.rfc, "SIN RFC CONFIGURADO")), width),
-    );
-    escpos_text_line(
-        &mut buffer,
-        &fit_text(
-            &format!(
-                "Regimen Fiscal: {}",
-                optional_ticket_text(&ticket.regimen_fiscal, "N/D")
-            ),
-            width,
-        ),
-    );
-    escpos_text_line(
-        &mut buffer,
-        &fit_text(&format!("C.P.: {}", optional_ticket_text(&ticket.codigo_postal, "N/D")), width),
-    );
-    escpos_text_line(&mut buffer, &fit_text(&ticket.sucursal, width));
-    escpos_text_line(&mut buffer, &fit_text(&format!("FOLIO: {}", ticket.folio), width));
-    escpos_text_line(&mut buffer, &separator);
-
-    // Left-aligned body.
-    buffer.extend_from_slice(&[0x1B, 0x61, 0x00]);
-    escpos_text_line(&mut buffer, &ticket_two_columns("Fecha", &ticket.fecha, width));
-    escpos_text_line(&mut buffer, &ticket_two_columns("Cajero", &ticket.cajero, width));
-    escpos_text_line(&mut buffer, &ticket_two_columns("Pago", &metodo_pago, width));
-    if let Some(estado) = ticket.estado.as_ref().map(|value| value.trim()).filter(|value| !value.is_empty()) {
-        escpos_text_line(&mut buffer, &ticket_two_columns("Estado", estado, width));
-    }
-    escpos_text_line(&mut buffer, &separator);
-
-    for producto in &ticket.productos {
-        escpos_text_line(&mut buffer, &fit_text(&producto.descripcion, width));
-        if let Some(marca) = producto.marca.as_ref().map(|value| value.trim()).filter(|value| !value.is_empty()) {
-            escpos_text_line(&mut buffer, &fit_text(marca, width));
-        }
-        let cantidad_precio = format!("{:.3} x {}", producto.cantidad, money_text(producto.precio_unitario));
-        escpos_text_line(
-            &mut buffer,
-            &ticket_two_columns(&cantidad_precio, &money_text(producto.importe), width),
-        );
-    }
-
-    escpos_text_line(&mut buffer, &separator);
-    escpos_text_line(
-        &mut buffer,
-        &ticket_two_columns("Subtotal", &money_text(subtotal_iva_incluido), width),
-    );
-    if ticket.descuento > 0.0 {
-        escpos_text_line(&mut buffer, &ticket_two_columns("Descuento", &format!("-{}", money_text(ticket.descuento)), width));
-    }
-    escpos_text_line(&mut buffer, &ticket_two_columns("IVA 16%", &money_text(iva_incluido), width));
-    escpos_text_line(&mut buffer, &ticket_two_columns("TOTAL", &money_text(ticket.total), width));
-    if let Some(recibido) = ticket.recibido {
-        escpos_text_line(&mut buffer, &ticket_two_columns("Efectivo recibido", &money_text(recibido), width));
-    }
-    if let Some(cambio) = ticket.cambio {
-        escpos_text_line(&mut buffer, &ticket_two_columns("Cambio", &money_text(cambio), width));
-    }
-
-    escpos_text_line(&mut buffer, &separator);
-    if metodo_pago == "CREDITO" {
-        escpos_text_line(&mut buffer, "AVISO DE CREDITO: Este comprobante");
-        escpos_text_line(&mut buffer, "expira a los 30 dias naturales de su");
-        escpos_text_line(&mut buffer, "expedicion. Pasada la fecha limite de");
-        escpos_text_line(&mut buffer, "pago, se aplicara una penalizacion de");
-        escpos_text_line(&mut buffer, "interes moratorio mensual sobre saldo.");
-        escpos_text_line(&mut buffer, "");
-        buffer.extend_from_slice(&[0x1B, 0x61, 0x01]);
-        escpos_text_line(&mut buffer, "__________________________________");
-        escpos_text_line(&mut buffer, "       Firma de Conformidad");
-        buffer.extend_from_slice(&[0x1B, 0x61, 0x00]);
-        escpos_text_line(&mut buffer, "");
-    }
-
-    buffer.extend_from_slice(&[0x1B, 0x61, 0x01]);
-    escpos_text_line(&mut buffer, &fit_text("Este ticket forma parte de la venta", width));
-    escpos_text_line(&mut buffer, &fit_text("global del dia.", width));
-
-    if let Some(mensaje) = ticket.mensaje.as_ref().map(|value| value.trim()).filter(|value| !value.is_empty()) {
-        escpos_text_line(&mut buffer, &fit_text(mensaje, width));
-    }
-    buffer.extend_from_slice(&[0x1B, 0x61, 0x00]);
-
-    buffer.extend_from_slice(b"\n\n\n");
-    // Corte parcial: GS V B 0.
-    buffer.extend_from_slice(&[0x1D, 0x56, 0x42, 0x00]);
-
-    Ok(buffer)
-}
-
-fn escape_powershell_single(value: &str) -> String {
-    value.replace('\'', "''")
-}
-
-fn run_command_output(command: &mut Command) -> Result<String, String> {
-    let output = command
-        .output()
-        .map_err(|error| format!("No se pudo consultar el sistema de impresión: {error}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if stderr.is_empty() {
-            "El sistema rechazó la consulta de impresoras.".to_string()
-        } else {
-            stderr
-        });
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    close_cash_transaction(&mut conn, &cash_actor, cierre).map_err(to_command_error)
 }
 
 fn system_printers() -> Result<Vec<String>, String> {
     #[cfg(target_os = "windows")]
     let raw = run_command_output(
-        Command::new("powershell")
-            .args(["-NoProfile", "-Command", "Get-Printer | Select-Object -ExpandProperty Name"]),
+        Command::new("powershell").args([
+            "-NoProfile",
+            "-Command",
+            "Get-Printer | Select-Object -ExpandProperty Name",
+        ]),
+        Duration::from_secs(8),
     )
     .or_else(|_| {
-        run_command_output(Command::new("wmic").args(["printer", "get", "name"]))
+        run_command_output(
+            Command::new("wmic").args(["printer", "get", "name"]),
+            Duration::from_secs(8),
+        )
     })?;
 
     #[cfg(not(target_os = "windows"))]
-    let raw = run_command_output(Command::new("lpstat").arg("-a"))?;
+    let raw = run_command_output(Command::new("lpstat").arg("-a"), Duration::from_secs(8))?;
 
     let mut printers: Vec<String> = raw
         .lines()
@@ -8783,6 +10086,9 @@ fn send_raw_to_windows_printer(printer_name: &str, data: &[u8]) -> Result<(), St
     if data.is_empty() {
         return Err("No hay contenido RAW para imprimir.".to_string());
     }
+    if data.len() > u32::MAX as usize {
+        return Err("El contenido RAW excede el límite admitido por Windows.".to_string());
+    }
 
     let mut printer = wide_null(printer_name);
     let mut doc_name = wide_null("Ferre-POS Ticket");
@@ -8790,7 +10096,9 @@ fn send_raw_to_windows_printer(printer_name: &str, data: &[u8]) -> Result<(), St
     let mut handle: *mut std::ffi::c_void = std::ptr::null_mut();
 
     unsafe {
-        if OpenPrinterW(printer.as_mut_ptr(), &mut handle, std::ptr::null_mut()) == 0 || handle.is_null() {
+        if OpenPrinterW(printer.as_mut_ptr(), &mut handle, std::ptr::null_mut()) == 0
+            || handle.is_null()
+        {
             return Err(format!(
                 "La impresora {printer_name} no está conectada o no se encuentra disponible."
             ));
@@ -8802,7 +10110,8 @@ fn send_raw_to_windows_printer(printer_name: &str, data: &[u8]) -> Result<(), St
             p_datatype: datatype.as_mut_ptr(),
         };
 
-        let doc_started = StartDocPrinterW(handle, 1, &mut doc_info as *mut _ as *mut std::ffi::c_void);
+        let doc_started =
+            StartDocPrinterW(handle, 1, &mut doc_info as *mut _ as *mut std::ffi::c_void);
         if doc_started == 0 {
             ClosePrinter(handle);
             return Err("Windows rechazó el documento RAW de impresión.".to_string());
@@ -8833,11 +10142,32 @@ fn send_raw_to_windows_printer(printer_name: &str, data: &[u8]) -> Result<(), St
     Ok(())
 }
 
-fn send_raw_to_printer(printer_name: &str, data: &[u8]) -> Result<(), String> {
+fn validate_printer_name(printer_name: &str) -> Result<&str, String> {
     let printer_name = printer_name.trim();
     if printer_name.is_empty() {
-        return Err("Debes indicar el nombre o ruta de la impresora.".to_string());
+        return Err("Debes indicar el nombre de la impresora.".to_string());
     }
+    if printer_name.chars().count() > 512
+        || printer_name
+            .chars()
+            .any(|character| matches!(character, '\0' | '\r' | '\n'))
+    {
+        return Err("El nombre de la impresora contiene caracteres inválidos.".to_string());
+    }
+    Ok(printer_name)
+}
+
+fn cleanup_temp_print_file(path: &std::path::Path) {
+    if let Err(error) = fs::remove_file(path) {
+        eprintln!(
+            "[printing] no se pudo eliminar el archivo temporal {}: {error}",
+            path.display()
+        );
+    }
+}
+
+fn send_raw_to_printer(printer_name: &str, data: &[u8]) -> Result<(), String> {
+    let printer_name = validate_printer_name(printer_name)?;
 
     #[cfg(target_os = "windows")]
     {
@@ -8846,26 +10176,29 @@ fn send_raw_to_printer(printer_name: &str, data: &[u8]) -> Result<(), String> {
 
     #[cfg(not(target_os = "windows"))]
     {
-        let millis = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_else(|_| Duration::from_secs(0))
-            .as_millis();
+        let millis = unix_millis();
         let mut path = std::env::temp_dir();
         path.push(format!("ferre_pos_ticket_{millis}.bin"));
         {
-            let mut file = File::create(&path).map_err(|error| format!("No se pudo crear el archivo temporal del ticket: {error}"))?;
+            let mut file = File::create(&path).map_err(|error| {
+                format!("No se pudo crear el archivo temporal del ticket: {error}")
+            })?;
             file.write_all(data)
                 .map_err(|error| format!("No se pudo escribir el ticket temporal: {error}"))?;
         }
 
-        let output = Command::new("lp")
-            .args(["-d", printer_name, "-o", "raw"])
-            .arg(&path)
-            .output();
+        let output = run_command_with_timeout(
+            Command::new("lp")
+                .args(["-d", printer_name, "-o", "raw"])
+                .arg(&path),
+            Duration::from_secs(12),
+            "la impresion RAW",
+        );
 
-        let _ = fs::remove_file(&path);
+        cleanup_temp_print_file(&path);
 
-        let output = output.map_err(|error| format!("No se pudo invocar el spooler de impresión: {error}"))?;
+        let output = output
+            .map_err(|error| format!("No se pudo invocar el spooler de impresión: {error}"))?;
         if output.status.success() {
             Ok(())
         } else {
@@ -8874,36 +10207,37 @@ fn send_raw_to_printer(printer_name: &str, data: &[u8]) -> Result<(), String> {
             Err(format!(
                 "La impresora rechazó el ticket. {}{}",
                 stdout,
-                if stderr.is_empty() { String::new() } else { format!(" {stderr}") }
+                if stderr.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {stderr}")
+                }
             ))
         }
     }
 }
 
 fn send_text_to_system_printer(printer_name: &str, contenido: &str) -> Result<(), String> {
-    let printer_name = printer_name.trim();
-    if printer_name.is_empty() {
-        return Err("Debes indicar el nombre de la impresora.".to_string());
-    }
+    let printer_name = validate_printer_name(printer_name)?;
     if contenido.trim().is_empty() {
         return Err("No hay contenido para imprimir.".to_string());
     }
 
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_else(|_| Duration::from_secs(0))
-        .as_millis();
+    let millis = unix_millis();
     let mut path = std::env::temp_dir();
     path.push(format!("ferre_pos_print_{millis}.txt"));
     {
-        let mut file = File::create(&path).map_err(|error| format!("No se pudo crear el archivo temporal de impresión: {error}"))?;
-        file.write_all(contenido.as_bytes())
-            .map_err(|error| format!("No se pudo escribir el archivo temporal de impresión: {error}"))?;
+        let mut file = File::create(&path).map_err(|error| {
+            format!("No se pudo crear el archivo temporal de impresión: {error}")
+        })?;
+        file.write_all(contenido.as_bytes()).map_err(|error| {
+            format!("No se pudo escribir el archivo temporal de impresión: {error}")
+        })?;
     }
 
     #[cfg(target_os = "windows")]
-    let output = Command::new("powershell")
-        .args([
+    let output = run_command_with_timeout(
+        Command::new("powershell").args([
             "-NoProfile",
             "-Command",
             &format!(
@@ -8911,18 +10245,22 @@ fn send_text_to_system_printer(printer_name: &str, contenido: &str) -> Result<()
                 escape_powershell_single(&path.to_string_lossy()),
                 escape_powershell_single(printer_name)
             ),
-        ])
-        .output();
+        ]),
+        Duration::from_secs(12),
+        "la impresion silenciosa",
+    );
 
     #[cfg(not(target_os = "windows"))]
-    let output = Command::new("lp")
-        .args(["-d", printer_name])
-        .arg(&path)
-        .output();
+    let output = run_command_with_timeout(
+        Command::new("lp").args(["-d", printer_name]).arg(&path),
+        Duration::from_secs(12),
+        "la impresion silenciosa",
+    );
 
-    let _ = fs::remove_file(&path);
+    cleanup_temp_print_file(&path);
 
-    let output = output.map_err(|error| format!("No se pudo invocar el spooler de impresión: {error}"))?;
+    let output =
+        output.map_err(|error| format!("No se pudo invocar el spooler de impresión: {error}"))?;
     if output.status.success() {
         Ok(())
     } else {
@@ -8931,28 +10269,29 @@ fn send_text_to_system_printer(printer_name: &str, contenido: &str) -> Result<()
         Err(format!(
             "La impresora {printer_name} no está conectada o no se encuentra disponible. {}{}",
             stdout,
-            if stderr.is_empty() { String::new() } else { format!(" {stderr}") }
+            if stderr.is_empty() {
+                String::new()
+            } else {
+                format!(" {stderr}")
+            }
         ))
     }
 }
 
 #[tauri::command]
-fn get_system_printers(state_sesion: tauri::State<SesionActual>) -> AppResult<Vec<String>> {
+async fn get_system_printers(
+    state_sesion: tauri::State<'_, SesionActual>,
+) -> AppResult<Vec<String>> {
     require_superadmin(&state_sesion)?;
-    system_printers()
+    run_blocking_task("La consulta de impresoras", system_printers).await
 }
 
-#[tauri::command]
-fn get_perifericos_config(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
-) -> AppResult<PerifericosConfig> {
-    current_session_user(&state_sesion)?;
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
+fn read_perifericos_config(conn: &Connection) -> AppResult<PerifericosConfig> {
     let config = conn
         .query_row(
             "
-            SELECT impresora_tickets, impresora_etiquetas, updated_at
+            SELECT impresora_tickets, impresora_etiquetas, ticket_paper_width, ticket_density,
+                   ticket_logo_width_dots, mostrar_subtotal_iva, updated_at
             FROM perifericos_config
             WHERE id = 1
             ",
@@ -8961,7 +10300,11 @@ fn get_perifericos_config(
                 Ok(PerifericosConfig {
                     impresora_tickets: row.get(0)?,
                     impresora_etiquetas: row.get(1)?,
-                    updated_at: row.get(2)?,
+                    ticket_paper_width: row.get(2)?,
+                    ticket_density: row.get(3)?,
+                    ticket_logo_width_dots: row.get(4)?,
+                    mostrar_subtotal_iva: row.get::<_, i32>(5)? != 0,
+                    updated_at: row.get(6)?,
                 })
             },
         )
@@ -8972,67 +10315,293 @@ fn get_perifericos_config(
     Ok(config.unwrap_or(PerifericosConfig {
         impresora_tickets: String::new(),
         impresora_etiquetas: String::new(),
+        ticket_paper_width: 42,
+        ticket_density: 2,
+        ticket_logo_width_dots: 384,
+        mostrar_subtotal_iva: true,
         updated_at: String::new(),
     }))
 }
 
 #[tauri::command]
-fn guardar_perifericos_config(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn get_perifericos_config(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+) -> AppResult<PerifericosConfig> {
+    current_session_user(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de configuración de periféricos", move || {
+        let conn = pool
+            .get()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        read_perifericos_config(&conn)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn guardar_perifericos_config(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     config: PerifericosConfigInput,
 ) -> AppResult<PerifericosConfig> {
     require_superadmin(&state_sesion)?;
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
     let impresora_tickets = config.impresora_tickets.trim().to_string();
     let impresora_etiquetas = config.impresora_etiquetas.trim().to_string();
-    conn.execute(
-        "
-        INSERT INTO perifericos_config (id, impresora_tickets, impresora_etiquetas, updated_at)
-        VALUES (1, ?1, ?2, datetime('now'))
-        ON CONFLICT(id) DO UPDATE SET
-            impresora_tickets = excluded.impresora_tickets,
-            impresora_etiquetas = excluded.impresora_etiquetas,
-            updated_at = datetime('now')
-        ",
-        params![impresora_tickets, impresora_etiquetas],
-    )
-    .map_err(AppError::from)
-    .map_err(to_command_error)?;
+    let ticket_paper_width =
+        normalize_ticket_paper_width(config.ticket_paper_width.unwrap_or(42) as i64) as i64;
+    let ticket_density = normalize_ticket_density(config.ticket_density.unwrap_or(2)) as i64;
+    let ticket_logo_width_dots =
+        normalize_logo_width_dots(config.ticket_logo_width_dots.unwrap_or(384));
+    let mostrar_subtotal_iva = config.mostrar_subtotal_iva.unwrap_or(true);
+    let pool = state_db.0.clone();
+    run_blocking_task("El guardado de configuración de periféricos", move || {
+        if !impresora_tickets.is_empty() || !impresora_etiquetas.is_empty() {
+            let installed = system_printers()?;
+            for (label, printer) in [
+                ("tickets", impresora_tickets.as_str()),
+                ("etiquetas", impresora_etiquetas.as_str()),
+            ] {
+                if !printer.is_empty() && !installed.iter().any(|item| item == printer) {
+                    return Err(format!(
+                        "La impresora de {label} '{printer}' no está instalada o ya no está disponible."
+                    ));
+                }
+            }
+        }
 
-    get_perifericos_config(state_db, state_sesion)
+        let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+        conn.execute(
+            "
+            INSERT INTO perifericos_config (
+                id, impresora_tickets, impresora_etiquetas, ticket_paper_width,
+                ticket_density, ticket_logo_width_dots, mostrar_subtotal_iva, updated_at
+            )
+            VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, datetime('now'))
+            ON CONFLICT(id) DO UPDATE SET
+                impresora_tickets = excluded.impresora_tickets,
+                impresora_etiquetas = excluded.impresora_etiquetas,
+                ticket_paper_width = excluded.ticket_paper_width,
+                ticket_density = excluded.ticket_density,
+                ticket_logo_width_dots = excluded.ticket_logo_width_dots,
+                mostrar_subtotal_iva = excluded.mostrar_subtotal_iva,
+                updated_at = datetime('now')
+            ",
+            params![
+                impresora_tickets,
+                impresora_etiquetas,
+                ticket_paper_width,
+                ticket_density,
+                ticket_logo_width_dots,
+                mostrar_subtotal_iva as i32
+            ],
+        )
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+        read_perifericos_config(&conn)
+    })
+    .await
 }
 
 #[tauri::command]
-fn imprimir_silencioso(
-    state_sesion: tauri::State<SesionActual>,
+async fn imprimir_silencioso(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     input: SilentPrintInput,
 ) -> AppResult<()> {
-    current_session_user(&state_sesion)?;
-    send_text_to_system_printer(&input.printer_name, &input.contenido)
+    require_admin_or_superadmin(&state_sesion)?;
+    let printer_name = input.printer_name.trim().to_string();
+    let contenido = input.contenido;
+    if printer_name.is_empty() {
+        return Err("No hay impresora de etiquetas configurada.".to_string());
+    }
+    if contenido.len() > 1024 * 1024 {
+        return Err("El contenido de impresión excede el límite de 1 MB.".to_string());
+    }
+    let pool = state_db.0.clone();
+    run_blocking_task("La impresion silenciosa", move || {
+        let conn = pool
+            .get()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        let configured_printer: Option<String> = conn
+            .query_row(
+                "SELECT impresora_etiquetas FROM perifericos_config WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        let configured_printer = configured_printer.unwrap_or_default().trim().to_string();
+        if configured_printer.is_empty() || configured_printer != printer_name {
+            return Err(
+                "La impresora solicitada no coincide con la impresora de etiquetas configurada."
+                    .to_string(),
+            );
+        }
+        drop(conn);
+        send_text_to_system_printer(&printer_name, &contenido)
+    })
+    .await
 }
 
 #[tauri::command]
-fn imprimir_ticket_y_abrir_caja(
-    state_sesion: tauri::State<SesionActual>,
+async fn imprimir_ticket_y_abrir_caja(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     printer_name: String,
     paper_width: Option<usize>,
+    ticket_density: Option<i64>,
     abrir_cajon: Option<bool>,
     ticket: TicketPayloadInput,
 ) -> AppResult<()> {
-    current_session_user(&state_sesion)?;
-    let width = paper_width.unwrap_or(42);
-    let bytes = build_ticket_escpos(&ticket, width, abrir_cajon.unwrap_or(true))?;
-    send_raw_to_printer(&printer_name, &bytes)
+    let actor = current_session_user(&state_sesion)?;
+    let printer_name = printer_name.trim().to_string();
+    if printer_name.is_empty() {
+        return Err("No hay impresora de tickets configurada.".to_string());
+    }
+    let width = normalize_ticket_paper_width(paper_width.unwrap_or(42) as i64);
+    let ticket_density = normalize_ticket_density(ticket_density.unwrap_or(2));
+    let abrir_cajon = abrir_cajon.unwrap_or(true);
+    let pool = state_db.0.clone();
+    run_blocking_task("La impresion del ticket", move || {
+        let conn = pool
+            .get()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        let config = read_perifericos_config(&conn)?;
+        let configured_printer = config.impresora_tickets.trim().to_string();
+        if configured_printer.is_empty() || configured_printer != printer_name {
+            return Err(
+                "La impresora solicitada no coincide con la impresora de tickets configurada."
+                    .to_string(),
+            );
+        }
+        if abrir_cajon {
+            let caja_abierta: i64 = conn
+                .query_row(
+                    "
+                    SELECT COUNT(*)
+                    FROM cajas_sesiones
+                    WHERE usuario_id = ?1
+                      AND sucursal_id = ?2
+                      AND estado = 'ABIERTA'
+                    ",
+                    params![actor.id, actor.sucursal_id],
+                    |row| row.get(0),
+                )
+                .map_err(AppError::from)
+                .map_err(to_command_error)?;
+            if caja_abierta == 0 {
+                return Err(
+                    "No se puede abrir el cajón porque el usuario no tiene una caja ABIERTA."
+                        .to_string(),
+                );
+            }
+        }
+        drop(conn);
+        let bytes = build_ticket_escpos(&ticket, width, abrir_cajon, ticket_density)?;
+        send_raw_to_printer(&printer_name, &bytes)
+    })
+    .await
 }
 
 #[tauri::command]
-fn get_dashboard_stats(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn imprimir_ticket_prueba(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+) -> AppResult<()> {
+    require_superadmin(&state_sesion)?;
+
+    let ticket = TicketPayloadInput {
+        folio: "PRUEBA".to_string(),
+        fecha: current_timestamp_string(),
+        cajero: "Ferre-POS".to_string(),
+        sucursal: "Prueba de mostrador".to_string(),
+        logo_bytes: None,
+        empresa_nombre: Some("FERRE-POS".to_string()),
+        rfc: Some("XAXX010101000".to_string()),
+        regimen_fiscal: Some("601".to_string()),
+        codigo_postal: Some("00000".to_string()),
+        metodo_pago: "EFECTIVO".to_string(),
+        estado: Some("PRUEBA".to_string()),
+        productos: vec![
+            TicketProductoInput {
+                descripcion: "Prueba acentos: tornillo, pinza, nino".to_string(),
+                marca: Some("ESC/POS CP850".to_string()),
+                cantidad: 1.0,
+                precio_unitario: 12.50,
+                importe: 12.50,
+            },
+            TicketProductoInput {
+                descripcion: "Prueba ancho de papel y densidad".to_string(),
+                marca: None,
+                cantidad: 2.0,
+                precio_unitario: 8.25,
+                importe: 16.50,
+            },
+        ],
+        subtotal: 25.00,
+        descuento: 0.0,
+        total: 29.00,
+        recibido: Some(50.0),
+        cambio: Some(21.0),
+        mensaje: Some("Ticket de prueba".to_string()),
+        mostrar_subtotal_iva: Some(true),
+    };
+
+    let pool = state_db.0.clone();
+    run_blocking_task("La impresion del ticket de prueba", move || {
+        let conn = pool
+            .get()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        let config = read_perifericos_config(&conn)?;
+        drop(conn);
+        let printer_name = config.impresora_tickets.trim().to_string();
+        if printer_name.is_empty() {
+            return Err("No hay impresora de tickets configurada.".to_string());
+        }
+        let paper_width = normalize_ticket_paper_width(config.ticket_paper_width);
+        let ticket_density = normalize_ticket_density(config.ticket_density);
+        let bytes = build_ticket_escpos(&ticket, paper_width, false, ticket_density)?;
+        send_raw_to_printer(&printer_name, &bytes)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn imprimir_etiqueta_prueba(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+) -> AppResult<()> {
+    require_superadmin(&state_sesion)?;
+    let contenido = "FERRE-POS\nETIQUETA DE PRUEBA\nCODIGO: 7500000000000\nPRECIO: $99.00\n\n";
+    let pool = state_db.0.clone();
+    run_blocking_task("La impresion de etiqueta de prueba", move || {
+        let conn = pool
+            .get()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        let config = read_perifericos_config(&conn)?;
+        drop(conn);
+        let printer_name = config.impresora_etiquetas.trim().to_string();
+        if printer_name.is_empty() {
+            return Err("No hay impresora de etiquetas configurada.".to_string());
+        }
+        send_text_to_system_printer(&printer_name, contenido)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn get_dashboard_stats(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     filtro: Option<DashboardFiltroInput>,
 ) -> AppResult<DashboardStats> {
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
     let user = require_admin_or_superadmin(&state_sesion)?;
     let filtro_ref = filtro.as_ref();
     let sucursal_id = scoped_sucursal_for_read(
@@ -9042,6 +10611,23 @@ fn get_dashboard_stats(
     let fecha_inicio = filtro_ref.and_then(|f| normalize_filter(&f.fecha_inicio));
     let fecha_fin = filtro_ref.and_then(|f| normalize_filter(&f.fecha_fin));
 
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de dashboard", move || {
+        get_dashboard_stats_blocking(pool, sucursal_id, fecha_inicio, fecha_fin)
+    })
+    .await
+}
+
+fn get_dashboard_stats_blocking(
+    pool: DbPool,
+    sucursal_id: Option<String>,
+    fecha_inicio: Option<String>,
+    fecha_fin: Option<String>,
+) -> AppResult<DashboardStats> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let (total_vendido, utilidad_neta, transacciones) = if sucursal_id.is_none()
         && fecha_inicio.is_none()
         && fecha_fin.is_none()
@@ -9058,10 +10644,10 @@ fn get_dashboard_stats(
         let utilidad: f64 = conn
             .query_row(
                 "
-                SELECT COALESCE(SUM((dv.precio_venta_pactado - COALESCE(NULLIF(dv.costo_unitario_pactado, 0), p.precio_costo)) * dv.cantidad), 0)
+                SELECT COALESCE(SUM((dv.precio_venta_pactado - COALESCE(NULLIF(dv.costo_unitario_pactado, 0), p.precio_distribuidor_con_iva, 0)) * dv.cantidad), 0)
                 FROM detalle_ventas dv
                 INNER JOIN ventas v ON v.id = dv.venta_id
-                INNER JOIN productos p ON p.id = dv.producto_id
+                LEFT JOIN productos p ON p.id = dv.producto_id AND p.eliminado = 0
                 WHERE v.estado = 'COMPLETADA' AND DATE(v.fecha) = DATE('now', 'localtime')
                 ",
                 [],
@@ -9092,10 +10678,10 @@ fn get_dashboard_stats(
         let utilidad: f64 = conn
             .query_row(
                 "
-                SELECT COALESCE(SUM((dv.precio_venta_pactado - COALESCE(NULLIF(dv.costo_unitario_pactado, 0), p.precio_costo)) * dv.cantidad), 0)
+                SELECT COALESCE(SUM((dv.precio_venta_pactado - COALESCE(NULLIF(dv.costo_unitario_pactado, 0), p.precio_distribuidor_con_iva, 0)) * dv.cantidad), 0)
                 FROM detalle_ventas dv
                 INNER JOIN ventas v ON v.id = dv.venta_id
-                INNER JOIN productos p ON p.id = dv.producto_id
+                LEFT JOIN productos p ON p.id = dv.producto_id AND p.eliminado = 0
                 WHERE v.estado = 'COMPLETADA' AND v.sucursal_id = ?1 AND DATE(v.fecha) = DATE('now', 'localtime')
                 ",
                 [&sid],
@@ -9129,10 +10715,10 @@ fn get_dashboard_stats(
             let utilidad: f64 = conn
                 .query_row(
                     "
-                    SELECT COALESCE(SUM((dv.precio_venta_pactado - COALESCE(NULLIF(dv.costo_unitario_pactado, 0), p.precio_costo)) * dv.cantidad), 0)
+                    SELECT COALESCE(SUM((dv.precio_venta_pactado - COALESCE(NULLIF(dv.costo_unitario_pactado, 0), p.precio_distribuidor_con_iva, 0)) * dv.cantidad), 0)
                     FROM detalle_ventas dv
                     INNER JOIN ventas v ON v.id = dv.venta_id
-                    INNER JOIN productos p ON p.id = dv.producto_id
+                    LEFT JOIN productos p ON p.id = dv.producto_id AND p.eliminado = 0
                     WHERE v.estado = 'COMPLETADA' AND v.fecha >= ?1 AND v.fecha <= ?2
                     ",
                     params![fi, ff],
@@ -9161,10 +10747,10 @@ fn get_dashboard_stats(
             let utilidad: f64 = conn
                 .query_row(
                     "
-                    SELECT COALESCE(SUM((dv.precio_venta_pactado - COALESCE(NULLIF(dv.costo_unitario_pactado, 0), p.precio_costo)) * dv.cantidad), 0)
+                    SELECT COALESCE(SUM((dv.precio_venta_pactado - COALESCE(NULLIF(dv.costo_unitario_pactado, 0), p.precio_distribuidor_con_iva, 0)) * dv.cantidad), 0)
                     FROM detalle_ventas dv
                     INNER JOIN ventas v ON v.id = dv.venta_id
-                    INNER JOIN productos p ON p.id = dv.producto_id
+                    LEFT JOIN productos p ON p.id = dv.producto_id AND p.eliminado = 0
                     WHERE v.estado = 'COMPLETADA' AND v.sucursal_id = ?1 AND v.fecha >= ?2 AND v.fecha <= ?3
                     ",
                     params![sid, fi, ff],
@@ -9205,37 +10791,1176 @@ fn get_dashboard_stats(
 }
 
 #[tauri::command]
-fn get_productos_bajo_stock(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn get_productos_bajo_stock(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     sucursal_id: Option<String>,
 ) -> AppResult<Vec<ProductoBajoStock>> {
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
     let user = require_admin_or_superadmin(&state_sesion)?;
-    let page = query_productos_bajo_stock(&conn, &user, normalize_filter(&sucursal_id), 0, 50)?;
-    Ok(page.rows)
+    let pool = state_db.0.clone();
+    let sucursal_filter = normalize_filter(&sucursal_id);
+    run_blocking_task("La consulta de productos bajo stock", move || {
+        let conn = pool
+            .get()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        let page = query_productos_bajo_stock(&conn, &user, sucursal_filter, 0, 50)?;
+        Ok(page.rows)
+    })
+    .await
 }
 
 #[tauri::command]
-fn get_productos_bajo_stock_page(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn get_productos_bajo_stock_page(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     sucursal_id: Option<String>,
     page: i64,
     page_size: i64,
 ) -> AppResult<ProductosBajoStockPage> {
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
     let user = require_admin_or_superadmin(&state_sesion)?;
-    query_productos_bajo_stock(&conn, &user, normalize_filter(&sucursal_id), page, page_size)
+    let pool = state_db.0.clone();
+    let sucursal_filter = normalize_filter(&sucursal_id);
+    run_blocking_task("La consulta paginada de productos bajo stock", move || {
+        let conn = pool
+            .get()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        query_productos_bajo_stock(&conn, &user, sucursal_filter, page, page_size)
+    })
+    .await
 }
 
 #[tauri::command]
-fn get_productos_mas_vendidos(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn get_reabasto_sugerido(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    sucursal_id: Option<String>,
+    page: i64,
+    page_size: i64,
+) -> AppResult<ReabastoSugeridoPage> {
+    let user = require_admin_or_superadmin(&state_sesion)?;
+    let pool = state_db.0.clone();
+    let sucursal_filter = normalize_filter(&sucursal_id);
+    run_blocking_task("La consulta de reabasto sugerido", move || {
+        let conn = pool
+            .get()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        query_reabasto_sugerido(&conn, &user, sucursal_filter, page, page_size)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn get_ordenes_compra(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    sucursal_id: Option<String>,
+    page: i64,
+    page_size: i64,
+) -> AppResult<OrdenCompraSugeridaPage> {
+    let user = require_admin_or_superadmin(&state_sesion)?;
+    let pool = state_db.0.clone();
+    let sucursal_filter = normalize_filter(&sucursal_id);
+    run_blocking_task("La consulta de ordenes de compra", move || {
+        let conn = pool
+            .get()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        query_ordenes_compra_sugeridas(&conn, &user, sucursal_filter, page, page_size)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn crear_orden_compra_sugerida(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    orden: CrearOrdenCompraSugeridaInput,
+) -> AppResult<()> {
+    let actor = require_admin_or_superadmin(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La creacion de orden de compra sugerida", move || {
+        crear_orden_compra_sugerida_blocking(pool, actor, orden)
+    })
+    .await
+}
+
+fn crear_orden_compra_sugerida_blocking(
+    pool: DbPool,
+    actor: Usuario,
+    orden: CrearOrdenCompraSugeridaInput,
+) -> AppResult<()> {
+    if !is_superadmin(&actor) && actor.sucursal_id != orden.sucursal_id {
+        return Err("Solo puedes administrar órdenes de compra de tu sucursal.".to_string());
+    }
+    if orden.id.trim().is_empty()
+        || orden.sucursal_id.trim().is_empty()
+        || orden.proveedor_id.trim().is_empty()
+    {
+        return Err(
+            "La orden de compra sugerida requiere sucursal y proveedor válidos.".to_string(),
+        );
+    }
+    if orden.fecha.trim().is_empty() {
+        return Err("La orden de compra sugerida requiere fecha.".to_string());
+    }
+    if orden.detalles.is_empty() {
+        return Err("Selecciona al menos un producto para generar la orden.".to_string());
+    }
+
+    let mut conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let tx = conn
+        .transaction()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    ensure_active_user_tx(&tx, &actor.id)?;
+
+    let sucursal_exists: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM sucursales WHERE id = ?1 AND eliminado = 0",
+            [&orden.sucursal_id],
+            |row| row.get(0),
+        )
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    if sucursal_exists == 0 {
+        return Err("La sucursal seleccionada ya no existe.".to_string());
+    }
+
+    let proveedor_exists: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM proveedores WHERE id = ?1 AND eliminado = 0",
+            [&orden.proveedor_id],
+            |row| row.get(0),
+        )
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    if proveedor_exists == 0 {
+        return Err("El proveedor seleccionado ya no existe.".to_string());
+    }
+
+    let mut total_estimado_centavos = 0_i64;
+    let mut productos_en_orden = HashSet::new();
+
+    tx.execute(
+        "
+        INSERT INTO ordenes_compra_sugeridas (
+            id, sucursal_id, proveedor_id, usuario_id, fecha, estado, observaciones,
+            total_estimado, sync_uuid, sincronizado, updated_at, eliminado
+        )
+        VALUES (?1, ?2, ?3, ?4, ?5, 'CONFIRMADA', ?6, 0, ?7, 0, datetime('now'), 0)
+        ",
+        params![
+            orden.id,
+            orden.sucursal_id,
+            orden.proveedor_id,
+            actor.id,
+            orden.fecha,
+            orden.observaciones,
+            generate_uuid_like()
+        ],
+    )
+    .map_err(|error| map_write_error(error, "orden de compra sugerida"))
+    .map_err(to_command_error)?;
+
+    for detalle in &orden.detalles {
+        if detalle.id.trim().is_empty() || detalle.producto_id.trim().is_empty() {
+            return Err("La orden contiene un renglón incompleto.".to_string());
+        }
+        if !productos_en_orden.insert(detalle.producto_id.trim().to_string()) {
+            return Err(
+                "La orden contiene productos duplicados. Agrúpalos en una sola línea.".to_string(),
+            );
+        }
+        let cantidad_confirmada = if detalle.cantidad_confirmada > 0.0 {
+            detalle.cantidad_confirmada
+        } else {
+            detalle.cantidad_sugerida
+        };
+        if !detalle.cantidad_sugerida.is_finite()
+            || !detalle.cantidad_confirmada.is_finite()
+            || !cantidad_confirmada.is_finite()
+            || cantidad_confirmada <= 0.0
+        {
+            return Err("Cada detalle de la orden requiere una cantidad mayor a cero.".to_string());
+        }
+        if !detalle.precio_costo_sugerido.is_finite() || detalle.precio_costo_sugerido <= 0.0 {
+            return Err("Cada detalle de la orden requiere un costo sugerido válido.".to_string());
+        }
+        if !detalle.costo_promedio_sugerido.is_finite() || detalle.costo_promedio_sugerido < 0.0 {
+            return Err("La orden contiene un costo promedio sugerido inválido.".to_string());
+        }
+        if !detalle.ventas_30_dias.is_finite() || detalle.ventas_30_dias < 0.0 {
+            return Err("La orden contiene ventas recientes inválidas.".to_string());
+        }
+
+        let producto: (String, String) = tx
+            .query_row(
+                "
+                SELECT p.proveedor_id, p.descripcion
+                FROM productos p
+                WHERE p.id = ?1 AND p.eliminado = 0
+                ",
+                [&detalle.producto_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|_| format!("El producto {} ya no existe.", detalle.producto_id))?;
+
+        if producto.0 != orden.proveedor_id {
+            return Err(format!(
+                "El producto {} pertenece a otro proveedor y no puede mezclarse en la misma orden.",
+                detalle.producto_id
+            ));
+        }
+
+        let detalle_centavos =
+            money_to_cents(cantidad_confirmada * round_money(detalle.precio_costo_sugerido));
+        total_estimado_centavos = total_estimado_centavos
+            .checked_add(detalle_centavos)
+            .ok_or_else(|| {
+                "El total de la orden de compra excede el monto permitido.".to_string()
+            })?;
+
+        tx.execute(
+            "
+            INSERT INTO detalle_ordenes_compra_sugeridas (
+                id, orden_id, producto_id, sucursal_id, cantidad_sugerida, cantidad_confirmada,
+                precio_costo_sugerido, costo_promedio_sugerido, ventas_30_dias,
+                sync_uuid, sincronizado, updated_at, eliminado
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, datetime('now'), 0)
+            ",
+            params![
+                detalle.id,
+                orden.id,
+                detalle.producto_id,
+                orden.sucursal_id,
+                detalle.cantidad_sugerida,
+                cantidad_confirmada,
+                detalle.precio_costo_sugerido,
+                detalle.costo_promedio_sugerido,
+                detalle.ventas_30_dias,
+                generate_uuid_like()
+            ],
+        )
+        .map_err(|error| map_write_error(error, "detalle de orden de compra sugerida"))
+        .map_err(to_command_error)?;
+    }
+
+    let total_estimado = cents_to_money(total_estimado_centavos);
+    if !total_estimado.is_finite() || total_estimado <= 0.0 {
+        return Err("La orden de compra sugerida tiene un total inválido.".to_string());
+    }
+
+    let affected = tx
+        .execute(
+            "
+        UPDATE ordenes_compra_sugeridas
+        SET total_estimado = ?1,
+            sincronizado = 0,
+            updated_at = datetime('now')
+        WHERE id = ?2
+        ",
+            params![round_money(total_estimado), orden.id],
+        )
+        .map_err(|error| map_write_error(error, "orden de compra sugerida"))
+        .map_err(to_command_error)?;
+    if affected != 1 {
+        return Err("No se pudo actualizar el total de la orden de compra sugerida.".to_string());
+    }
+
+    let metadata = serde_json::json!({
+        "proveedorId": orden.proveedor_id,
+        "totalEstimado": total_estimado,
+    })
+    .to_string();
+
+    registrar_bitacora_tx(
+        &tx,
+        "ORDEN_COMPRA",
+        &orden.id,
+        "CREAR",
+        &format!(
+            "Se generó la orden de compra sugerida con {} producto(s).",
+            orden.detalles.len()
+        ),
+        &actor.id,
+        Some(&orden.sucursal_id),
+        &metadata,
+    )
+    .map_err(to_command_error)?;
+
+    tx.commit()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn actualizar_estado_orden_compra(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    orden: ActualizarOrdenCompraSugeridaInput,
+) -> AppResult<()> {
+    let actor = require_admin_or_superadmin(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La actualizacion de orden de compra", move || {
+        actualizar_estado_orden_compra_blocking(pool, actor, orden)
+    })
+    .await
+}
+
+fn actualizar_estado_orden_compra_blocking(
+    pool: DbPool,
+    actor: Usuario,
+    orden: ActualizarOrdenCompraSugeridaInput,
+) -> AppResult<()> {
+    if orden.id.trim().is_empty() || orden.sucursal_id.trim().is_empty() {
+        return Err("Selecciona una orden de compra válida.".to_string());
+    }
+    if !is_superadmin(&actor) && actor.sucursal_id != orden.sucursal_id {
+        return Err("Solo puedes actualizar órdenes de compra de tu sucursal.".to_string());
+    }
+
+    let estado = orden.estado.trim().to_uppercase();
+    if !matches!(
+        estado.as_str(),
+        "SUGERIDA" | "CONFIRMADA" | "RECIBIDA" | "CANCELADA"
+    ) {
+        return Err("Estado de orden no válido.".to_string());
+    }
+
+    let mut conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let tx = conn
+        .transaction()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    ensure_active_user_tx(&tx, &actor.id)?;
+    let (estado_actual, proveedor_id): (String, String) = tx
+        .query_row(
+            "
+            SELECT estado, proveedor_id
+            FROM ordenes_compra_sugeridas
+            WHERE id = ?1
+              AND sucursal_id = ?2
+              AND eliminado = 0
+            ",
+            params![orden.id, orden.sucursal_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|_| "No se encontró la orden de compra a actualizar.".to_string())?;
+
+    if estado_actual == "RECIBIDA" {
+        return Err("La orden de compra ya fue recibida previamente.".to_string());
+    }
+    if estado_actual == "CANCELADA" {
+        return Err("No puedes actualizar una orden de compra cancelada.".to_string());
+    }
+    validate_purchase_order_transition(&estado_actual, &estado).map_err(to_command_error)?;
+
+    if estado == "RECIBIDA" {
+        let compra_id = format!("COMPRA-REABASTO-{}", orden.id);
+        let compra_exists: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM compras WHERE id = ?1",
+                [&compra_id],
+                |row| row.get(0),
+            )
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        if compra_exists > 0 {
+            return Err(
+                "La orden ya tiene una compra generada. No se puede recibir dos veces.".to_string(),
+            );
+        }
+
+        let mut stmt = tx
+            .prepare(
+                "
+                SELECT id, producto_id, cantidad_sugerida, cantidad_confirmada,
+                       precio_costo_sugerido, costo_promedio_sugerido, ventas_30_dias
+                FROM detalle_ordenes_compra_sugeridas
+                WHERE orden_id = ?1
+                  AND sucursal_id = ?2
+                  AND eliminado = 0
+                ORDER BY id
+                ",
+            )
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        let detalles_iter = stmt
+            .query_map(params![orden.id, orden.sucursal_id], |row| {
+                Ok(ReabastoOrdenDetalleInput {
+                    id: row.get(0)?,
+                    producto_id: row.get(1)?,
+                    cantidad_sugerida: row.get(2)?,
+                    cantidad_confirmada: row.get(3)?,
+                    precio_costo_sugerido: row.get(4)?,
+                    costo_promedio_sugerido: row.get(5)?,
+                    ventas_30_dias: row.get(6)?,
+                })
+            })
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        let mut detalles = Vec::new();
+        for detalle in detalles_iter {
+            detalles.push(detalle.map_err(AppError::from).map_err(to_command_error)?);
+        }
+        drop(stmt);
+
+        if detalles.is_empty() {
+            return Err("La orden no tiene productos para recibir.".to_string());
+        }
+
+        let mut productos_en_recepcion = HashSet::new();
+        let mut compra_detalles = Vec::with_capacity(detalles.len());
+        for detalle in &detalles {
+            if detalle.id.trim().is_empty() || detalle.producto_id.trim().is_empty() {
+                return Err("La orden contiene un renglón incompleto para recibir.".to_string());
+            }
+            if !productos_en_recepcion.insert(detalle.producto_id.trim().to_string()) {
+                return Err(
+                    "La orden contiene productos duplicados y no puede recibirse de forma segura."
+                        .to_string(),
+                );
+            }
+            let cantidad = if detalle.cantidad_confirmada > 0.0 {
+                detalle.cantidad_confirmada
+            } else {
+                detalle.cantidad_sugerida
+            };
+            if !detalle.cantidad_sugerida.is_finite()
+                || !detalle.cantidad_confirmada.is_finite()
+                || !cantidad.is_finite()
+                || cantidad <= 0.0
+            {
+                return Err("La orden contiene una cantidad recibida inválida.".to_string());
+            }
+            if !detalle.precio_costo_sugerido.is_finite() || detalle.precio_costo_sugerido <= 0.0 {
+                return Err("La orden contiene un costo recibido inválido.".to_string());
+            }
+            compra_detalles.push(CompraDetalleInput {
+                id: format!("DET-{compra_id}-{}", detalle.id.trim()),
+                producto_id: detalle.producto_id.trim().to_string(),
+                cantidad,
+                precio_costo_pactado: round_money(detalle.precio_costo_sugerido),
+            });
+        }
+        let fecha_compra = current_timestamp_string();
+        let compra_reabasto = RegistrarCompraInput {
+            id: compra_id,
+            proveedor_id,
+            sucursal_id: orden.sucursal_id.clone(),
+            fecha: fecha_compra,
+            condicion_pago: "CONTADO".to_string(),
+            detalles: compra_detalles,
+            proyecto_id: None,
+        };
+        post_purchase(
+            &tx,
+            &compra_reabasto,
+            PurchasePosting {
+                actor_id: &actor.id,
+                movement_reference_type: "ORDEN_COMPRA",
+                movement_reference_id: &orden.id,
+                enforce_product_supplier: true,
+            },
+        )
+        .map_err(to_command_error)?;
+    }
+
+    let affected = tx
+        .execute(
+            "
+            UPDATE ordenes_compra_sugeridas
+            SET estado = ?1,
+                observaciones = COALESCE(?2, observaciones),
+                total_estimado = CASE WHEN ?1 = 'RECIBIDA' THEN COALESCE((SELECT total FROM compras WHERE id = 'COMPRA-REABASTO-' || ordenes_compra_sugeridas.id), total_estimado) ELSE total_estimado END,
+                sincronizado = 0,
+                updated_at = datetime('now')
+            WHERE id = ?3
+              AND sucursal_id = ?4
+              AND eliminado = 0
+              AND estado NOT IN ('RECIBIDA', 'CANCELADA')
+            ",
+            params![estado, orden.observaciones.unwrap_or_default(), orden.id, orden.sucursal_id],
+        )
+        .map_err(|error| map_write_error(error, "orden de compra sugerida"))
+        .map_err(to_command_error)?;
+
+    if affected == 0 {
+        return Err("No se encontró la orden de compra a actualizar.".to_string());
+    }
+
+    let metadata = serde_json::json!({ "estado": estado }).to_string();
+
+    registrar_bitacora_tx(
+        &tx,
+        "ORDEN_COMPRA",
+        &orden.id,
+        "ACTUALIZAR_ESTADO",
+        &format!("La orden de compra cambió a estado {estado}."),
+        &actor.id,
+        Some(&orden.sucursal_id),
+        &metadata,
+    )
+    .map_err(to_command_error)?;
+
+    tx.commit()
+        .map_err(AppError::from)
+        .map_err(to_command_error)
+}
+
+#[tauri::command]
+async fn get_bitacora_auditoria(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    filtro: Option<BitacoraAuditoriaFiltro>,
+    page: i64,
+    page_size: i64,
+) -> AppResult<BitacoraAuditoriaPage> {
+    let actor = require_admin_or_superadmin(&state_sesion)?;
+    let filtro = filtro.unwrap_or(BitacoraAuditoriaFiltro {
+        fecha_inicio: None,
+        fecha_fin: None,
+        sucursal_id: None,
+        usuario_id: None,
+        entidad_tipo: None,
+        accion: None,
+        busqueda: None,
+    });
+    let (page, page_size) = normalize_page_args(page, page_size);
+    let offset = page * page_size;
+
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de bitacora de auditoria", move || {
+        get_bitacora_auditoria_blocking(pool, actor, filtro, page_size, offset)
+    })
+    .await
+}
+
+fn get_bitacora_auditoria_blocking(
+    pool: DbPool,
+    actor: Usuario,
+    filtro: BitacoraAuditoriaFiltro,
+    page_size: i64,
+    offset: i64,
+) -> AppResult<BitacoraAuditoriaPage> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let mut conditions = vec!["b.eliminado = 0".to_string()];
+    let mut params_vec: Vec<Value> = Vec::new();
+
+    if is_superadmin(&actor) {
+        if let Some(sucursal_id) = normalize_filter(&filtro.sucursal_id) {
+            conditions.push("b.sucursal_id = ?".to_string());
+            params_vec.push(Value::Text(sucursal_id));
+        }
+    } else {
+        conditions.push("b.sucursal_id = ?".to_string());
+        params_vec.push(Value::Text(actor.sucursal_id.clone()));
+    }
+    if let Some(value) = normalize_filter(&filtro.fecha_inicio) {
+        conditions.push("date(b.fecha) >= date(?)".to_string());
+        params_vec.push(Value::Text(value));
+    }
+    if let Some(value) = normalize_filter(&filtro.fecha_fin) {
+        conditions.push("date(b.fecha) <= date(?)".to_string());
+        params_vec.push(Value::Text(value));
+    }
+    if let Some(value) = normalize_filter(&filtro.usuario_id) {
+        conditions.push("b.usuario_id = ?".to_string());
+        params_vec.push(Value::Text(value));
+    }
+    if let Some(value) = normalize_filter(&filtro.entidad_tipo) {
+        conditions.push("b.entidad_tipo = ?".to_string());
+        params_vec.push(Value::Text(value));
+    }
+    if let Some(value) = normalize_filter(&filtro.accion) {
+        conditions.push("b.accion = ?".to_string());
+        params_vec.push(Value::Text(value));
+    }
+    if let Some(value) = normalize_filter(&filtro.busqueda) {
+        conditions.push(
+            "(b.descripcion LIKE ? OR b.entidad_id LIKE ? OR b.metadata_json LIKE ?)".to_string(),
+        );
+        let pattern = format!("%{}%", value);
+        params_vec.push(Value::Text(pattern.clone()));
+        params_vec.push(Value::Text(pattern.clone()));
+        params_vec.push(Value::Text(pattern));
+    }
+
+    let where_sql = format!("WHERE {}", conditions.join(" AND "));
+    let count_sql = format!("SELECT COUNT(*) FROM bitacora_auditoria b {where_sql}");
+    let total: i64 = conn
+        .query_row(&count_sql, params_from_iter(params_vec.iter()), |row| {
+            row.get(0)
+        })
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+
+    let mut select_params = params_vec;
+    select_params.push(Value::Integer(page_size));
+    select_params.push(Value::Integer(offset));
+    let select_sql = format!(
+        "
+        SELECT b.id, b.entidad_tipo, b.entidad_id, b.accion, b.descripcion,
+               b.usuario_id, COALESCE(u.nombre, 'Sistema'), b.sucursal_id,
+               s.nombre, b.fecha, COALESCE(b.metadata_json, '{{}}')
+        FROM bitacora_auditoria b
+        LEFT JOIN usuarios u ON u.id = b.usuario_id
+        LEFT JOIN sucursales s ON s.id = b.sucursal_id
+        {where_sql}
+        ORDER BY datetime(b.fecha) DESC, b.updated_at DESC
+        LIMIT ? OFFSET ?
+        "
+    );
+    let mut stmt = conn
+        .prepare(&select_sql)
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let rows_iter = stmt
+        .query_map(params_from_iter(select_params.iter()), |row| {
+            Ok(BitacoraAuditoriaItem {
+                id: row.get(0)?,
+                entidad_tipo: row.get(1)?,
+                entidad_id: row.get(2)?,
+                accion: row.get(3)?,
+                descripcion: row.get(4)?,
+                usuario_id: row.get(5)?,
+                usuario_nombre: row.get(6)?,
+                sucursal_id: row.get(7)?,
+                sucursal_nombre: row.get(8)?,
+                fecha: row.get(9)?,
+                metadata_json: row.get(10)?,
+            })
+        })
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let mut rows = Vec::new();
+    for item in rows_iter {
+        rows.push(item.map_err(AppError::from).map_err(to_command_error)?);
+    }
+    Ok(BitacoraAuditoriaPage { rows, total })
+}
+
+fn normalize_trazabilidad_tipo(value: &str) -> AppResult<String> {
+    let tipo = value.trim().to_uppercase();
+    if !matches!(tipo.as_str(), "SERIAL" | "LOTE") {
+        return Err("El tipo de trazabilidad debe ser SERIAL o LOTE.".to_string());
+    }
+    Ok(tipo)
+}
+
+fn normalize_trazabilidad_estado(value: &str) -> AppResult<String> {
+    let estado = value.trim().to_uppercase();
+    if !matches!(
+        estado.as_str(),
+        "DISPONIBLE" | "VENDIDO" | "DEVUELTO" | "GARANTIA" | "BAJA"
+    ) {
+        return Err("El estado de trazabilidad no es válido.".to_string());
+    }
+    Ok(estado)
+}
+
+fn producto_requiere_trazabilidad(
+    tx: &Transaction<'_>,
+    producto_id: &str,
+) -> Result<bool, AppError> {
+    let requiere = tx
+        .query_row(
+            "SELECT COALESCE(requiere_trazabilidad, 0) FROM productos WHERE id = ?1 AND eliminado = 0",
+            [producto_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    Ok(requiere != 0)
+}
+
+fn actualizar_trazabilidad_devolucion(
+    tx: &Transaction<'_>,
+    producto_id: &str,
+    sucursal_id: &str,
+    cantidad: f64,
+    venta_id: &str,
+    usuario_id: &str,
+    estado_final: &str,
+    referencia_tipo_final: Option<&str>,
+    referencia_id_final: Option<&str>,
+) -> Result<(), AppError> {
+    traceability::restore_from_sale(
+        tx,
+        producto_id,
+        sucursal_id,
+        cantidad,
+        venta_id,
+        usuario_id,
+        estado_final,
+        referencia_tipo_final,
+        referencia_id_final,
+    )
+}
+
+#[tauri::command]
+async fn get_producto_trazabilidad(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    filtro: Option<ProductoTrazabilidadFiltro>,
+    page: i64,
+    page_size: i64,
+) -> AppResult<ProductoTrazabilidadPage> {
+    let actor = require_admin_or_superadmin(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de trazabilidad de producto", move || {
+        get_producto_trazabilidad_blocking(pool, actor, filtro, page, page_size)
+    })
+    .await
+}
+
+fn get_producto_trazabilidad_blocking(
+    pool: DbPool,
+    actor: Usuario,
+    filtro: Option<ProductoTrazabilidadFiltro>,
+    page: i64,
+    page_size: i64,
+) -> AppResult<ProductoTrazabilidadPage> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let filtro = filtro.unwrap_or(ProductoTrazabilidadFiltro {
+        sucursal_id: None,
+        producto_id: None,
+        tipo: None,
+        estado: None,
+        busqueda: None,
+    });
+    let (page, page_size) = normalize_page_args(page, page_size);
+    let offset = page * page_size;
+    let mut conditions = vec!["pt.eliminado = 0".to_string()];
+    let mut params_vec: Vec<Value> = Vec::new();
+
+    if is_superadmin(&actor) {
+        if let Some(value) = normalize_filter(&filtro.sucursal_id) {
+            conditions.push("pt.sucursal_id = ?".to_string());
+            params_vec.push(Value::Text(value));
+        }
+    } else {
+        conditions.push("pt.sucursal_id = ?".to_string());
+        params_vec.push(Value::Text(actor.sucursal_id.clone()));
+    }
+    if let Some(value) = normalize_filter(&filtro.producto_id) {
+        conditions.push("pt.producto_id = ?".to_string());
+        params_vec.push(Value::Text(value));
+    }
+    if let Some(value) = normalize_filter(&filtro.tipo) {
+        conditions.push("pt.tipo = ?".to_string());
+        params_vec.push(Value::Text(normalize_trazabilidad_tipo(&value)?));
+    }
+    if let Some(value) = normalize_filter(&filtro.estado) {
+        conditions.push("pt.estado = ?".to_string());
+        params_vec.push(Value::Text(normalize_trazabilidad_estado(&value)?));
+    }
+    if let Some(value) = normalize_filter(&filtro.busqueda) {
+        conditions.push(
+            "(pt.identificador LIKE ? OR p.descripcion LIKE ? OR pt.observaciones LIKE ?)"
+                .to_string(),
+        );
+        let pattern = format!("%{}%", value);
+        params_vec.push(Value::Text(pattern.clone()));
+        params_vec.push(Value::Text(pattern.clone()));
+        params_vec.push(Value::Text(pattern));
+    }
+
+    let where_sql = format!("WHERE {}", conditions.join(" AND "));
+    let count_sql = format!(
+        "
+        SELECT COUNT(*)
+        FROM producto_trazabilidad pt
+        INNER JOIN productos p ON p.id = pt.producto_id
+        {where_sql}
+        "
+    );
+    let total: i64 = conn
+        .query_row(&count_sql, params_from_iter(params_vec.iter()), |row| {
+            row.get(0)
+        })
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+
+    let mut select_params = params_vec;
+    select_params.push(Value::Integer(page_size));
+    select_params.push(Value::Integer(offset));
+    let select_sql = format!(
+        "
+        SELECT pt.id, pt.producto_id, p.descripcion, pt.sucursal_id, s.nombre,
+               pt.tipo, pt.identificador, pt.cantidad, pt.estado,
+               pt.referencia_tipo, pt.referencia_id, pt.usuario_id, u.nombre,
+               pt.fecha, pt.observaciones
+        FROM producto_trazabilidad pt
+        INNER JOIN productos p ON p.id = pt.producto_id
+        INNER JOIN sucursales s ON s.id = pt.sucursal_id
+        LEFT JOIN usuarios u ON u.id = pt.usuario_id
+        {where_sql}
+        ORDER BY datetime(pt.fecha) DESC, pt.updated_at DESC
+        LIMIT ? OFFSET ?
+        "
+    );
+    let mut stmt = conn
+        .prepare(&select_sql)
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let rows_iter = stmt
+        .query_map(params_from_iter(select_params.iter()), |row| {
+            Ok(ProductoTrazabilidadItem {
+                id: row.get(0)?,
+                producto_id: row.get(1)?,
+                producto_descripcion: row.get(2)?,
+                sucursal_id: row.get(3)?,
+                sucursal_nombre: row.get(4)?,
+                tipo: row.get(5)?,
+                identificador: row.get(6)?,
+                cantidad: row.get(7)?,
+                estado: row.get(8)?,
+                referencia_tipo: row.get(9)?,
+                referencia_id: row.get(10)?,
+                usuario_id: row.get(11)?,
+                usuario_nombre: row.get(12)?,
+                fecha: row.get(13)?,
+                observaciones: row.get(14)?,
+            })
+        })
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let mut rows = Vec::new();
+    for item in rows_iter {
+        rows.push(item.map_err(AppError::from).map_err(to_command_error)?);
+    }
+    Ok(ProductoTrazabilidadPage { rows, total })
+}
+
+#[tauri::command]
+async fn registrar_producto_trazabilidad(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    input: RegistrarProductoTrazabilidadInput,
+) -> AppResult<()> {
+    let actor = require_admin_or_superadmin(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("El registro de trazabilidad de producto", move || {
+        registrar_producto_trazabilidad_blocking(pool, actor, input)
+    })
+    .await
+}
+
+fn registrar_producto_trazabilidad_blocking(
+    pool: DbPool,
+    actor: Usuario,
+    input: RegistrarProductoTrazabilidadInput,
+) -> AppResult<()> {
+    let id = input.id.trim().to_string();
+    let producto_id = input.producto_id.trim().to_string();
+    let sucursal_id = input.sucursal_id.trim().to_string();
+    let usuario_id = input.usuario_id.trim().to_string();
+    let fecha = input.fecha.trim().to_string();
+    if actor.id != usuario_id {
+        return Err("No puedes registrar trazabilidad a nombre de otro usuario.".to_string());
+    }
+    ensure_can_read_sucursal(&actor, &sucursal_id)?;
+    let tipo = normalize_trazabilidad_tipo(&input.tipo)?;
+    let estado = normalize_trazabilidad_estado(&input.estado)?;
+    let identificador = input.identificador.trim().to_uppercase();
+    if id.is_empty()
+        || producto_id.is_empty()
+        || sucursal_id.is_empty()
+        || identificador.is_empty()
+        || fecha.is_empty()
+    {
+        return Err("Completa producto, sucursal, identificador y fecha.".to_string());
+    }
+    let cantidad = if tipo == "SERIAL" {
+        1.0
+    } else {
+        input.cantidad
+    };
+    if !cantidad.is_finite() || cantidad <= 0.0 {
+        return Err("La cantidad de trazabilidad debe ser mayor a cero.".to_string());
+    }
+    let referencia_tipo = input
+        .referencia_tipo
+        .as_ref()
+        .map(|value| value.trim().to_uppercase())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_default();
+    let referencia_id = input
+        .referencia_id
+        .as_ref()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_default();
+    let observaciones = input
+        .observaciones
+        .as_ref()
+        .map(|value| value.trim().to_string())
+        .unwrap_or_default();
+
+    let mut conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let tx = conn
+        .transaction()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    ensure_active_user_tx(&tx, &actor.id)?;
+    let exists: i64 = tx
+        .query_row(
+            "
+            SELECT COUNT(*)
+            FROM inventario_sucursal i
+            INNER JOIN productos p ON p.id = i.producto_id
+            WHERE i.producto_id = ?1
+              AND i.sucursal_id = ?2
+              AND p.eliminado = 0
+              AND i.eliminado = 0
+            ",
+            params![producto_id, sucursal_id],
+            |row| row.get(0),
+        )
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    if exists == 0 {
+        return Err(
+            "El producto no está activo en el inventario de la sucursal seleccionada.".to_string(),
+        );
+    }
+    if !producto_requiere_trazabilidad(&tx, &producto_id).map_err(to_command_error)? {
+        return Err(
+            "Activa trazabilidad en el producto antes de registrar seriales o lotes.".to_string(),
+        );
+    }
+    if estado == "DISPONIBLE" {
+        traceability::ensure_available_capacity(&tx, &producto_id, &sucursal_id, cantidad, None)
+            .map_err(to_command_error)?;
+    }
+    let duplicate: i64 = tx
+        .query_row(
+            "
+            SELECT COUNT(*)
+            FROM producto_trazabilidad
+            WHERE producto_id = ?1
+              AND sucursal_id = ?2
+              AND tipo = ?3
+              AND identificador = ?4
+              AND eliminado = 0
+            ",
+            params![producto_id, sucursal_id, tipo, identificador],
+            |row| row.get(0),
+        )
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    if duplicate > 0 {
+        return Err("Ya existe un serial o lote activo con ese identificador para este producto y sucursal.".to_string());
+    }
+
+    tx.execute(
+        "
+        INSERT INTO producto_trazabilidad (
+            id, producto_id, sucursal_id, tipo, identificador, cantidad, estado,
+            referencia_tipo, referencia_id, usuario_id, fecha, observaciones,
+            sync_uuid, sincronizado, updated_at, eliminado
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, datetime('now'), 0)
+        ",
+        params![
+            id,
+            producto_id,
+            sucursal_id,
+            tipo,
+            identificador,
+            cantidad,
+            estado,
+            referencia_tipo,
+            referencia_id,
+            usuario_id,
+            fecha,
+            observaciones,
+            generate_uuid_like()
+        ],
+    )
+    .map_err(|error| map_write_error(error, "trazabilidad de producto"))
+    .map_err(to_command_error)?;
+
+    registrar_bitacora_tx(
+        &tx,
+        "TRAZABILIDAD",
+        &id,
+        "REGISTRAR",
+        "Se registró trazabilidad de producto.",
+        &actor.id,
+        Some(&sucursal_id),
+        "{}",
+    )
+    .map_err(to_command_error)?;
+
+    tx.commit()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn actualizar_estado_trazabilidad(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    input: ActualizarProductoTrazabilidadInput,
+) -> AppResult<()> {
+    let actor = require_admin_or_superadmin(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La actualización de trazabilidad de producto", move || {
+        actualizar_estado_trazabilidad_blocking(pool, actor, input)
+    })
+    .await
+}
+
+fn actualizar_estado_trazabilidad_blocking(
+    pool: DbPool,
+    actor: Usuario,
+    input: ActualizarProductoTrazabilidadInput,
+) -> AppResult<()> {
+    let id = input.id.trim().to_string();
+    let sucursal_id = input.sucursal_id.trim().to_string();
+    let usuario_id = input.usuario_id.trim().to_string();
+    if id.is_empty() || sucursal_id.is_empty() || usuario_id.is_empty() {
+        return Err(
+            "Completa el registro, la sucursal y el usuario para actualizar trazabilidad."
+                .to_string(),
+        );
+    }
+    if actor.id != usuario_id {
+        return Err("No puedes actualizar trazabilidad a nombre de otro usuario.".to_string());
+    }
+    ensure_can_read_sucursal(&actor, &sucursal_id)?;
+    let estado = normalize_trazabilidad_estado(&input.estado)?;
+    let referencia_tipo = input
+        .referencia_tipo
+        .as_ref()
+        .map(|value| value.trim().to_uppercase())
+        .filter(|value| !value.is_empty());
+    let referencia_id = input
+        .referencia_id
+        .as_ref()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let observaciones = input
+        .observaciones
+        .as_ref()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let mut conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let tx = conn
+        .transaction()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    ensure_active_user_tx(&tx, &actor.id)?;
+    let trace_data: Option<(String, f64)> = tx
+        .query_row(
+            "
+            SELECT producto_id, cantidad
+            FROM producto_trazabilidad
+            WHERE id = ?1
+              AND sucursal_id = ?2
+              AND eliminado = 0
+            ",
+            params![id, sucursal_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let (producto_id, cantidad_actual) = trace_data.ok_or_else(|| {
+        "No se encontró el registro de trazabilidad que intentas actualizar.".to_string()
+    })?;
+    if estado == "DISPONIBLE" {
+        traceability::ensure_available_capacity(
+            &tx,
+            &producto_id,
+            &sucursal_id,
+            cantidad_actual,
+            Some(&id),
+        )
+        .map_err(to_command_error)?;
+    }
+    let affected = tx
+        .execute(
+            "
+            UPDATE producto_trazabilidad
+            SET estado = ?1,
+                referencia_tipo = COALESCE(?2, referencia_tipo),
+                referencia_id = COALESCE(?3, referencia_id),
+                observaciones = COALESCE(?4, observaciones),
+                usuario_id = ?5,
+                sincronizado = 0,
+                updated_at = datetime('now')
+            WHERE id = ?6
+              AND sucursal_id = ?7
+              AND eliminado = 0
+            ",
+            params![
+                estado,
+                referencia_tipo,
+                referencia_id,
+                observaciones,
+                usuario_id,
+                id,
+                sucursal_id
+            ],
+        )
+        .map_err(|error| map_write_error(error, "trazabilidad de producto"))
+        .map_err(to_command_error)?;
+    if affected != 1 {
+        return Err(
+            "No se encontró el registro de trazabilidad que intentas actualizar.".to_string(),
+        );
+    }
+
+    registrar_bitacora_tx(
+        &tx,
+        "TRAZABILIDAD",
+        &id,
+        "CAMBIAR_ESTADO",
+        "Se actualizó el estado de trazabilidad.",
+        &actor.id,
+        Some(&sucursal_id),
+        "{}",
+    )
+    .map_err(to_command_error)?;
+
+    tx.commit()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_productos_mas_vendidos(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     filtro: Option<DashboardFiltroInput>,
 ) -> AppResult<Vec<ProductoMasVendido>> {
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
     let user = require_admin_or_superadmin(&state_sesion)?;
     let filtro_ref = filtro.as_ref();
     let sucursal_id = scoped_sucursal_for_read(
@@ -9247,6 +11972,23 @@ fn get_productos_mas_vendidos(
     let fi = fecha_inicio.unwrap_or_else(|| "0001-01-01T00:00:00.000Z".to_string());
     let ff = fecha_fin.unwrap_or_else(|| "9999-12-31T23:59:59.999Z".to_string());
 
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de productos mas vendidos", move || {
+        let conn = pool
+            .get()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        query_productos_mas_vendidos(&conn, sucursal_id, fi, ff)
+    })
+    .await
+}
+
+fn query_productos_mas_vendidos(
+    conn: &Connection,
+    sucursal_id: Option<String>,
+    fi: String,
+    ff: String,
+) -> AppResult<Vec<ProductoMasVendido>> {
     let mut resultados = Vec::new();
     if let Some(sid) = sucursal_id {
         let mut stmt = conn
@@ -9318,10 +12060,8 @@ fn indicador_scope(
     filtro: Option<&DashboardFiltroInput>,
 ) -> Result<(Option<String>, String, String), String> {
     let user = require_admin_or_superadmin(state_sesion)?;
-    let sucursal_id = scoped_sucursal_for_read(
-        &user,
-        filtro.and_then(|f| normalize_filter(&f.sucursal_id)),
-    );
+    let sucursal_id =
+        scoped_sucursal_for_read(&user, filtro.and_then(|f| normalize_filter(&f.sucursal_id)));
     let fecha_inicio = filtro
         .and_then(|f| normalize_filter(&f.fecha_inicio))
         .unwrap_or_else(|| "0001-01-01T00:00:00.000Z".to_string());
@@ -9332,12 +12072,11 @@ fn indicador_scope(
 }
 
 #[tauri::command]
-fn get_rentabilidad(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn get_rentabilidad(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     filtro: Option<DashboardFiltroInput>,
 ) -> AppResult<RentabilidadResumen> {
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
     let (sucursal_id, fi, ff) = indicador_scope(&state_sesion, filtro.as_ref())?;
     let filtro_ref = filtro.as_ref();
     let marca = filtro_ref.and_then(|f| normalize_filter(&f.marca));
@@ -9346,6 +12085,38 @@ fn get_rentabilidad(
     let metodo_pago = filtro_ref.and_then(|f| normalize_filter(&f.metodo_pago));
     let usuario_id = filtro_ref.and_then(|f| normalize_filter(&f.usuario_id));
 
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de rentabilidad", move || {
+        get_rentabilidad_blocking(
+            pool,
+            sucursal_id,
+            fi,
+            ff,
+            marca,
+            categoria,
+            proveedor_id,
+            metodo_pago,
+            usuario_id,
+        )
+    })
+    .await
+}
+
+fn get_rentabilidad_blocking(
+    pool: DbPool,
+    sucursal_id: Option<String>,
+    fi: String,
+    ff: String,
+    marca: Option<String>,
+    categoria: Option<String>,
+    proveedor_id: Option<String>,
+    metodo_pago: Option<String>,
+    usuario_id: Option<String>,
+) -> AppResult<RentabilidadResumen> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let (venta_total, costo_total): (f64, f64) = if let Some(sid) = sucursal_id.clone() {
         conn.query_row(
             "
@@ -9361,7 +12132,16 @@ fn get_rentabilidad(
               AND (?7 IS NULL OR v.metodo_pago = ?7)
               AND (?8 IS NULL OR v.usuario_id = ?8)
             ",
-            params![sid, fi, ff, marca, categoria, proveedor_id, metodo_pago, usuario_id],
+            params![
+                sid,
+                fi,
+                ff,
+                marca,
+                categoria,
+                proveedor_id,
+                metodo_pago,
+                usuario_id
+            ],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
     } else {
@@ -9379,7 +12159,15 @@ fn get_rentabilidad(
               AND (?6 IS NULL OR v.metodo_pago = ?6)
               AND (?7 IS NULL OR v.usuario_id = ?7)
             ",
-            params![fi, ff, marca, categoria, proveedor_id, metodo_pago, usuario_id],
+            params![
+                fi,
+                ff,
+                marca,
+                categoria,
+                proveedor_id,
+                metodo_pago,
+                usuario_id
+            ],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
     }
@@ -9419,7 +12207,19 @@ fn get_rentabilidad(
             .map_err(AppError::from)
             .map_err(to_command_error)?;
         let iter = stmt
-            .query_map(params![sid, fi, ff, marca, categoria, proveedor_id, metodo_pago, usuario_id], map_rentabilidad_producto)
+            .query_map(
+                params![
+                    sid,
+                    fi,
+                    ff,
+                    marca,
+                    categoria,
+                    proveedor_id,
+                    metodo_pago,
+                    usuario_id
+                ],
+                map_rentabilidad_producto,
+            )
             .map_err(AppError::from)
             .map_err(to_command_error)?;
         for item in iter {
@@ -9450,7 +12250,18 @@ fn get_rentabilidad(
             .map_err(AppError::from)
             .map_err(to_command_error)?;
         let iter = stmt
-            .query_map(params![fi, ff, marca, categoria, proveedor_id, metodo_pago, usuario_id], map_rentabilidad_producto)
+            .query_map(
+                params![
+                    fi,
+                    ff,
+                    marca,
+                    categoria,
+                    proveedor_id,
+                    metodo_pago,
+                    usuario_id
+                ],
+                map_rentabilidad_producto,
+            )
             .map_err(AppError::from)
             .map_err(to_command_error)?;
         for item in iter {
@@ -9489,17 +12300,35 @@ fn map_rentabilidad_producto(row: &rusqlite::Row<'_>) -> rusqlite::Result<Produc
 }
 
 #[tauri::command]
-fn get_indicador_ventas(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn get_indicador_ventas(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     filtro: Option<DashboardFiltroInput>,
 ) -> AppResult<IndicadorVentasResumen> {
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
     let (sucursal_id, fi, ff) = indicador_scope(&state_sesion, filtro.as_ref())?;
     let filtro_ref = filtro.as_ref();
     let metodo_pago = filtro_ref.and_then(|f| normalize_filter(&f.metodo_pago));
     let usuario_id = filtro_ref.and_then(|f| normalize_filter(&f.usuario_id));
 
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de indicador de ventas", move || {
+        get_indicador_ventas_blocking(pool, sucursal_id, fi, ff, metodo_pago, usuario_id)
+    })
+    .await
+}
+
+fn get_indicador_ventas_blocking(
+    pool: DbPool,
+    sucursal_id: Option<String>,
+    fi: String,
+    ff: String,
+    metodo_pago: Option<String>,
+    usuario_id: Option<String>,
+) -> AppResult<IndicadorVentasResumen> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let (total_vendido, transacciones, canceladas, ventas_credito): (f64, i64, i64, f64) = if let Some(sid) = sucursal_id.clone() {
         conn.query_row(
             "
@@ -9539,25 +12368,54 @@ fn get_indicador_ventas(
         let mut stmt = conn.prepare(
             "SELECT metodo_pago, COALESCE(SUM(total), 0), COUNT(*) FROM ventas WHERE estado = 'COMPLETADA' AND sucursal_id = ?1 AND fecha >= ?2 AND fecha <= ?3 AND (?4 IS NULL OR metodo_pago = ?4) AND (?5 IS NULL OR usuario_id = ?5) GROUP BY metodo_pago ORDER BY 2 DESC",
         ).map_err(AppError::from).map_err(to_command_error)?;
-        let iter = stmt.query_map(params![sid, fi.clone(), ff.clone(), metodo_pago, usuario_id], |row| {
-            Ok(MetodoPagoResumen { metodo_pago: row.get(0)?, total: round_money(row.get(1)?), transacciones: row.get(2)? })
-        }).map_err(AppError::from).map_err(to_command_error)?;
-        for item in iter { metodos.push(item.map_err(AppError::from).map_err(to_command_error)?); }
+        let iter = stmt
+            .query_map(
+                params![sid, fi.clone(), ff.clone(), metodo_pago, usuario_id],
+                |row| {
+                    Ok(MetodoPagoResumen {
+                        metodo_pago: row.get(0)?,
+                        total: round_money(row.get(1)?),
+                        transacciones: row.get(2)?,
+                    })
+                },
+            )
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        for item in iter {
+            metodos.push(item.map_err(AppError::from).map_err(to_command_error)?);
+        }
     } else {
         let mut stmt = conn.prepare(
             "SELECT metodo_pago, COALESCE(SUM(total), 0), COUNT(*) FROM ventas WHERE estado = 'COMPLETADA' AND fecha >= ?1 AND fecha <= ?2 AND (?3 IS NULL OR metodo_pago = ?3) AND (?4 IS NULL OR usuario_id = ?4) GROUP BY metodo_pago ORDER BY 2 DESC",
         ).map_err(AppError::from).map_err(to_command_error)?;
-        let iter = stmt.query_map(params![fi.clone(), ff.clone(), metodo_pago, usuario_id], |row| {
-            Ok(MetodoPagoResumen { metodo_pago: row.get(0)?, total: round_money(row.get(1)?), transacciones: row.get(2)? })
-        }).map_err(AppError::from).map_err(to_command_error)?;
-        for item in iter { metodos.push(item.map_err(AppError::from).map_err(to_command_error)?); }
+        let iter = stmt
+            .query_map(
+                params![fi.clone(), ff.clone(), metodo_pago, usuario_id],
+                |row| {
+                    Ok(MetodoPagoResumen {
+                        metodo_pago: row.get(0)?,
+                        total: round_money(row.get(1)?),
+                        transacciones: row.get(2)?,
+                    })
+                },
+            )
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        for item in iter {
+            metodos.push(item.map_err(AppError::from).map_err(to_command_error)?);
+        }
     }
 
-    let productos_mas_vendidos = get_productos_mas_vendidos(state_db, state_sesion, filtro)?;
+    let productos_mas_vendidos =
+        query_productos_mas_vendidos(&conn, sucursal_id, fi.clone(), ff.clone())?;
     Ok(IndicadorVentasResumen {
         total_vendido: round_money(total_vendido),
         transacciones,
-        ticket_promedio: if transacciones > 0 { round_money(total_vendido / transacciones as f64) } else { 0.0 },
+        ticket_promedio: if transacciones > 0 {
+            round_money(total_vendido / transacciones as f64)
+        } else {
+            0.0
+        },
         ventas_canceladas: canceladas,
         ventas_credito: round_money(ventas_credito),
         ventas_contado: round_money(total_vendido - ventas_credito),
@@ -9567,18 +12425,40 @@ fn get_indicador_ventas(
 }
 
 #[tauri::command]
-fn get_indicador_inventario(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn get_indicador_inventario(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     filtro: Option<DashboardFiltroInput>,
 ) -> AppResult<IndicadorInventarioResumen> {
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
     let user = require_admin_or_superadmin(&state_sesion)?;
     let filtro_ref = filtro.as_ref();
-    let sid = scoped_sucursal_for_read(&user, filtro_ref.and_then(|f| normalize_filter(&f.sucursal_id)));
+    let sid = scoped_sucursal_for_read(
+        &user,
+        filtro_ref.and_then(|f| normalize_filter(&f.sucursal_id)),
+    );
     let marca = filtro_ref.and_then(|f| normalize_filter(&f.marca));
     let categoria = filtro_ref.and_then(|f| normalize_filter(&f.categoria));
     let proveedor_id = filtro_ref.and_then(|f| normalize_filter(&f.proveedor_id));
+
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de indicador de inventario", move || {
+        get_indicador_inventario_blocking(pool, user, sid, marca, categoria, proveedor_id)
+    })
+    .await
+}
+
+fn get_indicador_inventario_blocking(
+    pool: DbPool,
+    user: Usuario,
+    sid: Option<String>,
+    marca: Option<String>,
+    categoria: Option<String>,
+    proveedor_id: Option<String>,
+) -> AppResult<IndicadorInventarioResumen> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let (productos, valor, stock, bajo, sin_stock, sobre): (i64, f64, f64, i64, i64, i64) = if let Some(sucursal) = sid.clone() {
         conn.query_row(
             "
@@ -9621,7 +12501,7 @@ fn get_indicador_inventario(
     .map_err(AppError::from)
     .map_err(to_command_error)?;
 
-    let bajo_stock = get_productos_bajo_stock(state_db, state_sesion, sid)?;
+    let bajo_stock = query_productos_bajo_stock(&conn, &user, sid, 0, 50)?.rows;
     Ok(IndicadorInventarioResumen {
         productos_en_inventario: productos,
         valor_inventario: round_money(valor),
@@ -9634,18 +12514,47 @@ fn get_indicador_inventario(
 }
 
 #[tauri::command]
-fn get_indicador_financiero(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn get_indicador_financiero(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     filtro: Option<DashboardFiltroInput>,
 ) -> AppResult<IndicadorFinancieroResumen> {
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
     let (sucursal_id, fi, ff) = indicador_scope(&state_sesion, filtro.as_ref())?;
     let filtro_ref = filtro.as_ref();
     let metodo_pago_filter = filtro_ref.and_then(|f| normalize_filter(&f.metodo_pago));
     let usuario_id_filter = filtro_ref.and_then(|f| normalize_filter(&f.usuario_id));
+
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de indicador financiero", move || {
+        get_indicador_financiero_blocking(
+            pool,
+            sucursal_id,
+            fi,
+            ff,
+            metodo_pago_filter,
+            usuario_id_filter,
+        )
+    })
+    .await
+}
+
+fn get_indicador_financiero_blocking(
+    pool: DbPool,
+    sucursal_id: Option<String>,
+    fi: String,
+    ff: String,
+    metodo_pago_filter: Option<String>,
+    usuario_id_filter: Option<String>,
+) -> AppResult<IndicadorFinancieroResumen> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let venta_por_metodo = |metodo: &str| -> Result<f64, String> {
-        if metodo_pago_filter.as_deref().is_some_and(|selected| selected != metodo) {
+        if metodo_pago_filter
+            .as_deref()
+            .is_some_and(|selected| selected != metodo)
+        {
             return Ok(0.0);
         }
         let value: f64 = if let Some(sid) = sucursal_id.clone() {
@@ -9702,8 +12611,8 @@ fn get_indicador_financiero(
     let (ingresos_caja, egresos_caja): (f64, f64) = if let Some(sid) = sucursal_id.clone() {
         conn.query_row(
             "
-            SELECT COALESCE(SUM(CASE WHEN cm.tipo = 'INGRESO' THEN cm.monto ELSE 0 END), 0),
-                   COALESCE(SUM(CASE WHEN cm.tipo = 'EGRESO' THEN cm.monto ELSE 0 END), 0)
+            SELECT COALESCE(SUM(CASE WHEN cm.tipo = 'INGRESO' AND COALESCE(cm.afecta_efectivo, 1) = 1 THEN cm.monto ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN cm.tipo = 'EGRESO' AND COALESCE(cm.afecta_efectivo, 1) = 1 THEN cm.monto ELSE 0 END), 0)
             FROM caja_movimientos cm
             INNER JOIN cajas_sesiones cs ON cs.id = cm.sesion_id
             WHERE cs.sucursal_id = ?1 AND cm.updated_at >= ?2 AND cm.updated_at <= ?3
@@ -9715,8 +12624,8 @@ fn get_indicador_financiero(
     } else {
         conn.query_row(
             "
-            SELECT COALESCE(SUM(CASE WHEN cm.tipo = 'INGRESO' THEN cm.monto ELSE 0 END), 0),
-                   COALESCE(SUM(CASE WHEN cm.tipo = 'EGRESO' THEN cm.monto ELSE 0 END), 0)
+            SELECT COALESCE(SUM(CASE WHEN cm.tipo = 'INGRESO' AND COALESCE(cm.afecta_efectivo, 1) = 1 THEN cm.monto ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN cm.tipo = 'EGRESO' AND COALESCE(cm.afecta_efectivo, 1) = 1 THEN cm.monto ELSE 0 END), 0)
             FROM caja_movimientos cm
             INNER JOIN cajas_sesiones cs ON cs.id = cm.sesion_id
             WHERE cm.updated_at >= ?1 AND cm.updated_at <= ?2
@@ -9738,6 +12647,22 @@ fn get_indicador_financiero(
         .map_err(AppError::from)
         .map_err(to_command_error)?;
 
+    let cuentas_por_pagar: f64 = if let Some(sid) = sucursal_id.clone() {
+        conn.query_row(
+            "SELECT COALESCE(SUM(total), 0) FROM compras WHERE estado_pago = 'PENDIENTE' AND sucursal_id = ?1",
+            [&sid],
+            |row| row.get(0),
+        )
+    } else {
+        conn.query_row(
+            "SELECT COALESCE(SUM(total), 0) FROM compras WHERE estado_pago = 'PENDIENTE'",
+            [],
+            |row| row.get(0),
+        )
+    }
+    .map_err(AppError::from)
+    .map_err(to_command_error)?;
+
     let ventas_efectivo = venta_por_metodo("EFECTIVO")?;
     let ventas_tarjeta = venta_por_metodo("TARJETA")?;
     let ventas_transferencia = venta_por_metodo("TRANSFERENCIA")?;
@@ -9751,17 +12676,1322 @@ fn get_indicador_financiero(
         ventas_credito,
         compras: round_money(compras),
         cuentas_por_cobrar: round_money(cuentas_por_cobrar),
-        flujo_neto_estimado: round_money(ventas_efectivo + ventas_tarjeta + ventas_transferencia + ingresos_caja - egresos_caja - compras),
+        cuentas_por_pagar: round_money(cuentas_por_pagar),
+        flujo_neto_estimado: cents_to_money(
+            money_to_cents(ventas_efectivo)
+                + money_to_cents(ventas_tarjeta)
+                + money_to_cents(ventas_transferencia)
+                + money_to_cents(ingresos_caja)
+                - money_to_cents(egresos_caja)
+                - money_to_cents(compras),
+        ),
     })
 }
 
 #[tauri::command]
-fn get_historial_ventas(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn get_ar_aging(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    sucursal_id: Option<String>,
+) -> AppResult<Vec<ArAgingRow>> {
+    require_admin_or_superadmin(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de antigüedad de saldos", move || {
+        get_ar_aging_blocking(pool, sucursal_id)
+    })
+    .await
+}
+
+fn get_ar_aging_blocking(pool: DbPool, sucursal_id: Option<String>) -> AppResult<Vec<ArAgingRow>> {
+    let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+    let mut stmt = conn
+        .prepare(
+            "
+            SELECT
+                c.id,
+                c.nombre,
+                COALESCE(SUM(v.total), 0) AS total_deuda,
+                COALESCE(SUM(CASE WHEN v.fecha_vencimiento IS NULL OR v.fecha_vencimiento >= datetime('now') THEN v.total ELSE 0 END), 0) AS deuda_0_30,
+                COALESCE(SUM(CASE WHEN v.fecha_vencimiento < datetime('now') AND v.fecha_vencimiento >= datetime('now', '-30 days') THEN v.total ELSE 0 END), 0) AS deuda_31_60,
+                COALESCE(SUM(CASE WHEN v.fecha_vencimiento < datetime('now', '-30 days') AND v.fecha_vencimiento >= datetime('now', '-60 days') THEN v.total ELSE 0 END), 0) AS deuda_61_90,
+                COALESCE(SUM(CASE WHEN v.fecha_vencimiento < datetime('now', '-60 days') THEN v.total ELSE 0 END), 0) AS deuda_90_plus,
+                c.limite_credito
+            FROM clientes c
+            INNER JOIN ventas v ON v.cliente_id = c.id
+            WHERE v.estado = 'COMPLETADA'
+              AND v.metodo_pago = 'CREDITO'
+              AND c.eliminado = 0
+              AND c.saldo_deudor > 0
+              AND (?1 IS NULL OR v.sucursal_id = ?1)
+            GROUP BY c.id, c.nombre, c.limite_credito
+            ORDER BY total_deuda DESC
+            ",
+        )
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let iter = stmt
+        .query_map(params![sucursal_id], |row| {
+            Ok(ArAgingRow {
+                cliente_id: row.get(0)?,
+                cliente_nombre: row.get(1)?,
+                total_deuda: row.get(2)?,
+                deuda_0_30: row.get(3)?,
+                deuda_31_60: row.get(4)?,
+                deuda_61_90: row.get(5)?,
+                deuda_90_plus: row.get(6)?,
+                limite_credito: row.get(7)?,
+            })
+        })
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let mut rows = Vec::new();
+    for item in iter {
+        rows.push(item.map_err(AppError::from).map_err(to_command_error)?);
+    }
+    Ok(rows)
+}
+
+#[tauri::command]
+async fn get_cxp_aging(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    sucursal_id: Option<String>,
+) -> AppResult<Vec<CxPAgingRow>> {
+    require_admin_or_superadmin(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de cuentas por pagar", move || {
+        get_cxp_aging_blocking(pool, sucursal_id)
+    })
+    .await
+}
+
+fn get_cxp_aging_blocking(pool: DbPool, sucursal_id: Option<String>) -> AppResult<Vec<CxPAgingRow>> {
+    let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+    let mut stmt = conn
+        .prepare(
+            "
+            SELECT
+                p.id,
+                p.nombre,
+                COALESCE(SUM(c.total), 0) AS total_deuda,
+                COALESCE(SUM(CASE WHEN c.fecha_vencimiento IS NULL OR c.fecha_vencimiento >= datetime('now') THEN c.total ELSE 0 END), 0) AS deuda_0_30,
+                COALESCE(SUM(CASE WHEN c.fecha_vencimiento < datetime('now') AND c.fecha_vencimiento >= datetime('now', '-30 days') THEN c.total ELSE 0 END), 0) AS deuda_31_60,
+                COALESCE(SUM(CASE WHEN c.fecha_vencimiento < datetime('now', '-30 days') AND c.fecha_vencimiento >= datetime('now', '-60 days') THEN c.total ELSE 0 END), 0) AS deuda_61_90,
+                COALESCE(SUM(CASE WHEN c.fecha_vencimiento < datetime('now', '-60 days') THEN c.total ELSE 0 END), 0) AS deuda_90_plus,
+                COUNT(DISTINCT c.id) AS compras_pendientes
+            FROM proveedores p
+            INNER JOIN compras c ON c.proveedor_id = p.id
+            WHERE c.estado_pago = 'PENDIENTE'
+              AND p.eliminado = 0
+              AND (?1 IS NULL OR c.sucursal_id = ?1)
+            GROUP BY p.id, p.nombre
+            ORDER BY total_deuda DESC
+            ",
+        )
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let iter = stmt
+        .query_map(params![sucursal_id], |row| {
+            Ok(CxPAgingRow {
+                proveedor_id: row.get(0)?,
+                proveedor_nombre: row.get(1)?,
+                total_deuda: row.get(2)?,
+                deuda_0_30: row.get(3)?,
+                deuda_31_60: row.get(4)?,
+                deuda_61_90: row.get(5)?,
+                deuda_90_plus: row.get(6)?,
+                compras_pendientes: row.get(7)?,
+            })
+        })
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let mut rows = Vec::new();
+    for item in iter {
+        rows.push(item.map_err(AppError::from).map_err(to_command_error)?);
+    }
+    Ok(rows)
+}
+
+#[tauri::command]
+async fn create_proyecto(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    proyecto: ProyectoInput,
+) -> AppResult<Proyecto> {
+    require_admin_or_superadmin(&state_sesion)?;
+    let new_id = proyecto
+        .id
+        .clone()
+        .unwrap_or_else(|| generate_uuid_like())
+        .trim()
+        .to_string();
+    let nombre = normalize_title_trim(&proyecto.nombre);
+    let pool = state_db.0.clone();
+    run_blocking_task("La creación de proyecto", move || {
+        create_proyecto_blocking(pool, new_id, proyecto, nombre)
+    })
+    .await
+}
+
+fn create_proyecto_blocking(pool: DbPool, id: String, proyecto: ProyectoInput, nombre: String) -> AppResult<Proyecto> {
+    let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+    conn.execute(
+        "
+        INSERT INTO proyectos (
+            id, cliente_id, nombre, descripcion, ubicacion,
+            fecha_inicio, fecha_fin_estimada, presupuesto_total, estado,
+            sync_uuid, sincronizado, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, datetime('now'), datetime('now'))
+        ",
+        params![
+            id,
+            proyecto.cliente_id.trim(),
+            nombre,
+            proyecto.descripcion.unwrap_or_default().trim(),
+            proyecto.ubicacion.unwrap_or_default().trim(),
+            proyecto.fecha_inicio.as_deref(),
+            proyecto.fecha_fin_estimada.as_deref(),
+            proyecto.presupuesto_total.unwrap_or(0.0),
+            proyecto.estado.as_deref().unwrap_or("ACTIVO"),
+            generate_uuid_like()
+        ],
+    )
+    .map_err(|error| map_write_error(error, "proyecto"))
+    .map_err(to_command_error)?;
+
+    conn.query_row(
+        "SELECT id, cliente_id, nombre, descripcion, ubicacion, fecha_inicio, fecha_fin_estimada, presupuesto_total, estado, sync_uuid, CAST(sincronizado AS INTEGER), created_at, updated_at FROM proyectos WHERE id = ?1",
+        [&id],
+        |row| {
+            Ok(Proyecto {
+                id: row.get(0)?,
+                cliente_id: row.get(1)?,
+                nombre: row.get(2)?,
+                descripcion: row.get(3)?,
+                ubicacion: row.get(4)?,
+                fecha_inicio: row.get(5)?,
+                fecha_fin_estimada: row.get(6)?,
+                presupuesto_total: row.get(7)?,
+                estado: row.get(8)?,
+                sync_uuid: row.get(9)?,
+                sincronizado: row.get::<_, i64>(10)? != 0,
+                created_at: row.get(11)?,
+                updated_at: row.get(12)?,
+            })
+        },
+    )
+    .map_err(AppError::from)
+    .map_err(to_command_error)
+}
+
+#[tauri::command]
+async fn update_proyecto(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    id: String,
+    proyecto: ProyectoInput,
+) -> AppResult<Proyecto> {
+    require_admin_or_superadmin(&state_sesion)?;
+    let id = id.trim().to_string();
+    let nombre = normalize_title_trim(&proyecto.nombre);
+    let pool = state_db.0.clone();
+    run_blocking_task("La actualización de proyecto", move || {
+        update_proyecto_blocking(pool, id, proyecto, nombre)
+    })
+    .await
+}
+
+fn update_proyecto_blocking(pool: DbPool, id: String, proyecto: ProyectoInput, nombre: String) -> AppResult<Proyecto> {
+    let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+    conn.execute(
+        "
+        UPDATE proyectos SET
+            cliente_id = ?1,
+            nombre = ?2,
+            descripcion = ?3,
+            ubicacion = ?4,
+            fecha_inicio = ?5,
+            fecha_fin_estimada = ?6,
+            presupuesto_total = ?7,
+            estado = ?8,
+            updated_at = datetime('now')
+        WHERE id = ?9
+        ",
+        params![
+            proyecto.cliente_id.trim(),
+            nombre,
+            proyecto.descripcion.unwrap_or_default().trim(),
+            proyecto.ubicacion.unwrap_or_default().trim(),
+            proyecto.fecha_inicio.as_deref(),
+            proyecto.fecha_fin_estimada.as_deref(),
+            proyecto.presupuesto_total.unwrap_or(0.0),
+            proyecto.estado.as_deref().unwrap_or("ACTIVO"),
+            id
+        ],
+    )
+    .map_err(|error| map_write_error(error, "proyecto"))
+    .map_err(to_command_error)?;
+
+    conn.query_row(
+        "SELECT id, cliente_id, nombre, descripcion, ubicacion, fecha_inicio, fecha_fin_estimada, presupuesto_total, estado, sync_uuid, CAST(sincronizado AS INTEGER), created_at, updated_at FROM proyectos WHERE id = ?1",
+        [&id],
+        |row| {
+            Ok(Proyecto {
+                id: row.get(0)?,
+                cliente_id: row.get(1)?,
+                nombre: row.get(2)?,
+                descripcion: row.get(3)?,
+                ubicacion: row.get(4)?,
+                fecha_inicio: row.get(5)?,
+                fecha_fin_estimada: row.get(6)?,
+                presupuesto_total: row.get(7)?,
+                estado: row.get(8)?,
+                sync_uuid: row.get(9)?,
+                sincronizado: row.get::<_, i64>(10)? != 0,
+                created_at: row.get(11)?,
+                updated_at: row.get(12)?,
+            })
+        },
+    )
+    .map_err(AppError::from)
+    .map_err(to_command_error)
+}
+
+#[tauri::command]
+async fn get_proyectos(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    cliente_id: Option<String>,
+) -> AppResult<Vec<Proyecto>> {
+    require_admin_or_superadmin(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de proyectos", move || {
+        get_proyectos_blocking(pool, cliente_id)
+    })
+    .await
+}
+
+fn get_proyectos_blocking(pool: DbPool, cliente_id: Option<String>) -> AppResult<Vec<Proyecto>> {
+    let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+    let mut sql = "SELECT p.id, p.cliente_id, p.nombre, p.descripcion, p.ubicacion, p.fecha_inicio, p.fecha_fin_estimada, p.presupuesto_total, p.estado, p.sync_uuid, CAST(p.sincronizado AS INTEGER), p.created_at, p.updated_at, COALESCE(c.nombre, '') AS cliente_nombre FROM proyectos p LEFT JOIN clientes c ON p.cliente_id = c.id".to_string();
+    let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = vec![];
+    if let Some(ref cid) = cliente_id {
+        sql.push_str(" WHERE p.cliente_id = ?1");
+        params.push(Box::new(cid.clone()));
+    }
+    sql.push_str(" ORDER BY p.estado, p.nombre");
+
+    let mut stmt = conn.prepare(&sql).map_err(AppError::from).map_err(to_command_error)?;
+    let param_refs: Vec<&dyn rusqlite::types::ToSql> = params.iter().map(|p| p.as_ref()).collect();
+    let iter = stmt
+        .query_map(param_refs.as_slice(), |row| {
+            Ok(Proyecto {
+                id: row.get(0)?,
+                cliente_id: row.get(1)?,
+                nombre: row.get(2)?,
+                descripcion: row.get(3)?,
+                ubicacion: row.get(4)?,
+                fecha_inicio: row.get(5)?,
+                fecha_fin_estimada: row.get(6)?,
+                presupuesto_total: row.get(7)?,
+                estado: row.get(8)?,
+                sync_uuid: row.get(9)?,
+                sincronizado: row.get::<_, i64>(10)? != 0,
+                created_at: row.get(11)?,
+                updated_at: row.get(12)?,
+            })
+        })
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+
+    let mut rows = Vec::new();
+    for item in iter {
+        rows.push(item.map_err(AppError::from).map_err(to_command_error)?);
+    }
+    Ok(rows)
+}
+
+#[tauri::command]
+async fn delete_proyecto(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    id: String,
+) -> AppResult<()> {
+    require_admin_or_superadmin(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La eliminación de proyecto", move || {
+        delete_proyecto_blocking(pool, id)
+    })
+    .await
+}
+
+fn delete_proyecto_blocking(pool: DbPool, id: String) -> AppResult<()> {
+    let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+    let rows = conn
+        .execute("DELETE FROM proyectos WHERE id = ?1", [id.trim()])
+        .map_err(|error| map_write_error(error, "proyecto"))
+        .map_err(to_command_error)?;
+    if rows == 0 {
+        return Err(to_command_error(AppError::Validation(
+            "Proyecto no encontrado".to_string(),
+        )));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn create_presupuesto_obra(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    input: PresupuestoObraInput,
+) -> AppResult<PresupuestoObra> {
+    require_admin_or_superadmin(&state_sesion)?;
+    let new_id = input
+        .id
+        .clone()
+        .unwrap_or_else(|| generate_uuid_like())
+        .trim()
+        .to_string();
+    let pool = state_db.0.clone();
+    run_blocking_task("La creación de presupuesto de obra", move || {
+        create_presupuesto_obra_blocking(pool, new_id, input)
+    })
+    .await
+}
+
+fn create_presupuesto_obra_blocking(pool: DbPool, id: String, input: PresupuestoObraInput) -> AppResult<PresupuestoObra> {
+    let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+    conn.execute(
+        "
+        INSERT INTO presupuestos_obra (
+            id, proyecto_id, concepto, categoria, monto_presupuestado, monto_real,
+            sync_uuid, sincronizado, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, 0, datetime('now'), datetime('now'))
+        ",
+        params![
+            id,
+            input.proyecto_id.trim(),
+            input.concepto.trim(),
+            input.categoria.as_deref().unwrap_or("MATERIALES"),
+            input.monto_presupuestado,
+            generate_uuid_like()
+        ],
+    )
+    .map_err(|error| map_write_error(error, "presupuesto de obra"))
+    .map_err(to_command_error)?;
+
+    conn.query_row(
+        "SELECT id, proyecto_id, concepto, categoria, monto_presupuestado, monto_real, sync_uuid, CAST(sincronizado AS INTEGER), created_at, updated_at FROM presupuestos_obra WHERE id = ?1",
+        [&id],
+        |row| {
+            Ok(PresupuestoObra {
+                id: row.get(0)?,
+                proyecto_id: row.get(1)?,
+                concepto: row.get(2)?,
+                categoria: row.get(3)?,
+                monto_presupuestado: row.get(4)?,
+                monto_real: row.get(5)?,
+                sync_uuid: row.get(6)?,
+                sincronizado: row.get::<_, i64>(7)? != 0,
+                created_at: row.get(8)?,
+                updated_at: row.get(9)?,
+            })
+        },
+    )
+    .map_err(AppError::from)
+    .map_err(to_command_error)
+}
+
+#[tauri::command]
+async fn update_presupuesto_obra(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    id: String,
+    input: PresupuestoObraInput,
+) -> AppResult<PresupuestoObra> {
+    require_admin_or_superadmin(&state_sesion)?;
+    let id = id.trim().to_string();
+    let pool = state_db.0.clone();
+    run_blocking_task("La actualización de presupuesto de obra", move || {
+        update_presupuesto_obra_blocking(pool, id, input)
+    })
+    .await
+}
+
+fn update_presupuesto_obra_blocking(pool: DbPool, id: String, input: PresupuestoObraInput) -> AppResult<PresupuestoObra> {
+    let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+    conn.execute(
+        "
+        UPDATE presupuestos_obra SET
+            proyecto_id = ?1,
+            concepto = ?2,
+            categoria = ?3,
+            monto_presupuestado = ?4,
+            updated_at = datetime('now')
+        WHERE id = ?5
+        ",
+        params![
+            input.proyecto_id.trim(),
+            input.concepto.trim(),
+            input.categoria.as_deref().unwrap_or("MATERIALES"),
+            input.monto_presupuestado,
+            id
+        ],
+    )
+    .map_err(|error| map_write_error(error, "presupuesto de obra"))
+    .map_err(to_command_error)?;
+
+    conn.query_row(
+        "SELECT id, proyecto_id, concepto, categoria, monto_presupuestado, monto_real, sync_uuid, CAST(sincronizado AS INTEGER), created_at, updated_at FROM presupuestos_obra WHERE id = ?1",
+        [&id],
+        |row| {
+            Ok(PresupuestoObra {
+                id: row.get(0)?,
+                proyecto_id: row.get(1)?,
+                concepto: row.get(2)?,
+                categoria: row.get(3)?,
+                monto_presupuestado: row.get(4)?,
+                monto_real: row.get(5)?,
+                sync_uuid: row.get(6)?,
+                sincronizado: row.get::<_, i64>(7)? != 0,
+                created_at: row.get(8)?,
+                updated_at: row.get(9)?,
+            })
+        },
+    )
+    .map_err(AppError::from)
+    .map_err(to_command_error)
+}
+
+#[tauri::command]
+async fn get_presupuestos_obra(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    proyecto_id: String,
+) -> AppResult<Vec<PresupuestoObra>> {
+    require_admin_or_superadmin(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de presupuestos de obra", move || {
+        get_presupuestos_obra_blocking(pool, proyecto_id)
+    })
+    .await
+}
+
+fn get_presupuestos_obra_blocking(pool: DbPool, proyecto_id: String) -> AppResult<Vec<PresupuestoObra>> {
+    let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, proyecto_id, concepto, categoria, monto_presupuestado, monto_real, sync_uuid, CAST(sincronizado AS INTEGER), created_at, updated_at FROM presupuestos_obra WHERE proyecto_id = ?1 ORDER BY categoria, concepto",
+        )
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let iter = stmt
+        .query_map([proyecto_id.trim()], |row| {
+            Ok(PresupuestoObra {
+                id: row.get(0)?,
+                proyecto_id: row.get(1)?,
+                concepto: row.get(2)?,
+                categoria: row.get(3)?,
+                monto_presupuestado: row.get(4)?,
+                monto_real: row.get(5)?,
+                sync_uuid: row.get(6)?,
+                sincronizado: row.get::<_, i64>(7)? != 0,
+                created_at: row.get(8)?,
+                updated_at: row.get(9)?,
+            })
+        })
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let mut rows = Vec::new();
+    for item in iter {
+        rows.push(item.map_err(AppError::from).map_err(to_command_error)?);
+    }
+    Ok(rows)
+}
+
+#[tauri::command]
+async fn delete_presupuesto_obra(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    id: String,
+) -> AppResult<()> {
+    require_admin_or_superadmin(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La eliminación de presupuesto de obra", move || {
+        delete_presupuesto_obra_blocking(pool, id)
+    })
+    .await
+}
+
+fn delete_presupuesto_obra_blocking(pool: DbPool, id: String) -> AppResult<()> {
+    let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+    let rows = conn
+        .execute("DELETE FROM presupuestos_obra WHERE id = ?1", [id.trim()])
+        .map_err(|error| map_write_error(error, "presupuesto de obra"))
+        .map_err(to_command_error)?;
+    if rows == 0 {
+        return Err(to_command_error(AppError::Validation(
+            "Partida no encontrada".to_string(),
+        )));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_proyecto_rentabilidad(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    proyecto_id: String,
+) -> AppResult<ProyectoRentabilidad> {
+    require_admin_or_superadmin(&state_sesion)?;
+    let pool = state_db.0.clone();
+    let pid = proyecto_id.trim().to_string();
+    run_blocking_task("La consulta de rentabilidad de proyecto", move || {
+        get_proyecto_rentabilidad_blocking(pool, pid)
+    })
+    .await
+}
+
+fn get_proyecto_rentabilidad_blocking(pool: DbPool, proyecto_id: String) -> AppResult<ProyectoRentabilidad> {
+    let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+
+    let resumen = conn.query_row(
+        "
+        SELECT
+            p.id,
+            p.nombre,
+            COALESCE(c.nombre, ''),
+            p.presupuesto_total,
+            COALESCE(vt.total_ventas, 0),
+            COALESCE(ct.total_compras, 0),
+            COALESCE(mt.costo_materiales, 0),
+            COALESCE(vt.total_ventas, 0) - COALESCE(ct.total_compras, 0),
+            CASE WHEN p.presupuesto_total > 0
+                THEN ROUND((COALESCE(vt.total_ventas, 0) / p.presupuesto_total) * 100, 1)
+                ELSE 0
+            END,
+            p.estado
+        FROM proyectos p
+        LEFT JOIN clientes c ON p.cliente_id = c.id
+        LEFT JOIN (
+            SELECT proyecto_id, SUM(total) AS total_ventas
+            FROM ventas
+            WHERE estado = 'COMPLETADA'
+            GROUP BY proyecto_id
+        ) vt ON vt.proyecto_id = p.id
+        LEFT JOIN (
+            SELECT proyecto_id, SUM(total) AS total_compras
+            FROM compras
+            GROUP BY proyecto_id
+        ) ct ON ct.proyecto_id = p.id
+        LEFT JOIN (
+            SELECT proyecto_id, SUM(monto_presupuestado) AS costo_materiales
+            FROM presupuestos_obra
+            WHERE categoria = 'MATERIALES'
+            GROUP BY proyecto_id
+        ) mt ON mt.proyecto_id = p.id
+        WHERE p.id = ?1
+        ",
+        [&proyecto_id],
+        |row| {
+            Ok(ProyectoRentabilidadRow {
+                proyecto_id: row.get(0)?,
+                nombre_proyecto: row.get(1)?,
+                cliente_nombre: row.get(2)?,
+                presupuesto_total: row.get(3)?,
+                total_ventas: row.get(4)?,
+                total_compras: row.get(5)?,
+                costo_materiales: row.get(6)?,
+                margen_bruto: row.get(7)?,
+                porcentaje_avance: row.get(8)?,
+                estado: row.get(9)?,
+            })
+        },
+    )
+    .map_err(AppError::from)
+    .map_err(to_command_error)?;
+
+    let partidas = get_presupuestos_obra_blocking(pool, proyecto_id)?;
+
+    Ok(ProyectoRentabilidad { resumen, partidas })
+}
+
+#[tauri::command]
+async fn create_requisicion(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    input: RequisicionInput,
+) -> AppResult<Requisicion> {
+    require_admin_or_superadmin(&state_sesion)?;
+    let user = current_session_user(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La creación de requisición", move || {
+        create_requisicion_blocking(pool, input, user.id)
+    })
+    .await
+}
+
+fn create_requisicion_blocking(pool: DbPool, input: RequisicionInput, usuario_id: String) -> AppResult<Requisicion> {
+    let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+    let req_id = input.id.unwrap_or_else(|| generate_uuid_like()).trim().to_string();
+
+    conn.execute(
+        "INSERT INTO requisiciones (id, sucursal_id, sucursal_bodega_id, usuario_id, fecha, observaciones, sync_uuid, sincronizado, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, datetime('now'), datetime('now'))",
+        params![req_id, input.sucursal_id.trim(), input.sucursal_bodega_id.trim(), usuario_id.trim(), input.fecha.trim(), input.observaciones.unwrap_or_default().trim(), generate_uuid_like()],
+    )
+    .map_err(|error| map_write_error(error, "requisición"))
+    .map_err(to_command_error)?;
+
+    for det in &input.detalles {
+        conn.execute(
+            "INSERT INTO requisicion_detalles (id, requisicion_id, producto_id, cantidad_solicitada, cantidad_despachada, sync_uuid, sincronizado, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 0, ?5, 0, datetime('now'), datetime('now'))",
+            params![det.id.clone().unwrap_or_else(|| generate_uuid_like()), req_id, det.producto_id.trim(), det.cantidad_solicitada, generate_uuid_like()],
+        )
+        .map_err(|error| map_write_error(error, "detalle de requisición"))
+        .map_err(to_command_error)?;
+    }
+
+    load_requisicion(&conn, &req_id)
+}
+
+#[tauri::command]
+async fn get_requisiciones(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    sucursal_id: Option<String>,
+) -> AppResult<Vec<Requisicion>> {
+    require_admin_or_superadmin(&state_sesion)?;
+    let user = current_session_user(&state_sesion)?;
+    let pool = state_db.0.clone();
+    let target_branch = sucursal_id.unwrap_or(user.sucursal_id);
+    run_blocking_task("La consulta de requisiciones", move || {
+        get_requisiciones_blocking(pool, target_branch)
+    })
+    .await
+}
+
+fn get_requisiciones_blocking(pool: DbPool, sucursal_id: String) -> AppResult<Vec<Requisicion>> {
+    let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+    let mut stmt = conn.prepare(
+        "SELECT r.id, r.sucursal_id, COALESCE(s1.nombre, ''), r.sucursal_bodega_id, COALESCE(s2.nombre, ''), r.usuario_id, COALESCE(u.nombre, ''), r.fecha, r.estado, r.observaciones, r.traspaso_id FROM requisiciones r LEFT JOIN sucursales s1 ON r.sucursal_id = s1.id LEFT JOIN sucursales s2 ON r.sucursal_bodega_id = s2.id LEFT JOIN usuarios u ON r.usuario_id = u.id WHERE (r.sucursal_id = ?1 OR r.sucursal_bodega_id = ?1) ORDER BY r.created_at DESC",
+    ).map_err(AppError::from).map_err(to_command_error)?;
+
+    let iter = stmt.query_map([&sucursal_id], |row| {
+        let req_id: String = row.get(0)?;
+        Ok(Requisicion {
+            id: req_id,
+            sucursal_id: row.get(1)?,
+            sucursal_nombre: row.get(2)?,
+            sucursal_bodega_id: row.get(3)?,
+            sucursal_bodega_nombre: row.get(4)?,
+            usuario_id: row.get(5)?,
+            usuario_nombre: row.get(6)?,
+            fecha: row.get(7)?,
+            estado: row.get(8)?,
+            observaciones: row.get(9)?,
+            traspaso_id: row.get(10)?,
+            detalles: vec![],
+        })
+    }).map_err(AppError::from).map_err(to_command_error)?;
+
+    let mut rows = Vec::new();
+    for item in iter {
+        rows.push(item.map_err(AppError::from).map_err(to_command_error)?);
+    }
+    Ok(rows)
+}
+
+#[tauri::command]
+async fn get_requisicion_detalle(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    id: String,
+) -> AppResult<Requisicion> {
+    require_admin_or_superadmin(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de requisición", move || {
+        load_requisicion_full(pool, id)
+    })
+    .await
+}
+
+fn load_requisicion(conn: &Connection, id: &str) -> AppResult<Requisicion> {
+    conn.query_row(
+        "SELECT r.id, r.sucursal_id, COALESCE(s1.nombre, ''), r.sucursal_bodega_id, COALESCE(s2.nombre, ''), r.usuario_id, COALESCE(u.nombre, ''), r.fecha, r.estado, r.observaciones, r.traspaso_id FROM requisiciones r LEFT JOIN sucursales s1 ON r.sucursal_id = s1.id LEFT JOIN sucursales s2 ON r.sucursal_bodega_id = s2.id LEFT JOIN usuarios u ON r.usuario_id = u.id WHERE r.id = ?1",
+        [id],
+        |row| {
+            Ok(Requisicion {
+                id: row.get(0)?,
+                sucursal_id: row.get(1)?,
+                sucursal_nombre: row.get(2)?,
+                sucursal_bodega_id: row.get(3)?,
+                sucursal_bodega_nombre: row.get(4)?,
+                usuario_id: row.get(5)?,
+                usuario_nombre: row.get(6)?,
+                fecha: row.get(7)?,
+                estado: row.get(8)?,
+                observaciones: row.get(9)?,
+                traspaso_id: row.get(10)?,
+                detalles: vec![],
+            })
+        },
+    )
+    .map_err(AppError::from)
+    .map_err(to_command_error)
+}
+
+fn load_requisicion_full(pool: DbPool, id: String) -> AppResult<Requisicion> {
+    let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+    let mut req = load_requisicion(&conn, &id)?;
+    let mut stmt = conn.prepare(
+        "SELECT d.id, d.requisicion_id, d.producto_id, COALESCE(p.descripcion, ''), d.cantidad_solicitada, d.cantidad_despachada FROM requisicion_detalles d LEFT JOIN productos p ON d.producto_id = p.id WHERE d.requisicion_id = ?1 ORDER BY d.id",
+    ).map_err(AppError::from).map_err(to_command_error)?;
+    let iter = stmt.query_map([&id], |row| {
+        Ok(RequisicionDetalleRow {
+            id: row.get(0)?,
+            requisicion_id: row.get(1)?,
+            producto_id: row.get(2)?,
+            producto_descripcion: row.get(3)?,
+            cantidad_solicitada: row.get(4)?,
+            cantidad_despachada: row.get(5)?,
+        })
+    }).map_err(AppError::from).map_err(to_command_error)?;
+    for item in iter {
+        req.detalles.push(item.map_err(AppError::from).map_err(to_command_error)?);
+    }
+    Ok(req)
+}
+
+#[tauri::command]
+async fn update_requisicion_estado(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    id: String,
+    estado: String,
+    observaciones: Option<String>,
+) -> AppResult<()> {
+    require_admin_or_superadmin(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La actualización de requisición", move || {
+        update_requisicion_estado_blocking(pool, id, estado, observaciones)
+    })
+    .await
+}
+
+fn update_requisicion_estado_blocking(pool: DbPool, id: String, estado: String, observaciones: Option<String>) -> AppResult<()> {
+    let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+    let valid = matches!(estado.as_str(), "PENDIENTE" | "APROBADA" | "DESPACHADA" | "RECIBIDA" | "CANCELADA" | "DEVUELTA");
+    if !valid {
+        return Err(to_command_error(AppError::Validation("Estado no válido".to_string())));
+    }
+    let obs = observaciones.unwrap_or_default().trim().to_string();
+    let rows = conn.execute(
+        "UPDATE requisiciones SET estado = ?1, observaciones = CASE WHEN ?2 = '' THEN observaciones ELSE ?2 END, updated_at = datetime('now') WHERE id = ?3",
+        params![estado, obs, id.trim()],
+    ).map_err(|error| map_write_error(error, "requisición")).map_err(to_command_error)?;
+    if rows == 0 {
+        return Err(to_command_error(AppError::Validation("Requisición no encontrada".to_string())));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn despachar_requisicion(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    id: String,
+) -> AppResult<()> {
+    require_admin_or_superadmin(&state_sesion)?;
+    let user = current_session_user(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("El despacho de requisición", move || {
+        despachar_requisicion_blocking(pool, id, user.id, user.sucursal_id)
+    })
+    .await
+}
+
+fn despachar_requisicion_blocking(pool: DbPool, req_id: String, usuario_id: String, _usuario_sucursal: String) -> AppResult<()> {
+    let mut conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+    let tx = conn.transaction().map_err(AppError::from).map_err(to_command_error)?;
+
+    let (orig_id, dest_id): (String, String) = tx.query_row(
+        "SELECT sucursal_bodega_id, sucursal_id FROM requisiciones WHERE id = ?1 AND estado = 'APROBADA'",
+        [req_id.trim()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).map_err(|_| to_command_error(AppError::Validation("La requisición no está en estado APROBADA o no existe".to_string())))?;
+
+    let traspaso_id = generate_uuid_like();
+    let fecha = current_timestamp_string();
+
+    tx.execute(
+        "INSERT INTO traspasos (id, sucursal_origen_id, sucursal_destino_id, usuario_id, fecha, estado, requisicion_id, sync_uuid, sincronizado, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 'EN_TRANSITO', ?6, ?7, 0, datetime('now'))",
+        params![traspaso_id, orig_id.trim(), dest_id.trim(), usuario_id.trim(), fecha, req_id.trim(), generate_uuid_like()],
+    ).map_err(|error| map_write_error(error, "traspaso")).map_err(to_command_error)?;
+
+    let mut stmt = tx.prepare("SELECT id, producto_id, cantidad_solicitada FROM requisicion_detalles WHERE requisicion_id = ?1").map_err(AppError::from).map_err(to_command_error)?;
+    let detalles: Vec<(String, String, f64)> = stmt.query_map([req_id.trim()], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    }).map_err(AppError::from).map_err(to_command_error)?
+        .filter_map(Result::ok)
+        .collect();
+    drop(stmt);
+
+    for (_det_id, producto_id, cantidad) in &detalles {
+        tx.execute(
+            "INSERT INTO detalle_traspasos (id, traspaso_id, producto_id, cantidad) VALUES (?1, ?2, ?3, ?4)",
+            params![generate_uuid_like(), traspaso_id, producto_id.trim(), cantidad],
+        ).map_err(|error| map_write_error(error, "detalle de traspaso")).map_err(to_command_error)?;
+
+        let affected = tx.execute(
+            "UPDATE inventario_sucursal SET stock = stock - ?1 WHERE producto_id = ?2 AND sucursal_id = ?3 AND stock >= ?1",
+            params![cantidad, producto_id.trim(), orig_id.trim()],
+        ).map_err(|error| map_write_error(error, "inventario")).map_err(to_command_error)?;
+
+        if affected != 1 {
+            return Err(to_command_error(AppError::Validation(format!("Stock insuficiente para producto {} en la bodega origen.", producto_id))));
+        }
+
+        insertar_movimiento_inventario(
+            &tx,
+            producto_id.trim(),
+            orig_id.trim(),
+            "TRASPASO_SALIDA",
+            "TRASPASO",
+            &traspaso_id,
+            -*cantidad,
+            None,
+            Some(usuario_id.trim()),
+            &fecha,
+        ).map_err(to_command_error)?;
+
+        tx.execute(
+            "UPDATE requisicion_detalles SET cantidad_despachada = cantidad_despachada + ?1, updated_at = datetime('now') WHERE producto_id = ?2 AND requisicion_id = ?3",
+            params![cantidad, producto_id.trim(), req_id.trim()],
+        ).map_err(|error| map_write_error(error, "detalle de requisición")).map_err(to_command_error)?;
+    }
+
+    tx.execute(
+        "UPDATE requisiciones SET estado = 'DESPACHADA', traspaso_id = ?1, updated_at = datetime('now') WHERE id = ?2",
+        params![traspaso_id, req_id.trim()],
+    ).map_err(|error| map_write_error(error, "requisición")).map_err(to_command_error)?;
+
+    tx.commit().map_err(AppError::from).map_err(to_command_error)?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_inventario_consolidado(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    search: Option<String>,
+) -> AppResult<Vec<InventarioConsolidadoRow>> {
+    require_admin_or_superadmin(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de inventario consolidado", move || {
+        get_inventario_consolidado_blocking(pool, search)
+    })
+    .await
+}
+
+fn get_inventario_consolidado_blocking(pool: DbPool, search: Option<String>) -> AppResult<Vec<InventarioConsolidadoRow>> {
+    let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+    let query_term = search.unwrap_or_default().trim().to_string();
+    let sql = if query_term.is_empty() {
+        "SELECT i.producto_id, p.descripcion, p.marca, p.categoria, p.unidad, SUM(i.stock) AS stock_total, SUM(i.stock_minimo) AS stock_minimo_total, AVG(i.costo_promedio) AS precio_costo FROM inventario_sucursal i INNER JOIN productos p ON i.producto_id = p.id WHERE p.eliminado = 0 AND i.eliminado = 0 GROUP BY i.producto_id ORDER BY stock_total ASC LIMIT 100".to_string()
+    } else {
+        let like = format!("%{}%", query_term);
+        format!(
+            "SELECT i.producto_id, p.descripcion, p.marca, p.categoria, p.unidad, SUM(i.stock) AS stock_total, SUM(i.stock_minimo) AS stock_minimo_total, AVG(i.costo_promedio) AS precio_costo FROM inventario_sucursal i INNER JOIN productos p ON i.producto_id = p.id WHERE p.eliminado = 0 AND i.eliminado = 0 AND (p.descripcion LIKE '{like}' OR p.codigo_barras LIKE '{like}' OR p.clave_producto LIKE '{like}') GROUP BY i.producto_id ORDER BY stock_total ASC LIMIT 100"
+        )
+    };
+
+    let mut stmt = conn.prepare(&sql).map_err(AppError::from).map_err(to_command_error)?;
+    let iter = stmt.query_map([], |row| {
+        let producto_id: String = row.get(0)?;
+        Ok((producto_id, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, f64>(5)?, row.get::<_, f64>(6)?, row.get::<_, f64>(7)?))
+    }).map_err(AppError::from).map_err(to_command_error)?;
+
+    let mut rows = Vec::new();
+    for item in iter {
+        let (producto_id, descripcion, marca, categoria, unidad, stock_total, stock_minimo_total, precio_costo) = item.map_err(AppError::from).map_err(to_command_error)?;
+
+        let mut stmt2 = conn.prepare(
+            "SELECT s.id, s.nombre, COALESCE(i2.stock, 0), COALESCE(i2.stock_minimo, 0) FROM sucursales s LEFT JOIN inventario_sucursal i2 ON s.id = i2.sucursal_id AND i2.producto_id = ?1 WHERE s.eliminado = 0 ORDER BY s.nombre"
+        ).map_err(AppError::from).map_err(to_command_error)?;
+
+        let iter2 = stmt2.query_map([&producto_id], |row| {
+            Ok(StockPorSucursal {
+                sucursal_id: row.get(0)?,
+                sucursal_nombre: row.get(1)?,
+                stock: row.get(2)?,
+                stock_minimo: row.get(3)?,
+            })
+        }).map_err(AppError::from).map_err(to_command_error)?;
+
+        let mut sucursales = Vec::new();
+        for s in iter2 {
+            sucursales.push(s.map_err(AppError::from).map_err(to_command_error)?);
+        }
+
+        rows.push(InventarioConsolidadoRow {
+            producto_id,
+            descripcion,
+            marca,
+            categoria,
+            unidad,
+            stock_total,
+            stock_minimo_total,
+            precio_costo,
+            sucursales,
+        });
+    }
+    Ok(rows)
+}
+
+#[tauri::command]
+async fn get_stock_critico_sucursales(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    sucursal_id: Option<String>,
+) -> AppResult<Vec<ProductoBajoStock>> {
+    require_admin_or_superadmin(&state_sesion)?;
+    let user = current_session_user(&state_sesion)?;
+    let target_branch = sucursal_id.unwrap_or(user.sucursal_id);
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de stock crítico", move || {
+        get_stock_critico_blocking(pool, target_branch)
+    })
+    .await
+}
+
+fn get_stock_critico_blocking(pool: DbPool, sucursal_id: String) -> AppResult<Vec<ProductoBajoStock>> {
+    let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+    let mut stmt = conn.prepare(
+        "SELECT i.producto_id, p.descripcion, p.marca, i.sucursal_id, s.nombre, i.stock, i.stock_minimo FROM inventario_sucursal i INNER JOIN productos p ON i.producto_id = p.id INNER JOIN sucursales s ON i.sucursal_id = s.id WHERE i.sucursal_id = ?1 AND i.stock_minimo > 0 AND i.stock <= i.stock_minimo AND i.eliminado = 0 AND p.eliminado = 0 ORDER BY (i.stock - i.stock_minimo) ASC LIMIT 50",
+    ).map_err(AppError::from).map_err(to_command_error)?;
+
+    let iter = stmt.query_map([&sucursal_id], |row| {
+        Ok(ProductoBajoStock {
+            producto_id: row.get(0)?,
+            descripcion: row.get(1)?,
+            marca: row.get(2)?,
+            sucursal_id: row.get(3)?,
+            sucursal_nombre: row.get(4)?,
+            stock: row.get(5)?,
+            stock_minimo: row.get(6)?,
+        })
+    }).map_err(AppError::from).map_err(to_command_error)?;
+
+    let mut rows = Vec::new();
+    for item in iter {
+        rows.push(item.map_err(AppError::from).map_err(to_command_error)?);
+    }
+    Ok(rows)
+}
+
+#[tauri::command]
+async fn create_cotizacion(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    input: CotizacionInput,
+) -> AppResult<Cotizacion> {
+    require_admin_or_superadmin(&state_sesion)?;
+    let user = current_session_user(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La creación de cotización", move || {
+        create_cotizacion_blocking(pool, input, user.id)
+    })
+    .await
+}
+
+fn create_cotizacion_blocking(pool: DbPool, input: CotizacionInput, usuario_id: String) -> AppResult<Cotizacion> {
+    let mut conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+    let tx = conn.transaction().map_err(AppError::from).map_err(to_command_error)?;
+    let cot_id = input.id.unwrap_or_else(|| generate_uuid_like()).trim().to_string();
+    let vigencia = if input.vigencia_dias > 0 { input.vigencia_dias } else { 15 };
+
+    tx.execute(
+        "INSERT INTO cotizaciones (id, cliente_id, sucursal_id, usuario_id, fecha, vigencia_dias, fecha_vencimiento, observaciones, sync_uuid, sincronizado, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, datetime(?5, '+' || ?6 || ' days'), ?7, ?8, 0, datetime('now'), datetime('now'))",
+        params![cot_id, input.cliente_id.trim(), input.sucursal_id.trim(), usuario_id.trim(), input.fecha.trim(), vigencia, input.observaciones.unwrap_or_default().trim(), generate_uuid_like()],
+    )
+    .map_err(|error| map_write_error(error, "cotización"))
+    .map_err(to_command_error)?;
+
+    for det in &input.detalles {
+        let precio = if det.precio_unitario > 0.0 { det.precio_unitario } else { 0.0 };
+        tx.execute(
+            "INSERT INTO cotizacion_detalles (id, cotizacion_id, producto_id, cantidad, precio_unitario, tipo_precio, sync_uuid, sincronizado, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, datetime('now'), datetime('now'))",
+            params![det.id.clone().unwrap_or_else(|| generate_uuid_like()), cot_id, det.producto_id.trim(), det.cantidad, precio, det.tipo_precio.trim(), generate_uuid_like()],
+        )
+        .map_err(|error| map_write_error(error, "detalle de cotización"))
+        .map_err(to_command_error)?;
+    }
+
+    tx.commit().map_err(AppError::from).map_err(to_command_error)?;
+
+    load_cotizacion(&conn, &cot_id)
+}
+
+#[tauri::command]
+async fn get_cotizaciones(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    cliente_id: Option<String>,
+) -> AppResult<Vec<CotizacionRow>> {
+    require_admin_or_superadmin(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de cotizaciones", move || {
+        get_cotizaciones_blocking(pool, cliente_id)
+    })
+    .await
+}
+
+fn get_cotizaciones_blocking(pool: DbPool, cliente_id: Option<String>) -> AppResult<Vec<CotizacionRow>> {
+    let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+    let (sql, params): (String, Vec<String>) = if let Some(cid) = cliente_id.filter(|c| !c.trim().is_empty()) {
+        (
+            "SELECT c.id, c.cliente_id, COALESCE(cl.nombre, ''), c.sucursal_id, COALESCE(s.nombre, ''), c.usuario_id, COALESCE(u.nombre, ''), c.fecha, c.vigencia_dias, c.fecha_vencimiento, c.estado, c.observaciones, c.venta_id FROM cotizaciones c LEFT JOIN clientes cl ON c.cliente_id = cl.id LEFT JOIN sucursales s ON c.sucursal_id = s.id LEFT JOIN usuarios u ON c.usuario_id = u.id WHERE c.cliente_id = ?1 ORDER BY c.created_at DESC".to_string(),
+            vec![cid.trim().to_string()],
+        )
+    } else {
+        (
+            "SELECT c.id, c.cliente_id, COALESCE(cl.nombre, ''), c.sucursal_id, COALESCE(s.nombre, ''), c.usuario_id, COALESCE(u.nombre, ''), c.fecha, c.vigencia_dias, c.fecha_vencimiento, c.estado, c.observaciones, c.venta_id FROM cotizaciones c LEFT JOIN clientes cl ON c.cliente_id = cl.id LEFT JOIN sucursales s ON c.sucursal_id = s.id LEFT JOIN usuarios u ON c.usuario_id = u.id ORDER BY c.created_at DESC LIMIT 100".to_string(),
+            vec![],
+        )
+    };
+
+    let mut stmt = conn.prepare(&sql).map_err(AppError::from).map_err(to_command_error)?;
+    let iter = stmt.query_map(params_from_iter(params.iter()), |row| {
+        Ok(CotizacionRow {
+            id: row.get(0)?,
+            cliente_id: row.get(1)?,
+            cliente_nombre: row.get(2)?,
+            sucursal_id: row.get(3)?,
+            sucursal_nombre: row.get(4)?,
+            usuario_id: row.get(5)?,
+            usuario_nombre: row.get(6)?,
+            fecha: row.get(7)?,
+            vigencia_dias: row.get(8)?,
+            fecha_vencimiento: row.get(9)?,
+            estado: row.get(10)?,
+            observaciones: row.get(11)?,
+            venta_id: row.get(12)?,
+        })
+    }).map_err(AppError::from).map_err(to_command_error)?;
+
+    let mut rows = Vec::new();
+    for item in iter {
+        rows.push(item.map_err(AppError::from).map_err(to_command_error)?);
+    }
+    Ok(rows)
+}
+
+#[tauri::command]
+async fn get_cotizacion_detalle(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    id: String,
+) -> AppResult<Cotizacion> {
+    require_admin_or_superadmin(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de cotización", move || {
+        load_cotizacion_full(pool, id)
+    })
+    .await
+}
+
+fn load_cotizacion(conn: &Connection, id: &str) -> AppResult<Cotizacion> {
+    conn.query_row(
+        "SELECT c.id, c.cliente_id, COALESCE(cl.nombre, ''), c.sucursal_id, COALESCE(s.nombre, ''), c.usuario_id, COALESCE(u.nombre, ''), c.fecha, c.vigencia_dias, c.fecha_vencimiento, c.estado, c.observaciones, c.venta_id FROM cotizaciones c LEFT JOIN clientes cl ON c.cliente_id = cl.id LEFT JOIN sucursales s ON c.sucursal_id = s.id LEFT JOIN usuarios u ON c.usuario_id = u.id WHERE c.id = ?1",
+        [id],
+        |row| {
+            Ok(Cotizacion {
+                id: row.get(0)?,
+                cliente_id: row.get(1)?,
+                cliente_nombre: row.get(2)?,
+                sucursal_id: row.get(3)?,
+                sucursal_nombre: row.get(4)?,
+                usuario_id: row.get(5)?,
+                usuario_nombre: row.get(6)?,
+                fecha: row.get(7)?,
+                vigencia_dias: row.get(8)?,
+                fecha_vencimiento: row.get(9)?,
+                estado: row.get(10)?,
+                observaciones: row.get(11)?,
+                venta_id: row.get(12)?,
+                detalles: vec![],
+            })
+        },
+    )
+    .map_err(AppError::from)
+    .map_err(to_command_error)
+}
+
+fn load_cotizacion_full(pool: DbPool, id: String) -> AppResult<Cotizacion> {
+    let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+    let mut cot = load_cotizacion(&conn, &id)?;
+    let mut stmt = conn.prepare(
+        "SELECT d.id, d.cotizacion_id, d.producto_id, COALESCE(p.descripcion, ''), d.cantidad, d.precio_unitario, d.tipo_precio FROM cotizacion_detalles d LEFT JOIN productos p ON d.producto_id = p.id WHERE d.cotizacion_id = ?1 ORDER BY d.id",
+    ).map_err(AppError::from).map_err(to_command_error)?;
+    let iter = stmt.query_map([&id], |row| {
+        Ok(CotizacionDetalleRow {
+            id: row.get(0)?,
+            cotizacion_id: row.get(1)?,
+            producto_id: row.get(2)?,
+            producto_descripcion: row.get(3)?,
+            cantidad: row.get(4)?,
+            precio_unitario: row.get(5)?,
+            tipo_precio: row.get(6)?,
+        })
+    }).map_err(AppError::from).map_err(to_command_error)?;
+    for item in iter {
+        cot.detalles.push(item.map_err(AppError::from).map_err(to_command_error)?);
+    }
+    Ok(cot)
+}
+
+#[tauri::command]
+async fn update_cotizacion_estado(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    id: String,
+    estado: String,
+    observaciones: Option<String>,
+) -> AppResult<()> {
+    require_admin_or_superadmin(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La actualización de cotización", move || {
+        update_cotizacion_estado_blocking(pool, id, estado, observaciones)
+    })
+    .await
+}
+
+fn update_cotizacion_estado_blocking(pool: DbPool, id: String, estado: String, observaciones: Option<String>) -> AppResult<()> {
+    let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+    let valid = matches!(estado.as_str(), "BORRADOR" | "ENVIADA" | "ACEPTADA" | "VENCIDA" | "CANCELADA");
+    if !valid {
+        return Err(to_command_error(AppError::Validation("Estado no válido".to_string())));
+    }
+    let obs = observaciones.unwrap_or_default().trim().to_string();
+    let rows = conn.execute(
+        "UPDATE cotizaciones SET estado = ?1, observaciones = CASE WHEN ?2 = '' THEN observaciones ELSE ?2 END, updated_at = datetime('now') WHERE id = ?3",
+        params![estado, obs, id.trim()],
+    ).map_err(|error| map_write_error(error, "cotización")).map_err(to_command_error)?;
+    if rows == 0 {
+        return Err(to_command_error(AppError::Validation("Cotización no encontrada".to_string())));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn convertir_cotizacion_a_venta(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    id: String,
+) -> AppResult<String> {
+    require_admin_or_superadmin(&state_sesion)?;
+    let user = current_session_user(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La conversión de cotización a venta", move || {
+        convertir_cotizacion_a_venta_blocking(pool, id, user)
+    })
+    .await
+}
+
+fn convertir_cotizacion_a_venta_blocking(pool: DbPool, cot_id: String, user: Usuario) -> AppResult<String> {
+    let mut conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+    let tx = conn.transaction().map_err(AppError::from).map_err(to_command_error)?;
+
+    let (cliente_id, sucursal_id, estado): (String, String, String) = tx.query_row(
+        "SELECT cliente_id, sucursal_id, estado FROM cotizaciones WHERE id = ?1",
+        [cot_id.trim()],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).map_err(|_| to_command_error(AppError::Validation("Cotización no encontrada".to_string())))?;
+
+    if estado != "BORRADOR" && estado != "ENVIADA" {
+        return Err(to_command_error(AppError::Validation("La cotización no está en estado BORRADOR o ENVIADA".to_string())));
+    }
+
+    let venta_id = generate_uuid_like();
+    let fecha = current_timestamp_string();
+
+    let detalles: Vec<(String, String, f64, f64, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, producto_id, cantidad, precio_unitario, tipo_precio FROM cotizacion_detalles WHERE cotizacion_id = ?1",
+        ).map_err(AppError::from).map_err(to_command_error)?;
+        let items = stmt.query_map([cot_id.trim()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, f64>(2)?, row.get::<_, f64>(3)?, row.get::<_, String>(4)?))
+        }).map_err(AppError::from).map_err(to_command_error)?;
+        let mut result = Vec::new();
+        for item in items {
+            result.push(item.map_err(AppError::from).map_err(to_command_error)?);
+        }
+        result
+    };
+
+    let mut total: f64 = 0.0;
+    for (_det_id, _producto_id, cantidad, precio_unitario, _tipo_precio) in &detalles {
+        total += cantidad * precio_unitario;
+    }
+
+    let dias_credito: i64 = tx.query_row(
+        "SELECT COALESCE(dias_credito, 0) FROM clientes WHERE id = ?1",
+        [cliente_id.trim()],
+        |row| row.get(0),
+    ).unwrap_or(0);
+
+    tx.execute(
+        "INSERT INTO ventas (id, usuario_id, sucursal_id, fecha, total, metodo_pago, efectivo_recibido, cambio_entregado, cliente_id, estado, requiere_factura, cotizacion_id, fecha_vencimiento, sync_uuid, sincronizado, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 'EFECTIVO', ?5, 0, ?6, 'COMPLETADA', 0, ?7, CASE WHEN ?8 > 0 THEN datetime(?4, '+' || ?8 || ' days') ELSE NULL END, ?9, 0, datetime('now'))",
+        params![venta_id, user.id, sucursal_id.trim(), fecha, total, cliente_id.trim(), cot_id.trim(), dias_credito, generate_uuid_like()],
+    ).map_err(|error| map_write_error(error, "venta")).map_err(to_command_error)?;
+
+    for (_det_id, producto_id, cantidad, precio_unitario, tipo_precio) in &detalles {
+        let (_stock, costo_unitario) = inventario_costo_promedio(&tx, producto_id.trim(), sucursal_id.trim()).unwrap_or((0.0, 0.0));
+
+        let detalle_id = generate_uuid_like();
+        tx.execute(
+            "INSERT INTO detalle_ventas (id, venta_id, producto_id, cantidad, precio_venta_pactado, costo_unitario_pactado, tipo_precio_vendido, precio_original, descuento_aplicado) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?5, 0)",
+            params![detalle_id, venta_id, producto_id.trim(), cantidad, precio_unitario, costo_unitario, tipo_precio.trim()],
+        ).map_err(|error| map_write_error(error, "detalle de venta")).map_err(to_command_error)?;
+
+        let affected = tx.execute(
+            "UPDATE inventario_sucursal SET stock = stock - ?1 WHERE producto_id = ?2 AND sucursal_id = ?3 AND stock >= ?1",
+            params![cantidad, producto_id.trim(), sucursal_id.trim()],
+        ).map_err(|error| map_write_error(error, "inventario")).map_err(to_command_error)?;
+
+        if affected != 1 {
+            return Err(to_command_error(AppError::Validation(format!("Stock insuficiente para producto {} en la sucursal.", producto_id))));
+        }
+
+        insertar_movimiento_inventario(
+            &tx,
+            producto_id.trim(),
+            sucursal_id.trim(),
+            "VENTA",
+            "VENTA",
+            &venta_id,
+            -*cantidad,
+            Some(costo_unitario),
+            Some(&user.id),
+            &fecha,
+        ).map_err(to_command_error)?;
+    }
+
+    tx.execute(
+        "UPDATE cotizaciones SET estado = 'ACEPTADA', venta_id = ?1, updated_at = datetime('now') WHERE id = ?2",
+        params![venta_id, cot_id.trim()],
+    ).map_err(|error| map_write_error(error, "cotización")).map_err(to_command_error)?;
+
+    tx.commit().map_err(AppError::from).map_err(to_command_error)?;
+    Ok(venta_id)
+}
+
+#[tauri::command]
+async fn get_historial_ventas(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     filtro: Option<HistorialVentasFiltro>,
 ) -> AppResult<Vec<HistorialVenta>> {
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
     let user = current_session_user(&state_sesion)?;
     let filtro_ref = filtro.as_ref();
     let fi = filtro_ref
@@ -9777,6 +14007,25 @@ fn get_historial_ventas(
     let uid = filtro_ref.and_then(|f| normalize_filter(&f.usuario_id));
     let estado = filtro_ref.and_then(|f| normalize_filter(&f.estado));
 
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de historial de ventas", move || {
+        get_historial_ventas_blocking(pool, fi, ff, sid, uid, estado)
+    })
+    .await
+}
+
+fn get_historial_ventas_blocking(
+    pool: DbPool,
+    fi: String,
+    ff: String,
+    sid: Option<String>,
+    uid: Option<String>,
+    estado: Option<String>,
+) -> AppResult<Vec<HistorialVenta>> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let mut sql = String::from(
         "
         SELECT
@@ -9806,7 +14055,10 @@ fn get_historial_ventas(
 
     sql.push_str(" ORDER BY v.fecha DESC");
 
-    let mut stmt = conn.prepare(&sql).map_err(AppError::from).map_err(to_command_error)?;
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
 
     let mut historial = Vec::new();
     let mut rows = stmt
@@ -9814,21 +14066,64 @@ fn get_historial_ventas(
         .map_err(AppError::from)
         .map_err(to_command_error)?;
 
-    while let Some(row) = rows.next().map_err(AppError::from).map_err(to_command_error)? {
+    while let Some(row) = rows
+        .next()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?
+    {
         historial.push(HistorialVenta {
-            id: row.get(0).map_err(AppError::from).map_err(to_command_error)?,
-            fecha: row.get(1).map_err(AppError::from).map_err(to_command_error)?,
-            total: row.get(2).map_err(AppError::from).map_err(to_command_error)?,
-            metodo_pago: row.get(3).map_err(AppError::from).map_err(to_command_error)?,
-            efectivo_recibido: row.get(4).map_err(AppError::from).map_err(to_command_error)?,
-            cambio_entregado: row.get(5).map_err(AppError::from).map_err(to_command_error)?,
-            estado: row.get(6).map_err(AppError::from).map_err(to_command_error)?,
-            sucursal_id: row.get(7).map_err(AppError::from).map_err(to_command_error)?,
-            sucursal_nombre: row.get(8).map_err(AppError::from).map_err(to_command_error)?,
-            usuario_id: row.get(9).map_err(AppError::from).map_err(to_command_error)?,
-            usuario_nombre: row.get(10).map_err(AppError::from).map_err(to_command_error)?,
-            cliente_id: row.get(11).ok(),
-            cliente_nombre: row.get(12).ok(),
+            id: row
+                .get(0)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+            fecha: row
+                .get(1)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+            total: row
+                .get(2)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+            metodo_pago: row
+                .get(3)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+            efectivo_recibido: row
+                .get(4)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+            cambio_entregado: row
+                .get(5)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+            estado: row
+                .get(6)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+            sucursal_id: row
+                .get(7)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+            sucursal_nombre: row
+                .get(8)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+            usuario_id: row
+                .get(9)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+            usuario_nombre: row
+                .get(10)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+            cliente_id: row
+                .get(11)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+            cliente_nombre: row
+                .get(12)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
         });
     }
 
@@ -9836,14 +14131,13 @@ fn get_historial_ventas(
 }
 
 #[tauri::command]
-fn get_historial_ventas_page(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn get_historial_ventas_page(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     filtro: Option<HistorialVentasFiltro>,
     page: i64,
     page_size: i64,
 ) -> AppResult<HistorialVentasPage> {
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
     let user = current_session_user(&state_sesion)?;
     let filtro_ref = filtro.as_ref();
     let fi = filtro_ref
@@ -9862,6 +14156,28 @@ fn get_historial_ventas_page(
     let (page, page_size) = normalize_page_args(page, page_size);
     let offset = page * page_size;
 
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta paginada de historial de ventas", move || {
+        get_historial_ventas_page_blocking(pool, fi, ff, sid, uid, folio, estado, page_size, offset)
+    })
+    .await
+}
+
+fn get_historial_ventas_page_blocking(
+    pool: DbPool,
+    fi: String,
+    ff: String,
+    sid: Option<String>,
+    uid: Option<String>,
+    folio: Option<String>,
+    estado: Option<String>,
+    page_size: i64,
+    offset: i64,
+) -> AppResult<HistorialVentasPage> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let mut where_sql = String::from(" WHERE v.fecha >= ? AND v.fecha <= ?");
     let mut params_vec: Vec<String> = vec![fi, ff];
 
@@ -9893,7 +14209,9 @@ fn get_historial_ventas_page(
         "
     );
     let total: i64 = conn
-        .query_row(&count_sql, params_from_iter(params_vec.iter()), |row| row.get(0))
+        .query_row(&count_sql, params_from_iter(params_vec.iter()), |row| {
+            row.get(0)
+        })
         .map_err(AppError::from)
         .map_err(to_command_error)?;
 
@@ -9916,41 +14234,106 @@ fn get_historial_ventas_page(
         "
     );
 
-    let mut stmt = conn.prepare(&select_sql).map_err(AppError::from).map_err(to_command_error)?;
+    let mut stmt = conn
+        .prepare(&select_sql)
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let mut rows = stmt
         .query(params_from_iter(select_params.iter()))
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let mut historial = Vec::new();
-    while let Some(row) = rows.next().map_err(AppError::from).map_err(to_command_error)? {
+    while let Some(row) = rows
+        .next()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?
+    {
         historial.push(HistorialVenta {
-            id: row.get(0).map_err(AppError::from).map_err(to_command_error)?,
-            fecha: row.get(1).map_err(AppError::from).map_err(to_command_error)?,
-            total: row.get(2).map_err(AppError::from).map_err(to_command_error)?,
-            metodo_pago: row.get(3).map_err(AppError::from).map_err(to_command_error)?,
-            efectivo_recibido: row.get(4).map_err(AppError::from).map_err(to_command_error)?,
-            cambio_entregado: row.get(5).map_err(AppError::from).map_err(to_command_error)?,
-            estado: row.get(6).map_err(AppError::from).map_err(to_command_error)?,
-            sucursal_id: row.get(7).map_err(AppError::from).map_err(to_command_error)?,
-            sucursal_nombre: row.get(8).map_err(AppError::from).map_err(to_command_error)?,
-            usuario_id: row.get(9).map_err(AppError::from).map_err(to_command_error)?,
-            usuario_nombre: row.get(10).map_err(AppError::from).map_err(to_command_error)?,
-            cliente_id: row.get(11).ok(),
-            cliente_nombre: row.get(12).ok(),
+            id: row
+                .get(0)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+            fecha: row
+                .get(1)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+            total: row
+                .get(2)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+            metodo_pago: row
+                .get(3)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+            efectivo_recibido: row
+                .get(4)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+            cambio_entregado: row
+                .get(5)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+            estado: row
+                .get(6)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+            sucursal_id: row
+                .get(7)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+            sucursal_nombre: row
+                .get(8)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+            usuario_id: row
+                .get(9)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+            usuario_nombre: row
+                .get(10)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+            cliente_id: row
+                .get(11)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
+            cliente_nombre: row
+                .get(12)
+                .map_err(AppError::from)
+                .map_err(to_command_error)?,
         });
     }
 
-    Ok(HistorialVentasPage { rows: historial, total })
+    Ok(HistorialVentasPage {
+        rows: historial,
+        total,
+    })
 }
 
 #[tauri::command]
-fn get_detalle_venta(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn get_detalle_venta(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     venta_id: String,
 ) -> AppResult<Vec<HistorialVentaDetalle>> {
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
     let user = current_session_user(&state_sesion)?;
+
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de detalle de venta", move || {
+        get_detalle_venta_blocking(pool, user, venta_id)
+    })
+    .await
+}
+
+fn get_detalle_venta_blocking(
+    pool: DbPool,
+    user: Usuario,
+    venta_id: String,
+) -> AppResult<Vec<HistorialVentaDetalle>> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let venta_sucursal_id: String = conn
         .query_row(
             "SELECT sucursal_id FROM ventas WHERE id = ?1",
@@ -9997,411 +14380,85 @@ fn get_detalle_venta(
     Ok(detalle)
 }
 
-fn round_money(value: f64) -> f64 {
-    (value * 100.0).round() / 100.0
-}
-
-fn money_to_cents(value: f64) -> i64 {
-    (value * 100.0).round() as i64
-}
-
-fn cents_to_money(value: i64) -> f64 {
-    value as f64 / 100.0
-}
-
-fn validate_sat_concept_keys(clave_prod_serv: &str, clave_unidad: &str, descripcion: &str) -> AppResult<()> {
-    let clave_prod_serv = clave_prod_serv.trim();
-    let clave_unidad = clave_unidad.trim();
-    if clave_prod_serv.len() != 8 || !clave_prod_serv.chars().all(|c| c.is_ascii_digit()) {
-        return Err(format!(
-            "El producto '{}' debe tener Clave Producto/Servicio SAT de 8 digitos.",
-            descripcion
-        ));
-    }
-    if clave_unidad.len() != 3 {
-        return Err(format!(
-            "El producto '{}' debe tener Clave Unidad SAT de exactamente 3 caracteres.",
-            descripcion
-        ));
-    }
-    Ok(())
-}
-
-fn cfdi_forma_pago(metodo_pago: &str) -> String {
-    match metodo_pago {
-        "EFECTIVO" => "01",
-        "TARJETA" => "04",
-        "TRANSFERENCIA" => "03",
-        "CREDITO" => "99",
-        _ => "99",
-    }
-    .to_string()
-}
-
-fn cfdi_metodo_pago(metodo_pago: &str) -> String {
-    if metodo_pago == "CREDITO" {
-        "PPD".to_string()
-    } else {
-        "PUE".to_string()
-    }
-}
-
-fn validate_empresa_config_fiscal(input: &EmpresaConfigFiscal) -> Result<(), AppError> {
-    if input.rfc.trim().is_empty()
-        || input.razon_social.trim().is_empty()
-        || input.regimen_fiscal.trim().is_empty()
-        || input.actualizado_at.trim().is_empty()
-    {
-        return Err(AppError::Validation(
-            "RFC, razón social, régimen fiscal y fecha de actualización son obligatorios.".to_string(),
-        ));
-    }
-    validate_rfc_sat(&normalize_upper_trim(&input.rfc))?;
-    validate_regimen_fiscal_sat(&input.regimen_fiscal.trim())?;
-    Ok(())
-}
-
 #[tauri::command]
-fn get_empresa_config(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn get_empresa_config(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
 ) -> AppResult<Option<EmpresaConfigFiscal>> {
-    require_superadmin(&state_sesion)?;
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
-    conn.query_row(
-        "
-        SELECT rfc, razon_social, regimen_fiscal, registro_patronal, actualizado_at
-        FROM empresa_config_fiscal
-        WHERE id = 1
-        ",
-        [],
-        |row| {
-            Ok(EmpresaConfigFiscal {
-                rfc: row.get(0)?,
-                razon_social: row.get(1)?,
-                regimen_fiscal: row.get(2)?,
-                registro_patronal: row.get(3)?,
-                actualizado_at: row.get(4)?,
-            })
-        },
-    )
-    .optional()
-    .map_err(AppError::from)
-    .map_err(to_command_error)
+    current_session_user(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de configuración fiscal", move || {
+        let conn = pool
+            .get()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        get_company_config(&conn).map_err(to_command_error)
+    })
+    .await
 }
 
 #[tauri::command]
-fn guardar_empresa_config(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn guardar_empresa_config(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     config: EmpresaConfigFiscal,
 ) -> AppResult<EmpresaConfigFiscal> {
     require_superadmin(&state_sesion)?;
-    let config = EmpresaConfigFiscal {
-        rfc: normalize_upper_trim(&config.rfc),
-        razon_social: config.razon_social.trim().to_string(),
-        regimen_fiscal: config.regimen_fiscal.trim().to_string(),
-        registro_patronal: config
-            .registro_patronal
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(ToString::to_string),
-        actualizado_at: config.actualizado_at.trim().to_string(),
-    };
-    validate_empresa_config_fiscal(&config).map_err(to_command_error)?;
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
-
-    conn.execute(
-        "
-        INSERT INTO empresa_config_fiscal (
-            id, rfc, razon_social, regimen_fiscal, registro_patronal, actualizado_at
-        ) VALUES (1, ?1, ?2, ?3, ?4, ?5)
-        ON CONFLICT(id) DO UPDATE SET
-            rfc = excluded.rfc,
-            razon_social = excluded.razon_social,
-            regimen_fiscal = excluded.regimen_fiscal,
-            registro_patronal = excluded.registro_patronal,
-            actualizado_at = excluded.actualizado_at
-        ",
-        params![
-            config.rfc,
-            config.razon_social,
-            config.regimen_fiscal,
-            config.registro_patronal,
-            config.actualizado_at
-        ],
-    )
-    .map_err(|error| map_write_error(error, "configuración fiscal de empresa"))
-    .map_err(to_command_error)?;
-
-    Ok(EmpresaConfigFiscal {
-        rfc: config.rfc,
-        razon_social: config.razon_social,
-        regimen_fiscal: config.regimen_fiscal,
-        registro_patronal: config.registro_patronal,
-        actualizado_at: config.actualizado_at,
+    let config = normalize_company_config(config).map_err(to_command_error)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("El guardado de la configuración fiscal", move || {
+        guardar_empresa_config_blocking(pool, config)
     })
+    .await
+}
+
+fn guardar_empresa_config_blocking(
+    pool: DbPool,
+    config: EmpresaConfigFiscal,
+) -> AppResult<EmpresaConfigFiscal> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    save_company_config(&conn, &config).map_err(to_command_error)
 }
 
 #[tauri::command]
-fn get_payload_factura(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn get_payload_factura(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     venta_id: String,
 ) -> AppResult<FacturaPayload> {
-    if venta_id.trim().is_empty() {
+    let venta_id = venta_id.trim().to_string();
+    if venta_id.is_empty() {
         return Err("Falta el identificador de la venta a facturar.".to_string());
     }
 
-    let mut conn = get_conn(&state_db).map_err(to_command_error)?;
     let user = require_admin_or_superadmin(&state_sesion)?;
-    let tx = conn.transaction().map_err(AppError::from).map_err(to_command_error)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La preparación de la factura", move || {
+        get_payload_factura_blocking(pool, user, venta_id)
+    })
+    .await
+}
 
-    let (venta_fecha, metodo_pago, estado, cliente_id, sucursal_id): (
-        String,
-        String,
-        String,
-        Option<String>,
-        String,
-    ) = tx
-        .query_row(
-            "
-            SELECT v.fecha, v.metodo_pago, v.estado, v.cliente_id, v.sucursal_id
-            FROM ventas v
-            WHERE v.id = ?1
-            ",
-            [&venta_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-        )
+fn get_payload_factura_blocking(
+    pool: DbPool,
+    user: Usuario,
+    venta_id: String,
+) -> AppResult<FacturaPayload> {
+    let mut conn = pool
+        .get()
         .map_err(AppError::from)
         .map_err(to_command_error)?;
-    ensure_can_read_sucursal(&user, &sucursal_id)?;
-
-    if estado != "COMPLETADA" {
-        return Err("Solo se pueden facturar ventas COMPLETADAS.".to_string());
-    }
-
-    let factura_estado_existente: Option<String> = tx
-        .query_row(
-            "SELECT estado FROM facturas_emitidas WHERE venta_id = ?1 ORDER BY fecha_emision DESC LIMIT 1",
-            [&venta_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(AppError::from)
-        .map_err(to_command_error)?;
-
-    if matches!(factura_estado_existente.as_deref(), Some("TIMBRADA")) {
-        return Err("Esta venta ya tiene una factura TIMBRADA.".to_string());
-    }
-
-    let empresa_config = tx
-        .query_row(
-            "
-            SELECT rfc, razon_social, regimen_fiscal, registro_patronal, actualizado_at
-            FROM empresa_config_fiscal
-            WHERE id = 1
-            ",
-            [],
-            |row| {
-                Ok(EmpresaConfigFiscal {
-                    rfc: row.get(0)?,
-                    razon_social: row.get(1)?,
-                    regimen_fiscal: row.get(2)?,
-                    registro_patronal: row.get(3)?,
-                    actualizado_at: row.get(4)?,
-                })
-            },
-        )
-        .optional()
-        .map_err(AppError::from)
-        .map_err(to_command_error)?
-        .ok_or_else(|| "Configura los datos fiscales de la empresa emisora antes de facturar.".to_string())?;
-
-    if empresa_config.rfc.trim().is_empty()
-        || empresa_config.razon_social.trim().is_empty()
-        || empresa_config.regimen_fiscal.trim().is_empty()
-    {
-        return Err("La configuración fiscal de la empresa está incompleta.".to_string());
-    }
-
-    let lugar_expedicion: String = tx
-        .query_row(
-            "SELECT codigo_postal FROM sucursales WHERE id = ?1 AND eliminado = 0",
-            [&sucursal_id],
-            |row| row.get(0),
-        )
-        .map_err(AppError::from)
-        .map_err(to_command_error)?;
-
-    if lugar_expedicion.trim().is_empty() {
-        return Err("La sucursal de la venta no tiene código postal para LugarExpedicion.".to_string());
-    }
-
-    let cliente_id = cliente_id.ok_or_else(|| {
-        "La venta no tiene cliente asociado. Asigna cliente antes de generar CFDI.".to_string()
-    })?;
-
-    let receptor: CfdiReceptor = tx
-        .query_row(
-            "
-            SELECT cliente_id, rfc, razon_social, regimen_fiscal, codigo_postal
-            FROM clientes_datos_fiscales
-            WHERE cliente_id = ?1
-            ",
-            [&cliente_id],
-            |row| {
-                Ok(CfdiReceptor {
-                    cliente_id: row.get(0)?,
-                    rfc: row.get(1)?,
-                    nombre: row.get(2)?,
-                    regimen_fiscal: row.get(3)?,
-                    domicilio_fiscal_receptor: row.get(4)?,
-                    uso_cfdi: "G03".to_string(),
-                })
-            },
-        )
-        .optional()
-        .map_err(AppError::from)
-        .map_err(to_command_error)?
-        .ok_or_else(|| "El cliente no tiene datos fiscales registrados.".to_string())?;
-
-    let mut stmt = tx
-        .prepare(
-            "
-            SELECT
-                dv.producto_id,
-                p.clave_producto,
-                p.descripcion,
-                p.unidad,
-                p.sat_clave_prod_serv,
-                p.sat_clave_unidad,
-                dv.cantidad,
-                dv.precio_venta_pactado
-            FROM detalle_ventas dv
-            INNER JOIN productos p ON p.id = dv.producto_id
-            WHERE dv.venta_id = ?1
-            ORDER BY p.descripcion
-            ",
-        )
-        .map_err(AppError::from)
-        .map_err(to_command_error)?;
-
-    let iter = stmt
-        .query_map([&venta_id], |row| {
-            let producto_id: String = row.get(0)?;
-            let no_identificacion: String = row.get(1)?;
-            let descripcion: String = row.get(2)?;
-            let unidad: String = row.get(3)?;
-            let clave_prod_serv: String = row.get(4)?;
-            let clave_unidad: String = row.get(5)?;
-            let cantidad: f64 = row.get(6)?;
-            let precio_neto_unitario: f64 = row.get(7)?;
-            let valor_unitario = round_money(precio_neto_unitario / 1.16);
-            let importe = round_money(cantidad * valor_unitario);
-            let total_linea = round_money(cantidad * precio_neto_unitario);
-            let iva = round_money(total_linea - importe);
-
-            Ok(CfdiConcepto {
-                producto_id,
-                clave_prod_serv,
-                no_identificacion,
-                cantidad,
-                clave_unidad,
-                unidad,
-                descripcion,
-                valor_unitario,
-                importe,
-                objeto_imp: "02".to_string(),
-                impuestos: vec![CfdiImpuestoTraslado {
-                    base: importe,
-                    impuesto: "002".to_string(),
-                    tipo_factor: "Tasa".to_string(),
-                    tasa_o_cuota: "0.160000".to_string(),
-                    importe: iva,
-                }],
-            })
-        })
-        .map_err(AppError::from)
-        .map_err(to_command_error)?;
-
-    let mut conceptos = Vec::new();
-    for item in iter {
-        let concepto = item.map_err(AppError::from).map_err(to_command_error)?;
-        validate_sat_concept_keys(
-            &concepto.clave_prod_serv,
-            &concepto.clave_unidad,
-            &concepto.descripcion,
-        )?;
-        conceptos.push(concepto);
-    }
-    drop(stmt);
-
-    if conceptos.is_empty() {
-        return Err("La venta no tiene conceptos para facturar.".to_string());
-    }
-
-    let subtotal = round_money(conceptos.iter().map(|concepto| concepto.importe).sum());
-    let total_impuestos_trasladados = round_money(
-        conceptos
-            .iter()
-            .flat_map(|concepto| concepto.impuestos.iter())
-            .map(|impuesto| impuesto.importe)
-            .sum(),
-    );
-    let total = round_money(subtotal + total_impuestos_trasladados);
-
-    let payload = FacturaPayload {
-        version: "4.0".to_string(),
-        serie: "POS".to_string(),
-        folio: venta_id.clone(),
-        fecha: venta_fecha.clone(),
-        moneda: "MXN".to_string(),
-        tipo_de_comprobante: "I".to_string(),
-        exportacion: "01".to_string(),
-        metodo_pago: cfdi_metodo_pago(&metodo_pago),
-        forma_pago: cfdi_forma_pago(&metodo_pago),
-        subtotal,
-        total_impuestos_trasladados,
-        total,
-        emisor: CfdiEmisor {
-            rfc: empresa_config.rfc,
-            nombre: empresa_config.razon_social,
-            regimen_fiscal: empresa_config.regimen_fiscal,
-            lugar_expedicion,
-        },
-        receptor,
-        conceptos,
-    };
-
-    tx.execute(
-        "
-        INSERT OR IGNORE INTO facturas_emitidas (
-            id, venta_id, uuid, rfc_receptor, monto_total, estado, fecha_emision, pdf_path, xml_path,
-            sync_uuid, sincronizado, updated_at
-        ) VALUES (?1, ?2, NULL, ?3, ?4, 'PENDIENTE', ?5, NULL, NULL, ?6, 0, datetime('now'))
-        ",
-        params![
-            format!("FAC-{}", venta_id),
-            venta_id,
-            payload.receptor.rfc,
-            payload.total,
-            venta_fecha,
-            generate_uuid_like()
-        ],
-    )
-    .map_err(|error| map_write_error(error, "factura"))
-    .map_err(to_command_error)?;
-
-    tx.commit().map_err(AppError::from).map_err(to_command_error)?;
-    Ok(payload)
+    let branch_scope = scoped_sucursal_for_read(&user, None);
+    build_invoice_payload(&mut conn, &venta_id, branch_scope.as_deref()).map_err(to_command_error)
 }
 
 #[tauri::command]
-fn actualizar_estado_factura(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn actualizar_estado_factura(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     input: ActualizarEstadoFacturaInput,
 ) -> AppResult<()> {
     let factura_id = input.factura_id.trim().to_string();
@@ -10411,197 +14468,107 @@ fn actualizar_estado_factura(
     }
     validate_uuid_sat_like(&uuid).map_err(to_command_error)?;
 
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
     let user = require_admin_or_superadmin(&state_sesion)?;
-    let (sucursal_id, venta_estado): (String, String) = conn
-        .query_row(
-            "
-            SELECT v.sucursal_id, v.estado
-            FROM facturas_emitidas fe
-            INNER JOIN ventas v ON v.id = fe.venta_id
-            WHERE fe.id = ?1
-            ",
-            [&factura_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+    let pool = state_db.0.clone();
+    run_blocking_task("La actualización de la factura", move || {
+        actualizar_estado_factura_blocking(
+            pool,
+            user,
+            factura_id,
+            uuid,
+            input.pdf_path,
+            input.xml_path,
         )
+    })
+    .await
+}
+
+fn actualizar_estado_factura_blocking(
+    pool: DbPool,
+    user: Usuario,
+    factura_id: String,
+    uuid: String,
+    pdf_path: Option<String>,
+    xml_path: Option<String>,
+) -> AppResult<()> {
+    let mut conn = pool
+        .get()
         .map_err(AppError::from)
         .map_err(to_command_error)?;
-    ensure_can_read_sucursal(&user, &sucursal_id)?;
-    if venta_estado != "COMPLETADA" {
-        return Err("No se puede timbrar una factura cuya venta ya fue cancelada.".to_string());
-    }
-
-    let uuid_exists: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM facturas_emitidas WHERE uuid = ?1 AND id <> ?2",
-            params![uuid, factura_id],
-            |row| row.get(0),
-        )
-        .map_err(AppError::from)
-        .map_err(to_command_error)?;
-    if uuid_exists > 0 {
-        return Err("El UUID indicado ya está asignado a otra factura.".to_string());
-    }
-
-    let affected = conn
-        .execute(
-            "
-            UPDATE facturas_emitidas
-            SET estado = 'TIMBRADA',
-                uuid = ?2,
-                pdf_path = ?3,
-                xml_path = ?4,
-                sincronizado = 0,
-                updated_at = datetime('now')
-            WHERE id = ?1
-              AND estado = 'PENDIENTE'
-            ",
-            params![factura_id, uuid, input.pdf_path, input.xml_path],
-        )
-        .map_err(|error| map_write_error(error, "factura"))
-        .map_err(to_command_error)?;
-
-    if affected == 0 {
-        return Err("No se encontró una factura PENDIENTE para timbrar.".to_string());
-    }
-
-    Ok(())
+    let branch_scope = scoped_sucursal_for_read(&user, None);
+    mark_invoice_stamped(
+        &mut conn,
+        branch_scope.as_deref(),
+        &factura_id,
+        &uuid,
+        pdf_path.as_deref(),
+        xml_path.as_deref(),
+    )
+    .map_err(to_command_error)
 }
 
 #[tauri::command]
-fn get_facturas_emitidas(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn get_facturas_emitidas(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
 ) -> AppResult<Vec<FacturaEmitida>> {
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
     let user = require_admin_or_superadmin(&state_sesion)?;
     let sucursal_id = scoped_sucursal_for_read(&user, None);
-    let mut sql = String::from(
-        "
-            SELECT fe.id, fe.venta_id, fe.uuid, fe.rfc_receptor, fe.monto_total, fe.estado, fe.fecha_emision, fe.pdf_path, fe.xml_path
-            FROM facturas_emitidas fe
-            INNER JOIN ventas v ON v.id = fe.venta_id
-        ",
-    );
-    let mut params_vec: Vec<String> = Vec::new();
-    if let Some(value) = sucursal_id {
-        sql.push_str(" WHERE v.sucursal_id = ?1");
-        params_vec.push(value);
-    }
-    sql.push_str(" ORDER BY fe.fecha_emision DESC");
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de facturas emitidas", move || {
+        get_facturas_emitidas_blocking(pool, sucursal_id)
+    })
+    .await
+}
 
-    let mut stmt = conn
-        .prepare(&sql)
+fn get_facturas_emitidas_blocking(
+    pool: DbPool,
+    sucursal_id: Option<String>,
+) -> AppResult<Vec<FacturaEmitida>> {
+    let conn = pool
+        .get()
         .map_err(AppError::from)
         .map_err(to_command_error)?;
-
-    let iter = stmt
-        .query_map(params_from_iter(params_vec.iter()), |row| {
-            Ok(FacturaEmitida {
-                id: row.get(0)?,
-                venta_id: row.get(1)?,
-                uuid: row.get(2)?,
-                rfc_receptor: row.get(3)?,
-                monto_total: row.get(4)?,
-                estado: row.get(5)?,
-                fecha_emision: row.get(6)?,
-                pdf_path: row.get(7)?,
-                xml_path: row.get(8)?,
-            })
-        })
-        .map_err(AppError::from)
-        .map_err(to_command_error)?;
-
-    let mut facturas = Vec::new();
-    for item in iter {
-        facturas.push(item.map_err(AppError::from).map_err(to_command_error)?);
-    }
-    Ok(facturas)
+    list_invoices(&conn, sucursal_id.as_deref()).map_err(to_command_error)
 }
 
 #[tauri::command]
-fn get_facturas_emitidas_page(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn get_facturas_emitidas_page(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     page: i64,
     page_size: i64,
 ) -> AppResult<FacturasEmitidasPage> {
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
     let user = require_admin_or_superadmin(&state_sesion)?;
     let sucursal_id = scoped_sucursal_for_read(&user, None);
     let (page, page_size) = normalize_page_args(page, page_size);
-    let offset = page * page_size;
 
-    let mut where_sql = String::new();
-    let mut params_vec: Vec<String> = Vec::new();
-    if let Some(value) = sucursal_id {
-        where_sql.push_str(" WHERE v.sucursal_id = ?");
-        params_vec.push(value);
-    }
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta paginada de facturas emitidas", move || {
+        get_facturas_emitidas_page_blocking(pool, sucursal_id, page, page_size)
+    })
+    .await
+}
 
-    let count_sql = format!(
-        "
-        SELECT COUNT(*)
-        FROM facturas_emitidas fe
-        INNER JOIN ventas v ON v.id = fe.venta_id
-        {where_sql}
-        "
-    );
-    let total: i64 = conn
-        .query_row(&count_sql, params_from_iter(params_vec.iter()), |row| row.get(0))
+fn get_facturas_emitidas_page_blocking(
+    pool: DbPool,
+    sucursal_id: Option<String>,
+    page: i64,
+    page_size: i64,
+) -> AppResult<FacturasEmitidasPage> {
+    let conn = pool
+        .get()
         .map_err(AppError::from)
         .map_err(to_command_error)?;
-
-    let mut select_params = params_vec.clone();
-    select_params.push(page_size.to_string());
-    select_params.push(offset.to_string());
-
-    let select_sql = format!(
-        "
-        SELECT fe.id, fe.venta_id, fe.uuid, fe.rfc_receptor, fe.monto_total, fe.estado, fe.fecha_emision, fe.pdf_path, fe.xml_path
-        FROM facturas_emitidas fe
-        INNER JOIN ventas v ON v.id = fe.venta_id
-        {where_sql}
-        ORDER BY fe.fecha_emision DESC
-        LIMIT ? OFFSET ?
-        "
-    );
-
-    let mut stmt = conn
-        .prepare(&select_sql)
-        .map_err(AppError::from)
-        .map_err(to_command_error)?;
-    let iter = stmt
-        .query_map(params_from_iter(select_params.iter()), |row| {
-            Ok(FacturaEmitida {
-                id: row.get(0)?,
-                venta_id: row.get(1)?,
-                uuid: row.get(2)?,
-                rfc_receptor: row.get(3)?,
-                monto_total: row.get(4)?,
-                estado: row.get(5)?,
-                fecha_emision: row.get(6)?,
-                pdf_path: row.get(7)?,
-                xml_path: row.get(8)?,
-            })
-        })
-        .map_err(AppError::from)
-        .map_err(to_command_error)?;
-
-    let mut facturas = Vec::new();
-    for item in iter {
-        facturas.push(item.map_err(AppError::from).map_err(to_command_error)?);
-    }
-    Ok(FacturasEmitidasPage { rows: facturas, total })
+    list_invoices_page(&conn, sucursal_id.as_deref(), page, page_size).map_err(to_command_error)
 }
 
 #[tauri::command]
-fn get_facturas_por_ventas(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn get_facturas_por_ventas(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     venta_ids: Vec<String>,
 ) -> AppResult<Vec<FacturaEmitida>> {
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
     let user = require_admin_or_superadmin(&state_sesion)?;
     let sucursal_id = scoped_sucursal_for_read(&user, None);
     let ids: Vec<String> = venta_ids
@@ -10615,61 +14582,43 @@ fn get_facturas_por_ventas(
         return Ok(Vec::new());
     }
 
-    let placeholders = std::iter::repeat("?")
-        .take(ids.len())
-        .collect::<Vec<_>>()
-        .join(",");
-    let mut sql = format!(
-        "
-        SELECT fe.id, fe.venta_id, fe.uuid, fe.rfc_receptor, fe.monto_total, fe.estado, fe.fecha_emision, fe.pdf_path, fe.xml_path
-        FROM facturas_emitidas fe
-        INNER JOIN ventas v ON v.id = fe.venta_id
-        WHERE fe.venta_id IN ({placeholders})
-        "
-    );
-    let mut params_vec = ids;
-    if let Some(value) = sucursal_id {
-        sql.push_str(" AND v.sucursal_id = ?");
-        params_vec.push(value);
-    }
-    sql.push_str(" ORDER BY fe.fecha_emision DESC");
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de facturas por venta", move || {
+        get_facturas_por_ventas_blocking(pool, sucursal_id, ids)
+    })
+    .await
+}
 
-    let mut stmt = conn
-        .prepare(&sql)
+fn get_facturas_por_ventas_blocking(
+    pool: DbPool,
+    sucursal_id: Option<String>,
+    ids: Vec<String>,
+) -> AppResult<Vec<FacturaEmitida>> {
+    let conn = pool
+        .get()
         .map_err(AppError::from)
         .map_err(to_command_error)?;
-    let iter = stmt
-        .query_map(params_from_iter(params_vec.iter()), |row| {
-            Ok(FacturaEmitida {
-                id: row.get(0)?,
-                venta_id: row.get(1)?,
-                uuid: row.get(2)?,
-                rfc_receptor: row.get(3)?,
-                monto_total: row.get(4)?,
-                estado: row.get(5)?,
-                fecha_emision: row.get(6)?,
-                pdf_path: row.get(7)?,
-                xml_path: row.get(8)?,
-            })
-        })
-        .map_err(AppError::from)
-        .map_err(to_command_error)?;
-
-    let mut facturas = Vec::new();
-    for item in iter {
-        facturas.push(item.map_err(AppError::from).map_err(to_command_error)?);
-    }
-
-    Ok(facturas)
+    list_invoices_by_sales(&conn, sucursal_id.as_deref(), &ids).map_err(to_command_error)
 }
 
 #[tauri::command]
-fn get_sync_migration_status(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn get_sync_migration_status(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
 ) -> AppResult<SyncMigrationStatus> {
     require_superadmin(&state_sesion)?;
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La revisión del esquema de sincronización", move || {
+        get_sync_migration_status_blocking(pool)
+    })
+    .await
+}
+
+fn get_sync_migration_status_blocking(pool: DbPool) -> AppResult<SyncMigrationStatus> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let mut tablas = Vec::new();
     let mut tablas_con_uuid = Vec::new();
 
@@ -10694,801 +14643,109 @@ fn get_sync_migration_status(
 }
 
 #[tauri::command]
-fn get_sync_status(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn get_sync_status(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
 ) -> AppResult<SyncStatus> {
     current_session_user(&state_sesion)?;
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
-    let mut pendientes = 0;
-    let mut ventas_pendientes = 0;
-    let mut tablas_pendientes = Vec::new();
-
-    for table in SYNC_TABLES {
-        let count = count_table_sync_pending(&conn, table).map_err(to_command_error)?;
-        pendientes += count;
-        if *table == "ventas" {
-            ventas_pendientes = count;
-        }
-        if count > 0 {
-            tablas_pendientes.push(SyncTableStatus {
-                tabla: (*table).to_string(),
-                pendientes: count,
-            });
-        }
-    }
-
-    let runtime = conn
-        .query_row(
-            "
-            SELECT ultimo_intento_at, ultimo_exito_at, ultimo_error_at, ultimo_error
-            FROM sync_runtime_status
-            WHERE id = 1
-            ",
-            [],
-            |row| {
-                Ok((
-                    row.get::<_, Option<String>>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                ))
-            },
-        )
-        .optional()
-        .map_err(AppError::from)
-        .map_err(to_command_error)?;
-    let (ultimo_intento_at, ultimo_exito_at, ultimo_error_at, ultimo_error) =
-        runtime.unwrap_or((None, None, None, None));
-
-    Ok(SyncStatus {
-        pendientes,
-        ventas_pendientes,
-        tablas_pendientes,
-        ultimo_intento_at,
-        ultimo_exito_at,
-        ultimo_error_at,
-        ultimo_error,
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de estado de sincronización", move || {
+        let conn = pool
+            .get()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        get_sync_status_from_conn(&conn, SYNC_TABLES).map_err(to_command_error)
     })
+    .await
 }
 
 #[tauri::command]
-fn get_notificaciones(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn get_notificaciones(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     solo_no_leidas: Option<bool>,
 ) -> AppResult<Vec<Notificacion>> {
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
     let user = current_session_user(&state_sesion)?;
-    evaluar_notificaciones_negocio(&conn).map_err(to_command_error)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de notificaciones", move || {
+        get_notificaciones_blocking(pool, user, solo_no_leidas)
+    })
+    .await
+}
 
-    let only_unread = solo_no_leidas.unwrap_or(false);
-    let mut sql = String::from(
-        "
-        SELECT id, categoria, severidad, titulo, mensaje, entidad_tipo, entidad_id, event_key, leida, creada_at
-        FROM notificaciones
-        WHERE 1 = 1
-        ",
-    );
-    let mut params_vec: Vec<String> = Vec::new();
-
-    if only_unread {
-        sql.push_str(" AND leida = 0");
-    }
-
-    if !is_superadmin(&user) {
-        sql.push_str(
-            "
-            AND (
-                (entidad_tipo = 'sucursal' AND entidad_id = ?1)
-                OR event_key LIKE ?2
-                OR (
-                    entidad_tipo = 'caja_sesion'
-                    AND entidad_id IN (
-                        SELECT id FROM cajas_sesiones WHERE sucursal_id = ?3
-                    )
-                )
-                OR (
-                    entidad_tipo = 'factura'
-                    AND entidad_id IN (
-                        SELECT fe.id
-                        FROM facturas_emitidas fe
-                        INNER JOIN ventas v ON v.id = fe.venta_id
-                        WHERE v.sucursal_id = ?4
-                    )
-                )
-            )
-            ",
-        );
-        params_vec.push(user.sucursal_id.clone());
-        params_vec.push(format!("%:{}", user.sucursal_id));
-        params_vec.push(user.sucursal_id.clone());
-        params_vec.push(user.sucursal_id.clone());
-    }
-
-    sql.push_str(" ORDER BY leida ASC, creada_at DESC LIMIT 50");
-
-    let mut stmt = conn.prepare(&sql).map_err(AppError::from).map_err(to_command_error)?;
-    let rows = stmt
-        .query_map(params_from_iter(params_vec.iter()), |row| {
-            Ok(Notificacion {
-                id: row.get(0)?,
-                categoria: row.get(1)?,
-                severidad: row.get(2)?,
-                titulo: row.get(3)?,
-                mensaje: row.get(4)?,
-                entidad_tipo: row.get(5)?,
-                entidad_id: row.get(6)?,
-                event_key: row.get(7)?,
-                leida: row.get::<_, i64>(8)? != 0,
-                creada_at: row.get(9)?,
-            })
-        })
+fn get_notificaciones_blocking(
+    pool: DbPool,
+    user: Usuario,
+    solo_no_leidas: Option<bool>,
+) -> AppResult<Vec<Notificacion>> {
+    let conn = pool
+        .get()
         .map_err(AppError::from)
         .map_err(to_command_error)?;
-
-    let mut notificaciones = Vec::new();
-    for row in rows {
-        notificaciones.push(row.map_err(AppError::from).map_err(to_command_error)?);
-    }
-    Ok(notificaciones)
+    evaluate_business_notifications(&conn).map_err(to_command_error)?;
+    let branch_id = (!is_superadmin(&user)).then_some(user.sucursal_id.as_str());
+    list_notifications(&conn, branch_id, solo_no_leidas.unwrap_or(false)).map_err(to_command_error)
 }
 
 #[tauri::command]
-fn marcar_notificacion_leida(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn marcar_notificacion_leida(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     id: String,
 ) -> AppResult<()> {
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
+    let id = id.trim().to_string();
+    if id.is_empty() {
+        return Err("La notificación seleccionada no es válida.".to_string());
+    }
     let user = current_session_user(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La actualización de la notificación", move || {
+        marcar_notificacion_leida_blocking(pool, user, id)
+    })
+    .await
+}
 
-    if is_superadmin(&user) {
-        conn.execute("UPDATE notificaciones SET leida = 1 WHERE id = ?1", [id])
-            .map_err(AppError::from)
-            .map_err(to_command_error)?;
-    } else {
-        conn.execute(
-            "
-            UPDATE notificaciones
-            SET leida = 1
-            WHERE id = ?1
-              AND (
-                (entidad_tipo = 'sucursal' AND entidad_id = ?2)
-                OR event_key LIKE ?3
-                OR (
-                    entidad_tipo = 'caja_sesion'
-                    AND entidad_id IN (
-                        SELECT id FROM cajas_sesiones WHERE sucursal_id = ?4
-                    )
-                )
-                OR (
-                    entidad_tipo = 'factura'
-                    AND entidad_id IN (
-                        SELECT fe.id
-                        FROM facturas_emitidas fe
-                        INNER JOIN ventas v ON v.id = fe.venta_id
-                        WHERE v.sucursal_id = ?5
-                    )
-                )
-              )
-            ",
-            params![id, user.sucursal_id, format!("%:{}", user.sucursal_id), user.sucursal_id, user.sucursal_id],
-        )
+fn marcar_notificacion_leida_blocking(pool: DbPool, user: Usuario, id: String) -> AppResult<()> {
+    let conn = pool
+        .get()
         .map_err(AppError::from)
         .map_err(to_command_error)?;
+    let branch_id = (!is_superadmin(&user)).then_some(user.sucursal_id.as_str());
+    if !mark_notification_read(&conn, &id, branch_id).map_err(to_command_error)? {
+        return Err("No se encontró una notificación accesible con ese identificador.".to_string());
     }
     Ok(())
 }
 
 #[tauri::command]
-fn marcar_todas_notificaciones_leidas(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn marcar_todas_notificaciones_leidas(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
 ) -> AppResult<()> {
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
     let user = current_session_user(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La actualización de las notificaciones", move || {
+        marcar_todas_notificaciones_leidas_blocking(pool, user)
+    })
+    .await
+}
 
-    if is_superadmin(&user) {
-        conn.execute("UPDATE notificaciones SET leida = 1 WHERE leida = 0", [])
-            .map_err(AppError::from)
-            .map_err(to_command_error)?;
-    } else {
-        conn.execute(
-            "
-            UPDATE notificaciones
-            SET leida = 1
-            WHERE leida = 0
-              AND (
-                (entidad_tipo = 'sucursal' AND entidad_id = ?1)
-                OR event_key LIKE ?2
-                OR (
-                    entidad_tipo = 'caja_sesion'
-                    AND entidad_id IN (
-                        SELECT id FROM cajas_sesiones WHERE sucursal_id = ?3
-                    )
-                )
-                OR (
-                    entidad_tipo = 'factura'
-                    AND entidad_id IN (
-                        SELECT fe.id
-                        FROM facturas_emitidas fe
-                        INNER JOIN ventas v ON v.id = fe.venta_id
-                        WHERE v.sucursal_id = ?4
-                    )
-                )
-              )
-            ",
-            params![user.sucursal_id, format!("%:{}", user.sucursal_id), user.sucursal_id, user.sucursal_id],
-        )
+fn marcar_todas_notificaciones_leidas_blocking(pool: DbPool, user: Usuario) -> AppResult<()> {
+    let conn = pool
+        .get()
         .map_err(AppError::from)
         .map_err(to_command_error)?;
-    }
+    let branch_id = (!is_superadmin(&user)).then_some(user.sucursal_id.as_str());
+    mark_all_notifications_read(&conn, branch_id).map_err(to_command_error)?;
     Ok(())
 }
 
-fn insertar_notificacion(
+fn mark_table_ids_synced(
     conn: &Connection,
-    categoria: &str,
-    severidad: &str,
-    titulo: &str,
-    mensaje: &str,
-    entidad_tipo: Option<&str>,
-    entidad_id: Option<&str>,
-    event_key: &str,
+    table: &str,
+    ids: &[String],
+    synced_at: &str,
 ) -> Result<(), AppError> {
-    conn.execute(
-        "
-        INSERT INTO notificaciones (
-            id, categoria, severidad, titulo, mensaje, entidad_tipo, entidad_id, event_key, leida, creada_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, datetime('now'))
-        ON CONFLICT(event_key) DO UPDATE SET
-            categoria = excluded.categoria,
-            severidad = excluded.severidad,
-            titulo = excluded.titulo,
-            mensaje = excluded.mensaje,
-            entidad_tipo = excluded.entidad_tipo,
-            entidad_id = excluded.entidad_id
-        ",
-        params![
-            generate_uuid_like(),
-            categoria,
-            severidad,
-            titulo,
-            mensaje,
-            entidad_tipo,
-            entidad_id,
-            event_key
-        ],
-    )?;
-    Ok(())
-}
-
-fn evaluar_notificaciones_negocio(conn: &Connection) -> Result<(), AppError> {
-    evaluar_alertas_inventario(conn)?;
-    evaluar_alertas_caja(conn)?;
-    evaluar_alertas_credito(conn)?;
-    evaluar_alertas_facturacion(conn)?;
-    Ok(())
-}
-
-fn evaluar_alertas_inventario(conn: &Connection) -> Result<(), AppError> {
-    let mut stmt = conn.prepare(
-        "
-        SELECT
-          p.id,
-          p.descripcion,
-          p.marca,
-          i.sucursal_id,
-          s.nombre,
-          i.stock,
-          i.stock_minimo
-        FROM inventario_sucursal i
-        INNER JOIN productos p ON p.id = i.producto_id
-        INNER JOIN sucursales s ON s.id = i.sucursal_id
-        WHERE p.eliminado = 0
-          AND i.eliminado = 0
-          AND s.eliminado = 0
-          AND i.stock_minimo > 0
-          AND i.stock <= i.stock_minimo
-        ",
-    )?;
-    let rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, String>(4)?,
-            row.get::<_, f64>(5)?,
-            row.get::<_, f64>(6)?,
-        ))
-    })?;
-
-    for row in rows {
-        let (producto_id, descripcion, marca, sucursal_id, sucursal_nombre, stock, stock_minimo) = row?;
-        let producto = if marca.trim().is_empty() {
-            descripcion
-        } else {
-            format!("{descripcion} {marca}")
-        };
-        if stock <= 0.0 {
-            insertar_notificacion(
-                conn,
-                "INVENTARIO",
-                "CRITICAL",
-                "Producto agotado",
-                &format!("'{producto}' llegó a 0 piezas en {sucursal_nombre}. Se sugiere generar orden de compra."),
-                Some("producto"),
-                Some(&producto_id),
-                &format!("inventario:agotado:{producto_id}:{sucursal_id}"),
-            )?;
-        } else {
-            insertar_notificacion(
-                conn,
-                "INVENTARIO",
-                "WARNING",
-                "Stock mínimo alcanzado",
-                &format!(
-                    "'{producto}' bajó de su stock mínimo en {sucursal_nombre}. Quedan {:.2} piezas; mínimo configurado: {:.2}.",
-                    stock, stock_minimo
-                ),
-                Some("producto"),
-                Some(&producto_id),
-                &format!("inventario:minimo:{producto_id}:{sucursal_id}"),
-            )?;
-        }
-    }
-
-    Ok(())
-}
-
-fn evaluar_alertas_caja(conn: &Connection) -> Result<(), AppError> {
-    let mut stmt = conn.prepare(
-        "
-        SELECT
-          cs.id,
-          cs.sucursal_id,
-          s.nombre,
-          cs.fecha_apertura,
-          cs.monto_esperado
-        FROM cajas_sesiones cs
-        INNER JOIN sucursales s ON s.id = cs.sucursal_id
-        WHERE cs.estado = 'ABIERTA'
-          AND s.eliminado = 0
-        ",
-    )?;
-    let rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, f64>(4)?,
-        ))
-    })?;
-
-    for row in rows {
-        let (sesion_id, sucursal_id, sucursal_nombre, fecha_apertura, monto_esperado) = row?;
-        if monto_esperado >= 5000.0 {
-            insertar_notificacion(
-                conn,
-                "CAJA",
-                "CRITICAL",
-                "Efectivo máximo alcanzado",
-                &format!(
-                    "Hay más de $5,000 MXN en caja de {sucursal_nombre}. Monto esperado actual: ${:.2}. Se sugiere realizar un retiro parcial.",
-                    monto_esperado
-                ),
-                Some("caja_sesion"),
-                Some(&sesion_id),
-                &format!("caja:efectivo-maximo:{sesion_id}"),
-            )?;
-        }
-
-        let hora = fecha_apertura
-            .split('T')
-            .nth(1)
-            .or_else(|| fecha_apertura.split(' ').nth(1))
-            .and_then(|time| time.get(0..2))
-            .and_then(|hour| hour.parse::<u32>().ok());
-        if let Some(hour) = hora {
-            if hour < 6 || hour >= 22 {
-                insertar_notificacion(
-                    conn,
-                    "CAJA",
-                    "CRITICAL",
-                    "Apertura fuera de horario",
-                    &format!("La caja de {sucursal_nombre} fue abierta a las {fecha_apertura}. Verifica si corresponde a una operación autorizada."),
-                    Some("sucursal"),
-                    Some(&sucursal_id),
-                    &format!("caja:fuera-horario:{sesion_id}"),
-                )?;
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn evaluar_alertas_credito(conn: &Connection) -> Result<(), AppError> {
-    let mut stmt = conn.prepare(
-        "
-        SELECT id, nombre, limite_credito, saldo_deudor
-        FROM clientes
-        WHERE eliminado = 0
-          AND limite_credito > 0
-          AND saldo_deudor >= limite_credito * 0.9
-        ",
-    )?;
-    let rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, f64>(2)?,
-            row.get::<_, f64>(3)?,
-        ))
-    })?;
-
-    for row in rows {
-        let (cliente_id, nombre, limite_credito, saldo_deudor) = row?;
-        let porcentaje = (saldo_deudor / limite_credito) * 100.0;
-        let severidad = if saldo_deudor >= limite_credito {
-            "CRITICAL"
-        } else {
-            "WARNING"
-        };
-        insertar_notificacion(
-            conn,
-            "CREDITOS",
-            severidad,
-            "Límite de crédito alcanzado",
-            &format!(
-                "El cliente '{nombre}' está al {:.0}% de su límite de crédito. Saldo: ${:.2} / Límite: ${:.2}.",
-                porcentaje, saldo_deudor, limite_credito
-            ),
-            Some("cliente"),
-            Some(&cliente_id),
-            &format!("credito:limite:{cliente_id}"),
-        )?;
-    }
-
-    Ok(())
-}
-
-fn evaluar_alertas_facturacion(conn: &Connection) -> Result<(), AppError> {
-    let mut stmt = conn.prepare(
-        "
-        SELECT fe.id, fe.venta_id, fe.rfc_receptor, fe.monto_total, fe.fecha_emision
-        FROM facturas_emitidas fe
-        INNER JOIN ventas v ON v.id = fe.venta_id
-        INNER JOIN sucursales s ON s.id = v.sucursal_id
-        WHERE fe.estado = 'PENDIENTE'
-          AND v.estado = 'COMPLETADA'
-          AND s.eliminado = 0
-          AND datetime(fe.fecha_emision) <= datetime('now', '-1 day')
-        ",
-    )?;
-    let rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, f64>(3)?,
-            row.get::<_, String>(4)?,
-        ))
-    })?;
-
-    for row in rows {
-        let (factura_id, venta_id, rfc_receptor, monto_total, fecha_emision) = row?;
-        insertar_notificacion(
-            conn,
-            "FACTURACION",
-            "WARNING",
-            "Factura pendiente de timbrar",
-            &format!(
-                "La factura de la venta {venta_id} sigue pendiente desde {fecha_emision}. RFC receptor: {rfc_receptor}. Total: ${:.2}.",
-                monto_total
-            ),
-            Some("factura"),
-            Some(&factura_id),
-            &format!("facturacion:pendiente:{factura_id}"),
-        )?;
-    }
-
-    Ok(())
-}
-
-fn current_timestamp_string() -> String {
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_else(|_| Duration::from_secs(0))
-        .as_secs();
-    seconds.to_string()
-}
-
-fn backup_dir() -> Result<PathBuf, AppError> {
-    let dir = std::env::current_dir()
-        .map_err(|error| AppError::Db(format!("No se pudo resolver la carpeta local: {error}")))?
-        .join("respaldos");
-    fs::create_dir_all(&dir)
-        .map_err(|error| AppError::Db(format!("No se pudo crear la carpeta de respaldos: {error}")))?;
-    Ok(dir)
-}
-
-fn value_ref_to_json(value: ValueRef<'_>) -> JsonValue {
-    match value {
-        ValueRef::Null => JsonValue::Null,
-        ValueRef::Integer(value) => JsonValue::from(value),
-        ValueRef::Real(value) => JsonValue::from(value),
-        ValueRef::Text(value) => JsonValue::from(String::from_utf8_lossy(value).to_string()),
-        ValueRef::Blob(value) => JsonValue::from(String::from_utf8_lossy(value).to_string()),
-    }
-}
-
-fn json_to_sql_value(value: &JsonValue) -> Result<Value, AppError> {
-    match value {
-        JsonValue::Null => Ok(Value::Null),
-        JsonValue::Bool(value) => Ok(Value::Integer(if *value { 1 } else { 0 })),
-        JsonValue::Number(value) => {
-            if let Some(value) = value.as_i64() {
-                Ok(Value::Integer(value))
-            } else if let Some(value) = value.as_f64() {
-                Ok(Value::Real(value))
-            } else {
-                Err(AppError::Validation("Número inválido en respaldo.".to_string()))
-            }
-        }
-        JsonValue::String(value) => Ok(Value::Text(value.clone())),
-        _ => Err(AppError::Validation(
-            "El respaldo contiene valores no compatibles con SQLite.".to_string(),
-        )),
-    }
-}
-
-fn is_safe_identifier(identifier: &str) -> bool {
-    !identifier.is_empty()
-        && identifier
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-}
-
-fn export_table(conn: &Connection, table: &str) -> Result<Vec<JsonValue>, AppError> {
-    let mut stmt = conn.prepare(&format!("SELECT * FROM {table}"))?;
-    let column_names: Vec<String> = stmt.column_names().iter().map(|value| value.to_string()).collect();
-    let rows = stmt.query_map([], |row| {
-        let mut object = JsonMap::new();
-        for (index, name) in column_names.iter().enumerate() {
-            let value = if name == "sincronizado" || name == "eliminado" {
-                match row.get_ref(index)? {
-                    ValueRef::Integer(value) => JsonValue::Bool(value != 0),
-                    other => value_ref_to_json(other),
-                }
-            } else {
-                value_ref_to_json(row.get_ref(index)?)
-            };
-            object.insert(name.clone(), value);
-        }
-        Ok(JsonValue::Object(object))
-    })?;
-
-    let mut result = Vec::new();
-    for row in rows {
-        result.push(row?);
-    }
-    Ok(result)
-}
-
-fn build_backup(conn: &Connection) -> Result<BackupLocal, AppError> {
-    let mut tablas = HashMap::new();
-    for table in BACKUP_TABLES {
-        tablas.insert((*table).to_string(), export_table(conn, table)?);
-    }
-    for table in LOCAL_ONLY_BACKUP_TABLES {
-        tablas.insert((*table).to_string(), export_table(conn, table)?);
-    }
-
-    Ok(BackupLocal {
-        version: "1".to_string(),
-        generado_at: current_timestamp_string(),
-        tablas,
-    })
-}
-
-fn validate_backup_payload(backup: &BackupLocal) -> Result<(), AppError> {
-    if !matches!(backup.version.as_str(), "1" | "supabase-rest-v1") {
-        return Err(AppError::Validation(format!(
-            "Versión de respaldo no compatible: {}.",
-            backup.version
-        )));
-    }
-
-    let missing_tables: Vec<&str> = BACKUP_TABLES
-        .iter()
-        .copied()
-        .filter(|table| !backup.tablas.contains_key(*table))
-        .collect();
-    if !missing_tables.is_empty() {
-        return Err(AppError::Validation(format!(
-            "El respaldo está incompleto. Faltan tablas críticas: {}.",
-            missing_tables.join(", ")
-        )));
-    }
-
-    Ok(())
-}
-
-fn map_backup_column_to_local(table: &str, column: &str, is_remote_backup: bool) -> Option<String> {
-    if is_remote_backup && UUID_SYNC_TABLES.contains(&table) && column == "uuid" {
-        return Some("sync_uuid".to_string());
-    }
-    if is_remote_backup && table == "facturas_emitidas" && column == "uuid_sat" {
-        return Some("uuid".to_string());
-    }
-    if is_remote_backup && column.ends_with("_uuid") {
-        return None;
-    }
-    Some(column.to_string())
-}
-
-fn apply_backup_to_conn(conn: &mut Connection, backup: BackupLocal) -> Result<(), AppError> {
-    validate_backup_payload(&backup)?;
-
-    let is_remote_backup = backup.version == "supabase-rest-v1";
-    let mut columns_by_table: HashMap<String, Vec<String>> = HashMap::new();
-    for table in BACKUP_TABLES {
-        columns_by_table.insert((*table).to_string(), table_columns(conn, table)?);
-    }
-    if !is_remote_backup {
-        for table in LOCAL_ONLY_BACKUP_TABLES {
-            columns_by_table.insert((*table).to_string(), table_columns(conn, table)?);
-        }
-    }
-
-    conn.execute_batch("PRAGMA foreign_keys = OFF")?;
-    let apply_result = (|| -> Result<(), AppError> {
-        let tx = conn.transaction()?;
-
-        if !is_remote_backup {
-            for table in LOCAL_ONLY_BACKUP_TABLES.iter().rev() {
-                tx.execute(&format!("DELETE FROM {table}"), [])?;
-            }
-        }
-        for table in BACKUP_TABLES.iter().rev() {
-            tx.execute(&format!("DELETE FROM {table}"), [])?;
-        }
-
-        for table in BACKUP_TABLES.iter().chain(
-            if is_remote_backup {
-                [].iter()
-            } else {
-                LOCAL_ONLY_BACKUP_TABLES.iter()
-            },
-        ) {
-            let Some(rows) = backup.tablas.get(*table) else {
-                continue;
-            };
-
-            for row in rows {
-                let JsonValue::Object(object) = row else {
-                    return Err(AppError::Validation(format!(
-                        "La tabla {table} contiene un renglón inválido en el respaldo."
-                    )));
-                };
-
-                let local_columns = columns_by_table
-                    .get(*table)
-                    .ok_or_else(|| AppError::Db(format!("No se pudieron leer columnas de {table}.")))?;
-                let mut columns = Vec::new();
-                let mut values = Vec::new();
-                for (column, value) in object {
-                    let Some(local_column) = map_backup_column_to_local(table, column, is_remote_backup) else {
-                        continue;
-                    };
-                    if !is_safe_identifier(&local_column) {
-                        return Err(AppError::Validation(format!(
-                            "El respaldo contiene una columna inválida: {local_column}."
-                        )));
-                    }
-                    if !local_columns.contains(&local_column) {
-                        continue;
-                    }
-                    columns.push(local_column);
-                    values.push(json_to_sql_value(value)?);
-                }
-
-                if columns.is_empty() {
-                    continue;
-                }
-
-                let placeholders = vec!["?"; columns.len()].join(", ");
-                let sql = format!(
-                    "INSERT OR REPLACE INTO {table} ({}) VALUES ({})",
-                    columns.join(", "),
-                    placeholders
-                );
-                tx.execute(&sql, params_from_iter(values.iter()))?;
-            }
-        }
-
-        let fk_violations: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM pragma_foreign_key_check",
-            [],
-            |row| row.get(0),
-        )?;
-        if fk_violations > 0 {
-            return Err(AppError::Validation(format!(
-                "El respaldo no se aplicó porque contiene {fk_violations} referencias inválidas."
-            )));
-        }
-
-        tx.commit()?;
-        Ok(())
-    })();
-
-    let enable_result = conn.execute_batch("PRAGMA foreign_keys = ON").map_err(AppError::from);
-    apply_result?;
-    enable_result?;
-    Ok(())
-}
-
-fn query_json_rows_with_local_ids(conn: &Connection, sql: &str) -> Result<Vec<(String, JsonValue)>, AppError> {
-    let mut stmt = conn.prepare(sql)?;
-    let column_names: Vec<String> = stmt.column_names().iter().map(|value| value.to_string()).collect();
-    let rows = stmt.query_map([], |row| {
-        let mut local_id = String::new();
-        let mut object = JsonMap::new();
-        for (index, name) in column_names.iter().enumerate() {
-            let value = if name == "__local_id" {
-                local_id = match row.get_ref(index)? {
-                    ValueRef::Text(value) => String::from_utf8_lossy(value).to_string(),
-                    ValueRef::Integer(value) => value.to_string(),
-                    other => value_ref_to_json(other).to_string(),
-                };
-                continue;
-            } else if name == "sincronizado" || name == "eliminado" {
-                match row.get_ref(index)? {
-                    ValueRef::Integer(value) => JsonValue::Bool(value != 0),
-                    other => value_ref_to_json(other),
-                }
-            } else {
-                value_ref_to_json(row.get_ref(index)?)
-            };
-            object.insert(name.clone(), value);
-        }
-        Ok((local_id, JsonValue::Object(object)))
-    })?;
-
-    let mut result = Vec::new();
-    for row in rows {
-        result.push(row?);
-    }
-    Ok(result)
-}
-
-fn current_sqlite_timestamp(conn: &Connection) -> Result<String, AppError> {
-    conn.query_row("SELECT datetime('now')", [], |row| row.get(0))
-        .map_err(AppError::from)
-}
-
-fn count_sync_pending(conn: &Connection) -> Result<i64, AppError> {
-    let mut total = 0;
-    for table in SYNC_TABLES {
-        total += count_table_sync_pending(conn, table)?;
-    }
-    Ok(total)
-}
-
-fn count_table_sync_pending(conn: &Connection, table: &str) -> Result<i64, AppError> {
-    conn.query_row(
-        &format!("SELECT COUNT(*) FROM {table} WHERE sincronizado = 0"),
-        [],
-        |row| row.get::<_, i64>(0),
-    )
-    .map_err(AppError::from)
-}
-
-fn mark_table_ids_synced(conn: &Connection, table: &str, ids: &[String], synced_at: &str) -> Result<(), AppError> {
     if ids.is_empty() {
         return Ok(());
     }
@@ -11523,6 +14780,28 @@ fn mark_table_ids_synced(conn: &Connection, table: &str, ids: &[String], synced_
                 WHERE promocion_id = ?2 AND sucursal_id = ?3
                 ",
                 params![synced_at, promocion_id, sucursal_id],
+            )?;
+        }
+        return Ok(());
+    }
+    if matches!(
+        table,
+        "ordenes_compra_sugeridas" | "detalle_ordenes_compra_sugeridas" | "producto_trazabilidad"
+    ) {
+        for id in ids {
+            let Some((row_id, sucursal_id)) = id.split_once('|') else {
+                continue;
+            };
+            conn.execute(
+                &format!(
+                    "
+                    UPDATE {table}
+                    SET sincronizado = 1,
+                        updated_at = ?1
+                    WHERE id = ?2 AND sucursal_id = ?3
+                    "
+                ),
+                params![synced_at, row_id, sucursal_id],
             )?;
         }
         return Ok(());
@@ -11574,6 +14853,10 @@ fn pull_conflict_columns(table: &str) -> &'static [&'static str] {
         "promocion_sucursales" => &["promocion_id", "sucursal_id"],
         "clientes_datos_fiscales" => &["cliente_id"],
         "movimientos_inventario" => &["uuid"],
+        "ordenes_compra_sugeridas" => &["id", "sucursal_id"],
+        "detalle_ordenes_compra_sugeridas" => &["id", "sucursal_id"],
+        "producto_trazabilidad" => &["id", "sucursal_id"],
+        "catalogo_dun" => &["codigo"],
         _ => &["id"],
     }
 }
@@ -11683,7 +14966,11 @@ fn should_apply_remote_row(
     Ok(true)
 }
 
-fn apply_remote_delta_rows(conn: &mut Connection, table: &str, rows: Vec<JsonValue>) -> Result<usize, AppError> {
+fn apply_remote_delta_rows(
+    conn: &mut Connection,
+    table: &str,
+    rows: Vec<JsonValue>,
+) -> Result<usize, AppError> {
     if rows.is_empty() {
         return Ok(0);
     }
@@ -11707,20 +14994,38 @@ fn apply_remote_delta_rows(conn: &mut Connection, table: &str, rows: Vec<JsonVal
         let mut columns = Vec::new();
         let mut values = Vec::new();
         for (column, value) in &object {
-            push_remote_row_value(table, column, value, &mut columns, &mut values, &local_columns)?;
+            push_remote_row_value(
+                table,
+                column,
+                value,
+                &mut columns,
+                &mut values,
+                &local_columns,
+            )?;
         }
 
-        if columns.is_empty() || conflict_columns.iter().any(|key| !columns.iter().any(|column| column == key)) {
+        if columns.is_empty()
+            || conflict_columns
+                .iter()
+                .any(|key| !columns.iter().any(|column| column == key))
+        {
             continue;
         }
 
         let remote_updated_at = json_updated_at(object.get("updated_at"));
         if local_columns.contains(&"sincronizado".to_string())
             && local_columns.contains(&"updated_at".to_string())
-            && !should_apply_remote_row(&tx, table, conflict_columns, &columns, &values, &remote_updated_at)?
+            && !should_apply_remote_row(
+                &tx,
+                table,
+                conflict_columns,
+                &columns,
+                &values,
+                &remote_updated_at,
+            )?
         {
             let sync_key = sync_key_from_values(conflict_columns, &columns, &values);
-            insertar_notificacion(
+            upsert_notification(
                 &tx,
                 "SINCRONIZACION",
                 "WARNING",
@@ -11827,7 +15132,17 @@ fn build_delta_pull_endpoint(
             | "caja_movimientos"
             | "mermas_ajustes"
             | "movimientos_inventario"
-            | "facturas_emitidas" => {
+            | "facturas_emitidas"
+            | "devoluciones"
+            | "detalle_devoluciones"
+            | "garantias"
+            | "bitacora_auditoria"
+            | "apartados"
+            | "detalle_apartados"
+            | "apartados_pagos"
+            | "ordenes_compra_sugeridas"
+            | "detalle_ordenes_compra_sugeridas"
+            | "producto_trazabilidad" => {
                 endpoint.push_str("&sucursal_id=");
                 endpoint.push_str(&url_encode_component(&ids_filter));
             }
@@ -11855,7 +15170,8 @@ fn pull_delta_table(
     sucursal_ids: &[String],
 ) -> AppResult<usize> {
     let since = max_synced_updated_at(conn, table).map_err(to_command_error)?;
-    let endpoint = build_delta_pull_endpoint(config, table, &since, sucursal_ids, AUTO_SYNC_BATCH_SIZE);
+    let endpoint =
+        build_delta_pull_endpoint(config, table, &since, sucursal_ids, AUTO_SYNC_BATCH_SIZE);
     let response = supabase_request_builder(client, &endpoint, &config.anon_key)
         .send()
         .map_err(|error| format!("No se pudo descargar cambios de {table}: {error}"))?;
@@ -11868,9 +15184,9 @@ fn pull_delta_table(
         ));
     }
 
-    let rows: Vec<JsonValue> = response
-        .json()
-        .map_err(|error| format!("La respuesta incremental de {table} no es JSON válido: {error}"))?;
+    let rows: Vec<JsonValue> = response.json().map_err(|error| {
+        format!("La respuesta incremental de {table} no es JSON válido: {error}")
+    })?;
 
     apply_remote_delta_rows(conn, table, rows).map_err(to_command_error)
 }
@@ -11902,9 +15218,9 @@ fn download_full_table_rows(
             ));
         }
 
-        let rows: Vec<JsonValue> = response
-            .json()
-            .map_err(|error| format!("La respuesta de Supabase para {table} no es JSON válido: {error}"))?;
+        let rows: Vec<JsonValue> = response.json().map_err(|error| {
+            format!("La respuesta de Supabase para {table} no es JSON válido: {error}")
+        })?;
         let row_count = rows.len();
         all_rows.extend(rows);
 
@@ -11928,6 +15244,13 @@ fn remote_row_local_id(table: &str, row: &JsonValue) -> Option<String> {
         "promocion_sucursales" => Some(format!(
             "{}|{}",
             object.get("promocion_id")?.as_str()?,
+            object.get("sucursal_id")?.as_str()?
+        )),
+        "ordenes_compra_sugeridas"
+        | "detalle_ordenes_compra_sugeridas"
+        | "producto_trazabilidad" => Some(format!(
+            "{}|{}",
+            object.get("id")?.as_str()?,
             object.get("sucursal_id")?.as_str()?
         )),
         "clientes_datos_fiscales" => object.get("cliente_id")?.as_str().map(str::to_string),
@@ -11959,7 +15282,12 @@ fn mark_uploaded_rows_synced(
     let fallback_synced_at = current_sqlite_timestamp(conn)?;
     let remote_timestamps: HashMap<String, String> = remote_rows
         .iter()
-        .filter_map(|row| Some((remote_row_local_id(table, row)?, remote_row_updated_at(row)?)))
+        .filter_map(|row| {
+            Some((
+                remote_row_local_id(table, row)?,
+                remote_row_updated_at(row)?,
+            ))
+        })
         .collect();
 
     for id in ids {
@@ -11972,17 +15300,269 @@ fn mark_uploaded_rows_synced(
     Ok(())
 }
 
-fn sync_upload_plans(limit: Option<usize>, only_pending: bool) -> Vec<(&'static str, &'static str, String)> {
+fn sync_upload_plans(
+    limit: Option<usize>,
+    only_pending: bool,
+) -> Vec<(&'static str, &'static str, String)> {
     let limit_clause = limit
         .map(|value| format!("LIMIT {value}"))
         .unwrap_or_default();
-    let pending = if only_pending { "WHERE sincronizado = 0" } else { "" };
-    let dc_pending = if only_pending { "WHERE dc.sincronizado = 0" } else { "" };
-    let dv_pending = if only_pending { "WHERE dv.sincronizado = 0" } else { "" };
-    let ca_pending = if only_pending { "WHERE ca.sincronizado = 0" } else { "" };
-    let cm_pending = if only_pending { "WHERE cm.sincronizado = 0" } else { "" };
-    let dt_pending = if only_pending { "WHERE dt.sincronizado = 0" } else { "" };
-    let fe_pending = if only_pending { "WHERE fe.sincronizado = 0" } else { "" };
+    let pending = if only_pending {
+        "WHERE sincronizado = 0"
+    } else {
+        ""
+    };
+    let inventario_pending = if only_pending {
+        "
+        WHERE i.sincronizado = 0
+          AND EXISTS (
+              SELECT 1 FROM productos p
+              WHERE p.id = i.producto_id
+                AND p.sincronizado = 1
+          )
+        "
+    } else {
+        ""
+    };
+    let dc_pending = if only_pending {
+        "
+        WHERE dc.sincronizado = 0
+          AND c.sincronizado = 1
+          AND EXISTS (
+              SELECT 1 FROM productos p
+              WHERE p.id = dc.producto_id
+                AND p.sincronizado = 1
+          )
+        "
+    } else {
+        ""
+    };
+    let dv_pending = if only_pending {
+        "
+        WHERE dv.sincronizado = 0
+          AND v.sincronizado = 1
+          AND EXISTS (
+              SELECT 1 FROM productos p
+              WHERE p.id = dv.producto_id
+                AND p.sincronizado = 1
+          )
+        "
+    } else {
+        ""
+    };
+    let ca_pending = if only_pending {
+        "
+        WHERE ca.sincronizado = 0
+          AND EXISTS (
+              SELECT 1 FROM clientes c
+              WHERE c.id = ca.cliente_id
+                AND c.sincronizado = 1
+          )
+          AND u.sincronizado = 1
+        "
+    } else {
+        ""
+    };
+    let cm_pending = if only_pending {
+        "
+        WHERE cm.sincronizado = 0
+          AND cs.sincronizado = 1
+        "
+    } else {
+        ""
+    };
+    let dt_pending = if only_pending {
+        "
+        WHERE dt.sincronizado = 0
+          AND t.sincronizado = 1
+          AND EXISTS (
+              SELECT 1 FROM productos p
+              WHERE p.id = dt.producto_id
+                AND p.sincronizado = 1
+          )
+        "
+    } else {
+        ""
+    };
+    let mermas_pending = if only_pending {
+        "
+        WHERE m.sincronizado = 0
+          AND EXISTS (
+              SELECT 1 FROM productos p
+              WHERE p.id = m.producto_id
+                AND p.sincronizado = 1
+          )
+        "
+    } else {
+        ""
+    };
+    let movimientos_inventario_pending = if only_pending {
+        "
+        WHERE mi.sincronizado = 0
+          AND EXISTS (
+              SELECT 1 FROM productos p
+              WHERE p.id = mi.producto_id
+                AND p.sincronizado = 1
+          )
+        "
+    } else {
+        ""
+    };
+    let fe_pending = if only_pending {
+        "
+        WHERE fe.sincronizado = 0
+          AND v.sincronizado = 1
+        "
+    } else {
+        ""
+    };
+    let devoluciones_pending = if only_pending {
+        "
+        WHERE d.sincronizado = 0
+          AND v.sincronizado = 1
+        "
+    } else {
+        ""
+    };
+    let detalle_devoluciones_pending = if only_pending {
+        "
+        WHERE dd.sincronizado = 0
+          AND d.sincronizado = 1
+          AND v.sincronizado = 1
+          AND EXISTS (
+              SELECT 1 FROM productos p
+              WHERE p.id = dd.producto_id
+                AND p.sincronizado = 1
+          )
+        "
+    } else {
+        ""
+    };
+    let garantias_pending = if only_pending {
+        "
+        WHERE g.sincronizado = 0
+          AND v.sincronizado = 1
+          AND EXISTS (
+              SELECT 1 FROM productos p
+              WHERE p.id = g.producto_id
+                AND p.sincronizado = 1
+          )
+        "
+    } else {
+        ""
+    };
+    let detalle_apartados_pending = if only_pending {
+        "
+        WHERE da.sincronizado = 0
+          AND a.sincronizado = 1
+          AND EXISTS (
+              SELECT 1 FROM productos p
+              WHERE p.id = da.producto_id
+                AND p.sincronizado = 1
+          )
+        "
+    } else {
+        ""
+    };
+    let apartados_pagos_pending = if only_pending {
+        "
+        WHERE ap.sincronizado = 0
+          AND a.sincronizado = 1
+        "
+    } else {
+        ""
+    };
+    let ordenes_compra_sugeridas_pending = if only_pending {
+        "
+        WHERE o.sincronizado = 0
+          AND EXISTS (
+              SELECT 1 FROM sucursales s
+              WHERE s.id = o.sucursal_id
+                AND s.sincronizado = 1
+          )
+          AND EXISTS (
+              SELECT 1 FROM proveedores pr
+              WHERE pr.id = o.proveedor_id
+                AND pr.sincronizado = 1
+          )
+          AND EXISTS (
+              SELECT 1 FROM usuarios u
+              WHERE u.id = o.usuario_id
+                AND u.sincronizado = 1
+          )
+        "
+    } else {
+        ""
+    };
+    let detalle_ordenes_compra_sugeridas_pending = if only_pending {
+        "
+        WHERE doo.sincronizado = 0
+          AND o.sincronizado = 1
+          AND EXISTS (
+              SELECT 1 FROM productos p
+              WHERE p.id = doo.producto_id
+                AND p.sincronizado = 1
+          )
+        "
+    } else {
+        ""
+    };
+    let producto_trazabilidad_pending = if only_pending {
+        "
+        WHERE pt.sincronizado = 0
+          AND EXISTS (
+              SELECT 1 FROM productos p
+              WHERE p.id = pt.producto_id
+                AND p.sincronizado = 1
+          )
+          AND EXISTS (
+              SELECT 1 FROM sucursales s
+              WHERE s.id = pt.sucursal_id
+                AND s.sincronizado = 1
+          )
+          AND (
+              pt.usuario_id IS NULL
+              OR TRIM(pt.usuario_id) = ''
+              OR EXISTS (
+                  SELECT 1 FROM usuarios u
+                  WHERE u.id = pt.usuario_id
+                    AND u.sincronizado = 1
+              )
+          )
+        "
+    } else {
+        ""
+    };
+    let promociones_pending = if only_pending {
+        "
+        WHERE pr.sincronizado = 0
+          AND (
+            pr.producto_id IS NULL
+            OR TRIM(pr.producto_id) = ''
+            OR EXISTS (
+                SELECT 1
+                FROM productos p
+                WHERE p.id = pr.producto_id
+                  AND p.sincronizado = 1
+            )
+          )
+        "
+    } else {
+        ""
+    };
+    let promocion_sucursales_pending = if only_pending {
+        "
+        WHERE ps.sincronizado = 0
+          AND EXISTS (
+              SELECT 1
+              FROM promociones pr
+              WHERE pr.id = ps.promocion_id
+                AND pr.sincronizado = 1
+          )
+        "
+    } else {
+        ""
+    };
     vec![
         (
             "sucursales",
@@ -12071,7 +15651,7 @@ fn sync_upload_plans(limit: Option<usize>, only_pending: bool) -> Vec<(&'static 
             format!(
                 "
                 SELECT id AS __local_id, id, email, nombre, role, sucursal_id, password_hash,
-                       eliminado, 1 AS sincronizado, updated_at
+                       COALESCE(activo, 1) AS activo, eliminado, 1 AS sincronizado, updated_at
                 FROM usuarios
                 {pending}
                 ORDER BY updated_at
@@ -12087,7 +15667,7 @@ fn sync_upload_plans(limit: Option<usize>, only_pending: bool) -> Vec<(&'static 
                 SELECT id AS __local_id, id, codigo_barras, codigo_proveedor, proveedor_id, clave_producto, descripcion,
                        marca, categoria, unidad, precio_costo, costo_promedio, precio_venta, sat_clave_prod_serv,
                        sat_clave_unidad, precio_1, precio_2, precio_3, precio_4, mayoreo_apartir,
-                       a_granel, no_en_catalogo, ventas_negativas, caducidad, fotos, descripcion_catalogo,
+                       a_granel, no_en_catalogo, ventas_negativas, requiere_trazabilidad, caducidad, fotos, descripcion_catalogo,
                        eliminado, 1 AS sincronizado, updated_at
                 FROM productos
                 {pending}
@@ -12103,9 +15683,9 @@ fn sync_upload_plans(limit: Option<usize>, only_pending: bool) -> Vec<(&'static 
                 "
                 SELECT producto_id || '|' || sucursal_id AS __local_id, producto_id, sucursal_id,
                        stock, stock_minimo, costo_promedio, precio_venta, 1 AS sincronizado, updated_at
-                FROM inventario_sucursal
-                {pending}
-                ORDER BY updated_at
+                FROM inventario_sucursal i
+                {inventario_pending}
+                ORDER BY i.updated_at
                 {limit_clause}
                 "
             ),
@@ -12117,9 +15697,9 @@ fn sync_upload_plans(limit: Option<usize>, only_pending: bool) -> Vec<(&'static 
                 "
                 SELECT id AS __local_id, id, nombre, tipo_descuento, valor, fecha_inicio, fecha_fin,
                        activo, producto_id, categoria_id, marca, eliminado, 1 AS sincronizado, updated_at
-                FROM promociones
-                {pending}
-                ORDER BY updated_at
+                FROM promociones pr
+                {promociones_pending}
+                ORDER BY pr.updated_at
                 {limit_clause}
                 "
             ),
@@ -12131,9 +15711,9 @@ fn sync_upload_plans(limit: Option<usize>, only_pending: bool) -> Vec<(&'static 
                 "
                 SELECT promocion_id || '|' || sucursal_id AS __local_id, promocion_id, sucursal_id,
                        eliminado, 1 AS sincronizado, updated_at
-                FROM promocion_sucursales
-                {pending}
-                ORDER BY updated_at
+                FROM promocion_sucursales ps
+                {promocion_sucursales_pending}
+                ORDER BY ps.updated_at
                 {limit_clause}
                 "
             ),
@@ -12193,6 +15773,56 @@ fn sync_upload_plans(limit: Option<usize>, only_pending: bool) -> Vec<(&'static 
                 INNER JOIN compras c ON c.id = dc.compra_id
                 {dc_pending}
                 ORDER BY dc.updated_at
+                {limit_clause}
+                "
+            ),
+        ),
+        (
+            "ordenes_compra_sugeridas",
+            "id,sucursal_id",
+            format!(
+                "
+                SELECT o.id || '|' || o.sucursal_id AS __local_id, o.sync_uuid AS uuid, o.id, o.sucursal_id, o.proveedor_id,
+                       o.usuario_id, o.fecha, o.estado, o.observaciones, o.total_estimado,
+                       o.eliminado, 1 AS sincronizado, o.updated_at
+                FROM ordenes_compra_sugeridas o
+                {ordenes_compra_sugeridas_pending}
+                ORDER BY o.updated_at
+                {limit_clause}
+                "
+            ),
+        ),
+        (
+            "detalle_ordenes_compra_sugeridas",
+            "id,sucursal_id",
+            format!(
+                "
+                SELECT doo.id || '|' || doo.sucursal_id AS __local_id, doo.sync_uuid AS uuid, doo.id, doo.orden_id, doo.producto_id,
+                       doo.sucursal_id, doo.cantidad_sugerida, doo.cantidad_confirmada,
+                       doo.precio_costo_sugerido, doo.costo_promedio_sugerido, doo.ventas_30_dias,
+                       doo.eliminado, 1 AS sincronizado, doo.updated_at
+                FROM detalle_ordenes_compra_sugeridas doo
+                INNER JOIN ordenes_compra_sugeridas o
+                  ON o.id = doo.orden_id
+                 AND o.sucursal_id = doo.sucursal_id
+                {detalle_ordenes_compra_sugeridas_pending}
+                ORDER BY doo.updated_at
+                {limit_clause}
+                "
+            ),
+        ),
+        (
+            "producto_trazabilidad",
+            "id,sucursal_id",
+            format!(
+                "
+                SELECT pt.id || '|' || pt.sucursal_id AS __local_id, pt.sync_uuid AS uuid, pt.id, pt.producto_id, pt.sucursal_id,
+                       pt.tipo, pt.identificador, pt.cantidad, pt.estado, pt.referencia_tipo,
+                       pt.referencia_id, pt.usuario_id, pt.fecha, pt.observaciones,
+                       pt.eliminado, 1 AS sincronizado, pt.updated_at
+                FROM producto_trazabilidad pt
+                {producto_trazabilidad_pending}
+                ORDER BY pt.updated_at
                 {limit_clause}
                 "
             ),
@@ -12268,7 +15898,8 @@ fn sync_upload_plans(limit: Option<usize>, only_pending: bool) -> Vec<(&'static 
             format!(
                 "
                 SELECT cm.id AS __local_id, cm.sync_uuid AS uuid, cm.id, cm.sesion_id, cs.sucursal_id,
-                       cm.tipo, cm.monto, cm.motivo, 1 AS sincronizado, cm.updated_at
+                       cm.tipo, cm.monto, cm.motivo, COALESCE(cm.afecta_efectivo, 1) AS afecta_efectivo,
+                       1 AS sincronizado, cm.updated_at
                 FROM caja_movimientos cm
                 INNER JOIN cajas_sesiones cs ON cs.id = cm.sesion_id
                 {cm_pending}
@@ -12316,9 +15947,9 @@ fn sync_upload_plans(limit: Option<usize>, only_pending: bool) -> Vec<(&'static 
                 SELECT id AS __local_id, sync_uuid AS uuid, id, producto_id, sucursal_id,
                        usuario_id, cantidad, tipo_movimiento, motivo, fecha, 1 AS sincronizado,
                        updated_at
-                FROM mermas_ajustes
-                {pending}
-                ORDER BY updated_at
+                FROM mermas_ajustes m
+                {mermas_pending}
+                ORDER BY m.updated_at
                 {limit_clause}
                 "
             ),
@@ -12347,9 +15978,133 @@ fn sync_upload_plans(limit: Option<usize>, only_pending: bool) -> Vec<(&'static 
                 SELECT uuid AS __local_id, uuid, producto_id, sucursal_id, tipo, referencia_tipo,
                        referencia_id, cantidad, costo_unitario, usuario_id, fecha, 1 AS sincronizado,
                        updated_at
-                FROM movimientos_inventario
+                FROM movimientos_inventario mi
+                {movimientos_inventario_pending}
+                ORDER BY mi.updated_at
+                {limit_clause}
+                "
+            ),
+        ),
+        (
+            "devoluciones",
+            "uuid",
+            format!(
+                "
+                SELECT d.id AS __local_id, d.sync_uuid AS uuid, d.id, d.venta_id, d.sucursal_id,
+                       d.usuario_solicito_id, d.usuario_autorizo_id, d.motivo, d.fecha,
+                       d.total_devuelto, d.metodo_pago_original, d.estado,
+                       d.eliminado, 1 AS sincronizado, d.updated_at
+                FROM devoluciones d
+                INNER JOIN ventas v ON v.id = d.venta_id
+                {devoluciones_pending}
+                ORDER BY d.updated_at
+                {limit_clause}
+                "
+            ),
+        ),
+        (
+            "detalle_devoluciones",
+            "uuid",
+            format!(
+                "
+                SELECT dd.id AS __local_id, dd.sync_uuid AS uuid, dd.id, dd.devolucion_id,
+                       dd.detalle_venta_id, dd.venta_id, dd.producto_id, dd.sucursal_id,
+                       dd.cantidad, dd.precio_venta_pactado, dd.costo_unitario_pactado,
+                       dd.reintegrar_stock, dd.eliminado, 1 AS sincronizado, dd.updated_at
+                FROM detalle_devoluciones dd
+                INNER JOIN devoluciones d
+                  ON d.id = dd.devolucion_id
+                 AND d.sucursal_id = dd.sucursal_id
+                INNER JOIN ventas v
+                  ON v.id = dd.venta_id
+                 AND v.sucursal_id = dd.sucursal_id
+                {detalle_devoluciones_pending}
+                ORDER BY dd.updated_at
+                {limit_clause}
+                "
+            ),
+        ),
+        (
+            "garantias",
+            "uuid",
+            format!(
+                "
+                SELECT g.id AS __local_id, g.sync_uuid AS uuid, g.id, g.venta_id,
+                       g.detalle_venta_id, g.producto_id, g.sucursal_id, g.cliente_id,
+                       g.usuario_registro_id, g.usuario_resolvio_id, g.fecha_registro,
+                       g.fecha_resolucion, g.motivo, g.diagnostico, g.solucion, g.estado,
+                       g.eliminado, 1 AS sincronizado, g.updated_at
+                FROM garantias g
+                INNER JOIN ventas v ON v.id = g.venta_id
+                {garantias_pending}
+                ORDER BY g.updated_at
+                {limit_clause}
+                "
+            ),
+        ),
+        (
+            "bitacora_auditoria",
+            "uuid",
+            format!(
+                "
+                SELECT id AS __local_id, sync_uuid AS uuid, id, entidad_tipo, entidad_id,
+                       accion, descripcion, usuario_id, sucursal_id, fecha, metadata_json,
+                       eliminado, 1 AS sincronizado, updated_at
+                FROM bitacora_auditoria
                 {pending}
                 ORDER BY updated_at
+                {limit_clause}
+                "
+            ),
+        ),
+        (
+            "apartados",
+            "uuid",
+            format!(
+                "
+                SELECT id AS __local_id, sync_uuid AS uuid, id, cliente_id, cliente_nombre_rapido,
+                       sucursal_id, usuario_id, fecha, fecha_vencimiento, total, anticipo_total,
+                       saldo_pendiente, estado, motivo_cancelacion, fecha_cancelacion,
+                       eliminado, 1 AS sincronizado, updated_at
+                FROM apartados
+                {pending}
+                ORDER BY updated_at
+                {limit_clause}
+                "
+            ),
+        ),
+        (
+            "detalle_apartados",
+            "uuid",
+            format!(
+                "
+                SELECT da.id AS __local_id, da.sync_uuid AS uuid, da.id, da.apartado_id,
+                       da.producto_id, da.sucursal_id, da.cantidad, da.precio_venta_pactado,
+                       da.costo_unitario_pactado, da.eliminado, 1 AS sincronizado, da.updated_at
+                FROM detalle_apartados da
+                INNER JOIN apartados a
+                  ON a.id = da.apartado_id
+                 AND a.sucursal_id = da.sucursal_id
+                {detalle_apartados_pending}
+                ORDER BY da.updated_at
+                {limit_clause}
+                "
+            ),
+        ),
+        (
+            "apartados_pagos",
+            "uuid",
+            format!(
+                "
+                SELECT ap.id AS __local_id, ap.sync_uuid AS uuid, ap.id, ap.apartado_id,
+                       ap.sucursal_id, ap.usuario_id, ap.fecha, ap.monto, ap.metodo_pago,
+                       ap.caja_movimiento_id, ap.eliminado, 1 AS sincronizado, ap.updated_at
+                FROM apartados_pagos ap
+                INNER JOIN apartados a
+                  ON a.id = ap.apartado_id
+                 AND a.sucursal_id = ap.sucursal_id
+                {apartados_pagos_pending}
+                ORDER BY ap.updated_at
                 {limit_clause}
                 "
             ),
@@ -12358,7 +16113,10 @@ fn sync_upload_plans(limit: Option<usize>, only_pending: bool) -> Vec<(&'static 
 }
 
 fn run_auto_pull_once(pool: &DbPool) -> AppResult<usize> {
-    let mut conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+    let mut conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let Some(config) = get_supabase_config_from_conn(&conn).map_err(to_command_error)? else {
         return Ok(0);
     };
@@ -12373,61 +16131,162 @@ fn run_auto_pull_once(pool: &DbPool) -> AppResult<usize> {
         .map_err(|error| format!("No se pudo preparar la conexión HTTP: {error}"))?;
     let sucursal_ids = get_local_sucursal_ids(&conn).map_err(to_command_error)?;
     let mut total = 0;
+    let mut errors = Vec::new();
 
     for table in PULL_TABLES {
-        total += pull_delta_table(&mut conn, &client, &config, table, &sucursal_ids)?;
+        match pull_delta_table(&mut conn, &client, &config, table, &sucursal_ids) {
+            Ok(downloaded) => total += downloaded,
+            Err(error) => {
+                eprintln!("[sync-worker] bajada de {table} pospuesta: {error}");
+                errors.push(format!("{table}: {error}"));
+            }
+        }
+    }
+
+    if !errors.is_empty() {
+        return Err(format!(
+            "Bajada parcial: {} tabla(s) fallaron: {}",
+            errors.len(),
+            errors.join(" | ")
+        ));
     }
 
     Ok(total)
 }
 
-fn upload_pending_batch_table(
+fn upload_rows_batch_table(
     conn: &Connection,
     client: &reqwest::blocking::Client,
     config: &SupabaseConfig,
     table: &str,
     conflict_target: &str,
     sql: &str,
+    batch_size: usize,
+    return_representation: bool,
 ) -> AppResult<usize> {
     let rows_with_ids = query_json_rows_with_local_ids(conn, sql).map_err(to_command_error)?;
     if rows_with_ids.is_empty() {
         return Ok(0);
     }
 
-    let ids: Vec<String> = rows_with_ids.iter().map(|(id, _)| id.clone()).collect();
-    let rows: Vec<JsonValue> = rows_with_ids.into_iter().map(|(_, row)| row).collect();
     let endpoint = format!(
         "{}/rest/v1/{}?on_conflict={}",
         config.url.trim_end_matches('/'),
         table,
         conflict_target
     );
-    let response = supabase_upsert_builder(client, &endpoint, &config.anon_key)
-        .json(&rows)
+
+    let mut uploaded_total = 0usize;
+    let chunk_size = batch_size.max(1);
+    for chunk in rows_with_ids.chunks(chunk_size) {
+        let ids: Vec<String> = chunk.iter().map(|(id, _)| id.clone()).collect();
+        let rows: Vec<JsonValue> = chunk.iter().map(|(_, row)| row.clone()).collect();
+        uploaded_total += upload_rows_chunk_with_retry(
+            conn,
+            client,
+            &endpoint,
+            &config.anon_key,
+            table,
+            &ids,
+            &rows,
+            return_representation,
+        )?;
+    }
+
+    Ok(uploaded_total)
+}
+
+fn is_retryable_supabase_batch_error(status: reqwest::StatusCode, body: &str) -> bool {
+    let normalized_body = body.to_ascii_lowercase();
+    status.is_server_error()
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || normalized_body.contains("57014")
+        || normalized_body.contains("statement timeout")
+        || normalized_body.contains("timeout")
+}
+
+fn upload_rows_chunk_with_retry(
+    conn: &Connection,
+    client: &reqwest::blocking::Client,
+    endpoint: &str,
+    anon_key: &str,
+    table: &str,
+    ids: &[String],
+    rows: &[JsonValue],
+    return_representation: bool,
+) -> AppResult<usize> {
+    let response = supabase_upsert_builder(client, endpoint, anon_key, return_representation)
+        .json(rows)
         .send()
         .map_err(|error| format!("No se pudo subir lote de {table}: {error}"))?;
 
     if !response.status().is_success() {
         let status = response.status();
         let body = response.text().unwrap_or_default();
+        if rows.len() > 1 && is_retryable_supabase_batch_error(status, &body) {
+            let mid = rows.len() / 2;
+            eprintln!(
+                "[sync-worker] Supabase rechazó lote de {table} con {count} registros ({status}); reintentando en lotes de {left} y {right}.",
+                count = rows.len(),
+                left = mid,
+                right = rows.len() - mid
+            );
+            let uploaded_left = upload_rows_chunk_with_retry(
+                conn,
+                client,
+                endpoint,
+                anon_key,
+                table,
+                &ids[..mid],
+                &rows[..mid],
+                return_representation,
+            )?;
+            let uploaded_right = upload_rows_chunk_with_retry(
+                conn,
+                client,
+                endpoint,
+                anon_key,
+                table,
+                &ids[mid..],
+                &rows[mid..],
+                return_representation,
+            )?;
+            return Ok(uploaded_left + uploaded_right);
+        }
+
+        let id_hint = if ids.len() == 1 {
+            format!(" Registro local: {}.", ids[0])
+        } else {
+            String::new()
+        };
         return Err(format!(
-            "Supabase rechazó el lote de {table}. Código HTTP: {status}. {body}"
+            "Supabase rechazó el lote de {table}. Código HTTP: {status}.{id_hint} {body}"
         ));
     }
 
-    let remote_rows: Vec<JsonValue> = response
-        .json()
-        .map_err(|error| format!("Supabase confirmó {table}, pero no devolvió JSON válido: {error}"))?;
-    mark_uploaded_rows_synced(conn, table, &ids, &remote_rows).map_err(to_command_error)?;
+    if return_representation {
+        let remote_rows: Vec<JsonValue> = response.json().map_err(|error| {
+            format!("Supabase confirmó {table}, pero no devolvió JSON válido: {error}")
+        })?;
+        mark_uploaded_rows_synced(conn, table, ids, &remote_rows).map_err(to_command_error)?;
+    } else {
+        mark_uploaded_rows_synced(conn, table, ids, &[]).map_err(to_command_error)?;
+    }
+
     Ok(rows.len())
 }
 
 fn run_auto_sync_once(pool: &DbPool) -> AppResult<usize> {
-    let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     ensure_sync_uuids(&conn).map_err(to_command_error)?;
-    evaluar_notificaciones_negocio(&conn).map_err(to_command_error)?;
-    let pendientes_antes = count_sync_pending(&conn).map_err(to_command_error)?;
-    let ventas_pendientes_antes = count_table_sync_pending(&conn, "ventas").map_err(to_command_error)?;
+    evaluate_business_notifications(&conn).map_err(to_command_error)?;
+    let pendientes_antes = count_sync_pending(&conn, SYNC_TABLES).map_err(to_command_error)?;
+    let ventas_pendientes_antes =
+        count_table_sync_pending(&conn, "ventas").map_err(to_command_error)?;
     let Some(config) = get_supabase_config_from_conn(&conn).map_err(to_command_error)? else {
         return Ok(0);
     };
@@ -12442,18 +16301,37 @@ fn run_auto_sync_once(pool: &DbPool) -> AppResult<usize> {
         .map_err(|error| format!("No se pudo preparar la conexión HTTP: {error}"))?;
     let plans = sync_upload_plans(Some(AUTO_SYNC_BATCH_SIZE), true);
     let mut total = 0;
+    let mut errors = Vec::new();
     for (table, conflict_target, sql) in plans {
-        total += upload_pending_batch_table(&conn, &client, &config, table, conflict_target, &sql)?;
+        match upload_rows_batch_table(
+            &conn,
+            &client,
+            &config,
+            table,
+            conflict_target,
+            &sql,
+            AUTO_SYNC_BATCH_SIZE,
+            true,
+        ) {
+            Ok(uploaded) => total += uploaded,
+            Err(error) => {
+                eprintln!("[sync-worker] subida de {table} pospuesta: {error}");
+                errors.push(format!("{table}: {error}"));
+            }
+        }
     }
     if total > 0 && pendientes_antes > 0 {
-        let pendientes_despues = count_sync_pending(&conn).map_err(to_command_error)?;
-        let subidos = pendientes_antes.saturating_sub(pendientes_despues).max(total as i64);
+        let pendientes_despues =
+            count_sync_pending(&conn, SYNC_TABLES).map_err(to_command_error)?;
+        let subidos = pendientes_antes
+            .saturating_sub(pendientes_despues)
+            .max(total as i64);
         let ventas_texto = if ventas_pendientes_antes > 0 {
             format!(" Incluye hasta {ventas_pendientes_antes} ventas pendientes.")
         } else {
             String::new()
         };
-        insertar_notificacion(
+        upsert_notification(
             &conn,
             "SINCRONIZACION",
             "INFO",
@@ -12465,50 +16343,14 @@ fn run_auto_sync_once(pool: &DbPool) -> AppResult<usize> {
         )
         .map_err(to_command_error)?;
     }
+    if !errors.is_empty() {
+        return Err(format!(
+            "Subida parcial: {} tabla(s) fallaron: {}",
+            errors.len(),
+            errors.join(" | ")
+        ));
+    }
     Ok(total)
-}
-
-fn update_sync_runtime_status(conn: &Connection, error: Option<&str>) -> Result<(), AppError> {
-    let now = current_sqlite_timestamp(conn)?;
-    if let Some(error) = error {
-        let error = error.chars().take(700).collect::<String>();
-        conn.execute(
-            "
-            INSERT INTO sync_runtime_status (id, ultimo_intento_at, ultimo_error_at, ultimo_error)
-            VALUES (1, ?1, ?1, ?2)
-            ON CONFLICT(id) DO UPDATE SET
-              ultimo_intento_at = excluded.ultimo_intento_at,
-              ultimo_error_at = excluded.ultimo_error_at,
-              ultimo_error = excluded.ultimo_error
-            ",
-            params![now, error],
-        )?;
-    } else {
-        conn.execute(
-            "
-            INSERT INTO sync_runtime_status (id, ultimo_intento_at, ultimo_exito_at, ultimo_error_at, ultimo_error)
-            VALUES (1, ?1, ?1, NULL, NULL)
-            ON CONFLICT(id) DO UPDATE SET
-              ultimo_intento_at = excluded.ultimo_intento_at,
-              ultimo_exito_at = excluded.ultimo_exito_at,
-              ultimo_error_at = NULL,
-              ultimo_error = NULL
-            ",
-            params![now],
-        )?;
-    }
-    Ok(())
-}
-
-fn record_sync_worker_status(pool: &DbPool, error: Option<&str>) {
-    match pool.get() {
-        Ok(conn) => {
-            if let Err(error) = update_sync_runtime_status(&conn, error) {
-                eprintln!("[sync-worker] no se pudo actualizar estado runtime: {error}");
-            }
-        }
-        Err(error) => eprintln!("[sync-worker] no se pudo obtener conexión para estado runtime: {error}"),
-    }
 }
 
 fn start_sync_worker(pool: DbPool) {
@@ -12561,59 +16403,6 @@ fn start_sync_worker(pool: DbPool) {
     });
 }
 
-fn normalize_supabase_url(url: &str) -> String {
-    url.trim()
-        .trim_end_matches('/')
-        .trim_end_matches("/rest/v1")
-        .trim_end_matches('/')
-        .to_string()
-}
-
-fn assert_supabase_config_values(url: &str, anon_key: &str) -> Result<(String, String), AppError> {
-    let url = normalize_supabase_url(url);
-    let anon_key = anon_key.trim().to_string();
-
-    if url.is_empty() || anon_key.is_empty() {
-        return Err(AppError::Validation("Project URL y Anon Public Key son obligatorios.".to_string()));
-    }
-    if !url.starts_with("https://") {
-        return Err(AppError::Validation("La URL de Supabase debe iniciar con https://.".to_string()));
-    }
-
-    Ok((url, anon_key))
-}
-
-fn supabase_request_builder(
-    client: &reqwest::blocking::Client,
-    endpoint: &str,
-    key: &str,
-) -> reqwest::blocking::RequestBuilder {
-    let builder = client.get(endpoint);
-    supabase_auth_builder(builder, key)
-}
-
-fn supabase_auth_builder(
-    builder: reqwest::blocking::RequestBuilder,
-    key: &str,
-) -> reqwest::blocking::RequestBuilder {
-    let builder = builder.header("apikey", key);
-    if key.starts_with("sb_publishable_") {
-        builder
-    } else {
-        builder.header("Authorization", format!("Bearer {key}"))
-    }
-}
-
-fn supabase_upsert_builder(
-    client: &reqwest::blocking::Client,
-    endpoint: &str,
-    key: &str,
-) -> reqwest::blocking::RequestBuilder {
-    supabase_auth_builder(client.post(endpoint), key)
-        .header("Content-Type", "application/json")
-        .header("Prefer", "resolution=merge-duplicates,return=representation")
-}
-
 fn get_supabase_config_from_conn(conn: &Connection) -> Result<Option<SupabaseConfig>, AppError> {
     conn.query_row(
         "
@@ -12653,33 +16442,76 @@ fn ensure_no_open_cash_sessions(conn: &Connection) -> AppResult<()> {
 }
 
 #[tauri::command]
-fn get_supabase_config(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn get_supabase_config(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
 ) -> AppResult<SupabaseConfig> {
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
-    require_superadmin_or_initial_setup(&conn, &state_sesion)?;
-    let config = get_supabase_config_from_conn(&conn)
+    let session_user = {
+        let sesion = state_sesion
+            .0
+            .lock()
+            .map_err(|_| "No se pudo leer la sesión actual.".to_string())?;
+        sesion.clone()
+    };
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de configuración de Supabase", move || {
+        get_supabase_config_blocking(pool, session_user)
+    })
+    .await
+}
+
+fn get_supabase_config_blocking(
+    pool: DbPool,
+    session_user: Option<Usuario>,
+) -> AppResult<SupabaseConfig> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    require_superadmin_or_initial_setup_user(&conn, session_user.as_ref())?;
+    Ok(get_supabase_config_from_conn(&conn)
         .map_err(to_command_error)?
         .unwrap_or(SupabaseConfig {
             url: String::new(),
             anon_key: String::new(),
             is_connected: false,
-        });
-    Ok(config)
+        }))
 }
 
 #[tauri::command]
-fn test_and_save_supabase_connect(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn test_and_save_supabase_connect(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     url: String,
     anon_key: String,
 ) -> AppResult<SupabaseConfig> {
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
-    require_superadmin_or_initial_setup(&conn, &state_sesion)?;
+    let session_user = {
+        let sesion = state_sesion
+            .0
+            .lock()
+            .map_err(|_| "No se pudo leer la sesión actual.".to_string())?;
+        sesion.clone()
+    };
+    let pool = state_db.0.clone();
+    run_blocking_task("La conexion a Supabase", move || {
+        test_and_save_supabase_connect_blocking(pool, session_user, url, anon_key)
+    })
+    .await
+}
 
-    let (url, anon_key) = assert_supabase_config_values(&url, &anon_key).map_err(to_command_error)?;
+fn test_and_save_supabase_connect_blocking(
+    pool: DbPool,
+    session_user: Option<Usuario>,
+    url: String,
+    anon_key: String,
+) -> AppResult<SupabaseConfig> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    require_superadmin_or_initial_setup_user(&conn, session_user.as_ref())?;
+    let (url, anon_key) =
+        assert_supabase_config_values(&url, &anon_key).map_err(to_command_error)?;
     let health_url = format!("{url}/rest/v1/sucursales?select=id&limit=1");
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(8))
@@ -12718,12 +16550,23 @@ fn test_and_save_supabase_connect(
 }
 
 #[tauri::command]
-fn disconnect_supabase(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn disconnect_supabase(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
 ) -> AppResult<()> {
     require_superadmin(&state_sesion)?;
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La desconexión de Supabase", move || {
+        disconnect_supabase_blocking(pool)
+    })
+    .await
+}
+
+fn disconnect_supabase_blocking(pool: DbPool) -> AppResult<()> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     conn.execute(
         "
         INSERT INTO supabase_config (id, url, anon_key, is_connected)
@@ -12741,26 +16584,38 @@ fn disconnect_supabase(
 }
 
 #[tauri::command]
-fn crear_respaldo_local(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn crear_respaldo_local(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
 ) -> AppResult<String> {
     require_superadmin(&state_sesion)?;
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("El respaldo local", move || {
+        crear_respaldo_local_blocking(pool)
+    })
+    .await
+}
+
+fn crear_respaldo_local_blocking(pool: DbPool) -> AppResult<String> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let backup = build_backup(&conn).map_err(to_command_error)?;
     let file_name = format!("ferre_pos_backup_{}.json", backup.generado_at);
     let path = backup_dir().map_err(to_command_error)?.join(file_name);
     let content = serde_json::to_string_pretty(&backup)
         .map_err(|error| format!("No se pudo serializar el respaldo: {error}"))?;
 
-    fs::write(&path, content).map_err(|error| format!("No se pudo guardar el respaldo: {error}"))?;
+    fs::write(&path, content)
+        .map_err(|error| format!("No se pudo guardar el respaldo: {error}"))?;
     Ok(path.to_string_lossy().to_string())
 }
 
 #[tauri::command]
-fn aplicar_respaldo_local(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn aplicar_respaldo_local(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     backup_json: String,
 ) -> AppResult<()> {
     require_superadmin(&state_sesion)?;
@@ -12768,20 +16623,42 @@ fn aplicar_respaldo_local(
         return Err("El archivo de respaldo está vacío.".to_string());
     }
 
+    let pool = state_db.0.clone();
+    run_blocking_task("La restauracion local", move || {
+        aplicar_respaldo_local_blocking(pool, backup_json)
+    })
+    .await
+}
+
+fn aplicar_respaldo_local_blocking(pool: DbPool, backup_json: String) -> AppResult<()> {
     let backup: BackupLocal = serde_json::from_str(&backup_json)
         .map_err(|error| format!("El archivo de respaldo no es válido: {error}"))?;
-    let mut conn = get_conn(&state_db).map_err(to_command_error)?;
+    let mut conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     ensure_no_open_cash_sessions(&conn)?;
     apply_backup_to_conn(&mut conn, backup).map_err(to_command_error)
 }
 
 #[tauri::command]
-fn sincronizar_hacia_nube(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn sincronizar_hacia_nube(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
 ) -> AppResult<SyncUploadResult> {
     require_superadmin(&state_sesion)?;
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La sincronizacion hacia la nube", move || {
+        sincronizar_hacia_nube_blocking(pool)
+    })
+    .await
+}
+
+fn sincronizar_hacia_nube_blocking(pool: DbPool) -> AppResult<SyncUploadResult> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     ensure_sync_uuids(&conn).map_err(to_command_error)?;
     let config = get_supabase_config_from_conn(&conn)
         .map_err(to_command_error)?
@@ -12802,7 +16679,16 @@ fn sincronizar_hacia_nube(
     let mut total_registros = 0;
 
     for (table, conflict_target, sql) in upload_plan {
-        let uploaded = upload_pending_batch_table(&conn, &client, &config, table, conflict_target, &sql)?;
+        let uploaded = upload_rows_batch_table(
+            &conn,
+            &client,
+            &config,
+            table,
+            conflict_target,
+            &sql,
+            AUTO_SYNC_BATCH_SIZE,
+            true,
+        )?;
         if uploaded > 0 {
             por_tabla.insert(table.to_string(), uploaded);
             total_registros += uploaded;
@@ -12818,12 +16704,23 @@ fn sincronizar_hacia_nube(
 }
 
 #[tauri::command]
-fn subir_base_local_completa_a_nube(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn subir_base_local_completa_a_nube(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
 ) -> AppResult<SyncUploadResult> {
     require_superadmin(&state_sesion)?;
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La subida completa a la nube", move || {
+        subir_base_local_completa_a_nube_blocking(pool)
+    })
+    .await
+}
+
+fn subir_base_local_completa_a_nube_blocking(pool: DbPool) -> AppResult<SyncUploadResult> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     ensure_sync_uuids(&conn).map_err(to_command_error)?;
     let config = get_supabase_config_from_conn(&conn)
         .map_err(to_command_error)?
@@ -12843,7 +16740,16 @@ fn subir_base_local_completa_a_nube(
     let mut total_registros = 0;
 
     for (table, conflict_target, sql) in upload_plan {
-        let uploaded = upload_pending_batch_table(&conn, &client, &config, table, conflict_target, &sql)?;
+        let uploaded = upload_rows_batch_table(
+            &conn,
+            &client,
+            &config,
+            table,
+            conflict_target,
+            &sql,
+            FULL_UPLOAD_BATCH_SIZE,
+            false,
+        )?;
         if uploaded > 0 {
             por_tabla.insert(table.to_string(), uploaded);
             total_registros += uploaded;
@@ -12859,12 +16765,30 @@ fn subir_base_local_completa_a_nube(
 }
 
 #[tauri::command]
-fn sincronizar_desde_nube(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn sincronizar_desde_nube(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
 ) -> AppResult<()> {
-    let mut conn = get_conn(&state_db).map_err(to_command_error)?;
-    require_superadmin_or_initial_setup(&conn, &state_sesion)?;
+    let session_user = {
+        let sesion = state_sesion
+            .0
+            .lock()
+            .map_err(|_| "No se pudo leer la sesión actual.".to_string())?;
+        sesion.clone()
+    };
+    let pool = state_db.0.clone();
+    run_blocking_task("La sincronizacion desde la nube", move || {
+        sincronizar_desde_nube_blocking(pool, session_user)
+    })
+    .await
+}
+
+fn sincronizar_desde_nube_blocking(pool: DbPool, session_user: Option<Usuario>) -> AppResult<()> {
+    let mut conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    require_superadmin_or_initial_setup_user(&conn, session_user.as_ref())?;
     ensure_no_open_cash_sessions(&conn)?;
     let config = get_supabase_config_from_conn(&conn)
         .map_err(to_command_error)?
@@ -12895,154 +16819,1135 @@ fn sincronizar_desde_nube(
 }
 
 #[tauri::command]
-fn cancelar_venta(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn cancelar_venta(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     venta_id: String,
     usuario_autorizo_id: String,
     usuario_autorizo_clave: String,
     motivo_cancelacion: String,
     fecha_cancelacion: String,
 ) -> AppResult<()> {
-    if venta_id.trim().is_empty() {
-        return Err("Falta el identificador de la venta.".to_string());
-    }
-    if usuario_autorizo_id.trim().is_empty()
-        || usuario_autorizo_clave.trim().is_empty()
-        || motivo_cancelacion.trim().is_empty()
-        || fecha_cancelacion.trim().is_empty()
-    {
-        return Err("La cancelación requiere usuario autorizador, contraseña/PIN, motivo y fecha.".to_string());
-    }
-
     let actor = current_session_user(&state_sesion)?;
-    let mut conn = get_conn(&state_db).map_err(to_command_error)?;
-    let tx = conn.transaction().map_err(AppError::from).map_err(to_command_error)?;
+    let input = CancelSaleInput {
+        sale_id: venta_id,
+        authorized_user_id: usuario_autorizo_id,
+        authorization_secret: usuario_autorizo_clave,
+        reason: motivo_cancelacion,
+        cancelled_at: fecha_cancelacion,
+    };
+    let pool = state_db.0.clone();
+    run_blocking_task("La cancelacion de venta", move || {
+        cancelar_venta_blocking(pool, actor, input)
+    })
+    .await
+}
 
-    let (_usuario_id, sucursal_id, metodo_pago, total, estado, cliente_id): (
-        String,
-        String,
-        String,
-        f64,
-        String,
-        Option<String>,
-    ) = tx
-        .query_row(
-            "SELECT usuario_id, sucursal_id, metodo_pago, total, estado, cliente_id FROM ventas WHERE id = ?1",
-            [&venta_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
-        )
+fn cancelar_venta_blocking(pool: DbPool, actor: Usuario, input: CancelSaleInput) -> AppResult<()> {
+    let mut conn = pool
+        .get()
         .map_err(AppError::from)
         .map_err(to_command_error)?;
+    let sale_actor = SaleActor {
+        id: actor.id,
+        branch_id: actor.sucursal_id,
+        role: actor.role,
+    };
+    cancel_sale_transaction(&mut conn, &sale_actor, input).map_err(to_command_error)
+}
 
-    if estado == "CANCELADA" {
-        return Err("La venta ya fue cancelada previamente.".to_string());
+fn validate_registrar_devolucion(input: &RegistrarDevolucionInput) -> AppResult<()> {
+    if input.id.trim().is_empty() || input.venta_id.trim().is_empty() {
+        return Err("Datos incompletos para registrar la devolución.".to_string());
     }
-    ensure_can_read_sucursal(&actor, &sucursal_id)?;
+    if input.usuario_solicito_id.trim().is_empty()
+        || input.usuario_autorizo_id.trim().is_empty()
+        || input.usuario_autorizo_clave.trim().is_empty()
+    {
+        return Err("La devolución requiere usuario solicitante y autorización.".to_string());
+    }
+    if input.motivo.trim().len() < 5 {
+        return Err("Captura un motivo de devolución más claro.".to_string());
+    }
+    if input.fecha.trim().is_empty() {
+        return Err("La devolución requiere fecha.".to_string());
+    }
+    if input.detalles.is_empty() {
+        return Err("Selecciona al menos un producto a devolver.".to_string());
+    }
+    let mut seen = HashSet::new();
+    for detalle in &input.detalles {
+        if detalle.id.trim().is_empty()
+            || detalle.detalle_venta_id.trim().is_empty()
+            || detalle.producto_id.trim().is_empty()
+        {
+            return Err("Hay un renglón de devolución incompleto.".to_string());
+        }
+        if !detalle.cantidad.is_finite() || detalle.cantidad <= 0.0 {
+            return Err("Todas las cantidades a devolver deben ser mayores a cero.".to_string());
+        }
+        if !seen.insert(detalle.detalle_venta_id.trim().to_string()) {
+            return Err("La devolución contiene el mismo producto/renglón duplicado. Agrúpalo en una sola línea.".to_string());
+        }
+    }
+    Ok(())
+}
 
-    let factura_estado: Option<String> = tx
+#[tauri::command]
+async fn registrar_devolucion(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    devolucion: RegistrarDevolucionInput,
+) -> AppResult<()> {
+    validate_registrar_devolucion(&devolucion)?;
+    let actor = require_admin_or_superadmin(&state_sesion)?;
+    if actor.id != devolucion.usuario_solicito_id {
+        return Err("No puedes registrar devoluciones a nombre de otro usuario.".to_string());
+    }
+
+    let pool = state_db.0.clone();
+    run_blocking_task("El registro de devolucion", move || {
+        registrar_devolucion_blocking(pool, actor, devolucion)
+    })
+    .await
+}
+
+fn registrar_devolucion_blocking(
+    pool: DbPool,
+    actor: Usuario,
+    devolucion: RegistrarDevolucionInput,
+) -> AppResult<()> {
+    let mut conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let tx = conn
+        .transaction()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    ensure_active_user_tx(&tx, &actor.id)?;
+
+    let (sucursal_id, metodo_pago, estado, cliente_id): (String, String, String, Option<String>) =
+        tx.query_row(
+            "SELECT sucursal_id, metodo_pago, estado, cliente_id FROM ventas WHERE id = ?1",
+            [&devolucion.venta_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .map_err(|_| "No se encontró la venta indicada.".to_string())?;
+    ensure_can_read_sucursal(&actor, &sucursal_id)?;
+    if estado != "COMPLETADA" {
+        return Err("Solo se pueden devolver productos de ventas completadas.".to_string());
+    }
+
+    let autorizador = get_active_usuario_by_id(&tx, &devolucion.usuario_autorizo_id)?;
+    ensure_admin_or_superadmin(&autorizador)?;
+    if !is_superadmin(&autorizador) && autorizador.sucursal_id != sucursal_id {
+        return Err(
+            "El ADMIN autorizador solo puede aprobar devoluciones de su sucursal.".to_string(),
+        );
+    }
+    let autorizador_password: String = tx
         .query_row(
-            "SELECT estado FROM facturas_emitidas WHERE venta_id = ?1 ORDER BY fecha_emision DESC LIMIT 1",
-            [&venta_id],
+            "SELECT password_hash FROM usuarios WHERE id = ?1 AND eliminado = 0 AND COALESCE(activo, 1) = 1",
+            [&devolucion.usuario_autorizo_id],
             |row| row.get(0),
         )
-        .optional()
         .map_err(AppError::from)
         .map_err(to_command_error)?;
-    if matches!(factura_estado.as_deref(), Some("TIMBRADA")) {
-        return Err("No puedes cancelar una venta con factura TIMBRADA. Primero cancela el CFDI ante el SAT/PAC.".to_string());
-    }
-
-    let (usuario_autorizo_role, usuario_autorizo_sucursal_id, usuario_autorizo_password): (String, String, String) = tx
-        .query_row(
-            "SELECT role, sucursal_id, password_hash FROM usuarios WHERE id = ?1 AND eliminado = 0",
-            [&usuario_autorizo_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .map_err(AppError::from)
-        .map_err(to_command_error)?;
-
-    if !matches!(usuario_autorizo_role.as_str(), "ADMIN" | "SUPERADMIN") {
-        return Err("Solo un ADMIN o SUPERADMIN puede autorizar cancelaciones.".to_string());
-    }
-    if usuario_autorizo_role != "SUPERADMIN" && usuario_autorizo_sucursal_id != sucursal_id {
-        return Err("El ADMIN autorizador solo puede cancelar ventas de su propia sucursal.".to_string());
-    }
     let password_ok = verify_password_and_migrate(
         &tx,
-        &usuario_autorizo_id,
-        &usuario_autorizo_clave,
-        &usuario_autorizo_password,
+        &devolucion.usuario_autorizo_id,
+        &devolucion.usuario_autorizo_clave,
+        &autorizador_password,
     )
     .map_err(to_command_error)?;
     if !password_ok {
         return Err("Contraseña/PIN de autorización inválido.".to_string());
     }
 
-    let caja_id: String = tx
-        .query_row(
-            "
-            SELECT id
-            FROM cajas_sesiones
-            WHERE sucursal_id = ?1
-              AND usuario_id = ?2
-              AND estado = 'ABIERTA'
-            ORDER BY fecha_apertura DESC
-            LIMIT 1
-            ",
-            params![&sucursal_id, &actor.id],
-            |row| row.get(0),
+    let caja_id = if metodo_pago == "EFECTIVO" {
+        Some(
+            tx.query_row(
+                "
+                SELECT id
+                FROM cajas_sesiones
+                WHERE sucursal_id = ?1 AND usuario_id = ?2 AND estado = 'ABIERTA'
+                ORDER BY fecha_apertura DESC
+                LIMIT 1
+                ",
+                params![&sucursal_id, &actor.id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?
+            .ok_or_else(|| {
+                "No se puede devolver efectivo sin caja ABIERTA del usuario en sesión.".to_string()
+            })?,
         )
-        .optional()
-        .map_err(AppError::from)
-        .map_err(to_command_error)?
-        .ok_or_else(|| "No se puede cancelar una venta sin caja ABIERTA para el usuario en sesión.".to_string())?;
+    } else {
+        None
+    };
 
-    let affected_venta = tx.execute(
+    let mut total_centavos = 0_i64;
+    let mut detalles_calculados: Vec<(String, String, String, String, f64, f64, f64, bool)> =
+        Vec::new();
+    for detalle in &devolucion.detalles {
+        let (venta_id, producto_id, cantidad_vendida, precio, costo): (
+            String,
+            String,
+            f64,
+            f64,
+            f64,
+        ) = tx
+            .query_row(
+                "
+                SELECT venta_id, producto_id, cantidad, precio_venta_pactado, costo_unitario_pactado
+                FROM detalle_ventas
+                WHERE id = ?1 AND venta_id = ?2 AND producto_id = ?3
+                ",
+                params![
+                    &detalle.detalle_venta_id,
+                    &devolucion.venta_id,
+                    &detalle.producto_id
+                ],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .map_err(|_| {
+                "Uno de los productos no pertenece a la venta seleccionada.".to_string()
+            })?;
+        if !cantidad_vendida.is_finite()
+            || cantidad_vendida <= 0.0
+            || !precio.is_finite()
+            || precio < 0.0
+        {
+            return Err(
+                "La venta contiene datos inválidos para procesar la devolución.".to_string(),
+            );
+        }
+
+        let cantidad_devuelta: f64 = tx
+            .query_row(
+                "
+                SELECT COALESCE(SUM(dd.cantidad), 0)
+                FROM detalle_devoluciones dd
+                INNER JOIN devoluciones d ON d.id = dd.devolucion_id
+                WHERE dd.detalle_venta_id = ?1
+                  AND d.estado = 'REGISTRADA'
+                  AND d.eliminado = 0
+                  AND dd.eliminado = 0
+                ",
+                [&detalle.detalle_venta_id],
+                |row| row.get(0),
+            )
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+
+        if round_money(cantidad_devuelta + detalle.cantidad) > round_money(cantidad_vendida) {
+            return Err(
+                "La cantidad a devolver supera la cantidad vendida o ya devuelta.".to_string(),
+            );
+        }
+
+        total_centavos = total_centavos
+            .checked_add(money_to_cents(detalle.cantidad * precio))
+            .ok_or_else(|| "El total de la devolución excede el límite permitido.".to_string())?;
+        detalles_calculados.push((
+            detalle.id.clone(),
+            detalle.detalle_venta_id.clone(),
+            venta_id,
+            producto_id,
+            detalle.cantidad,
+            round_money(precio),
+            round_money(costo),
+            detalle.reintegrar_stock,
+        ));
+    }
+
+    let total_devuelto = cents_to_money(total_centavos);
+    if !total_devuelto.is_finite() || total_devuelto <= 0.0 {
+        return Err("La devolución tiene un total inválido.".to_string());
+    }
+    tx.execute(
         "
-        UPDATE ventas
-        SET estado = 'CANCELADA',
-            usuario_autorizo_cancelacion_id = ?2,
-            motivo_cancelacion = ?3,
-            fecha_cancelacion = ?4,
-            sincronizado = 0,
-            updated_at = datetime('now')
-        WHERE id = ?1
-          AND estado = 'COMPLETADA'
+        INSERT INTO devoluciones (
+            id, venta_id, sucursal_id, usuario_solicito_id, usuario_autorizo_id,
+            motivo, fecha, total_devuelto, metodo_pago_original, estado,
+            sync_uuid, sincronizado, updated_at, eliminado
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'REGISTRADA', ?10, 0, datetime('now'), 0)
         ",
         params![
-            venta_id,
-            usuario_autorizo_id,
-            motivo_cancelacion,
-            fecha_cancelacion
+            devolucion.id,
+            devolucion.venta_id,
+            sucursal_id,
+            devolucion.usuario_solicito_id,
+            devolucion.usuario_autorizo_id,
+            normalize_plain_trim(&devolucion.motivo),
+            devolucion.fecha,
+            total_devuelto,
+            metodo_pago,
+            generate_uuid_like()
         ],
     )
-        .map_err(|error| map_write_error(error, "venta"))
+    .map_err(|error| map_write_error(error, "devolución"))
+    .map_err(to_command_error)?;
+
+    for (
+        detalle_id,
+        detalle_venta_id,
+        venta_id,
+        producto_id,
+        cantidad,
+        precio,
+        costo,
+        reintegrar_stock,
+    ) in detalles_calculados
+    {
+        tx.execute(
+            "
+            INSERT INTO detalle_devoluciones (
+                id, devolucion_id, detalle_venta_id, venta_id, producto_id, sucursal_id,
+                cantidad, precio_venta_pactado, costo_unitario_pactado, reintegrar_stock,
+                sync_uuid, sincronizado, updated_at, eliminado
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, datetime('now'), 0)
+            ",
+            params![
+                detalle_id,
+                devolucion.id,
+                detalle_venta_id,
+                venta_id,
+                producto_id,
+                sucursal_id,
+                cantidad,
+                precio,
+                costo,
+                if reintegrar_stock { 1 } else { 0 },
+                generate_uuid_like()
+            ],
+        )
+        .map_err(|error| map_write_error(error, "detalle de devolución"))
         .map_err(to_command_error)?;
-    if affected_venta != 1 {
-        return Err("La venta cambió de estado antes de cancelar. Actualiza e intenta de nuevo.".to_string());
+
+        let estado_trazabilidad = if reintegrar_stock {
+            "DISPONIBLE"
+        } else {
+            "GARANTIA"
+        };
+        actualizar_trazabilidad_devolucion(
+            &tx,
+            &producto_id,
+            &sucursal_id,
+            cantidad,
+            &devolucion.venta_id,
+            &devolucion.usuario_autorizo_id,
+            estado_trazabilidad,
+            Some("DEVOLUCION"),
+            Some(&devolucion.id),
+        )
+        .map_err(to_command_error)?;
+
+        if reintegrar_stock {
+            tx.execute(
+                "
+                INSERT INTO inventario_sucursal (
+                    producto_id, sucursal_id, stock, stock_minimo, costo_promedio,
+                    eliminado, sincronizado, updated_at
+                )
+                VALUES (?1, ?2, ?3, 0, ?4, 0, 0, datetime('now'))
+                ON CONFLICT(producto_id, sucursal_id) DO UPDATE SET
+                  stock = inventario_sucursal.stock + excluded.stock,
+                  eliminado = 0,
+                  sincronizado = 0,
+                  updated_at = datetime('now')
+                ",
+                params![producto_id, sucursal_id, cantidad, costo],
+            )
+            .map_err(|error| map_write_error(error, "inventario"))
+            .map_err(to_command_error)?;
+
+            insertar_movimiento_inventario(
+                &tx,
+                &producto_id,
+                &sucursal_id,
+                "CANCELACION_VENTA",
+                "DEVOLUCION",
+                &devolucion.id,
+                cantidad,
+                Some(costo),
+                Some(&devolucion.usuario_autorizo_id),
+                &devolucion.fecha,
+            )
+            .map_err(to_command_error)?;
+        }
     }
+
+    if metodo_pago == "EFECTIVO" {
+        if let Some(sesion_id) = caja_id {
+            tx.execute(
+                "
+                INSERT INTO caja_movimientos (
+                    id, sesion_id, tipo, monto, motivo, afecta_efectivo,
+                    sync_uuid, sincronizado, updated_at
+                ) VALUES (?1, ?2, 'EGRESO', ?3, ?4, 1, ?5, 0, datetime('now'))
+                ",
+                params![
+                    format!("DEVOLUCION-{}", devolucion.id),
+                    sesion_id,
+                    total_devuelto,
+                    format!(
+                        "DEVOLUCIÓN PARCIAL EN VENTA #{} - {}",
+                        devolucion.venta_id,
+                        normalize_plain_trim(&devolucion.motivo)
+                    ),
+                    generate_uuid_like()
+                ],
+            )
+            .map_err(|error| map_write_error(error, "movimiento de caja"))
+            .map_err(to_command_error)?;
+        }
+    } else if metodo_pago == "CREDITO" {
+        if let Some(cid) = cliente_id {
+            credit::decrease_customer_debt(
+                &tx,
+                &cid,
+                total_devuelto,
+                "la devolución de la venta a crédito",
+            )
+            .map_err(to_command_error)?;
+        } else {
+            return Err(
+                "La venta a crédito no tiene cliente asociado para aplicar la devolución."
+                    .to_string(),
+            );
+        }
+    }
+
+    registrar_bitacora_tx(
+        &tx,
+        "devolucion",
+        &devolucion.id,
+        "REGISTRAR_DEVOLUCION",
+        "Se registró una devolución de venta.",
+        &devolucion.usuario_autorizo_id,
+        Some(&sucursal_id),
+        &format!(
+            "{{\"venta_id\":\"{}\",\"total_devuelto\":{:.2}}}",
+            devolucion.venta_id, total_devuelto
+        ),
+    )
+    .map_err(to_command_error)?;
+
+    tx.commit()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_devoluciones(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    venta_id: Option<String>,
+) -> AppResult<Vec<DevolucionResumen>> {
+    let user = require_admin_or_superadmin(&state_sesion)?;
+    let sucursal_id = scoped_sucursal_for_read(&user, None);
+    let venta_id = venta_id.and_then(|v| normalize_filter(&Some(v)));
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de devoluciones", move || {
+        get_devoluciones_blocking(pool, sucursal_id, venta_id)
+    })
+    .await
+}
+
+fn get_devoluciones_blocking(
+    pool: DbPool,
+    sucursal_id: Option<String>,
+    venta_id: Option<String>,
+) -> AppResult<Vec<DevolucionResumen>> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let mut sql = String::from(
+        "
+        SELECT d.id, d.venta_id, d.sucursal_id, s.nombre, d.usuario_solicito_id, us.nombre,
+               d.usuario_autorizo_id, ua.nombre, d.motivo, d.fecha, d.total_devuelto,
+               d.metodo_pago_original, d.estado
+        FROM devoluciones d
+        INNER JOIN sucursales s ON s.id = d.sucursal_id
+        INNER JOIN usuarios us ON us.id = d.usuario_solicito_id
+        INNER JOIN usuarios ua ON ua.id = d.usuario_autorizo_id
+        WHERE d.eliminado = 0
+        ",
+    );
+    let mut params_vec: Vec<String> = Vec::new();
+    if let Some(value) = sucursal_id {
+        sql.push_str(" AND d.sucursal_id = ?");
+        params_vec.push(value);
+    }
+    if let Some(value) = venta_id {
+        sql.push_str(" AND d.venta_id = ?");
+        params_vec.push(value);
+    }
+    sql.push_str(" ORDER BY d.fecha DESC LIMIT 200");
+
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let rows = stmt
+        .query_map(params_from_iter(params_vec.iter()), |row| {
+            map_devolucion_resumen(row)
+        })
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let mut devoluciones = Vec::new();
+    for row in rows {
+        devoluciones.push(row.map_err(AppError::from).map_err(to_command_error)?);
+    }
+    Ok(devoluciones)
+}
+
+#[tauri::command]
+async fn get_detalle_devolucion(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    devolucion_id: String,
+) -> AppResult<Vec<DetalleDevolucionResumen>> {
+    let user = require_admin_or_superadmin(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de detalle de devolucion", move || {
+        get_detalle_devolucion_blocking(pool, user, devolucion_id)
+    })
+    .await
+}
+
+fn get_detalle_devolucion_blocking(
+    pool: DbPool,
+    user: Usuario,
+    devolucion_id: String,
+) -> AppResult<Vec<DetalleDevolucionResumen>> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let sucursal_id: String = conn
+        .query_row(
+            "SELECT sucursal_id FROM devoluciones WHERE id = ?1 AND eliminado = 0",
+            [&devolucion_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| "No se encontró la devolución indicada.".to_string())?;
+    ensure_can_read_sucursal(&user, &sucursal_id)?;
+
+    let mut stmt = conn
+        .prepare(
+            "
+            SELECT dd.id, dd.devolucion_id, dd.detalle_venta_id, dd.producto_id,
+                   p.descripcion, p.marca, dd.cantidad, dd.precio_venta_pactado,
+                   dd.cantidad * dd.precio_venta_pactado, dd.reintegrar_stock
+            FROM detalle_devoluciones dd
+            INNER JOIN productos p ON p.id = dd.producto_id
+            WHERE dd.devolucion_id = ?1 AND dd.eliminado = 0
+            ORDER BY p.descripcion
+            ",
+        )
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let rows = stmt
+        .query_map([devolucion_id], |row| map_detalle_devolucion_resumen(row))
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let mut detalles = Vec::new();
+    for row in rows {
+        detalles.push(row.map_err(AppError::from).map_err(to_command_error)?);
+    }
+    Ok(detalles)
+}
+
+fn map_devolucion_resumen(row: &rusqlite::Row<'_>) -> rusqlite::Result<DevolucionResumen> {
+    Ok(DevolucionResumen {
+        id: row.get(0)?,
+        venta_id: row.get(1)?,
+        sucursal_id: row.get(2)?,
+        sucursal_nombre: row.get(3)?,
+        usuario_solicito_id: row.get(4)?,
+        usuario_solicito_nombre: row.get(5)?,
+        usuario_autorizo_id: row.get(6)?,
+        usuario_autorizo_nombre: row.get(7)?,
+        motivo: row.get(8)?,
+        fecha: row.get(9)?,
+        total_devuelto: row.get(10)?,
+        metodo_pago_original: row.get(11)?,
+        estado: row.get(12)?,
+    })
+}
+
+fn map_detalle_devolucion_resumen(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<DetalleDevolucionResumen> {
+    Ok(DetalleDevolucionResumen {
+        id: row.get(0)?,
+        devolucion_id: row.get(1)?,
+        detalle_venta_id: row.get(2)?,
+        producto_id: row.get(3)?,
+        descripcion: row.get(4)?,
+        marca: row.get(5)?,
+        cantidad: row.get(6)?,
+        precio_venta_pactado: row.get(7)?,
+        total: row.get(8)?,
+        reintegrar_stock: row.get::<_, i64>(9)? != 0,
+    })
+}
+
+#[tauri::command]
+async fn registrar_garantia(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    garantia: warranties::RegisterWarrantyInput,
+) -> AppResult<()> {
+    let actor = require_admin_or_superadmin(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("El registro de garantia", move || {
+        warranties::register(pool, actor.id, garantia).map_err(to_command_error)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn resolver_garantia(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    input: warranties::ResolveWarrantyInput,
+) -> AppResult<()> {
+    let actor = require_admin_or_superadmin(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La resolucion de garantia", move || {
+        warranties::resolve(pool, actor.id, input).map_err(to_command_error)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn get_garantias(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+) -> AppResult<Vec<warranties::WarrantySummary>> {
+    let actor = require_admin_or_superadmin(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de garantias", move || {
+        warranties::list(pool, actor.id).map_err(to_command_error)
+    })
+    .await
+}
+
+fn validate_apartado_detalles(detalles: &[ApartadoDetalleInput]) -> AppResult<()> {
+    if detalles.is_empty() {
+        return Err("Agrega al menos un producto al apartado.".to_string());
+    }
+    let mut seen = HashSet::new();
+    for detalle in detalles {
+        if detalle.id.trim().is_empty() || detalle.producto_id.trim().is_empty() {
+            return Err("Hay un producto incompleto en el apartado.".to_string());
+        }
+        if !detalle.cantidad.is_finite() || detalle.cantidad <= 0.0 {
+            return Err("Las cantidades del apartado deben ser mayores a cero.".to_string());
+        }
+        if !seen.insert(detalle.producto_id.trim().to_string()) {
+            return Err(
+                "El apartado contiene productos duplicados. Agrúpalos en una sola línea."
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn caja_abierta_id_for_user(
+    tx: &Transaction<'_>,
+    usuario_id: &str,
+    sucursal_id: &str,
+) -> AppResult<String> {
+    tx.query_row(
+        "
+        SELECT id
+        FROM cajas_sesiones
+        WHERE usuario_id = ?1 AND sucursal_id = ?2 AND estado = 'ABIERTA'
+        ORDER BY fecha_apertura DESC
+        LIMIT 1
+        ",
+        params![usuario_id, sucursal_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(AppError::from)
+    .map_err(to_command_error)?
+    .ok_or_else(|| "Necesitas una caja ABIERTA para registrar este movimiento.".to_string())
+}
+
+#[tauri::command]
+async fn crear_apartado(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    apartado: CrearApartadoInput,
+) -> AppResult<()> {
+    validate_apartado_detalles(&apartado.detalles)?;
+    if apartado.id.trim().is_empty()
+        || apartado.sucursal_id.trim().is_empty()
+        || apartado.usuario_id.trim().is_empty()
+        || apartado.fecha.trim().is_empty()
+    {
+        return Err("Datos incompletos para crear apartado.".to_string());
+    }
+    let anticipo =
+        normalize_money(apartado.anticipo, "El anticipo", true).map_err(to_command_error)?;
+    let actor = require_admin_or_superadmin(&state_sesion)?;
+    if actor.id != apartado.usuario_id {
+        return Err("No puedes crear apartados a nombre de otro usuario.".to_string());
+    }
+    ensure_can_read_sucursal(&actor, &apartado.sucursal_id)?;
+
+    let pool = state_db.0.clone();
+    run_blocking_task("La creacion de apartado", move || {
+        crear_apartado_blocking(pool, actor, apartado, anticipo)
+    })
+    .await
+}
+
+fn crear_apartado_blocking(
+    pool: DbPool,
+    actor: Usuario,
+    apartado: CrearApartadoInput,
+    anticipo: f64,
+) -> AppResult<()> {
+    let mut conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let tx = conn
+        .transaction()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    ensure_active_user_tx(&tx, &actor.id)?;
+    if let Some(cliente_id) = apartado
+        .cliente_id
+        .as_ref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        let exists: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM clientes WHERE id = ?1 AND eliminado = 0",
+                [cliente_id],
+                |row| row.get(0),
+            )
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        if exists == 0 {
+            return Err("El cliente seleccionado no existe.".to_string());
+        }
+    } else if apartado
+        .cliente_nombre_rapido
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .is_empty()
+    {
+        return Err("Selecciona un cliente o captura un nombre para el apartado.".to_string());
+    }
+
+    let mut detalles_calculados: Vec<(String, String, f64, f64, f64)> = Vec::new();
+    let mut total_centavos = 0_i64;
+    for detalle in &apartado.detalles {
+        let (precio, costo): (f64, f64) = tx
+            .query_row(
+                "
+                SELECT COALESCE(NULLIF(i.precio_venta, 0), p.precio_venta),
+                       COALESCE(NULLIF(i.costo_promedio, 0), NULLIF(p.costo_promedio, 0), p.precio_costo)
+                FROM productos p
+                INNER JOIN inventario_sucursal i ON i.producto_id = p.id
+                WHERE p.id = ?1 AND i.sucursal_id = ?2 AND p.eliminado = 0 AND i.eliminado = 0
+                ",
+                params![detalle.producto_id, apartado.sucursal_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|_| format!("El producto {} no existe en el inventario de la sucursal.", detalle.producto_id))?;
+        let affected = tx
+            .execute(
+                "
+                UPDATE inventario_sucursal
+                SET stock = stock - ?1,
+                    sincronizado = 0,
+                    updated_at = datetime('now')
+                WHERE producto_id = ?2 AND sucursal_id = ?3 AND stock >= ?1
+                ",
+                params![detalle.cantidad, detalle.producto_id, apartado.sucursal_id],
+            )
+            .map_err(|error| map_write_error(error, "inventario"))
+            .map_err(to_command_error)?;
+        if affected != 1 {
+            return Err(format!(
+                "Stock insuficiente para apartar el producto {}.",
+                detalle.producto_id
+            ));
+        }
+        traceability::reserve_for_layaway(
+            &tx,
+            &detalle.producto_id,
+            &apartado.sucursal_id,
+            detalle.cantidad,
+            &apartado.id,
+            &apartado.usuario_id,
+        )
+        .map_err(to_command_error)?;
+        total_centavos = total_centavos
+            .checked_add(money_to_cents(detalle.cantidad * precio))
+            .ok_or_else(|| "El total del apartado excede el límite permitido.".to_string())?;
+        detalles_calculados.push((
+            detalle.id.clone(),
+            detalle.producto_id.clone(),
+            detalle.cantidad,
+            round_money(precio),
+            round_money(costo),
+        ));
+    }
+    let total = cents_to_money(total_centavos);
+    if anticipo > total {
+        return Err("El anticipo no puede ser mayor al total del apartado.".to_string());
+    }
+    let saldo = round_money(total - anticipo);
 
     tx.execute(
         "
-        UPDATE facturas_emitidas
-        SET estado = 'CANCELADA',
-            sincronizado = 0,
-            updated_at = datetime('now')
-        WHERE venta_id = ?1
-          AND estado = 'PENDIENTE'
+        INSERT INTO apartados (
+            id, cliente_id, cliente_nombre_rapido, sucursal_id, usuario_id, fecha,
+            fecha_vencimiento, total, anticipo_total, saldo_pendiente, estado,
+            sync_uuid, sincronizado, updated_at, eliminado
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'ABIERTO', ?11, 0, datetime('now'), 0)
         ",
-        [&venta_id],
+        params![
+            apartado.id,
+            apartado
+                .cliente_id
+                .as_ref()
+                .map(|value| value.trim())
+                .filter(|value| !value.is_empty()),
+            normalize_title_trim(apartado.cliente_nombre_rapido.as_deref().unwrap_or("")),
+            apartado.sucursal_id,
+            apartado.usuario_id,
+            apartado.fecha,
+            apartado.fecha_vencimiento,
+            total,
+            anticipo,
+            saldo,
+            generate_uuid_like()
+        ],
     )
-    .map_err(|error| map_write_error(error, "factura"))
+    .map_err(|error| map_write_error(error, "apartado"))
     .map_err(to_command_error)?;
 
-    let mut stmt = tx
-        .prepare("SELECT producto_id, cantidad, costo_unitario_pactado FROM detalle_ventas WHERE venta_id = ?1")
+    for (detalle_id, producto_id, cantidad, precio, costo) in detalles_calculados {
+        tx.execute(
+            "
+            INSERT INTO detalle_apartados (
+                id, apartado_id, producto_id, sucursal_id, cantidad, precio_venta_pactado,
+                costo_unitario_pactado, sync_uuid, sincronizado, updated_at, eliminado
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, datetime('now'), 0)
+            ",
+            params![
+                detalle_id,
+                apartado.id,
+                producto_id,
+                apartado.sucursal_id,
+                cantidad,
+                precio,
+                costo,
+                generate_uuid_like()
+            ],
+        )
+        .map_err(|error| map_write_error(error, "detalle de apartado"))
+        .map_err(to_command_error)?;
+        insertar_movimiento_inventario(
+            &tx,
+            &producto_id,
+            &apartado.sucursal_id,
+            "AJUSTE_SALIDA",
+            "APARTADO",
+            &apartado.id,
+            -cantidad,
+            Some(costo),
+            Some(&apartado.usuario_id),
+            &apartado.fecha,
+        )
+        .map_err(to_command_error)?;
+    }
+
+    if anticipo > 0.0 {
+        let sesion_id = caja_abierta_id_for_user(&tx, &apartado.usuario_id, &apartado.sucursal_id)?;
+        let movimiento_id = format!("APARTADO-PAGO-{}", apartado.id);
+        tx.execute(
+            "
+            INSERT INTO caja_movimientos (
+                id, sesion_id, tipo, monto, motivo, afecta_efectivo,
+                sync_uuid, sincronizado, updated_at
+            ) VALUES (?1, ?2, 'INGRESO', ?3, ?4, 1, ?5, 0, datetime('now'))
+            ",
+            params![
+                movimiento_id,
+                sesion_id,
+                anticipo,
+                format!("ANTICIPO DE APARTADO #{}", apartado.id),
+                generate_uuid_like()
+            ],
+        )
+        .map_err(|error| map_write_error(error, "movimiento de caja"))
+        .map_err(to_command_error)?;
+        tx.execute(
+            "
+            INSERT INTO apartados_pagos (
+                id, apartado_id, sucursal_id, usuario_id, fecha, monto, metodo_pago,
+                caja_movimiento_id, sync_uuid, sincronizado, updated_at, eliminado
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'EFECTIVO', ?7, ?8, 0, datetime('now'), 0)
+            ",
+            params![
+                format!("PAGO-{}", apartado.id),
+                apartado.id,
+                apartado.sucursal_id,
+                apartado.usuario_id,
+                apartado.fecha,
+                anticipo,
+                movimiento_id,
+                generate_uuid_like()
+            ],
+        )
+        .map_err(|error| map_write_error(error, "pago de apartado"))
+        .map_err(to_command_error)?;
+    }
+
+    registrar_bitacora_tx(
+        &tx,
+        "apartado",
+        &apartado.id,
+        "CREAR_APARTADO",
+        "Se creó un apartado y se reservó inventario.",
+        &apartado.usuario_id,
+        Some(&apartado.sucursal_id),
+        &format!("{{\"total\":{:.2},\"anticipo\":{:.2}}}", total, anticipo),
+    )
+    .map_err(to_command_error)?;
+    tx.commit()
         .map_err(AppError::from)
         .map_err(to_command_error)?;
-    let iter = stmt
-        .query_map([&venta_id], |row| {
+    Ok(())
+}
+
+#[tauri::command]
+async fn registrar_pago_apartado(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    pago: PagoApartadoInput,
+) -> AppResult<()> {
+    if pago.id.trim().is_empty()
+        || pago.apartado_id.trim().is_empty()
+        || pago.usuario_id.trim().is_empty()
+        || pago.fecha.trim().is_empty()
+    {
+        return Err("Datos incompletos para registrar el pago del apartado.".to_string());
+    }
+    let monto = normalize_money(pago.monto, "El pago", false).map_err(to_command_error)?;
+    let metodo = normalize_upper_trim(&pago.metodo_pago);
+    if !matches!(metodo.as_str(), "EFECTIVO" | "TARJETA" | "TRANSFERENCIA") {
+        return Err("Método de pago inválido para apartado.".to_string());
+    }
+    let actor = require_admin_or_superadmin(&state_sesion)?;
+    if actor.id != pago.usuario_id {
+        return Err("No puedes registrar pagos a nombre de otro usuario.".to_string());
+    }
+
+    let pool = state_db.0.clone();
+    run_blocking_task("El pago de apartado", move || {
+        registrar_pago_apartado_blocking(pool, actor, pago, monto, metodo)
+    })
+    .await
+}
+
+fn registrar_pago_apartado_blocking(
+    pool: DbPool,
+    actor: Usuario,
+    pago: PagoApartadoInput,
+    monto: f64,
+    metodo: String,
+) -> AppResult<()> {
+    let mut conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let tx = conn
+        .transaction()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    ensure_active_user_tx(&tx, &actor.id)?;
+    let (sucursal_id, saldo_actual, estado): (String, f64, String) = tx
+        .query_row(
+            "SELECT sucursal_id, saldo_pendiente, estado FROM apartados WHERE id = ?1 AND eliminado = 0",
+            [&pago.apartado_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|_| "No se encontró el apartado.".to_string())?;
+    ensure_can_read_sucursal(&actor, &sucursal_id)?;
+    if estado != "ABIERTO" {
+        return Err("Solo puedes registrar pagos en apartados abiertos.".to_string());
+    }
+    if round_money(monto) > round_money(saldo_actual) {
+        return Err("El pago no puede ser mayor al saldo pendiente.".to_string());
+    }
+    let sesion_id = caja_abierta_id_for_user(&tx, &pago.usuario_id, &sucursal_id)?;
+    let movimiento_id = format!("APARTADO-PAGO-{}", pago.id);
+    tx.execute(
+        "
+        INSERT INTO caja_movimientos (
+            id, sesion_id, tipo, monto, motivo, afecta_efectivo,
+            sync_uuid, sincronizado, updated_at
+        ) VALUES (?1, ?2, 'INGRESO', ?3, ?4, ?5, ?6, 0, datetime('now'))
+        ",
+        params![
+            movimiento_id,
+            sesion_id,
+            monto,
+            format!("PAGO DE APARTADO #{}", pago.apartado_id),
+            if metodo == "EFECTIVO" { 1 } else { 0 },
+            generate_uuid_like()
+        ],
+    )
+    .map_err(|error| map_write_error(error, "movimiento de caja"))
+    .map_err(to_command_error)?;
+    tx.execute(
+        "
+        INSERT INTO apartados_pagos (
+            id, apartado_id, sucursal_id, usuario_id, fecha, monto, metodo_pago,
+            caja_movimiento_id, sync_uuid, sincronizado, updated_at, eliminado
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, datetime('now'), 0)
+        ",
+        params![
+            pago.id,
+            pago.apartado_id,
+            sucursal_id,
+            pago.usuario_id,
+            pago.fecha,
+            monto,
+            metodo,
+            movimiento_id,
+            generate_uuid_like()
+        ],
+    )
+    .map_err(|error| map_write_error(error, "pago de apartado"))
+    .map_err(to_command_error)?;
+    let affected = tx
+        .execute(
+            "
+        UPDATE apartados
+        SET anticipo_total = ROUND(anticipo_total + ?1, 2),
+            saldo_pendiente = ROUND(saldo_pendiente - ?1, 2),
+            sincronizado = 0,
+            updated_at = datetime('now')
+        WHERE id = ?2 AND estado = 'ABIERTO'
+        ",
+            params![monto, pago.apartado_id],
+        )
+        .map_err(|error| map_write_error(error, "apartado"))
+        .map_err(to_command_error)?;
+    if affected != 1 {
+        return Err("No se pudo actualizar el saldo del apartado.".to_string());
+    }
+    registrar_bitacora_tx(
+        &tx,
+        "APARTADO",
+        &pago.apartado_id,
+        "REGISTRAR_PAGO",
+        "Se registró un pago de apartado.",
+        &pago.usuario_id,
+        Some(&sucursal_id),
+        &format!(
+            "{{\"monto\":{:.2},\"metodo_pago\":\"{}\"}}",
+            monto,
+            metodo.replace('"', "")
+        ),
+    )
+    .map_err(to_command_error)?;
+    tx.commit()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn cancelar_apartado(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    input: CancelarApartadoInput,
+) -> AppResult<()> {
+    let motivo = normalize_plain_trim(&input.motivo);
+    if input.apartado_id.trim().is_empty()
+        || input.usuario_id.trim().is_empty()
+        || input.fecha.trim().is_empty()
+    {
+        return Err("Datos incompletos para cancelar el apartado.".to_string());
+    }
+    if motivo.len() < 5 {
+        return Err("Captura un motivo claro para cancelar el apartado.".to_string());
+    }
+    let actor = require_admin_or_superadmin(&state_sesion)?;
+    if actor.id != input.usuario_id {
+        return Err("No puedes cancelar apartados a nombre de otro usuario.".to_string());
+    }
+
+    let pool = state_db.0.clone();
+    run_blocking_task("La cancelacion de apartado", move || {
+        cancelar_apartado_blocking(pool, actor, input, motivo)
+    })
+    .await
+}
+
+fn cancelar_apartado_blocking(
+    pool: DbPool,
+    actor: Usuario,
+    input: CancelarApartadoInput,
+    motivo: String,
+) -> AppResult<()> {
+    let mut conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let tx = conn
+        .transaction()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    ensure_active_user_tx(&tx, &actor.id)?;
+    let (sucursal_id, anticipo_total, estado): (String, f64, String) = tx
+        .query_row(
+            "SELECT sucursal_id, anticipo_total, estado FROM apartados WHERE id = ?1 AND eliminado = 0",
+            [&input.apartado_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|_| "No se encontró el apartado.".to_string())?;
+    ensure_can_read_sucursal(&actor, &sucursal_id)?;
+    if estado != "ABIERTO" {
+        return Err("Solo puedes cancelar apartados abiertos.".to_string());
+    }
+
+    let mut stmt = tx
+        .prepare("SELECT producto_id, cantidad, costo_unitario_pactado FROM detalle_apartados WHERE apartado_id = ?1 AND eliminado = 0")
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let rows = stmt
+        .query_map([&input.apartado_id], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, f64>(1)?,
@@ -13051,109 +17956,445 @@ fn cancelar_venta(
         })
         .map_err(AppError::from)
         .map_err(to_command_error)?;
-
-    let mut items: Vec<(String, f64, f64)> = Vec::new();
-    for item in iter {
-        items.push(item.map_err(AppError::from).map_err(to_command_error)?);
+    let mut detalles = Vec::new();
+    for row in rows {
+        detalles.push(row.map_err(AppError::from).map_err(to_command_error)?);
     }
     drop(stmt);
-
-    for (producto_id, cantidad, costo_unitario) in items {
-        tx.execute(
-            "
-            INSERT INTO inventario_sucursal (
-                producto_id, sucursal_id, stock, stock_minimo, costo_promedio,
-                sincronizado, updated_at
-            )
-            VALUES (?1, ?2, ?3, 0, ?4, 0, datetime('now'))
-            ON CONFLICT(producto_id, sucursal_id) DO UPDATE SET
-              stock = inventario_sucursal.stock + excluded.stock,
-              sincronizado = 0,
-              updated_at = datetime('now')
-            ",
-            params![producto_id, sucursal_id, cantidad, costo_unitario],
+    for (producto_id, cantidad, costo) in detalles {
+        traceability::release_layaway(
+            &tx,
+            &producto_id,
+            &sucursal_id,
+            cantidad,
+            &input.apartado_id,
+            &input.usuario_id,
         )
-        .map_err(|error| map_write_error(error, "inventario"))
         .map_err(to_command_error)?;
-
+        let affected = tx
+            .execute(
+                "
+            UPDATE inventario_sucursal
+            SET stock = stock + ?1,
+                sincronizado = 0,
+                updated_at = datetime('now')
+            WHERE producto_id = ?2 AND sucursal_id = ?3
+            ",
+                params![cantidad, producto_id, sucursal_id],
+            )
+            .map_err(|error| map_write_error(error, "inventario"))
+            .map_err(to_command_error)?;
+        if affected != 1 {
+            return Err(format!(
+                "No se pudo devolver el stock del producto {producto_id} al cancelar el apartado."
+            ));
+        }
         insertar_movimiento_inventario(
             &tx,
             &producto_id,
             &sucursal_id,
-            "CANCELACION_VENTA",
-            "VENTA",
-            &venta_id,
+            "AJUSTE_ENTRADA",
+            "APARTADO_CANCELADO",
+            &input.apartado_id,
             cantidad,
-            Some(costo_unitario),
-            Some(&usuario_autorizo_id),
-            &fecha_cancelacion,
+            Some(costo),
+            Some(&input.usuario_id),
+            &input.fecha,
         )
         .map_err(to_command_error)?;
     }
-
-    if metodo_pago == "CREDITO" {
-        if let Some(cid) = cliente_id {
+    let refund_breakdown =
+        layaways::refund_breakdown(&tx, &input.apartado_id).map_err(to_command_error)?;
+    let anticipo_efectivo = refund_breakdown.cash;
+    let anticipo_no_efectivo = refund_breakdown.non_cash;
+    if input.devolver_anticipo && anticipo_total > 0.0 {
+        let sesion_id = caja_abierta_id_for_user(&tx, &input.usuario_id, &sucursal_id)?;
+        if anticipo_efectivo > 0.0 {
             tx.execute(
                 "
-                UPDATE clientes
-                SET saldo_deudor = CASE
-                    WHEN saldo_deudor - ?1 < 0 THEN 0
-                    ELSE saldo_deudor - ?1
-                END,
-                sincronizado = 0,
-                updated_at = datetime('now')
-                WHERE id = ?2
+                INSERT INTO caja_movimientos (
+                    id, sesion_id, tipo, monto, motivo, afecta_efectivo,
+                    sync_uuid, sincronizado, updated_at
+                ) VALUES (?1, ?2, 'EGRESO', ?3, ?4, 1, ?5, 0, datetime('now'))
                 ",
-                params![total, cid],
+                params![
+                    format!("APARTADO-DEV-EFECTIVO-{}", input.apartado_id),
+                    sesion_id,
+                    anticipo_efectivo,
+                    format!(
+                        "DEVOLUCIÓN EFECTIVO APARTADO #{} - {}",
+                        input.apartado_id, motivo
+                    ),
+                    generate_uuid_like()
+                ],
             )
-            .map_err(|error| map_write_error(error, "cliente"))
+            .map_err(|error| map_write_error(error, "movimiento de caja"))
+            .map_err(to_command_error)?;
+        }
+        if anticipo_no_efectivo > 0.0 {
+            tx.execute(
+                "
+                INSERT INTO caja_movimientos (
+                    id, sesion_id, tipo, monto, motivo, afecta_efectivo,
+                    sync_uuid, sincronizado, updated_at
+                ) VALUES (?1, ?2, 'EGRESO', ?3, ?4, 0, ?5, 0, datetime('now'))
+                ",
+                params![
+                    format!("APARTADO-DEV-ELECTRONICO-{}", input.apartado_id),
+                    sesion_id,
+                    anticipo_no_efectivo,
+                    format!(
+                        "DEVOLUCIÓN ELECTRÓNICA APARTADO #{} - {}",
+                        input.apartado_id, motivo
+                    ),
+                    generate_uuid_like()
+                ],
+            )
+            .map_err(|error| map_write_error(error, "movimiento de caja"))
             .map_err(to_command_error)?;
         }
     }
-
-    let movimiento_id = format!("DEV-{}-{}", venta_id, fecha_cancelacion);
-    tx.execute(
-        "
-        INSERT INTO caja_movimientos (id, sesion_id, tipo, monto, motivo, sync_uuid, sincronizado, updated_at)
-        VALUES (?1, ?2, 'EGRESO', ?3, ?4, ?5, 0, datetime('now'))
+    let affected = tx
+        .execute(
+            "
+        UPDATE apartados
+        SET estado = 'CANCELADO',
+            motivo_cancelacion = ?1,
+            fecha_cancelacion = ?2,
+            sincronizado = 0,
+            updated_at = datetime('now')
+        WHERE id = ?3 AND estado = 'ABIERTO'
         ",
-        params![
-            movimiento_id,
-            caja_id,
-            total,
-            format!("DEVOLUCIÓN EN VENTA #{} - {}", venta_id, motivo_cancelacion),
-            generate_uuid_like()
-        ],
+            params![motivo, input.fecha, input.apartado_id],
+        )
+        .map_err(|error| map_write_error(error, "apartado"))
+        .map_err(to_command_error)?;
+    if affected != 1 {
+        return Err("No se pudo cancelar el apartado indicado.".to_string());
+    }
+    registrar_bitacora_tx(
+        &tx,
+        "APARTADO",
+        &input.apartado_id,
+        "CANCELAR",
+        "Se canceló un apartado y se devolvió inventario reservado.",
+        &input.usuario_id,
+        Some(&sucursal_id),
+        &format!(
+            "{{\"devolver_anticipo\":{},\"anticipo_total\":{:.2},\"anticipo_efectivo\":{:.2},\"anticipo_no_efectivo\":{:.2}}}",
+            if input.devolver_anticipo { "true" } else { "false" },
+            anticipo_total,
+            anticipo_efectivo,
+            anticipo_no_efectivo
+        ),
     )
-    .map_err(|error| map_write_error(error, "movimiento de caja"))
     .map_err(to_command_error)?;
-
-    tx.commit().map_err(AppError::from).map_err(to_command_error)?;
+    tx.commit()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     Ok(())
 }
 
 #[tauri::command]
-fn registrar_traspaso(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn liquidar_apartado(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    apartado_id: String,
+) -> AppResult<()> {
+    let apartado_id = normalize_plain_trim(&apartado_id);
+    if apartado_id.is_empty() {
+        return Err("Selecciona un apartado válido para liquidar.".to_string());
+    }
+    let actor = require_admin_or_superadmin(&state_sesion)?;
+
+    let pool = state_db.0.clone();
+    run_blocking_task("La liquidacion de apartado", move || {
+        liquidar_apartado_blocking(pool, actor, apartado_id)
+    })
+    .await
+}
+
+fn liquidar_apartado_blocking(pool: DbPool, actor: Usuario, apartado_id: String) -> AppResult<()> {
+    let mut conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let tx = conn
+        .transaction()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    ensure_active_user_tx(&tx, &actor.id)?;
+    let (sucursal_id, saldo, estado): (String, f64, String) = tx
+        .query_row(
+            "SELECT sucursal_id, saldo_pendiente, estado FROM apartados WHERE id = ?1 AND eliminado = 0",
+            [&apartado_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|_| "No se encontró el apartado.".to_string())?;
+    ensure_can_read_sucursal(&actor, &sucursal_id)?;
+    if estado != "ABIERTO" {
+        return Err("El apartado no está abierto.".to_string());
+    }
+    if round_money(saldo) > 0.0 {
+        return Err(
+            "El apartado aún tiene saldo pendiente. Registra el pago antes de liquidarlo."
+                .to_string(),
+        );
+    }
+    let mut stmt = tx
+        .prepare(
+            "
+            SELECT producto_id, cantidad
+            FROM detalle_apartados
+            WHERE apartado_id = ?1 AND eliminado = 0
+            ",
+        )
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let rows = stmt
+        .query_map([&apartado_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+        })
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let mut detalles = Vec::new();
+    for row in rows {
+        detalles.push(row.map_err(AppError::from).map_err(to_command_error)?);
+    }
+    drop(stmt);
+    for (producto_id, cantidad) in detalles {
+        traceability::complete_layaway(
+            &tx,
+            &producto_id,
+            &sucursal_id,
+            cantidad,
+            &apartado_id,
+            &actor.id,
+        )
+        .map_err(to_command_error)?;
+    }
+    let affected = tx
+        .execute(
+            "
+        UPDATE apartados
+        SET estado = 'LIQUIDADO',
+            sincronizado = 0,
+            updated_at = datetime('now')
+        WHERE id = ?1 AND estado = 'ABIERTO'
+        ",
+            [&apartado_id],
+        )
+        .map_err(|error| map_write_error(error, "apartado"))
+        .map_err(to_command_error)?;
+    if affected != 1 {
+        return Err("No se pudo liquidar el apartado indicado.".to_string());
+    }
+    registrar_bitacora_tx(
+        &tx,
+        "APARTADO",
+        &apartado_id,
+        "LIQUIDAR",
+        "Se liquidó el apartado.",
+        &actor.id,
+        Some(&sucursal_id),
+        "{}",
+    )
+    .map_err(to_command_error)?;
+    tx.commit()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_apartados(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+) -> AppResult<Vec<ApartadoResumen>> {
+    let user = require_admin_or_superadmin(&state_sesion)?;
+    let sucursal_id = scoped_sucursal_for_read(&user, None);
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de apartados", move || {
+        get_apartados_blocking(pool, sucursal_id)
+    })
+    .await
+}
+
+fn get_apartados_blocking(
+    pool: DbPool,
+    sucursal_id: Option<String>,
+) -> AppResult<Vec<ApartadoResumen>> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let mut sql = String::from(
+        "
+        SELECT a.id, a.cliente_id, COALESCE(c.nombre, a.cliente_nombre_rapido, ''),
+               a.sucursal_id, s.nombre, a.usuario_id, u.nombre, a.fecha,
+               a.fecha_vencimiento, a.total, a.anticipo_total, a.saldo_pendiente, a.estado
+        FROM apartados a
+        INNER JOIN sucursales s ON s.id = a.sucursal_id
+        INNER JOIN usuarios u ON u.id = a.usuario_id
+        LEFT JOIN clientes c ON c.id = a.cliente_id
+        WHERE a.eliminado = 0
+        ",
+    );
+    let mut params_vec: Vec<String> = Vec::new();
+    if let Some(value) = sucursal_id {
+        sql.push_str(" AND a.sucursal_id = ?");
+        params_vec.push(value);
+    }
+    sql.push_str(
+        " ORDER BY CASE a.estado WHEN 'ABIERTO' THEN 0 ELSE 1 END, a.fecha DESC LIMIT 300",
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let rows = stmt
+        .query_map(params_from_iter(params_vec.iter()), |row| {
+            map_apartado_resumen(row)
+        })
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let mut apartados = Vec::new();
+    for row in rows {
+        apartados.push(row.map_err(AppError::from).map_err(to_command_error)?);
+    }
+    Ok(apartados)
+}
+
+#[tauri::command]
+async fn get_detalle_apartado(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    apartado_id: String,
+) -> AppResult<Vec<ApartadoDetalleResumen>> {
+    let user = require_admin_or_superadmin(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de detalle de apartado", move || {
+        get_detalle_apartado_blocking(pool, user, apartado_id)
+    })
+    .await
+}
+
+fn get_detalle_apartado_blocking(
+    pool: DbPool,
+    user: Usuario,
+    apartado_id: String,
+) -> AppResult<Vec<ApartadoDetalleResumen>> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let sucursal_id: String = conn
+        .query_row(
+            "SELECT sucursal_id FROM apartados WHERE id = ?1 AND eliminado = 0",
+            [&apartado_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| "No se encontró el apartado.".to_string())?;
+    ensure_can_read_sucursal(&user, &sucursal_id)?;
+    let mut stmt = conn
+        .prepare(
+            "
+            SELECT da.id, da.apartado_id, da.producto_id, p.descripcion, p.marca,
+                   da.cantidad, da.precio_venta_pactado, da.cantidad * da.precio_venta_pactado
+            FROM detalle_apartados da
+            INNER JOIN productos p ON p.id = da.producto_id
+            WHERE da.apartado_id = ?1 AND da.eliminado = 0
+            ORDER BY p.descripcion
+            ",
+        )
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let rows = stmt
+        .query_map([apartado_id], |row| map_apartado_detalle_resumen(row))
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let mut detalles = Vec::new();
+    for row in rows {
+        detalles.push(row.map_err(AppError::from).map_err(to_command_error)?);
+    }
+    Ok(detalles)
+}
+
+fn map_apartado_resumen(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApartadoResumen> {
+    Ok(ApartadoResumen {
+        id: row.get(0)?,
+        cliente_id: row.get(1)?,
+        cliente_nombre: row.get(2)?,
+        sucursal_id: row.get(3)?,
+        sucursal_nombre: row.get(4)?,
+        usuario_id: row.get(5)?,
+        usuario_nombre: row.get(6)?,
+        fecha: row.get(7)?,
+        fecha_vencimiento: row.get(8)?,
+        total: row.get(9)?,
+        anticipo_total: row.get(10)?,
+        saldo_pendiente: row.get(11)?,
+        estado: row.get(12)?,
+    })
+}
+
+fn map_apartado_detalle_resumen(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<ApartadoDetalleResumen> {
+    Ok(ApartadoDetalleResumen {
+        id: row.get(0)?,
+        apartado_id: row.get(1)?,
+        producto_id: row.get(2)?,
+        descripcion: row.get(3)?,
+        marca: row.get(4)?,
+        cantidad: row.get(5)?,
+        precio_venta_pactado: row.get(6)?,
+        total: row.get(7)?,
+    })
+}
+
+#[tauri::command]
+async fn registrar_traspaso(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     traspaso: RegistrarTraspasoInput,
 ) -> AppResult<()> {
     let traspaso = RegistrarTraspasoInput {
-        detalles: consolidar_detalles_traspaso(&traspaso.detalles),
+        detalles: consolidate_transfer_lines(&traspaso.detalles).map_err(to_command_error)?,
         ..traspaso
     };
-    validate_registrar_traspaso_input(&traspaso).map_err(to_command_error)?;
+    validate_transfer(&traspaso).map_err(to_command_error)?;
 
     let actor = require_admin_or_superadmin(&state_sesion)?;
     if actor.id != traspaso.usuario_id {
         return Err("No puedes registrar traspasos a nombre de otro usuario.".to_string());
     }
     if !is_superadmin(&actor) && actor.sucursal_id != traspaso.sucursal_origen_id {
-        return Err("Operación inválida: solo puedes traspasar mercancía desde tu sucursal.".to_string());
+        return Err(
+            "Operación inválida: solo puedes traspasar mercancía desde tu sucursal.".to_string(),
+        );
     }
 
-    let mut conn = get_conn(&state_db).map_err(to_command_error)?;
-    let tx = conn.transaction().map_err(AppError::from).map_err(to_command_error)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("El registro de traspaso", move || {
+        registrar_traspaso_blocking(pool, actor, traspaso)
+    })
+    .await
+}
+
+fn registrar_traspaso_blocking(
+    pool: DbPool,
+    actor: Usuario,
+    traspaso: RegistrarTraspasoInput,
+) -> AppResult<()> {
+    let mut conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let tx = conn
+        .transaction()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
 
     let sucursal_origen_exists: i64 = tx
         .query_row(
@@ -13175,17 +18416,7 @@ fn registrar_traspaso(
         return Err("Sucursal origen o destino no existe.".to_string());
     }
 
-    let usuario_exists: i64 = tx
-        .query_row(
-            "SELECT COUNT(*) FROM usuarios WHERE id = ?1 AND eliminado = 0",
-            [&traspaso.usuario_id],
-            |row| row.get(0),
-        )
-        .map_err(AppError::from)
-        .map_err(to_command_error)?;
-    if usuario_exists == 0 {
-        return Err("El usuario que registra el traspaso no existe.".to_string());
-    }
+    authorization::require_active_user(&tx, &traspaso.usuario_id).map_err(to_command_error)?;
 
     tx.execute(
         "
@@ -13231,14 +18462,18 @@ fn registrar_traspaso(
 
         let affected = tx
             .execute(
-            "
+                "
             UPDATE inventario_sucursal
             SET stock = stock - ?1,
                 sincronizado = 0,
                 updated_at = datetime('now')
             WHERE producto_id = ?2 AND sucursal_id = ?3 AND stock >= ?1
             ",
-            params![detalle.cantidad, detalle.producto_id, traspaso.sucursal_origen_id],
+                params![
+                    detalle.cantidad,
+                    detalle.producto_id,
+                    traspaso.sucursal_origen_id
+                ],
             )
             .map_err(|error| map_write_error(error, "inventario origen"))
             .map_err(to_command_error)?;
@@ -13249,6 +18484,16 @@ fn registrar_traspaso(
                 detalle.producto_id
             ));
         }
+
+        traceability::reserve_for_transfer(
+            &tx,
+            &detalle.producto_id,
+            &traspaso.sucursal_origen_id,
+            detalle.cantidad,
+            &traspaso.id,
+            &traspaso.usuario_id,
+        )
+        .map_err(to_command_error)?;
 
         insertar_movimiento_inventario(
             &tx,
@@ -13265,14 +18510,32 @@ fn registrar_traspaso(
         .map_err(to_command_error)?;
     }
 
-    tx.commit().map_err(AppError::from).map_err(to_command_error)?;
+    registrar_bitacora_tx(
+        &tx,
+        "TRASPASO",
+        &traspaso.id,
+        "REGISTRAR",
+        "Se registró un traspaso de mercancía en tránsito.",
+        &actor.id,
+        Some(&traspaso.sucursal_origen_id),
+        &format!(
+            "{{\"sucursal_destino_id\":\"{}\",\"productos\":{}}}",
+            traspaso.sucursal_destino_id,
+            traspaso.detalles.len()
+        ),
+    )
+    .map_err(to_command_error)?;
+
+    tx.commit()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     Ok(())
 }
 
 #[tauri::command]
-fn recibir_traspaso(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn recibir_traspaso(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     input: RecibirTraspasoInput,
 ) -> AppResult<()> {
     if input.traspaso_id.trim().is_empty()
@@ -13282,42 +18545,57 @@ fn recibir_traspaso(
         return Err("Datos incompletos para recibir el traspaso.".to_string());
     }
 
-    let usuario_sesion = current_session_user(&state_sesion)?;
+    let usuario_sesion = require_admin_or_superadmin(&state_sesion)?;
     if usuario_sesion.id != input.usuario_recibio_id {
-        return Err("Operación inválida: el usuario receptor debe coincidir con la sesión activa.".to_string());
+        return Err(
+            "Operación inválida: el usuario receptor debe coincidir con la sesión activa."
+                .to_string(),
+        );
     }
 
-    let mut conn = get_conn(&state_db).map_err(to_command_error)?;
-    let tx = conn.transaction().map_err(AppError::from).map_err(to_command_error)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La recepcion de traspaso", move || {
+        recibir_traspaso_blocking(pool, usuario_sesion, input)
+    })
+    .await
+}
 
-    let (sucursal_destino_id, estado): (String, String) = tx
+fn recibir_traspaso_blocking(
+    pool: DbPool,
+    usuario_sesion: Usuario,
+    input: RecibirTraspasoInput,
+) -> AppResult<()> {
+    let mut conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let tx = conn
+        .transaction()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+
+    let (sucursal_origen_id, sucursal_destino_id, estado): (String, String, String) = tx
         .query_row(
-            "SELECT sucursal_destino_id, estado FROM traspasos WHERE id = ?1",
+            "SELECT sucursal_origen_id, sucursal_destino_id, estado FROM traspasos WHERE id = ?1",
             [&input.traspaso_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .map_err(AppError::from)
         .map_err(to_command_error)?;
 
     if estado != "EN_TRANSITO" {
-        return Err(format!("El traspaso no puede recibirse porque está en estado {estado}."));
+        return Err(format!(
+            "El traspaso no puede recibirse porque está en estado {estado}."
+        ));
     }
 
     if !is_superadmin(&usuario_sesion) && usuario_sesion.sucursal_id != sucursal_destino_id {
-        return Err("Operación inválida: solo la sucursal destino puede recibir este traspaso.".to_string());
+        return Err(
+            "Operación inválida: solo la sucursal destino puede recibir este traspaso.".to_string(),
+        );
     }
 
-    let usuario_exists: i64 = tx
-        .query_row(
-            "SELECT COUNT(*) FROM usuarios WHERE id = ?1 AND eliminado = 0",
-            [&input.usuario_recibio_id],
-            |row| row.get(0),
-        )
-        .map_err(AppError::from)
-        .map_err(to_command_error)?;
-    if usuario_exists == 0 {
-        return Err("El usuario receptor no existe.".to_string());
-    }
+    authorization::require_active_user(&tx, &input.usuario_recibio_id).map_err(to_command_error)?;
 
     let mut stmt = tx
         .prepare(
@@ -13356,16 +18634,32 @@ fn recibir_traspaso(
     }
     drop(stmt);
 
+    if detalles.is_empty() {
+        return Err("El traspaso no tiene productos para recibir.".to_string());
+    }
+    let detalles_count = detalles.len();
+
     for (producto_id, cantidad, costo_unitario) in detalles {
+        if !cantidad.is_finite() || cantidad <= 0.0 {
+            return Err(format!(
+                "El traspaso contiene una cantidad inválida para el producto {producto_id}."
+            ));
+        }
+        let costo_unitario = if costo_unitario.is_finite() && costo_unitario > 0.0 {
+            round_money(costo_unitario)
+        } else {
+            0.0
+        };
         tx.execute(
             "
             INSERT INTO inventario_sucursal (
                 producto_id, sucursal_id, stock, stock_minimo, costo_promedio,
-                sincronizado, updated_at
+                eliminado, sincronizado, updated_at
             )
-            VALUES (?1, ?2, ?3, 0, ?4, 0, datetime('now'))
+            VALUES (?1, ?2, ?3, 0, ?4, 0, 0, datetime('now'))
             ON CONFLICT(producto_id, sucursal_id) DO UPDATE SET
               stock = inventario_sucursal.stock + excluded.stock,
+              eliminado = 0,
               costo_promedio = CASE
                   WHEN inventario_sucursal.stock + excluded.stock > 0 THEN
                       ((inventario_sucursal.stock * inventario_sucursal.costo_promedio) + (excluded.stock * excluded.costo_promedio))
@@ -13378,6 +18672,17 @@ fn recibir_traspaso(
             params![producto_id, sucursal_destino_id, cantidad, costo_unitario],
         )
         .map_err(|error| map_write_error(error, "inventario destino"))
+        .map_err(to_command_error)?;
+
+        traceability::receive_transfer(
+            &tx,
+            &producto_id,
+            &sucursal_origen_id,
+            &sucursal_destino_id,
+            cantidad,
+            &input.traspaso_id,
+            &input.usuario_recibio_id,
+        )
         .map_err(to_command_error)?;
 
         insertar_movimiento_inventario(
@@ -13395,8 +18700,9 @@ fn recibir_traspaso(
         .map_err(to_command_error)?;
     }
 
-    let affected = tx.execute(
-        "
+    let affected = tx
+        .execute(
+            "
         UPDATE traspasos
         SET estado = 'RECIBIDO',
             usuario_recibio_id = ?2,
@@ -13406,31 +18712,62 @@ fn recibir_traspaso(
             updated_at = datetime('now')
         WHERE id = ?1 AND estado = 'EN_TRANSITO'
         ",
-        params![
-            input.traspaso_id,
-            input.usuario_recibio_id,
-            input.fecha_recepcion,
-            input.observaciones_recepcion.unwrap_or_default()
-        ],
-    )
-    .map_err(|error| map_write_error(error, "traspaso"))
-    .map_err(to_command_error)?;
+            params![
+                input.traspaso_id,
+                input.usuario_recibio_id,
+                input.fecha_recepcion,
+                input.observaciones_recepcion.unwrap_or_default()
+            ],
+        )
+        .map_err(|error| map_write_error(error, "traspaso"))
+        .map_err(to_command_error)?;
     if affected != 1 {
         return Err("El traspaso cambió de estado antes de confirmar la recepción. Actualiza e intenta de nuevo.".to_string());
     }
 
-    tx.commit().map_err(AppError::from).map_err(to_command_error)?;
+    registrar_bitacora_tx(
+        &tx,
+        "TRASPASO",
+        &input.traspaso_id,
+        "RECIBIR",
+        "Se recibió un traspaso y se actualizó el inventario destino.",
+        &input.usuario_recibio_id,
+        Some(&sucursal_destino_id),
+        &format!(
+            "{{\"sucursal_origen_id\":\"{}\",\"productos_recibidos\":{}}}",
+            sucursal_origen_id, detalles_count
+        ),
+    )
+    .map_err(to_command_error)?;
+
+    tx.commit()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     Ok(())
 }
 
 #[tauri::command]
-fn get_historial_traspasos(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn get_historial_traspasos(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
 ) -> AppResult<Vec<HistorialTraspaso>> {
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
-    let user = current_session_user(&state_sesion)?;
+    let user = require_admin_or_superadmin(&state_sesion)?;
     let sucursal_id = scoped_sucursal_for_read(&user, None);
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de historial de traspasos", move || {
+        get_historial_traspasos_blocking(pool, sucursal_id)
+    })
+    .await
+}
+
+fn get_historial_traspasos_blocking(
+    pool: DbPool,
+    sucursal_id: Option<String>,
+) -> AppResult<Vec<HistorialTraspaso>> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let mut sql = String::from(
         "
             SELECT
@@ -13446,7 +18783,8 @@ fn get_historial_traspasos(
               t.usuario_recibio_id,
               ur.nombre,
               t.fecha_recepcion,
-              t.observaciones_recepcion
+              t.observaciones_recepcion,
+              t.requisicion_id
             FROM traspasos t
             INNER JOIN sucursales so ON so.id = t.sucursal_origen_id
             INNER JOIN sucursales sd ON sd.id = t.sucursal_destino_id
@@ -13468,21 +18806,7 @@ fn get_historial_traspasos(
 
     let iter = stmt
         .query_map(params_from_iter(params_vec.iter()), |row| {
-            Ok(HistorialTraspaso {
-                id: row.get(0)?,
-                sucursal_origen_id: row.get(1)?,
-                sucursal_origen_nombre: row.get(2)?,
-                sucursal_destino_id: row.get(3)?,
-                sucursal_destino_nombre: row.get(4)?,
-                usuario_id: row.get(5)?,
-                usuario_nombre: row.get(6)?,
-                fecha: row.get(7)?,
-                estado: row.get(8)?,
-                usuario_recibio_id: row.get(9)?,
-                usuario_recibio_nombre: row.get(10)?,
-                fecha_recepcion: row.get(11)?,
-                observaciones_recepcion: row.get(12)?,
-            })
+            map_historial_traspaso(row)
         })
         .map_err(AppError::from)
         .map_err(to_command_error)?;
@@ -13495,17 +18819,35 @@ fn get_historial_traspasos(
 }
 
 #[tauri::command]
-fn get_historial_traspasos_page(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn get_historial_traspasos_page(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     page: i64,
     page_size: i64,
     estado: Option<String>,
 ) -> AppResult<HistorialTraspasosPage> {
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
-    let user = current_session_user(&state_sesion)?;
+    let user = require_admin_or_superadmin(&state_sesion)?;
     let sucursal_id = scoped_sucursal_for_read(&user, None);
     let (page, page_size) = normalize_page_args(page, page_size);
+
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta paginada de traspasos", move || {
+        get_historial_traspasos_page_blocking(pool, sucursal_id, page, page_size, estado)
+    })
+    .await
+}
+
+fn get_historial_traspasos_page_blocking(
+    pool: DbPool,
+    sucursal_id: Option<String>,
+    page: i64,
+    page_size: i64,
+    estado: Option<String>,
+) -> AppResult<HistorialTraspasosPage> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let offset = page * page_size;
 
     let mut conditions: Vec<String> = Vec::new();
@@ -13530,7 +18872,9 @@ fn get_historial_traspasos_page(
 
     let count_sql = format!("SELECT COUNT(*) FROM traspasos t{where_sql}");
     let total: i64 = conn
-        .query_row(&count_sql, params_from_iter(params_vec.iter()), |row| row.get(0))
+        .query_row(&count_sql, params_from_iter(params_vec.iter()), |row| {
+            row.get(0)
+        })
         .map_err(AppError::from)
         .map_err(to_command_error)?;
 
@@ -13552,7 +18896,8 @@ fn get_historial_traspasos_page(
               t.usuario_recibio_id,
               ur.nombre,
               t.fecha_recepcion,
-              t.observaciones_recepcion
+              t.observaciones_recepcion,
+              t.requisicion_id
             FROM traspasos t
             INNER JOIN sucursales so ON so.id = t.sucursal_origen_id
             INNER JOIN sucursales sd ON sd.id = t.sucursal_destino_id
@@ -13571,21 +18916,7 @@ fn get_historial_traspasos_page(
 
     let iter = stmt
         .query_map(params_from_iter(select_params.iter()), |row| {
-            Ok(HistorialTraspaso {
-                id: row.get(0)?,
-                sucursal_origen_id: row.get(1)?,
-                sucursal_origen_nombre: row.get(2)?,
-                sucursal_destino_id: row.get(3)?,
-                sucursal_destino_nombre: row.get(4)?,
-                usuario_id: row.get(5)?,
-                usuario_nombre: row.get(6)?,
-                fecha: row.get(7)?,
-                estado: row.get(8)?,
-                usuario_recibio_id: row.get(9)?,
-                usuario_recibio_nombre: row.get(10)?,
-                fecha_recepcion: row.get(11)?,
-                observaciones_recepcion: row.get(12)?,
-            })
+            map_historial_traspaso(row)
         })
         .map_err(AppError::from)
         .map_err(to_command_error)?;
@@ -13598,10 +18929,29 @@ fn get_historial_traspasos_page(
     Ok(HistorialTraspasosPage { rows, total })
 }
 
+fn map_historial_traspaso(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistorialTraspaso> {
+    Ok(HistorialTraspaso {
+        id: row.get(0)?,
+        sucursal_origen_id: row.get(1)?,
+        sucursal_origen_nombre: row.get(2)?,
+        sucursal_destino_id: row.get(3)?,
+        sucursal_destino_nombre: row.get(4)?,
+        usuario_id: row.get(5)?,
+        usuario_nombre: row.get(6)?,
+        fecha: row.get(7)?,
+        estado: row.get(8)?,
+        usuario_recibio_id: row.get(9)?,
+        usuario_recibio_nombre: row.get(10)?,
+        fecha_recepcion: row.get(11)?,
+        observaciones_recepcion: row.get(12)?,
+        requisicion_id: row.get(13)?,
+    })
+}
+
 #[tauri::command]
-fn registrar_merma_ajuste(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn registrar_merma_ajuste(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     movimiento: RegistrarMermaAjusteInput,
 ) -> AppResult<()> {
     let actor = require_admin_or_superadmin(&state_sesion)?;
@@ -13610,10 +18960,27 @@ fn registrar_merma_ajuste(
     }
     ensure_can_read_sucursal(&actor, &movimiento.sucursal_id)?;
 
-    validate_registrar_merma_ajuste_input(&movimiento).map_err(to_command_error)?;
+    validate_inventory_adjustment(&movimiento).map_err(to_command_error)?;
 
-    let mut conn = get_conn(&state_db).map_err(to_command_error)?;
-    let tx = conn.transaction().map_err(AppError::from).map_err(to_command_error)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("El registro de merma o ajuste", move || {
+        registrar_merma_ajuste_blocking(pool, movimiento)
+    })
+    .await
+}
+
+fn registrar_merma_ajuste_blocking(
+    pool: DbPool,
+    movimiento: RegistrarMermaAjusteInput,
+) -> AppResult<()> {
+    let mut conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let tx = conn
+        .transaction()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
 
     let producto_exists: i64 = tx
         .query_row(
@@ -13639,17 +19006,7 @@ fn registrar_merma_ajuste(
         return Err("La sucursal seleccionada no existe.".to_string());
     }
 
-    let usuario_exists: i64 = tx
-        .query_row(
-            "SELECT COUNT(*) FROM usuarios WHERE id = ?1 AND eliminado = 0",
-            [&movimiento.usuario_id],
-            |row| row.get(0),
-        )
-        .map_err(AppError::from)
-        .map_err(to_command_error)?;
-    if usuario_exists == 0 {
-        return Err("El usuario que registra el ajuste no existe.".to_string());
-    }
+    authorization::require_active_user(&tx, &movimiento.usuario_id).map_err(to_command_error)?;
 
     let (_stock_actual, costo_unitario) =
         inventario_costo_promedio(&tx, &movimiento.producto_id, &movimiento.sucursal_id)
@@ -13676,15 +19033,21 @@ fn registrar_merma_ajuste(
             "
             INSERT INTO inventario_sucursal (
                 producto_id, sucursal_id, stock, stock_minimo, costo_promedio,
-                sincronizado, updated_at
+                eliminado, sincronizado, updated_at
             )
-            VALUES (?1, ?2, ?3, 0, ?4, 0, datetime('now'))
+            VALUES (?1, ?2, ?3, 0, ?4, 0, 0, datetime('now'))
             ON CONFLICT(producto_id, sucursal_id) DO UPDATE SET
               stock = inventario_sucursal.stock + excluded.stock,
+              eliminado = 0,
               sincronizado = 0,
               updated_at = datetime('now')
             ",
-            params![movimiento.producto_id, movimiento.sucursal_id, movimiento.cantidad, costo_unitario],
+            params![
+                movimiento.producto_id,
+                movimiento.sucursal_id,
+                movimiento.cantidad,
+                costo_unitario
+            ],
         )
         .map_err(|error| map_write_error(error, "inventario"))
         .map_err(to_command_error)?;
@@ -13698,7 +19061,11 @@ fn registrar_merma_ajuste(
                     updated_at = datetime('now')
                 WHERE producto_id = ?2 AND sucursal_id = ?3 AND stock >= ?1
                 ",
-                params![movimiento.cantidad, movimiento.producto_id, movimiento.sucursal_id],
+                params![
+                    movimiento.cantidad,
+                    movimiento.producto_id,
+                    movimiento.sucursal_id
+                ],
             )
             .map_err(|error| map_write_error(error, "inventario"))
             .map_err(to_command_error)?;
@@ -13725,13 +19092,26 @@ fn registrar_merma_ajuste(
             movimiento.usuario_id,
             movimiento.cantidad,
             tipo_movimiento,
-            movimiento.motivo.trim(),
+            normalize_plain_trim(&movimiento.motivo),
             movimiento.fecha,
             generate_uuid_like()
         ],
     )
     .map_err(|error| map_write_error(error, "merma/ajuste"))
     .map_err(to_command_error)?;
+
+    if tipo_kardex != "AJUSTE_ENTRADA" {
+        traceability::discard_for_adjustment(
+            &tx,
+            &movimiento.producto_id,
+            &movimiento.sucursal_id,
+            movimiento.cantidad,
+            "MERMA_AJUSTE",
+            &movimiento.id,
+            &movimiento.usuario_id,
+        )
+        .map_err(to_command_error)?;
+    }
 
     insertar_movimiento_inventario(
         &tx,
@@ -13747,18 +19127,51 @@ fn registrar_merma_ajuste(
     )
     .map_err(to_command_error)?;
 
-    tx.commit().map_err(AppError::from).map_err(to_command_error)?;
+    registrar_bitacora_tx(
+        &tx,
+        "MERMA_AJUSTE",
+        &movimiento.id,
+        tipo_kardex,
+        "Se registró un movimiento manual de inventario.",
+        &movimiento.usuario_id,
+        Some(&movimiento.sucursal_id),
+        &format!(
+            "{{\"producto_id\":\"{}\",\"cantidad\":{},\"motivo\":\"{}\"}}",
+            movimiento.producto_id,
+            movimiento.cantidad,
+            normalize_plain_trim(&movimiento.motivo).replace('"', "'")
+        ),
+    )
+    .map_err(to_command_error)?;
+
+    tx.commit()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     Ok(())
 }
 
 #[tauri::command]
-fn get_historial_mermas(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn get_historial_mermas(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
 ) -> AppResult<Vec<HistorialMerma>> {
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
-    let user = current_session_user(&state_sesion)?;
+    let user = require_admin_or_superadmin(&state_sesion)?;
     let sucursal_id = scoped_sucursal_for_read(&user, None);
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de historial de mermas", move || {
+        get_historial_mermas_blocking(pool, sucursal_id)
+    })
+    .await
+}
+
+fn get_historial_mermas_blocking(
+    pool: DbPool,
+    sucursal_id: Option<String>,
+) -> AppResult<Vec<HistorialMerma>> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let mut sql = String::from(
         "
             SELECT
@@ -13800,22 +19213,7 @@ fn get_historial_mermas(
 
     let iter = stmt
         .query_map(params_from_iter(params_vec.iter()), |row| {
-            Ok(HistorialMerma {
-                id: row.get(0)?,
-                producto_id: row.get(1)?,
-                producto_descripcion: row.get(2)?,
-                marca: row.get(3)?,
-                sucursal_id: row.get(4)?,
-                sucursal_nombre: row.get(5)?,
-                usuario_id: row.get(6)?,
-                usuario_nombre: row.get(7)?,
-                cantidad: row.get(8)?,
-                tipo_movimiento: row.get(9)?,
-                motivo: row.get(10)?,
-                fecha: row.get(11)?,
-                costo_unitario: row.get(12)?,
-                costo_total_perdido: row.get(13)?,
-            })
+            map_historial_merma(row)
         })
         .map_err(AppError::from)
         .map_err(to_command_error)?;
@@ -13828,16 +19226,33 @@ fn get_historial_mermas(
 }
 
 #[tauri::command]
-fn get_historial_mermas_page(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn get_historial_mermas_page(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     page: i64,
     page_size: i64,
 ) -> AppResult<HistorialMermasPage> {
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
-    let user = current_session_user(&state_sesion)?;
+    let user = require_admin_or_superadmin(&state_sesion)?;
     let sucursal_id = scoped_sucursal_for_read(&user, None);
     let (page, page_size) = normalize_page_args(page, page_size);
+
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta paginada de mermas", move || {
+        get_historial_mermas_page_blocking(pool, sucursal_id, page, page_size)
+    })
+    .await
+}
+
+fn get_historial_mermas_page_blocking(
+    pool: DbPool,
+    sucursal_id: Option<String>,
+    page: i64,
+    page_size: i64,
+) -> AppResult<HistorialMermasPage> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let offset = page * page_size;
 
     let mut where_sql = String::new();
@@ -13849,7 +19264,9 @@ fn get_historial_mermas_page(
 
     let count_sql = format!("SELECT COUNT(*) FROM mermas_ajustes m{where_sql}");
     let total: i64 = conn
-        .query_row(&count_sql, params_from_iter(params_vec.iter()), |row| row.get(0))
+        .query_row(&count_sql, params_from_iter(params_vec.iter()), |row| {
+            row.get(0)
+        })
         .map_err(AppError::from)
         .map_err(to_command_error)?;
 
@@ -13893,22 +19310,7 @@ fn get_historial_mermas_page(
         .map_err(to_command_error)?;
     let iter = stmt
         .query_map(params_from_iter(select_params.iter()), |row| {
-            Ok(HistorialMerma {
-                id: row.get(0)?,
-                producto_id: row.get(1)?,
-                producto_descripcion: row.get(2)?,
-                marca: row.get(3)?,
-                sucursal_id: row.get(4)?,
-                sucursal_nombre: row.get(5)?,
-                usuario_id: row.get(6)?,
-                usuario_nombre: row.get(7)?,
-                cantidad: row.get(8)?,
-                tipo_movimiento: row.get(9)?,
-                motivo: row.get(10)?,
-                fecha: row.get(11)?,
-                costo_unitario: row.get(12)?,
-                costo_total_perdido: row.get(13)?,
-            })
+            map_historial_merma(row)
         })
         .map_err(AppError::from)
         .map_err(to_command_error)?;
@@ -13921,389 +19323,90 @@ fn get_historial_mermas_page(
     Ok(HistorialMermasPage { rows, total })
 }
 
-#[tauri::command]
-fn registrar_venta(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
-    venta: RegistrarVentaInput,
-) -> AppResult<()> {
-    let venta = RegistrarVentaInput {
-        detalles: consolidar_detalles_venta(&venta.detalles).map_err(to_command_error)?,
-        ..venta
-    };
-    validate_registrar_venta_input(&venta).map_err(to_command_error)?;
-
-    let actor = current_session_user(&state_sesion)?;
-    if actor.id != venta.usuario_id || actor.sucursal_id != venta.sucursal_id {
-        return Err("No puedes registrar ventas para otro usuario o sucursal.".to_string());
-    }
-
-    let mut conn = get_conn(&state_db).map_err(to_command_error)?;
-    let tx = conn.transaction().map_err(AppError::from).map_err(to_command_error)?;
-
-    let usuario_role: String = tx
-        .query_row(
-            "SELECT role FROM usuarios WHERE id = ?1 AND eliminado = 0",
-            [&venta.usuario_id],
-            |row| row.get(0),
-        )
-        .map_err(|_| "El usuario de la venta ya no existe.".to_string())?;
-
-    let sucursal_exists: i64 = tx
-        .query_row(
-            "SELECT COUNT(*) FROM sucursales WHERE id = ?1 AND eliminado = 0",
-            [&venta.sucursal_id],
-            |row| row.get(0),
-        )
-        .map_err(AppError::from)
-        .map_err(to_command_error)?;
-    if sucursal_exists == 0 {
-        return Err("La sucursal de la venta ya no existe.".to_string());
-    }
-
-    let caja_abierta: i64 = tx
-        .query_row(
-            "
-            SELECT COUNT(*)
-            FROM cajas_sesiones
-            WHERE usuario_id = ?1 AND sucursal_id = ?2 AND estado = 'ABIERTA'
-            ",
-            params![venta.usuario_id, venta.sucursal_id],
-            |row| row.get(0),
-        )
-        .map_err(AppError::from)
-        .map_err(to_command_error)?;
-    if caja_abierta == 0 {
-        return Err("No puedes vender sin una caja ABIERTA. Abre caja para continuar.".to_string());
-    }
-
-    let mut detalles_calculados: Vec<(String, String, f64, f64, f64, String, f64, f64, bool)> = Vec::new();
-    let mut total_centavos = 0_i64;
-    for detalle in &venta.detalles {
-        let mut producto: ProductoConStock = tx
-            .query_row(
-                "
-                SELECT
-                    p.id,
-                    p.codigo_barras,
-                    p.codigo_proveedor,
-                    p.proveedor_id,
-                    p.clave_producto,
-                    p.descripcion,
-                    p.marca,
-                    p.categoria,
-                    p.unidad,
-                    COALESCE(NULLIF(i.costo_promedio, 0), NULLIF(p.costo_promedio, 0), p.precio_costo) AS precio_costo_local,
-                    COALESCE(NULLIF(i.costo_promedio, 0), NULLIF(p.costo_promedio, 0), p.precio_costo) AS costo_promedio,
-                    COALESCE(NULLIF(i.precio_venta, 0), p.precio_venta) AS precio_venta_local,
-                    p.sat_clave_prod_serv,
-                    p.sat_clave_unidad,
-                    i.sucursal_id,
-                    i.stock,
-                    i.stock_minimo,
-                    COALESCE(p.precio_1, 0),
-                    COALESCE(p.precio_2, 0),
-                    COALESCE(p.precio_3, 0),
-                    COALESCE(p.precio_4, 0),
-                    COALESCE(p.mayoreo_apartir, 0),
-                    COALESCE(p.a_granel, 0),
-                    COALESCE(p.no_en_catalogo, 0),
-                    COALESCE(p.ventas_negativas, 0),
-                    p.caducidad,
-                    TRIM(COALESCE(p.fotos, '')),
-                    TRIM(COALESCE(p.descripcion_catalogo, ''))
-                FROM productos p
-                INNER JOIN inventario_sucursal i ON i.producto_id = p.id
-                WHERE p.id = ?1
-                  AND i.sucursal_id = ?2
-                  AND p.eliminado = 0
-                  AND i.eliminado = 0
-                ",
-                params![detalle.producto_id, venta.sucursal_id],
-                |row| {
-                    Ok(ProductoConStock {
-                        id: row.get(0)?,
-                        codigo_barras: row.get(1)?,
-                        codigo_proveedor: row.get(2)?,
-                        proveedor_id: row.get(3)?,
-                        clave_producto: row.get(4)?,
-                        descripcion: row.get(5)?,
-                        marca: row.get(6)?,
-                        categoria: row.get(7)?,
-                        unidad: row.get(8)?,
-                        precio_costo: row.get(9)?,
-                        costo_promedio: row.get(10)?,
-                        precio_venta: row.get(11)?,
-                        sat_clave_prod_serv: row.get(12)?,
-                        sat_clave_unidad: row.get(13)?,
-                        sucursal_id: row.get(14)?,
-                        stock: row.get(15)?,
-                        stock_minimo: row.get(16)?,
-                        precio_original: None,
-                        precio_descontado: None,
-                        nombre_promo: None,
-                        promocion_id: None,
-                        promo_tipo_descuento: None,
-                        promo_valor: None,
-                        precio_1: row.get(17)?,
-                        precio_2: row.get(18)?,
-                        precio_3: row.get(19)?,
-                        precio_4: row.get(20)?,
-                        mayoreo_apartir: row.get(21)?,
-                        a_granel: row.get::<_, i64>(22)? == 1,
-                        no_en_catalogo: row.get::<_, i64>(23)? == 1,
-                        ventas_negativas: row.get::<_, i64>(24)? == 1,
-                        caducidad: row.get(25)?,
-                        fotos: row.get(26)?,
-                        descripcion_catalogo: row.get(27)?,
-                    })
-                },
-            )
-            .map_err(|_| format!("El producto {} no existe en el inventario de la sucursal.", detalle.producto_id))?;
-
-        let es_venta_diversa = producto.clave_producto == "VENTA_DIVERSA";
-        let (precio_servidor, tipo_precio_vendido, precio_original, descuento_aplicado) = if es_venta_diversa {
-            if !is_admin_or_superadmin_role(&usuario_role) {
-                return Err("Solo ADMIN o SUPERADMIN pueden cobrar artículo diverso.".to_string());
-            }
-            if detalle.precio_venta_pactado <= 0.0 {
-                return Err("El artículo diverso requiere un precio mayor a cero.".to_string());
-            }
-            let precio = round_money(detalle.precio_venta_pactado);
-            (precio, "DIVERSO".to_string(), precio, 0.0)
-        } else {
-            let (precio_base, tipo_base) = precio_base_por_cantidad(&producto, detalle.cantidad);
-            producto.precio_venta = precio_base;
-            apply_active_promotion(&tx, &mut producto).map_err(to_command_error)?;
-            let precio_final = round_money(producto.precio_venta);
-            let tipo = if producto.promocion_id.is_some() {
-                format!("{tipo_base}+PROMO")
-            } else {
-                tipo_base
-            };
-            (precio_final, tipo, precio_base, round_money((precio_base - precio_final).max(0.0)))
-        };
-        let costo_unitario = round_money(producto.costo_promedio);
-        total_centavos += money_to_cents(detalle.cantidad * precio_servidor);
-        detalles_calculados.push((
-            detalle.id.clone(),
-            detalle.producto_id.clone(),
-            detalle.cantidad,
-            precio_servidor,
-            costo_unitario,
-            tipo_precio_vendido,
-            precio_original,
-            descuento_aplicado,
-            producto.ventas_negativas,
-        ));
-    }
-    let total = cents_to_money(total_centavos);
-    let (efectivo_recibido, cambio_entregado) = if venta.metodo_pago == "EFECTIVO" {
-        let recibido = normalize_money(
-            venta.efectivo_recibido.unwrap_or(total),
-            "El efectivo recibido",
-            false,
-        )
-        .map_err(to_command_error)?;
-        if recibido + 0.0001 < total {
-            return Err("El efectivo recibido es insuficiente para cubrir el total de la venta.".to_string());
-        }
-        let cambio = round_money(recibido - total);
-        if let Some(cambio_cliente) = venta.cambio_entregado {
-            if (round_money(cambio_cliente) - cambio).abs() > 0.01 {
-                return Err("El cambio recibido no coincide con el total calculado por el backend.".to_string());
-            }
-        }
-        (Some(recibido), Some(cambio))
-    } else {
-        (None, None)
-    };
-
-    if venta.metodo_pago == "CREDITO" {
-        if !matches!(usuario_role.as_str(), "ADMIN" | "SUPERADMIN") {
-            return Err("Solo ADMIN o SUPERADMIN pueden registrar ventas a crédito.".to_string());
-        }
-        let cliente_id = venta
-            .cliente_id
-            .as_ref()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| "Selecciona un cliente para venta a crédito.".to_string())?;
-
-        let (limite_credito, saldo_deudor): (f64, f64) = tx
-            .query_row(
-                "SELECT limite_credito, saldo_deudor FROM clientes WHERE id = ?1 AND eliminado = 0",
-                [&cliente_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .map_err(|_| "El cliente seleccionado no existe.".to_string())?;
-
-        if limite_credito <= 0.0 {
-            return Err("El cliente no tiene crédito autorizado.".to_string());
-        }
-        if round_money(saldo_deudor + total) > round_money(limite_credito) {
-            return Err("La venta supera el límite de crédito del cliente.".to_string());
-        }
-
-        let affected = tx.execute(
-            "
-            UPDATE clientes
-            SET saldo_deudor = ROUND(saldo_deudor + ?1, 2),
-                sincronizado = 0,
-                updated_at = datetime('now')
-            WHERE id = ?2
-              AND eliminado = 0
-              AND limite_credito > 0
-              AND ROUND(saldo_deudor + ?1, 2) <= ROUND(limite_credito, 2)
-            ",
-            params![total, cliente_id],
-        )
-        .map_err(|error| map_write_error(error, "cliente"))
-        .map_err(to_command_error)?;
-        if affected != 1 {
-            return Err("No se pudo autorizar el crédito porque el saldo del cliente cambió. Actualiza e intenta de nuevo.".to_string());
-        }
-    }
-
-    tx.execute(
-        "
-        INSERT INTO ventas (
-            id, usuario_id, sucursal_id, fecha, total, metodo_pago, efectivo_recibido,
-            cambio_entregado, cliente_id, estado, cliente_rapido_nombre, cliente_rapido_telefono,
-            cliente_rapido_domicilio, requiere_factura, sync_uuid, sincronizado, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'COMPLETADA', ?10, ?11, ?12, ?13, ?14, 0, datetime('now'))
-        ",
-        params![
-            venta.id,
-            venta.usuario_id,
-            venta.sucursal_id,
-            venta.fecha,
-            total,
-            venta.metodo_pago,
-            efectivo_recibido,
-            cambio_entregado,
-            venta.cliente_id,
-            venta
-                .cliente_rapido_nombre
-                .as_ref()
-                .map(|v| normalize_title_trim(v))
-                .filter(|v| !v.is_empty()),
-            venta
-                .cliente_rapido_telefono
-                .as_ref()
-                .map(|v| normalize_plain_trim(v))
-                .filter(|v| !v.is_empty()),
-            venta
-                .cliente_rapido_domicilio
-                .as_ref()
-                .map(|v| normalize_title_trim(v))
-                .filter(|v| !v.is_empty()),
-            if venta.requiere_factura { 1 } else { 0 },
-            generate_uuid_like()
-        ],
-    )
-    .map_err(|error| map_write_error(error, "venta"))
-    .map_err(to_command_error)?;
-
-    for (
-        detalle_id,
-        producto_id,
-        cantidad,
-        precio_servidor,
-        costo_unitario,
-        tipo_precio_vendido,
-        precio_original,
-        descuento_aplicado,
-        permite_ventas_negativas,
-    ) in &detalles_calculados {
-        tx.execute(
-            "
-            INSERT INTO detalle_ventas (
-                id, venta_id, producto_id, cantidad, precio_venta_pactado, costo_unitario_pactado,
-                tipo_precio_vendido, precio_original, descuento_aplicado, sync_uuid, sincronizado, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, datetime('now'))
-            ",
-            params![
-                detalle_id,
-                venta.id,
-                producto_id,
-                cantidad,
-                precio_servidor,
-                costo_unitario,
-                tipo_precio_vendido,
-                precio_original,
-                descuento_aplicado,
-                generate_uuid_like()
-            ],
-        )
-        .map_err(|error| map_write_error(error, "detalle de venta"))
-        .map_err(to_command_error)?;
-
-        let affected = if *permite_ventas_negativas {
-            tx.execute(
-                "
-                UPDATE inventario_sucursal
-                SET stock = stock - ?1,
-                    sincronizado = 0,
-                    updated_at = datetime('now')
-                WHERE producto_id = ?2 AND sucursal_id = ?3
-                ",
-                params![cantidad, producto_id, venta.sucursal_id],
-            )
-        } else {
-            tx.execute(
-                "
-                UPDATE inventario_sucursal
-                SET stock = stock - ?1,
-                    sincronizado = 0,
-                    updated_at = datetime('now')
-                WHERE producto_id = ?2 AND sucursal_id = ?3 AND stock >= ?1
-                ",
-                params![cantidad, producto_id, venta.sucursal_id],
-            )
-        }
-        .map_err(|error| map_write_error(error, "inventario"))
-        .map_err(to_command_error)?;
-
-        if affected != 1 {
-            return Err(format!(
-                "Stock insuficiente para producto {}. Operación cancelada.",
-                producto_id
-            ));
-        }
-
-        insertar_movimiento_inventario(
-            &tx,
-            producto_id,
-            &venta.sucursal_id,
-            "VENTA",
-            "VENTA",
-            &venta.id,
-            -*cantidad,
-            Some(*costo_unitario),
-            Some(&venta.usuario_id),
-            &venta.fecha,
-        )
-        .map_err(to_command_error)?;
-    }
-
-    tx.commit().map_err(AppError::from).map_err(to_command_error)?;
-    Ok(())
+fn map_historial_merma(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistorialMerma> {
+    Ok(HistorialMerma {
+        id: row.get(0)?,
+        producto_id: row.get(1)?,
+        producto_descripcion: row.get(2)?,
+        marca: row.get(3)?,
+        sucursal_id: row.get(4)?,
+        sucursal_nombre: row.get(5)?,
+        usuario_id: row.get(6)?,
+        usuario_nombre: row.get(7)?,
+        cantidad: row.get(8)?,
+        tipo_movimiento: row.get(9)?,
+        motivo: row.get(10)?,
+        fecha: row.get(11)?,
+        costo_unitario: row.get(12)?,
+        costo_total_perdido: row.get(13)?,
+    })
 }
 
 #[tauri::command]
-fn create_sucursal(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn registrar_venta(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    venta: RegistrarVentaInput,
+) -> AppResult<()> {
+    let actor = current_session_user(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("El registro de venta", move || {
+        registrar_venta_blocking(pool, actor, venta)
+    })
+    .await
+}
+
+fn registrar_venta_blocking(
+    pool: DbPool,
+    actor: Usuario,
+    venta: RegistrarVentaInput,
+) -> AppResult<()> {
+    let mut conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let sale_actor = SaleActor {
+        id: actor.id,
+        branch_id: actor.sucursal_id,
+        role: actor.role,
+    };
+    register_sale_transaction(&mut conn, &sale_actor, venta).map_err(to_command_error)
+}
+
+#[tauri::command]
+async fn create_sucursal(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     sucursal: Sucursal,
 ) -> AppResult<()> {
     require_superadmin(&state_sesion)?;
     validate_sucursal(&sucursal).map_err(to_command_error)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La creación de sucursal", move || {
+        create_sucursal_blocking(pool, sucursal)
+    })
+    .await
+}
 
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
+fn create_sucursal_blocking(pool: DbPool, sucursal: Sucursal) -> AppResult<()> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     conn.execute(
-        "INSERT INTO sucursales (id, nombre, direccion, telefono, codigo_postal) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![sucursal.id, sucursal.nombre, sucursal.direccion, sucursal.telefono, sucursal.codigo_postal],
+        "
+        INSERT INTO sucursales (
+            id, nombre, direccion, telefono, codigo_postal,
+            eliminado, sincronizado, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, datetime('now'))
+        ",
+        params![
+            sucursal.id,
+            sucursal.nombre,
+            sucursal.direccion,
+            sucursal.telefono,
+            sucursal.codigo_postal
+        ],
     )
     .map_err(|error| map_write_error(error, "sucursal"))
     .map_err(to_command_error)?;
@@ -14312,20 +19415,45 @@ fn create_sucursal(
 }
 
 #[tauri::command]
-fn update_sucursal(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn update_sucursal(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     id: String,
     sucursal: Sucursal,
 ) -> AppResult<()> {
     require_superadmin(&state_sesion)?;
     validate_sucursal(&sucursal).map_err(to_command_error)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La actualización de sucursal", move || {
+        update_sucursal_blocking(pool, id, sucursal)
+    })
+    .await
+}
 
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
+fn update_sucursal_blocking(pool: DbPool, id: String, sucursal: Sucursal) -> AppResult<()> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     let affected = conn
         .execute(
-            "UPDATE sucursales SET nombre = ?1, direccion = ?2, telefono = ?3, codigo_postal = ?4 WHERE id = ?5 AND eliminado = 0",
-            params![sucursal.nombre, sucursal.direccion, sucursal.telefono, sucursal.codigo_postal, id],
+            "
+            UPDATE sucursales
+            SET nombre = ?1,
+                direccion = ?2,
+                telefono = ?3,
+                codigo_postal = ?4,
+                sincronizado = 0,
+                updated_at = datetime('now')
+            WHERE id = ?5 AND eliminado = 0
+            ",
+            params![
+                sucursal.nombre,
+                sucursal.direccion,
+                sucursal.telefono,
+                sucursal.codigo_postal,
+                id
+            ],
         )
         .map_err(|error| map_write_error(error, "sucursal"))
         .map_err(to_command_error)?;
@@ -14338,14 +19466,29 @@ fn update_sucursal(
 }
 
 #[tauri::command]
-fn delete_sucursal(
-    state_db: tauri::State<DbState>,
-    state_sesion: tauri::State<SesionActual>,
+async fn delete_sucursal(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     id: String,
 ) -> AppResult<()> {
     require_superadmin(&state_sesion)?;
-    let conn = get_conn(&state_db).map_err(to_command_error)?;
-    let active_users: i64 = conn
+    let pool = state_db.0.clone();
+    run_blocking_task("La eliminación de sucursal", move || {
+        delete_sucursal_blocking(pool, id)
+    })
+    .await
+}
+
+fn delete_sucursal_blocking(pool: DbPool, id: String) -> AppResult<()> {
+    let mut conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let tx = conn
+        .transaction()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let active_users: i64 = tx
         .query_row(
             "SELECT COUNT(*) FROM usuarios WHERE sucursal_id = ?1 AND eliminado = 0",
             [&id],
@@ -14358,7 +19501,7 @@ fn delete_sucursal(
         return Err("No se puede eliminar la sucursal porque tiene usuarios activos.".to_string());
     }
 
-    let affected = conn
+    let affected = tx
         .execute(
             "UPDATE sucursales SET eliminado = 1, sincronizado = 0, updated_at = datetime('now') WHERE id = ?1 AND eliminado = 0",
             [&id],
@@ -14370,30 +19513,28 @@ fn delete_sucursal(
         return Err("No se encontró la sucursal que intentas eliminar.".to_string());
     }
 
+    tx.commit()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
     Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let manager = SqliteConnectionManager::file("ferreteria.db").with_init(|conn| {
-        conn.execute_batch(
-            "
-            PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = NORMAL;
-            PRAGMA busy_timeout = 5000;
-            PRAGMA foreign_keys = ON;
-            ",
-        )
-    });
+    if let Err(error) = try_run() {
+        eprintln!("[startup] Ferre-POS no pudo iniciar: {error}");
+    }
+}
 
-    let pool = Pool::builder()
-        .max_size(4)
-        .build(manager)
-        .expect("No se pudo crear el pool de conexiones SQLite");
+fn try_run() -> Result<(), String> {
+    let pool = create_sqlite_pool("ferreteria.db")?;
 
     {
-        let conn = pool.get().expect("No se pudo abrir DB");
-        init_db(&conn).expect("No se pudo inicializar el esquema de DB");
+        let conn = pool
+            .get()
+            .map_err(|error| format!("No se pudo abrir DB: {error}"))?;
+        init_db(&conn)
+            .map_err(|error| format!("No se pudo inicializar el esquema de DB: {error}"))?;
     }
 
     let worker_pool = pool.clone();
@@ -14406,6 +19547,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            images::obtener_foto_producto,
             get_sesion_actual,
             cerrar_sesion_local,
             update_mi_perfil,
@@ -14416,7 +19558,9 @@ pub fn run() {
             create_usuario,
             update_usuario,
             delete_usuario,
+            set_usuario_activo,
             get_sucursales,
+            get_sucursales_configuracion_inicial,
             get_proveedores,
             create_proveedor,
             update_proveedor,
@@ -14443,18 +19587,16 @@ pub fn run() {
             create_sucursal,
             update_sucursal,
             delete_sucursal,
-            get_productos_por_sucursal,
             get_productos_por_sucursal_page,
             buscar_productos_por_sucursal,
             buscar_productos_para_compra,
             asegurar_producto_venta_diversa,
             get_productos_catalogo,
             get_productos_catalogo_page,
+            importar_catalogo_truper,
             importar_datos_universal_visual,
             importar_articulos_legacy_visual,
             seleccionar_archivo_csv_importacion,
-            analizar_csv_importacion,
-            importar_csv_productos_mapeado,
             create_producto_catalogo,
             update_producto_catalogo,
             guardar_inventario_sucursal,
@@ -14468,6 +19610,7 @@ pub fn run() {
             delete_producto,
             registrar_compra,
             get_caja_actual,
+            get_turnos_page,
             abrir_caja,
             registrar_movimiento_caja,
             cerrar_caja,
@@ -14476,13 +19619,25 @@ pub fn run() {
             guardar_perifericos_config,
             imprimir_silencioso,
             imprimir_ticket_y_abrir_caja,
+            imprimir_ticket_prueba,
+            imprimir_etiqueta_prueba,
             get_dashboard_stats,
             get_rentabilidad,
             get_indicador_ventas,
             get_indicador_inventario,
             get_indicador_financiero,
+            get_ar_aging,
+            get_cxp_aging,
             get_productos_bajo_stock,
             get_productos_bajo_stock_page,
+            get_reabasto_sugerido,
+            get_ordenes_compra,
+            crear_orden_compra_sugerida,
+            actualizar_estado_orden_compra,
+            get_bitacora_auditoria,
+            get_producto_trazabilidad,
+            registrar_producto_trazabilidad,
+            actualizar_estado_trazabilidad,
             get_productos_mas_vendidos,
             get_historial_ventas,
             get_historial_ventas_page,
@@ -14508,6 +19663,18 @@ pub fn run() {
             get_facturas_emitidas_page,
             get_facturas_por_ventas,
             cancelar_venta,
+            registrar_devolucion,
+            get_devoluciones,
+            get_detalle_devolucion,
+            registrar_garantia,
+            resolver_garantia,
+            get_garantias,
+            crear_apartado,
+            registrar_pago_apartado,
+            cancelar_apartado,
+            liquidar_apartado,
+            get_apartados,
+            get_detalle_apartado,
             registrar_traspaso,
             recibir_traspaso,
             get_historial_traspasos,
@@ -14515,9 +19682,31 @@ pub fn run() {
             registrar_merma_ajuste,
             get_historial_mermas,
             get_historial_mermas_page,
-            registrar_venta
+            registrar_venta,
+            create_proyecto,
+            update_proyecto,
+            get_proyectos,
+            delete_proyecto,
+            create_presupuesto_obra,
+            update_presupuesto_obra,
+            get_presupuestos_obra,
+            delete_presupuesto_obra,
+            get_proyecto_rentabilidad,
+            create_requisicion,
+            get_requisiciones,
+            get_requisicion_detalle,
+            update_requisicion_estado,
+            despachar_requisicion,
+            get_inventario_consolidado,
+            get_stock_critico_sucursales,
+            create_cotizacion,
+            get_cotizaciones,
+            get_cotizacion_detalle,
+            update_cotizacion_estado,
+            convertir_cotizacion_a_venta
         ])
         .run(tauri::generate_context!())
-        .expect("error while running tauri application");
-}
+        .map_err(|error| format!("Error al ejecutar la aplicación Tauri: {error}"))?;
 
+    Ok(())
+}

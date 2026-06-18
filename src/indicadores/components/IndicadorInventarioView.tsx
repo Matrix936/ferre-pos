@@ -4,6 +4,7 @@ import { Alert, Box, Button, Paper, Table, TableBody, TableCell, TableContainer,
 import DownloadIcon from '@mui/icons-material/Download';
 import { useAuth } from '../../auth/context/AuthContext';
 import { IndicadorFiltro, IndicadorFiltros, IndicadorLoadingBanner, IndicadorPage, MetricCard, MetricGrid, emptyIndicadorFiltro, money, numberText, toBackendFiltro } from './IndicadoresCommon';
+import { SimpleDonutChart } from '../../shared/components/LazySimpleCharts';
 import { TablePager } from '../../shared/components/TablePager';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { downloadCsv } from '../../shared/utils/csv';
@@ -74,6 +75,23 @@ export function IndicadorInventarioView() {
         <MetricCard label="Sin stock" value={numberText(data?.sinStock ?? 0)} />
         <MetricCard label="Sobreinventario" value={numberText(data?.sobreStock ?? 0)} />
       </MetricGrid>
+      <Box sx={{ mb: 2 }}>
+        <SimpleDonutChart
+          title="Salud del inventario"
+          subtitle="Distribución de productos por condición"
+          data={[
+            {
+              label: 'En rango',
+              value: Math.max((data?.productosEnInventario ?? 0) - (data?.stockBajo ?? 0) - (data?.sinStock ?? 0) - (data?.sobreStock ?? 0), 0),
+              color: '#2E7D32',
+            },
+            { label: 'Stock bajo', value: data?.stockBajo ?? 0, color: '#ED6C02' },
+            { label: 'Sin stock', value: data?.sinStock ?? 0, color: '#D32F2F' },
+            { label: 'Sobreinventario', value: data?.sobreStock ?? 0, color: '#1976D2' },
+          ]}
+          formatValue={numberText}
+        />
+      </Box>
       <Box sx={{ display: 'flex', justifyContent: 'flex-end', mb: 1.5 }}>
         <Button
           size="small"
@@ -93,7 +111,7 @@ export function IndicadorInventarioView() {
       </Box>
       <Paper elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider', overflow: 'hidden' }}>
         <TableContainer>
-          <Table>
+          <Table sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
             <TableHead sx={{ bgcolor: 'background.default' }}>
               <TableRow>
                 <TableCell sx={{ fontWeight: 700 }}>Producto</TableCell>

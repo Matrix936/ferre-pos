@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Alert, Box, Button, CircularProgress, Divider, Paper, TextField, Typography } from '@mui/material';
+import { Box, Button, CircularProgress, Divider, Paper, TextField, Typography } from '@mui/material';
 import { Business as BusinessIcon, Save as SaveIcon } from '@mui/icons-material';
 import { configActionButtonSx, configIconBadgeSx, configPanelSx, configSectionHeaderSx } from '../components/configSectionStyles';
+import { useConfirm } from '../../shared/context/ConfirmContext';
+import { useFeedback } from '../../shared/hooks/useFeedback';
 
 interface EmpresaConfigFiscal {
   rfc: string;
@@ -13,12 +15,12 @@ interface EmpresaConfigFiscal {
 }
 
 export function ConfiguracionFiscalView() {
+  const { confirmAction } = useConfirm();
+  const { showFeedback } = useFeedback();
   const [rfc, setRfc] = useState('');
   const [razonSocial, setRazonSocial] = useState('');
   const [regimenFiscal, setRegimenFiscal] = useState('');
   const [registroPatronal, setRegistroPatronal] = useState('');
-  const [message, setMessage] = useState('');
-  const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
@@ -32,14 +34,20 @@ export function ConfiguracionFiscalView() {
       })
       .catch((err) => {
         console.error('Error al cargar configuración fiscal:', err);
-        setError(String(err));
+        showFeedback(`Error al cargar configuración fiscal: ${String(err)}`, 'error');
       });
-  }, []);
+  }, [showFeedback]);
 
   const handleSave = async () => {
+    const confirmed = await confirmAction({
+      title: 'Guardar configuración fiscal',
+      message: 'Estos datos se usarán como emisor en los payloads de facturación. ¿Confirmas guardar los cambios?',
+      confirmText: 'Guardar',
+      confirmColor: 'primary',
+    });
+    if (!confirmed) return;
+
     setLoading(true);
-    setError('');
-    setMessage('');
     try {
       await invoke<EmpresaConfigFiscal>('guardar_empresa_config', {
         config: {
@@ -50,9 +58,9 @@ export function ConfiguracionFiscalView() {
           actualizadoAt: new Date().toISOString(),
         },
       });
-      setMessage('Configuración fiscal guardada.');
+      showFeedback('Configuración fiscal guardada correctamente.', 'success');
     } catch (err) {
-      setError(String(err));
+      showFeedback(String(err), 'error');
     } finally {
       setLoading(false);
     }
@@ -106,9 +114,6 @@ export function ConfiguracionFiscalView() {
           sx={{ gridColumn: { xs: 'auto', md: '1 / -1' } }}
         />
       </Box>
-
-      {message && <Alert severity="success" sx={{ mt: 3 }}>{message}</Alert>}
-      {error && <Alert severity="error" sx={{ mt: 3 }}>{error}</Alert>}
 
       <Box sx={{ display: 'flex', justifyContent: 'flex-end', mt: 3 }}>
         <Button

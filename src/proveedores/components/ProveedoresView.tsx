@@ -24,11 +24,11 @@ import { invoke } from '@tauri-apps/api/core';
 import { Proveedor } from '../../inventario/types';
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { ConfirmActionDialog } from '../../shared/components/ConfirmActionDialog';
-import { FeedbackSnackbar } from '../../shared/components/FeedbackSnackbar';
 import { TablePager } from '../../shared/components/TablePager';
 import { TableActions } from '../../shared/components/TableActions';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
 import { useFeedback } from '../../shared/hooks/useFeedback';
+import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { dialogActionsSx, dialogContentSx } from '../../shared/ui/patterns';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
@@ -47,7 +47,8 @@ export function ProveedoresView() {
   const [saving, setSaving] = useState(false);
   const [deletingId, setDeletingId] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<Proveedor | null>(null);
-  const { feedbackMessage, feedbackSeverity, showFeedback, closeFeedback } = useFeedback();
+  const { showFeedback } = useFeedback();
+  const { confirmAction } = useConfirm();
 
   const handleOpen = (proveedor?: Proveedor) => {
     if (proveedor) {
@@ -82,6 +83,13 @@ export function ProveedoresView() {
       email: email.trim(),
       direccion: direccion.trim(),
     };
+
+    const confirmed = await confirmAction({
+      title: editMode ? 'Actualizar proveedor' : 'Crear proveedor',
+      message: `¿Confirmas ${editMode ? 'actualizar' : 'crear'} el proveedor "${proveedor.nombre}"?`,
+      confirmText: editMode ? 'Actualizar' : 'Crear',
+    });
+    if (!confirmed) return;
 
     setSaving(true);
     try {
@@ -179,7 +187,7 @@ export function ProveedoresView() {
 
       <Paper elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider', overflow: 'hidden' }}>
         <TableContainer>
-          <Table sx={{ minWidth: 860 }}>
+          <Table sx={{ minWidth: 860, '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
             <TableHead sx={{ bgcolor: 'background.default' }}>
               <TableRow>
                 <TableCell sx={{ fontWeight: 600 }}>Nombre</TableCell>
@@ -273,7 +281,6 @@ export function ProveedoresView() {
           if (deleteTarget) return handleDelete(deleteTarget.id);
         }}
       />
-      <FeedbackSnackbar message={feedbackMessage} severity={feedbackSeverity} onClose={closeFeedback} />
     </Box>
   );
 }

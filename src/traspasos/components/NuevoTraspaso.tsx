@@ -23,10 +23,10 @@ import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { ProductoInventario } from '../../inventario/types';
 import { AsyncButton } from '../../shared/components/AsyncButton';
-import { FeedbackSnackbar } from '../../shared/components/FeedbackSnackbar';
 import { TablePager } from '../../shared/components/TablePager';
 import { useDebouncedValue } from '../../shared/hooks/useDebouncedValue';
 import { useFeedback } from '../../shared/hooks/useFeedback';
+import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 
 interface TraspasoRow {
@@ -51,6 +51,7 @@ interface HistorialTraspaso {
   usuarioRecibioNombre?: string | null;
   fechaRecepcion?: string | null;
   observacionesRecepcion?: string | null;
+  requisicionId?: string | null;
 }
 
 interface HistorialTraspasosPage {
@@ -75,21 +76,29 @@ export function NuevoTraspasoView() {
   const [pendientesPage, setPendientesPage] = useState(0);
   const [pendientesPageSize, setPendientesPageSizeState] = useState(10);
   const [pendientesTotalRows, setPendientesTotalRows] = useState(0);
-  const { feedbackMessage, feedbackSeverity, showFeedback, closeFeedback } = useFeedback();
+  const { showFeedback } = useFeedback();
+  const { confirmAction } = useConfirm();
   const searchDebounced = useDebouncedValue(search, 300);
 
-  const fetchHistorial = async () => {
+  const fetchHistorial = async (options?: { active?: () => boolean }) => {
     const data = await invoke<HistorialTraspasosPage>('get_historial_traspasos_page', {
       page: pendientesPage,
       pageSize: pendientesPageSize,
       estado: 'EN_TRANSITO',
     });
+    if (options?.active && !options.active()) return;
     setHistorial(data.rows);
     setPendientesTotalRows(data.total);
   };
 
   useEffect(() => {
-    fetchHistorial().catch((error) => console.error('Error historial traspasos:', error));
+    let active = true;
+    fetchHistorial({ active: () => active }).catch((error) => {
+      if (active) console.error('Error historial traspasos:', error);
+    });
+    return () => {
+      active = false;
+    };
   }, [pendientesPage, pendientesPageSize]);
 
   useEffect(() => {
@@ -190,6 +199,13 @@ export function NuevoTraspasoView() {
       return;
     }
 
+    const confirmed = await confirmAction({
+      title: 'Registrar traspaso',
+      message: `¿Confirmas enviar ${detalle.length} producto(s) a la sucursal destino? El stock saldrá de origen y quedará en tránsito.`,
+      confirmText: 'Registrar',
+    });
+    if (!confirmed) return;
+
     setLoading(true);
     try {
       await invoke('registrar_traspaso', {
@@ -226,6 +242,13 @@ export function NuevoTraspasoView() {
       showFeedback('Solo SUPERADMIN o la sucursal destino pueden recibir este traspaso.', 'warning');
       return;
     }
+
+    const confirmed = await confirmAction({
+      title: 'Recibir traspaso',
+      message: `¿Confirmas recibir el traspaso #${traspaso.id}? El inventario de la sucursal destino se actualizará.`,
+      confirmText: 'Recibir',
+    });
+    if (!confirmed) return;
 
     setReceivingId(traspaso.id);
     try {
@@ -292,9 +315,10 @@ export function NuevoTraspasoView() {
             ))}
           </TextField>
           <Autocomplete
-            freeSolo
             options={productosBusqueda}
-            getOptionLabel={(option) => (typeof option === 'string' ? option : option.descripcion)}
+            value={null}
+            getOptionLabel={(option) => option.descripcion}
+            isOptionEqualToValue={(option, value) => option.id === value.id}
             filterOptions={(options) => options}
             noOptionsText="Escribe al menos 3 caracteres para buscar coincidencias"
             inputValue={search}
@@ -311,14 +335,7 @@ export function NuevoTraspasoView() {
             }}
             onChange={(_, value) => {
               if (!value) return;
-              if (typeof value === 'string') {
-                const selected = productosBusqueda.find((item) =>
-                  item.descripcion.toLowerCase().includes(value.trim().toLowerCase()),
-                );
-                if (selected) addProducto(selected);
-              } else {
-                addProducto(value);
-              }
+              addProducto(value);
               setSearch('');
               setProductosBusqueda([]);
             }}
@@ -348,7 +365,7 @@ export function NuevoTraspasoView() {
 
       <Paper elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider', overflow: 'hidden' }}>
         <TableContainer>
-          <Table>
+          <Table sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
             <TableHead sx={{ bgcolor: 'background.default' }}>
               <TableRow>
                 <TableCell sx={{ fontWeight: 600 }}>Descripción</TableCell>
@@ -384,7 +401,7 @@ export function NuevoTraspasoView() {
                               ? 'Supera stock disponible'
                               : ' '
                         }
-                        slotProps={{ htmlInput: { min: 0.001, step: '0.001', max: row.stockDisponible, inputMode: 'decimal' } }}
+                        slotProps={{ htmlInput: { min: 0, step: '1', max: row.stockDisponible, inputMode: 'decimal' } }}
                       />
                     </TableCell>
                     <TableCell>
@@ -460,7 +477,7 @@ export function NuevoTraspasoView() {
         </Stack>
 
         <TableContainer>
-          <Table size="small">
+          <Table size="small" sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
             <TableHead sx={{ bgcolor: 'background.default' }}>
               <TableRow>
                 <TableCell sx={{ fontWeight: 600 }}>Folio</TableCell>
@@ -525,7 +542,6 @@ export function NuevoTraspasoView() {
         />
       </Paper>
 
-      <FeedbackSnackbar message={feedbackMessage} severity={feedbackSeverity} onClose={closeFeedback} />
     </Box>
   );
 }

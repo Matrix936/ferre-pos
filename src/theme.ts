@@ -108,6 +108,14 @@ export const createAppTheme = (mode: PaletteMode) => createTheme({
       styleOverrides: {
         root: {
           verticalAlign: 'middle',
+          textAlign: 'center',
+          '& > .MuiBox-root, & > .MuiStack-root': {
+            marginLeft: 'auto',
+            marginRight: 'auto',
+          },
+          '& .MuiChip-root': {
+            justifyContent: 'center',
+          },
         },
         head: {
           fontWeight: 700,

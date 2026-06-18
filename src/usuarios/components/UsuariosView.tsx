@@ -1,56 +1,58 @@
 import { useState } from 'react';
-import { 
-  Box, 
-  Typography, 
-  Paper, 
-  Table, 
-  TableBody, 
-  TableCell, 
-  TableContainer, 
-  TableHead, 
-  TableRow, 
-  Button, 
+import {
+  Box,
+  Button,
+  Chip,
   CircularProgress,
-  Chip, 
-  IconButton, 
-  Dialog, 
-  DialogTitle, 
-  DialogContent, 
-  DialogActions, 
-  TextField, 
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogTitle,
+  Divider,
+  FormControlLabel,
+  IconButton,
   MenuItem,
-  Divider
+  Paper,
+  Switch,
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableRow,
+  TextField,
+  Tooltip,
+  Typography,
 } from '@mui/material';
-import { Add as AddIcon, Edit as EditIcon, Delete as DeleteIcon, Save as SaveIcon } from '@mui/icons-material';
+import {
+  Add as AddIcon,
+  Delete as DeleteIcon,
+  Edit as EditIcon,
+  Lock as LockIcon,
+  LockOpen as LockOpenIcon,
+  Save as SaveIcon,
+} from '@mui/icons-material';
 import { invoke } from '@tauri-apps/api/core';
 import { Usuario } from '../types';
 import { Role } from '../../auth/types';
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { ConfirmActionDialog } from '../../shared/components/ConfirmActionDialog';
-import { FeedbackSnackbar } from '../../shared/components/FeedbackSnackbar';
-import { TablePager } from '../../shared/components/TablePager';
 import { TableActions } from '../../shared/components/TableActions';
+import { TablePager } from '../../shared/components/TablePager';
+import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { dialogActionsSx, dialogContentSx } from '../../shared/ui/patterns';
-import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { useAuth } from '../../auth/context/AuthContext';
+import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 
 function splitNombreCompleto(nombreCompleto: string) {
   const parts = nombreCompleto.trim().split(/\s+/).filter(Boolean);
 
-  if (parts.length === 0) {
-    return { nombres: '', apellidoPaterno: '', apellidoMaterno: '' };
-  }
-
-  if (parts.length === 1) {
-    return { nombres: parts[0], apellidoPaterno: '', apellidoMaterno: '' };
-  }
-
-  if (parts.length === 2) {
-    return { nombres: parts[0], apellidoPaterno: parts[1], apellidoMaterno: '' };
-  }
+  if (parts.length === 0) return { nombres: '', apellidoPaterno: '', apellidoMaterno: '' };
+  if (parts.length === 1) return { nombres: parts[0], apellidoPaterno: '', apellidoMaterno: '' };
+  if (parts.length === 2) return { nombres: parts[0], apellidoPaterno: parts[1], apellidoMaterno: '' };
 
   return {
     nombres: parts.slice(0, -2).join(' '),
@@ -69,10 +71,12 @@ function buildNombreCompleto(nombres: string, apellidoPaterno: string, apellidoM
 export function UsuariosView() {
   const { user: usuarioSesion } = useAuth();
   const { usuarios, sucursales, refreshCatalogos } = useCatalogos();
+  const { showFeedback } = useFeedback();
+  const { confirmAction } = useConfirm();
   const isAdmin = usuarioSesion?.role === 'ADMIN';
+
   const [open, setOpen] = useState(false);
   const [editMode, setEditMode] = useState(false);
-  
   const [currentId, setCurrentId] = useState('');
   const [nombres, setNombres] = useState('');
   const [apellidoPaterno, setApellidoPaterno] = useState('');
@@ -80,12 +84,15 @@ export function UsuariosView() {
   const [email, setEmail] = useState('');
   const [role, setRole] = useState<Role>('USUARIO');
   const [sucursalId, setSucursalId] = useState('');
+  const [activo, setActivo] = useState(true);
   const [password, setPassword] = useState('');
   const [search, setSearch] = useState('');
   const [saving, setSaving] = useState(false);
   const [deletingId, setDeletingId] = useState('');
+  const [togglingId, setTogglingId] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<Usuario | null>(null);
-  const { feedbackMessage, feedbackSeverity, showFeedback, closeFeedback } = useFeedback();
+
+  const getSucursalName = (id: string) => sucursales.find((sucursal) => sucursal.id === id)?.nombre ?? id;
 
   const canManageUsuario = (usuario: Usuario) => {
     if (!usuarioSesion || usuario.id === usuarioSesion.id) return false;
@@ -93,23 +100,24 @@ export function UsuariosView() {
     return usuario.role === 'USUARIO' && usuario.sucursalId === usuarioSesion.sucursalId;
   };
 
-  const handleOpen = (user?: Usuario) => {
-    if (user && !canManageUsuario(user)) {
+  const handleOpen = (usuario?: Usuario) => {
+    if (usuario && !canManageUsuario(usuario)) {
       showFeedback('No puedes modificar esta cuenta con tu rol actual.', 'warning');
       return;
     }
 
-    if (user) {
-      const nombreSeparado = splitNombreCompleto(user.nombre);
+    if (usuario) {
+      const nombreSeparado = splitNombreCompleto(usuario.nombre);
       setEditMode(true);
-      setCurrentId(user.id);
+      setCurrentId(usuario.id);
       setNombres(nombreSeparado.nombres);
       setApellidoPaterno(nombreSeparado.apellidoPaterno);
       setApellidoMaterno(nombreSeparado.apellidoMaterno);
-      setEmail(user.email);
-      setRole(user.role);
-      setSucursalId(user.sucursalId);
-      setPassword(''); // Password isn't fetched, left blank unless changed
+      setEmail(usuario.email);
+      setRole(usuario.role);
+      setSucursalId(usuario.sucursalId);
+      setActivo(usuario.activo ?? true);
+      setPassword('');
     } else {
       setEditMode(false);
       setCurrentId(crypto.randomUUID());
@@ -118,19 +126,20 @@ export function UsuariosView() {
       setApellidoMaterno('');
       setEmail('');
       setRole('USUARIO');
+      setActivo(true);
+      setPassword('');
       if (isAdmin && usuarioSesion?.sucursalId) {
         setSucursalId(usuarioSesion.sucursalId);
-      } else if (sucursales.length > 0) {
-        setSucursalId(sucursales[0].id);
       } else {
-        setSucursalId('');
+        setSucursalId(sucursales[0]?.id ?? '');
       }
-      setPassword('');
     }
+
     setOpen(true);
   };
 
   const handleClose = () => {
+    if (saving) return;
     setOpen(false);
   };
 
@@ -150,7 +159,16 @@ export function UsuariosView() {
       email: email.trim(),
       role: effectiveRole,
       sucursalId: effectiveSucursalId,
+      activo,
     };
+
+    const confirmed = await confirmAction({
+      title: editMode ? 'Actualizar usuario' : 'Crear usuario',
+      message: `¿Confirmas ${editMode ? 'actualizar' : 'crear'} la cuenta de "${usuario.nombre}" con rol ${usuario.role}?`,
+      confirmText: editMode ? 'Actualizar' : 'Crear',
+      confirmColor: 'primary',
+    });
+    if (!confirmed) return;
 
     setSaving(true);
     try {
@@ -191,9 +209,34 @@ export function UsuariosView() {
     }
   };
 
-  const getSucursalName = (id: string) => {
-    const sucursal = sucursales.find(s => s.id === id);
-    return sucursal ? sucursal.nombre : id;
+  const handleToggleActivo = async (usuario: Usuario) => {
+    if (!canManageUsuario(usuario)) {
+      showFeedback('No puedes cambiar el acceso de esta cuenta con tu rol actual.', 'warning');
+      return;
+    }
+
+    const nextActivo = !(usuario.activo ?? true);
+    const confirmed = await confirmAction({
+      title: nextActivo ? 'Reactivar acceso' : 'Bloquear acceso',
+      message: nextActivo
+        ? `¿Permitir que "${usuario.nombre}" vuelva a iniciar sesión?`
+        : `¿Bloquear temporalmente el acceso de "${usuario.nombre}"? Su historial se conservará.`,
+      confirmText: nextActivo ? 'Reactivar' : 'Bloquear',
+      confirmColor: nextActivo ? 'primary' : 'warning',
+    });
+    if (!confirmed) return;
+
+    setTogglingId(usuario.id);
+    try {
+      await invoke('set_usuario_activo', { id: usuario.id, activo: nextActivo });
+      await refreshCatalogos();
+      showFeedback(nextActivo ? 'Acceso reactivado correctamente.' : 'Acceso bloqueado correctamente.');
+    } catch (error) {
+      console.error('Error al cambiar acceso de usuario:', error);
+      showFeedback(`Error al cambiar acceso: ${error}`, 'error');
+    } finally {
+      setTogglingId('');
+    }
   };
 
   const filteredUsuarios = usuarios.filter((usuario) => {
@@ -203,13 +246,19 @@ export function UsuariosView() {
       usuario.nombre.toLowerCase().includes(query) ||
       usuario.email.toLowerCase().includes(query) ||
       usuario.role.toLowerCase().includes(query) ||
-      getSucursalName(usuario.sucursalId).toLowerCase().includes(query)
+      getSucursalName(usuario.sucursalId).toLowerCase().includes(query) ||
+      ((usuario.activo ?? true) ? 'activo' : 'bloqueado').includes(query)
     );
   });
   const usuariosPager = useLocalPagination(filteredUsuarios);
 
   const saveDisabled =
-    saving || !nombres || !apellidoPaterno || !email || (!editMode && !password) || !(isAdmin ? usuarioSesion?.sucursalId : sucursalId);
+    saving ||
+    !nombres.trim() ||
+    !apellidoPaterno.trim() ||
+    !email.trim() ||
+    (!editMode && !password.trim()) ||
+    !(isAdmin ? usuarioSesion?.sucursalId : sucursalId);
 
   useDialogHotkeys({
     open,
@@ -223,11 +272,11 @@ export function UsuariosView() {
     <Box sx={{ width: '100%', mt: 2 }}>
       <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 3 }}>
         <Typography variant="h5" sx={{ fontWeight: 700, color: 'text.primary' }}>
-          Gestión de usuarios
+          Gestion de usuarios
         </Typography>
-        <Button 
-          variant="contained" 
-          startIcon={<AddIcon />} 
+        <Button
+          variant="contained"
+          startIcon={<AddIcon />}
           onClick={() => handleOpen()}
           disableElevation
           sx={{ borderRadius: '8px', px: 3 }}
@@ -239,7 +288,7 @@ export function UsuariosView() {
       <Paper elevation={0} sx={{ p: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider', mb: 2 }}>
         <Box sx={{ display: 'flex', gap: 2, flexWrap: 'wrap', alignItems: 'center' }}>
           <TextField
-            label="Buscar usuario por nombre, correo, rol o sucursal"
+            label="Buscar usuario por nombre, correo, rol, sucursal o estado"
             value={search}
             onChange={(event) => setSearch(event.target.value)}
             fullWidth
@@ -251,12 +300,14 @@ export function UsuariosView() {
               email: usuario.email,
               rol: usuario.role,
               sucursal: getSucursalName(usuario.sucursalId),
+              estado: (usuario.activo ?? true) ? 'Activo' : 'Bloqueado',
             }))}
             columns={[
               { key: 'nombre', label: 'Nombre' },
               { key: 'email', label: 'Email' },
               { key: 'rol', label: 'Rol' },
               { key: 'sucursal', label: 'Sucursal' },
+              { key: 'estado', label: 'Estado' },
             ]}
           />
         </Box>
@@ -264,14 +315,15 @@ export function UsuariosView() {
 
       <Paper elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider', overflow: 'hidden' }}>
         <TableContainer>
-          <Table sx={{ minWidth: 650 }}>
+          <Table sx={{ minWidth: 760, '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
             <TableHead sx={{ bgcolor: 'background.default' }}>
               <TableRow>
                 <TableCell sx={{ fontWeight: 600 }}>Nombre</TableCell>
                 <TableCell sx={{ fontWeight: 600 }}>Email</TableCell>
                 <TableCell sx={{ fontWeight: 600 }}>Rol</TableCell>
                 <TableCell sx={{ fontWeight: 600 }}>Sucursal</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Acciones</TableCell>
+                <TableCell sx={{ fontWeight: 600 }}>Estado</TableCell>
+                <TableCell align="center" sx={{ fontWeight: 600 }}>Acciones</TableCell>
               </TableRow>
             </TableHead>
             <TableBody>
@@ -280,8 +332,8 @@ export function UsuariosView() {
                   <TableCell>{usuario.nombre}</TableCell>
                   <TableCell>{usuario.email}</TableCell>
                   <TableCell>
-                    <Chip 
-                      label={usuario.role} 
+                    <Chip
+                      label={usuario.role}
                       color={usuario.role === 'SUPERADMIN' ? 'error' : usuario.role === 'ADMIN' ? 'warning' : 'primary'}
                       size="small"
                       sx={{ borderRadius: '6px', fontWeight: 500 }}
@@ -289,29 +341,65 @@ export function UsuariosView() {
                   </TableCell>
                   <TableCell>{getSucursalName(usuario.sucursalId)}</TableCell>
                   <TableCell>
-                    <IconButton
-                      color="primary"
-                      onClick={() => handleOpen(usuario)}
+                    <Chip
+                      label={(usuario.activo ?? true) ? 'Activo' : 'Bloqueado'}
+                      color={(usuario.activo ?? true) ? 'success' : 'default'}
                       size="small"
-                      disabled={!canManageUsuario(usuario) || Boolean(deletingId)}
-                      sx={{ mr: 1 }}
-                    >
-                      <EditIcon fontSize="small" />
-                    </IconButton>
-                    <IconButton
-                      color="error"
-                      onClick={() => setDeleteTarget(usuario)}
-                      size="small"
-                      disabled={!canManageUsuario(usuario) || Boolean(deletingId)}
-                    >
-                      {deletingId === usuario.id ? <CircularProgress size={18} /> : <DeleteIcon fontSize="small" />}
-                    </IconButton>
+                      variant={(usuario.activo ?? true) ? 'outlined' : 'filled'}
+                      sx={{ borderRadius: '6px', fontWeight: 600 }}
+                    />
+                  </TableCell>
+                  <TableCell align="center">
+                    <Tooltip title="Editar usuario">
+                      <span>
+                        <IconButton
+                          color="primary"
+                          onClick={() => handleOpen(usuario)}
+                          size="small"
+                          disabled={!canManageUsuario(usuario) || Boolean(deletingId) || Boolean(togglingId)}
+                          sx={{ mr: 1 }}
+                        >
+                          <EditIcon fontSize="small" />
+                        </IconButton>
+                      </span>
+                    </Tooltip>
+                    <Tooltip title={(usuario.activo ?? true) ? 'Bloquear acceso' : 'Reactivar acceso'}>
+                      <span>
+                        <IconButton
+                          color={(usuario.activo ?? true) ? 'warning' : 'success'}
+                          onClick={() => void handleToggleActivo(usuario)}
+                          size="small"
+                          disabled={!canManageUsuario(usuario) || Boolean(deletingId) || Boolean(togglingId)}
+                          sx={{ mr: 1 }}
+                        >
+                          {togglingId === usuario.id ? (
+                            <CircularProgress size={18} />
+                          ) : (usuario.activo ?? true) ? (
+                            <LockIcon fontSize="small" />
+                          ) : (
+                            <LockOpenIcon fontSize="small" />
+                          )}
+                        </IconButton>
+                      </span>
+                    </Tooltip>
+                    <Tooltip title="Eliminar usuario">
+                      <span>
+                        <IconButton
+                          color="error"
+                          onClick={() => setDeleteTarget(usuario)}
+                          size="small"
+                          disabled={!canManageUsuario(usuario) || Boolean(deletingId) || Boolean(togglingId)}
+                        >
+                          {deletingId === usuario.id ? <CircularProgress size={18} /> : <DeleteIcon fontSize="small" />}
+                        </IconButton>
+                      </span>
+                    </Tooltip>
                   </TableCell>
                 </TableRow>
               ))}
               {filteredUsuarios.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={5} align="center" sx={{ py: 4, color: 'text.secondary' }}>
+                  <TableCell colSpan={6} align="center" sx={{ py: 4, color: 'text.secondary' }}>
                     No hay usuarios registrados.
                   </TableCell>
                 </TableRow>
@@ -342,63 +430,24 @@ export function UsuariosView() {
         <Divider />
         <DialogContent sx={dialogContentSx}>
           <Box component="form" sx={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-            <TextField 
-              label="Nombres" 
-              value={nombres} 
-              onChange={(e) => setNombres(e.target.value)} 
-              fullWidth 
-              required 
-            />
-            <TextField 
-              label="Apellido paterno" 
-              value={apellidoPaterno} 
-              onChange={(e) => setApellidoPaterno(e.target.value)} 
-              fullWidth 
-              required 
-            />
-            <TextField 
-              label="Apellido materno" 
-              value={apellidoMaterno} 
-              onChange={(e) => setApellidoMaterno(e.target.value)} 
-              fullWidth 
-            />
-            <TextField 
-              label="Email" 
-              type="email" 
-              value={email} 
-              onChange={(e) => setEmail(e.target.value)} 
-              fullWidth 
-              required 
-            />
+            <TextField label="Nombres" value={nombres} onChange={(event) => setNombres(event.target.value)} fullWidth required />
+            <TextField label="Apellido paterno" value={apellidoPaterno} onChange={(event) => setApellidoPaterno(event.target.value)} fullWidth required />
+            <TextField label="Apellido materno" value={apellidoMaterno} onChange={(event) => setApellidoMaterno(event.target.value)} fullWidth />
+            <TextField label="Email" type="email" value={email} onChange={(event) => setEmail(event.target.value)} fullWidth required />
             {!editMode && (
-              <TextField 
-                label="Contraseña" 
-                type="password" 
-                value={password} 
-                onChange={(e) => setPassword(e.target.value)} 
-                fullWidth 
-                required 
-              />
+              <TextField label="Contrasena" type="password" value={password} onChange={(event) => setPassword(event.target.value)} fullWidth required />
             )}
-            <TextField 
-              select 
-              label="Rol" 
-              value={role} 
-              onChange={(e) => setRole(e.target.value as Role)} 
-              fullWidth 
-              required
-              disabled={isAdmin}
-            >
+            <TextField select label="Rol" value={role} onChange={(event) => setRole(event.target.value as Role)} fullWidth required disabled={isAdmin}>
               {!isAdmin && <MenuItem value="SUPERADMIN">Super Administrador</MenuItem>}
               {!isAdmin && <MenuItem value="ADMIN">Administrador</MenuItem>}
               <MenuItem value="USUARIO">Usuario</MenuItem>
             </TextField>
-            <TextField 
-              select 
-              label="Sucursal" 
-              value={isAdmin ? usuarioSesion?.sucursalId || '' : sucursalId} 
-              onChange={(e) => setSucursalId(e.target.value)} 
-              fullWidth 
+            <TextField
+              select
+              label="Sucursal"
+              value={isAdmin ? usuarioSesion?.sucursalId || '' : sucursalId}
+              onChange={(event) => setSucursalId(event.target.value)}
+              fullWidth
               required
               disabled={isAdmin}
             >
@@ -407,10 +456,12 @@ export function UsuariosView() {
                   {sucursal.nombre}
                 </MenuItem>
               ))}
-              {sucursales.length === 0 && (
-                <MenuItem value="" disabled>No hay sucursales registradas.</MenuItem>
-              )}
+              {sucursales.length === 0 && <MenuItem value="" disabled>No hay sucursales registradas.</MenuItem>}
             </TextField>
+            <FormControlLabel
+              control={<Switch checked={activo} onChange={(event) => setActivo(event.target.checked)} />}
+              label={activo ? 'Acceso habilitado' : 'Acceso bloqueado temporalmente'}
+            />
           </Box>
         </DialogContent>
         <DialogActions sx={{ ...dialogActionsSx, p: 3, pt: 1 }}>
@@ -419,7 +470,7 @@ export function UsuariosView() {
           </Button>
           <AsyncButton
             onClick={handleSave}
-            variant="contained" 
+            variant="contained"
             disableElevation
             startIcon={<SaveIcon />}
             disabled={saveDisabled}
@@ -431,10 +482,11 @@ export function UsuariosView() {
           </AsyncButton>
         </DialogActions>
       </Dialog>
+
       <ConfirmActionDialog
         open={Boolean(deleteTarget)}
         title="Eliminar usuario"
-        message={`¿Eliminar la cuenta de "${deleteTarget?.nombre ?? ''}"?`}
+        message={`¿Eliminar la cuenta de "${deleteTarget?.nombre ?? ''}"? Esta accion no borra su historial operativo.`}
         confirmText="Eliminar"
         confirmColor="error"
         loading={Boolean(deletingId)}
@@ -443,8 +495,6 @@ export function UsuariosView() {
           if (deleteTarget) return handleDelete(deleteTarget.id);
         }}
       />
-      <FeedbackSnackbar message={feedbackMessage} severity={feedbackSeverity} onClose={closeFeedback} />
     </Box>
   );
 }
-

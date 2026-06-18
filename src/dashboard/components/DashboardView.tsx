@@ -22,6 +22,7 @@ import {
 import { ShoppingCart as ReabastecerIcon } from '@mui/icons-material';
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
+import { SimpleBarChart, SimpleDonutChart } from '../../shared/components/LazySimpleCharts';
 import { TablePager } from '../../shared/components/TablePager';
 
 interface DashboardStats {
@@ -236,6 +237,29 @@ export function DashboardView() {
         <ExecutiveCard label="Sobreinventario" value={numberText(inventario?.sobreStock ?? 0)} helper="Capital detenido" onClick={() => navigate('/indicadores/inventario')} />
       </Box>
 
+      <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', lg: '1.25fr 0.75fr' }, mb: 2 }}>
+        <SimpleBarChart
+          title="Productos que más se mueven"
+          subtitle="Unidades vendidas en el periodo"
+          data={topVendidos.map((item) => ({
+            label: item.descripcion,
+            value: item.unidadesVendidas,
+          }))}
+          formatValue={numberText}
+        />
+        <SimpleDonutChart
+          title="Ingresos por forma de pago"
+          subtitle="Composición del periodo"
+          data={[
+            { label: 'Efectivo', value: financiero?.ventasEfectivo ?? 0, color: '#2E7D32' },
+            { label: 'Tarjeta', value: financiero?.ventasTarjeta ?? 0, color: '#1976D2' },
+            { label: 'Transferencia', value: financiero?.ventasTransferencia ?? 0, color: '#00897B' },
+            { label: 'Crédito', value: financiero?.ventasCredito ?? 0, color: '#ED6C02' },
+          ]}
+          formatValue={money}
+        />
+      </Box>
+
       <Paper elevation={0} sx={{ p: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider', mb: 2 }}>
         <Typography variant="subtitle1" sx={{ fontWeight: 800, mb: 1 }}>
           Alertas gerenciales
@@ -272,7 +296,7 @@ export function DashboardView() {
               Reabastecer
             </Button>
           </Box>
-          <Table size="small">
+          <Table size="small" sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
             <TableHead>
               <TableRow>
                 <TableCell>Producto</TableCell>
