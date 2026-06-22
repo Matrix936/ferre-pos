@@ -15,14 +15,11 @@ import {
   FormControlLabel,
   LinearProgress,
   Paper,
-  Table,
-  TableBody,
-  TableCell,
-  TableContainer,
-  TableHead,
-  TableRow,
   Tab,
   Tabs,
+  TableBody,
+  TableCell,
+  TableRow,
   TextField,
   Typography,
 } from '@mui/material';
@@ -33,11 +30,13 @@ import { AsyncButton } from '../../shared/components/AsyncButton';
 import { TablePager } from '../../shared/components/TablePager';
 import { TableActions } from '../../shared/components/TableActions';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
+import { useDirty } from '../../shared/hooks/useDirty';
 import { useDebouncedValue } from '../../shared/hooks/useDebouncedValue';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useConfirm } from '../../shared/context/ConfirmContext';
 import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
-import { dialogActionsSx, dialogContentSx } from '../../shared/ui/patterns';
+import { BusinessTable } from '../../shared/components/BusinessTable';
+
 
 interface ProductoCatalogoPage {
   rows: ProductoCatalogo[];
@@ -67,21 +66,24 @@ const emptyProduct = (): ProductoCatalogo => ({
   marca: '',
   categoria: '',
   unidad: '',
+  marcaId: '',
+  categoriaId: '',
+  unidadId: '',
   precioCosto: 0,
   precioVenta: 0,
   satClaveProdServ: '',
   satClaveUnidad: '',
-  precio1: 0,
-  precio2: 0,
-  precio3: 0,
-  precio4: 0,
+  precioMedioMayoreoConIva: 0,
+  precioMayoreoConIva: 0,
+  precioDistribuidorConIva: 0,
   mayoreoApartir: 0,
+  cajaInner: 0,
+  cajaMaster: 0,
   aGranel: false,
   noEnCatalogo: false,
   ventasNegativas: false,
   requiereTrazabilidad: false,
   caducidad: null,
-  fotos: '',
   descripcionCatalogo: '',
 });
 
@@ -92,6 +94,11 @@ export function ProductosView() {
   const [open, setOpen] = useState(false);
   const [editMode, setEditMode] = useState(false);
   const [producto, setProducto] = useState<ProductoCatalogo>(emptyProduct);
+  const [proveedorBusqueda, setProveedorBusqueda] = useState('');
+  const [marcaBusqueda, setMarcaBusqueda] = useState('');
+  const [categoriaBusqueda, setCategoriaBusqueda] = useState('');
+  const [unidadBusqueda, setUnidadBusqueda] = useState('');
+  const [initialSnapshot, setInitialSnapshot] = useState<ProductoCatalogo | null>(null);
   const [warning, setWarning] = useState('');
   const [saving, setSaving] = useState(false);
   const [loadingRows, setLoadingRows] = useState(false);
@@ -144,9 +151,37 @@ export function ProductosView() {
     setPage(0);
   };
 
+  const proveedorSeleccionado = useMemo(
+    () => proveedores.find((proveedor) => proveedor.id === producto.proveedorId) ?? null,
+    [producto.proveedorId, proveedores],
+  );
+  const marcaSeleccionada = useMemo(
+    () => marcas.find((marca) => marca.id === producto.marcaId) ?? null,
+    [marcas, producto.marcaId],
+  );
+  const categoriaSeleccionada = useMemo(
+    () => categorias.find((categoria) => categoria.id === producto.categoriaId) ?? null,
+    [categorias, producto.categoriaId],
+  );
   const unidadSeleccionada = useMemo(
-    () => unidades.find((unidad) => unidad.nombre === producto.unidad) ?? null,
-    [producto.unidad, unidades],
+    () => unidades.find((unidad) => unidad.id === producto.unidadId) ?? null,
+    [producto.unidadId, unidades],
+  );
+  const proveedoresFiltrados = useMemo(
+    () => filterByText(proveedores, proveedorBusqueda, (option) => option.nombre),
+    [proveedorBusqueda, proveedores],
+  );
+  const marcasFiltradas = useMemo(
+    () => filterByText(marcas, marcaBusqueda, (option) => option.nombre),
+    [marcaBusqueda, marcas],
+  );
+  const categoriasFiltradas = useMemo(
+    () => filterByText(categorias, categoriaBusqueda, (option) => option.nombre),
+    [categoriaBusqueda, categorias],
+  );
+  const unidadesFiltradas = useMemo(
+    () => filterByText(unidades, unidadBusqueda, (option) => `${option.nombre} ${option.claveSat ?? ''}`),
+    [unidadBusqueda, unidades],
   );
 
   const satClaveUnidadDerivada = unidadSeleccionada?.claveSat ?? '';
@@ -155,6 +190,13 @@ export function ProductosView() {
     setWarning('');
     setEditMode(Boolean(item));
     setProducto(item ? { ...item } : emptyProduct());
+    setProveedorBusqueda(
+      item ? proveedores.find((proveedor) => proveedor.id === item.proveedorId)?.nombre ?? '' : '',
+    );
+    setMarcaBusqueda(item?.marca ?? '');
+    setCategoriaBusqueda(item?.categoria ?? '');
+    setUnidadBusqueda(item?.unidad ?? '');
+    setInitialSnapshot(item ? { ...item } : null);
     setProductoTab(0);
     setOpen(true);
   };
@@ -169,7 +211,7 @@ export function ProductosView() {
       setWarning('Selecciona un proveedor válido.');
       return;
     }
-    const preciosMayoreo = [producto.precio1, producto.precio2, producto.precio3, producto.precio4]
+    const preciosMayoreo = [producto.precioMedioMayoreoConIva, producto.precioMayoreoConIva, producto.precioDistribuidorConIva]
       .map((value) => Number(value || 0))
       .filter((value) => value > 0);
     if (Number(producto.mayoreoApartir || 0) > 0 && preciosMayoreo.length === 0) {
@@ -193,21 +235,24 @@ export function ProductosView() {
         claveProducto: producto.claveProducto.trim(),
         descripcion: producto.descripcion.trim(),
         marca: producto.marca.trim(),
+        marcaId: producto.marcaId.trim(),
         categoria: producto.categoria.trim(),
+        categoriaId: producto.categoriaId.trim(),
         unidad: producto.unidad.trim(),
+        unidadId: producto.unidadId.trim(),
         satClaveProdServ: producto.satClaveProdServ.trim().toUpperCase(),
-        satClaveUnidad: satClaveUnidadDerivada.trim().toUpperCase(),
-        precio1: Number(producto.precio1 || 0),
-        precio2: Number(producto.precio2 || 0),
-        precio3: Number(producto.precio3 || 0),
-        precio4: Number(producto.precio4 || 0),
+        satClaveUnidad: (satClaveUnidadDerivada || 'H87').trim().toUpperCase(),
+        precioMedioMayoreoConIva: Number(producto.precioMedioMayoreoConIva || 0),
+        precioMayoreoConIva: Number(producto.precioMayoreoConIva || 0),
+        precioDistribuidorConIva: Number(producto.precioDistribuidorConIva || 0),
         mayoreoApartir: Number(producto.mayoreoApartir || 0),
+        cajaInner: Number(producto.cajaInner || 0),
+        cajaMaster: Number(producto.cajaMaster || 0),
         aGranel: Boolean(producto.aGranel),
         noEnCatalogo: Boolean(producto.noEnCatalogo),
         ventasNegativas: Boolean(producto.ventasNegativas),
         requiereTrazabilidad: Boolean(producto.requiereTrazabilidad),
         caducidad: producto.caducidad || null,
-        fotos: producto.fotos?.trim() ?? '',
         descripcionCatalogo: producto.descripcionCatalogo?.trim() ?? '',
         precioCosto: 0,
         precioVenta: 0,
@@ -227,17 +272,21 @@ export function ProductosView() {
     }
   };
 
+  const hasChanges = useDirty(producto as unknown as Record<string, unknown>, initialSnapshot as unknown as Record<string, unknown> | null);
   const productoSaveDisabled =
     saving ||
     !producto.descripcion.trim() ||
     !producto.proveedorId.trim() ||
-    !producto.marca.trim() ||
-    !producto.categoria.trim() ||
-    !producto.unidad.trim() ||
+    !producto.marcaId.trim() ||
+    !producto.categoriaId.trim() ||
+    !producto.unidadId.trim() ||
     !producto.satClaveProdServ.trim() ||
-    !satClaveUnidadDerivada.trim();
+    (editMode && !hasChanges);
 
-  const closeProductoDialog = () => setOpen(false);
+  const closeProductoDialog = () => {
+    setOpen(false);
+    setWarning('');
+  };
   useDialogHotkeys({
     open,
     disabled: productoSaveDisabled,
@@ -256,67 +305,88 @@ export function ProductosView() {
       </Box>
 
       <Paper elevation={0} sx={{ p: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider', mb: 2 }}>
-        <Box sx={{ display: 'flex', gap: 2, flexWrap: 'wrap' }}>
-          <TextField
-            label="Buscar producto"
-            value={search}
-            onChange={(event) => setSearch(event.target.value)}
-            fullWidth
-          />
-          <TableActions
-            filename="productos"
-            rows={productos.map((item) => ({
-              codigoProveedor: item.codigoProveedor,
-              descripcion: item.descripcion,
-              marca: item.marca,
-              unidad: item.unidad,
-              comercial: [
-                Number(item.mayoreoApartir || 0) > 0 ? 'Mayoreo' : '',
-                item.aGranel ? 'Granel' : '',
-                item.requiereTrazabilidad ? 'Trazable' : '',
-                item.ventasNegativas ? 'Venta sin existencia' : '',
-              ].filter(Boolean).join(', ') || '-',
-              satProducto: item.satClaveProdServ,
-              satUnidad: item.satClaveUnidad,
-            }))}
-            columns={[
-              { key: 'codigoProveedor', label: 'Código proveedor' },
-              { key: 'descripcion', label: 'Descripción' },
-              { key: 'marca', label: 'Marca' },
-              { key: 'unidad', label: 'Unidad' },
-              { key: 'comercial', label: 'Comercial' },
-              { key: 'satProducto', label: 'SAT Producto' },
-              { key: 'satUnidad', label: 'SAT Unidad' },
-            ]}
-          />
-        </Box>
-      </Paper>
-
-      <Paper elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider', overflow: 'hidden' }}>
-        {loadingRows && <LinearProgress />}
-        <TableContainer>
-          <Table
+        <Box
+          sx={{
+            display: 'flex',
+            gap: 2,
+            flexWrap: 'wrap',
+            alignItems: 'center',
+          }}
+        >
+          <Box sx={{ flex: '1 1 360px', minWidth: { xs: '100%', sm: 320 } }}>
+            <TextField
+              label="Buscar producto"
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+              fullWidth
+            />
+          </Box>
+          <Box
             sx={{
-              minWidth: 900,
-              '& .MuiTableCell-root': {
-                textAlign: 'center',
-                verticalAlign: 'middle',
+              display: 'flex',
+              alignItems: 'center',
+              height: 40,
+              width: { xs: '100%', md: 'auto' },
+              '& .MuiStack-root': {
+                width: { xs: '100%', sm: 'auto' },
+                alignItems: 'center',
+              },
+              '& .MuiButton-root': {
+                height: 40,
+                whiteSpace: 'nowrap',
               },
             }}
           >
-              <TableHead sx={{ bgcolor: 'background.default' }}>
-              <TableRow>
-                <TableCell align="center" sx={{ fontWeight: 600 }}>Foto</TableCell>
-                <TableCell align="center" sx={{ fontWeight: 600 }}>Código proveedor</TableCell>
-                <TableCell align="center" sx={{ fontWeight: 600 }}>Descripción</TableCell>
-                <TableCell align="center" sx={{ fontWeight: 600 }}>Marca</TableCell>
-                <TableCell align="center" sx={{ fontWeight: 600 }}>Unidad</TableCell>
-                <TableCell align="center" sx={{ fontWeight: 600 }}>Comercial</TableCell>
-                <TableCell align="center" sx={{ fontWeight: 600 }}>Clave SAT</TableCell>
-                <TableCell align="center" sx={{ fontWeight: 600 }}>Acciones</TableCell>
-              </TableRow>
-            </TableHead>
-            <TableBody>
+            <TableActions
+              filename="productos"
+              rows={productos.map((item) => ({
+                codigoProveedor: item.codigoProveedor,
+                descripcion: item.descripcion,
+                marca: item.marca,
+                unidad: item.unidad,
+                comercial: [
+                  Number(item.mayoreoApartir || 0) > 0 ? 'Mayoreo' : '',
+                  item.aGranel ? 'Granel' : '',
+                  item.requiereTrazabilidad ? 'Trazable' : '',
+                  item.ventasNegativas ? 'Venta sin existencia' : '',
+                ].filter(Boolean).join(', ') || '-',
+                satProducto: item.satClaveProdServ,
+                satUnidad: item.satClaveUnidad,
+              }))}
+              columns={[
+                { key: 'codigoProveedor', label: 'Código proveedor' },
+                { key: 'descripcion', label: 'Descripción' },
+                { key: 'marca', label: 'Marca' },
+                { key: 'unidad', label: 'Unidad' },
+                { key: 'comercial', label: 'Comercial' },
+                { key: 'satProducto', label: 'SAT Producto' },
+                { key: 'satUnidad', label: 'SAT Unidad' },
+              ]}
+            />
+          </Box>
+        </Box>
+      </Paper>
+
+      {loadingRows && <LinearProgress />}
+      <BusinessTable
+        headers={[
+          { label: 'Foto' },
+          { label: 'Código proveedor' },
+          { label: 'Descripción' },
+          { label: 'Marca' },
+          { label: 'Unidad' },
+          { label: 'Caja Inner' },
+          { label: 'Caja Master' },
+          { label: 'Comercial' },
+          { label: 'Clave SAT' },
+          { label: 'Peso (kg)', align: 'right' },
+          { label: 'Vol. (cm³)', align: 'right' },
+          { label: 'Margen', align: 'right' },
+          { label: 'Acciones' },
+        ]}
+        minWidth={900}
+      >
+        <TableBody>
               {productos.map((item) => (
                 <TableRow
                   key={item.id}
@@ -335,6 +405,8 @@ export function ProductosView() {
                   <TableCell align="center">{item.descripcion}</TableCell>
                   <TableCell align="center">{item.marca || '-'}</TableCell>
                   <TableCell align="center">{item.unidad || '-'}</TableCell>
+                  <TableCell align="center">{item.cajaInner || '-'}</TableCell>
+                  <TableCell align="center">{item.cajaMaster || '-'}</TableCell>
                   <TableCell align="center" sx={{ minWidth: 180 }}>
                     <Box
                       sx={{
@@ -378,6 +450,9 @@ export function ProductosView() {
                     </Box>
                   </TableCell>
                   <TableCell align="center">{item.satClaveProdServ || '-'}</TableCell>
+                  <TableCell align="right">{item.pesoKg ? item.pesoKg.toFixed(3) : '-'}</TableCell>
+                  <TableCell align="right">{item.volumenCm3 ? item.volumenCm3.toFixed(2) : '-'}</TableCell>
+                  <TableCell align="right">{item.margenMercado ? `${item.margenMercado}%` : '-'}</TableCell>
                   <TableCell align="center">
                     <Box sx={{ display: 'flex', justifyContent: 'center', alignItems: 'center', width: '100%' }}>
                       <Button size="small" startIcon={<EditIcon />} onClick={() => handleOpen(item)}>
@@ -389,15 +464,14 @@ export function ProductosView() {
               ))}
               {!loadingRows && productos.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={8} align="center" sx={{ py: 4, color: 'text.secondary' }}>
+                  <TableCell colSpan={13} align="center" sx={{ py: 4, color: 'text.secondary' }}>
                     No hay productos registrados.
                   </TableCell>
                 </TableRow>
               )}
-            </TableBody>
-          </Table>
-        </TableContainer>
-        <TablePager
+        </TableBody>
+      </BusinessTable>
+      <TablePager
           page={page}
           pageSize={pageSize}
           totalPages={totalPages}
@@ -411,12 +485,11 @@ export function ProductosView() {
           onPageSizeChange={setPageSize}
           rowLabel="productos"
         />
-      </Paper>
 
       <Dialog open={open} onClose={saving ? undefined : () => setOpen(false)} maxWidth="md" fullWidth>
         <DialogTitle sx={{ fontWeight: 600 }}>{editMode ? 'Editar producto' : 'Nuevo producto'}</DialogTitle>
         <Divider />
-        <DialogContent sx={{ ...dialogContentSx, gap: 2.5 }}>
+        <DialogContent sx={{ gap: 2.5 }}>
           {warning && <Alert severity="warning">{warning}</Alert>}
           <Tabs
             value={productoTab}
@@ -427,60 +500,132 @@ export function ProductosView() {
           >
             <Tab label="Datos generales" sx={{ minHeight: 42, textTransform: 'none', fontWeight: 700 }} />
             <Tab label="Comercial" sx={{ minHeight: 42, textTransform: 'none', fontWeight: 700 }} />
-            <Tab label="Catálogo" sx={{ minHeight: 42, textTransform: 'none', fontWeight: 700 }} />
           </Tabs>
 
           <ProductoTabPanel value={productoTab} index={0}>
             <TextField label="Código de barras" value={producto.codigoBarras} onChange={(e) => update('codigoBarras', e.target.value)} fullWidth />
             <TextField label="Código de proveedor" value={producto.codigoProveedor} onChange={(e) => update('codigoProveedor', e.target.value)} fullWidth />
             <Autocomplete
-              options={proveedores}
-              value={proveedores.find((proveedor) => proveedor.id === producto.proveedorId) ?? null}
-              onChange={(_, value) => update('proveedorId', value?.id ?? '')}
+              options={proveedoresFiltrados}
+              value={proveedorSeleccionado}
+              inputValue={proveedorBusqueda}
+              onInputChange={(_, value, reason) => {
+                if (reason === 'reset') return;
+                setProveedorBusqueda(value);
+                if (!value.trim()) update('proveedorId', '');
+              }}
+              onChange={(_, value) => {
+                update('proveedorId', value?.id ?? '');
+                setProveedorBusqueda(value?.nombre ?? '');
+              }}
               getOptionLabel={(option) => option.nombre}
               isOptionEqualToValue={(option, value) => typeof value !== 'string' && option.id === value.id}
-              filterOptions={(options, state) => filterByText(options, state.inputValue, (option) => option.nombre)}
+              filterOptions={(options) => options}
               noOptionsText="Escribe al menos 2 letras para buscar proveedor"
-              renderInput={(params) => <TextField {...params} label="Proveedor" fullWidth required />}
+              renderInput={(params) => (
+                <TextField
+                  {...params}
+                  label="Proveedor"
+                  placeholder="Busca por nombre"
+                  helperText="Escribe al menos 2 letras para buscar coincidencias"
+                  fullWidth
+                  required
+                />
+              )}
             />
             <TextField label="Clave interna" value={producto.claveProducto} onChange={(e) => update('claveProducto', e.target.value)} fullWidth />
             <TextField label="Descripción" value={producto.descripcion} onChange={(e) => update('descripcion', e.target.value)} fullWidth required />
             <Autocomplete
-              options={marcas}
-              value={marcas.find((marca) => marca.nombre === producto.marca) ?? null}
-              onChange={(_, value) => update('marca', value?.nombre ?? '')}
-              getOptionLabel={(option) => option.nombre}
-              isOptionEqualToValue={(option, value) => option.id === value.id}
-              filterOptions={(options, state) => filterByText(options, state.inputValue, (option) => option.nombre)}
-              noOptionsText="Escribe al menos 2 letras para buscar marcas"
-              renderInput={(params) => <TextField {...params} label="Marca" fullWidth />}
-            />
-            <Autocomplete
-              options={categorias}
-              value={categorias.find((categoria) => categoria.nombre === producto.categoria) ?? null}
-              onChange={(_, value) => update('categoria', value?.nombre ?? '')}
-              getOptionLabel={(option) => option.nombre}
-              isOptionEqualToValue={(option, value) => option.id === value.id}
-              filterOptions={(options, state) => filterByText(options, state.inputValue, (option) => option.nombre)}
-              noOptionsText="Escribe al menos 2 letras para buscar categorías"
-              renderInput={(params) => <TextField {...params} label="Categoría" fullWidth />}
-            />
-            <Autocomplete
-              options={unidades}
-              value={unidades.find((unidad) => unidad.nombre === producto.unidad) ?? null}
+              options={marcasFiltradas}
+              value={marcaSeleccionada}
+              inputValue={marcaBusqueda}
+              onInputChange={(_, value, reason) => {
+                if (reason === 'reset') return;
+                setMarcaBusqueda(value);
+                if (!value.trim()) {
+                  update('marca', '');
+                  update('marcaId', '');
+                }
+              }}
               onChange={(_, value) => {
-                update('unidad', value?.nombre ?? '');
-                update('satClaveUnidad', value?.claveSat ?? '');
+                update('marca', value?.nombre ?? '');
+                update('marcaId', value?.id ?? '');
+                setMarcaBusqueda(value?.nombre ?? '');
               }}
               getOptionLabel={(option) => option.nombre}
               isOptionEqualToValue={(option, value) => option.id === value.id}
-              filterOptions={(options, state) => filterByText(options, state.inputValue, (option) => `${option.nombre} ${option.claveSat ?? ''}`)}
+              filterOptions={(options) => options}
+              noOptionsText="Escribe al menos 2 letras para buscar marcas"
+              renderInput={(params) => (
+                <TextField
+                  {...params}
+                  label="Marca"
+                  placeholder="Busca por nombre"
+                  helperText="Escribe al menos 2 letras para buscar coincidencias"
+                  fullWidth
+                />
+              )}
+            />
+            <Autocomplete
+              options={categoriasFiltradas}
+              value={categoriaSeleccionada}
+              inputValue={categoriaBusqueda}
+              onInputChange={(_, value, reason) => {
+                if (reason === 'reset') return;
+                setCategoriaBusqueda(value);
+                if (!value.trim()) {
+                  update('categoria', '');
+                  update('categoriaId', '');
+                }
+              }}
+              onChange={(_, value) => {
+                update('categoria', value?.nombre ?? '');
+                update('categoriaId', value?.id ?? '');
+                setCategoriaBusqueda(value?.nombre ?? '');
+              }}
+              getOptionLabel={(option) => option.nombre}
+              isOptionEqualToValue={(option, value) => option.id === value.id}
+              filterOptions={(options) => options}
+              noOptionsText="Escribe al menos 2 letras para buscar categorías"
+              renderInput={(params) => (
+                <TextField
+                  {...params}
+                  label="Categoría"
+                  placeholder="Busca por nombre"
+                  helperText="Escribe al menos 2 letras para buscar coincidencias"
+                  fullWidth
+                />
+              )}
+            />
+            <Autocomplete
+              options={unidadesFiltradas}
+              value={unidadSeleccionada}
+              inputValue={unidadBusqueda}
+              onInputChange={(_, value, reason) => {
+                if (reason === 'reset') return;
+                setUnidadBusqueda(value);
+                if (!value.trim()) {
+                  update('unidad', '');
+                  update('unidadId', '');
+                  update('satClaveUnidad', '');
+                }
+              }}
+              onChange={(_, value) => {
+                update('unidad', value?.nombre ?? '');
+                update('unidadId', value?.id ?? '');
+                update('satClaveUnidad', value?.claveSat ?? '');
+                setUnidadBusqueda(value?.nombre ?? '');
+              }}
+              getOptionLabel={(option) => option.nombre}
+              isOptionEqualToValue={(option, value) => option.id === value.id}
+              filterOptions={(options) => options}
               noOptionsText="Escribe al menos 2 letras para buscar unidades"
               renderInput={(params) => (
                 <TextField
                   {...params}
                   label="Unidad"
-                  helperText={satClaveUnidadDerivada ? `Clave SAT: ${satClaveUnidadDerivada}` : ' '}
+                  placeholder="Busca por nombre o clave SAT"
+                  helperText="Escribe al menos 2 letras para buscar coincidencias"
                   fullWidth
                 />
               )}
@@ -508,31 +653,40 @@ export function ProductosView() {
               slotProps={{ htmlInput: { min: 0, step: '1' } }}
             />
             <TextField
-              label="Precio mayoreo 1"
+              label="Piezas por caja interna"
               type="number"
-              value={producto.precio1 ?? 0}
-              onChange={(e) => update('precio1', Number(e.target.value || 0))}
+              value={producto.cajaInner ?? 0}
+              onChange={(e) => update('cajaInner', Number(e.target.value || 0))}
+              helperText="Dato de importación (caja)"
+              slotProps={{ htmlInput: { min: 0, step: '1', readOnly: false } }}
+            />
+            <TextField
+              label="Piezas por caja master"
+              type="number"
+              value={producto.cajaMaster ?? 0}
+              onChange={(e) => update('cajaMaster', Number(e.target.value || 0))}
+              helperText="Dato de importación (master)"
+              slotProps={{ htmlInput: { min: 0, step: '1', readOnly: false } }}
+            />
+            <TextField
+              label="Precio Medio Mayoreo"
+              type="number"
+              value={producto.precioMedioMayoreoConIva ?? 0}
+              onChange={(e) => update('precioMedioMayoreoConIva', Number(e.target.value || 0))}
               slotProps={{ htmlInput: { min: 0, step: '0.01' } }}
             />
             <TextField
-              label="Precio mayoreo 2"
+              label="Precio Mayoreo"
               type="number"
-              value={producto.precio2 ?? 0}
-              onChange={(e) => update('precio2', Number(e.target.value || 0))}
+              value={producto.precioMayoreoConIva ?? 0}
+              onChange={(e) => update('precioMayoreoConIva', Number(e.target.value || 0))}
               slotProps={{ htmlInput: { min: 0, step: '0.01' } }}
             />
             <TextField
-              label="Precio mayoreo 3"
+              label="Precio Distribuidor"
               type="number"
-              value={producto.precio3 ?? 0}
-              onChange={(e) => update('precio3', Number(e.target.value || 0))}
-              slotProps={{ htmlInput: { min: 0, step: '0.01' } }}
-            />
-            <TextField
-              label="Precio mayoreo 4"
-              type="number"
-              value={producto.precio4 ?? 0}
-              onChange={(e) => update('precio4', Number(e.target.value || 0))}
+              value={producto.precioDistribuidorConIva ?? 0}
+              onChange={(e) => update('precioDistribuidorConIva', Number(e.target.value || 0))}
               slotProps={{ htmlInput: { min: 0, step: '0.01' } }}
             />
             <Box sx={{ gridColumn: { xs: 'auto', md: '1 / -1' }, display: 'flex', gap: 1, flexWrap: 'wrap' }}>
@@ -548,40 +702,16 @@ export function ProductosView() {
                 control={<Checkbox checked={Boolean(producto.requiereTrazabilidad)} onChange={(e) => update('requiereTrazabilidad', e.target.checked)} />}
                 label="Producto trazable"
               />
+              <FormControlLabel
+                control={<Checkbox checked={Boolean(producto.noEnCatalogo)} onChange={(e) => update('noEnCatalogo', e.target.checked)} />}
+                label="Ocultar de catálogo público"
+              />
             </Box>
           </ProductoTabPanel>
 
-          <ProductoTabPanel value={productoTab} index={2}>
-            <TextField
-              label="Descripción para catálogo"
-              value={producto.descripcionCatalogo ?? ''}
-              onChange={(e) => update('descripcionCatalogo', e.target.value)}
-              multiline
-              minRows={3}
-              sx={{ gridColumn: { xs: 'auto', md: '1 / -1' } }}
-            />
-            <TextField
-              label="URL o ruta de fotos"
-              value={producto.fotos ?? ''}
-              onChange={(e) => update('fotos', e.target.value)}
-              fullWidth
-            />
-            <TextField
-              label="Caducidad"
-              type="date"
-              value={producto.caducidad ?? ''}
-              onChange={(e) => update('caducidad', e.target.value || null)}
-              slotProps={{ inputLabel: { shrink: true } }}
-              fullWidth
-            />
-            <FormControlLabel
-              sx={{ gridColumn: { xs: 'auto', md: '1 / -1' } }}
-              control={<Checkbox checked={Boolean(producto.noEnCatalogo)} onChange={(e) => update('noEnCatalogo', e.target.checked)} />}
-              label="Ocultar de catálogo público"
-            />
-          </ProductoTabPanel>
+
         </DialogContent>
-        <DialogActions sx={{ ...dialogActionsSx, p: 3, pt: 1 }}>
+        <DialogActions sx={{ p: 3, pt: 1 }}>
           <Button onClick={() => setOpen(false)} disabled={saving}>Cancelar</Button>
           <AsyncButton
             variant="contained"

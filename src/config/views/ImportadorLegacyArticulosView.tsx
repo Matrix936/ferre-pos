@@ -14,10 +14,10 @@ import {
   Typography,
 } from '@mui/material';
 import {
-  CloudUpload as UploadIcon,
   FileOpen as FileOpenIcon,
   Save as ImportIcon,
 } from '@mui/icons-material';
+import { AsyncButton } from '../../shared/components/AsyncButton';
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { ConfirmActionDialog } from '../../shared/components/ConfirmActionDialog';
@@ -42,7 +42,7 @@ interface CsvArchivoSeleccionado {
 
 export function ImportadorLegacyArticulosView() {
   const { user } = useAuth();
-  const { sucursales } = useCatalogos();
+  const { sucursales, refreshCatalogos } = useCatalogos();
   const { showFeedback } = useFeedback();
   const [sucursalId, setSucursalId] = useState(user?.sucursalId ?? '');
   const [truperFileCatalog, setTruperFileCatalog] = useState<{ path: string; name: string } | null>(null);
@@ -82,6 +82,7 @@ export function ImportadorLegacyArticulosView() {
         sucursalId: sucursalId.trim(),
       });
       setTruperResult(result);
+      await refreshCatalogos();
       showFeedback(
         `Catálogo Truper importado. Leídos: ${result.totalLeidos}. Catálogo: ${result.insertados} nuevos, ${result.actualizados} actualizados.${result.dunInsertados !== undefined ? ` DUN: ${result.dunInsertados} nuevos, ${result.dunActualizados} actualizados.` : ''} ${result.errores.length > 0 ? `${result.errores.length} errores.` : ''} (${result.duracionMs}ms)`,
         result.errores.length > 0 ? 'warning' : 'success',
@@ -144,7 +145,7 @@ export function ImportadorLegacyArticulosView() {
             </Box>
 
             {!truperFileCatalog && (
-              <Alert severity="info" sx={{ mt: 2 }}>
+              <Alert severity="info" sx={{ mt: 2, mb: 2 }}>
                 Selecciona el archivo catalogo.csv (obligatorio) para habilitar la importación.
               </Alert>
             )}
@@ -167,15 +168,17 @@ export function ImportadorLegacyArticulosView() {
             )}
 
             <Box sx={{ display: 'flex', justifyContent: 'flex-end', mt: 2 }}>
-              <Button
+              <AsyncButton
                 variant="contained"
                 color="primary"
-                startIcon={isImporting ? <UploadIcon /> : <ImportIcon />}
+                startIcon={<ImportIcon />}
                 onClick={handleImport}
                 disabled={!canImport}
+                loading={isImporting}
+                loadingText="Importando..."
               >
-                {isImporting ? 'Importando...' : 'Importar Catálogo Truper'}
-              </Button>
+                Importar Catálogo Truper
+              </AsyncButton>
             </Box>
           </Paper>
 

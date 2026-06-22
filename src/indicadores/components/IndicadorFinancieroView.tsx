@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Alert, Box, Button } from '@mui/material';
 import DownloadIcon from '@mui/icons-material/Download';
+import { useAuth } from '../../auth/context/AuthContext';
 import { IndicadorFiltro, IndicadorFiltros, IndicadorLoadingBanner, IndicadorPage, MetricCard, MetricGrid, comparisonText, emptyIndicadorFiltro, money, previousPeriodFiltro, toBackendFiltro } from './IndicadoresCommon';
 import { SimpleBarChart, SimpleDonutChart } from '../../shared/components/LazySimpleCharts';
 import { downloadCsv } from '../../shared/utils/csv';
@@ -19,20 +20,31 @@ interface IndicadorFinancieroResumen {
 }
 
 export function IndicadorFinancieroView() {
+  const { user } = useAuth();
   const [filtro, setFiltro] = useState<IndicadorFiltro>(() => emptyIndicadorFiltro());
   const [data, setData] = useState<IndicadorFinancieroResumen | null>(null);
   const [previousData, setPreviousData] = useState<IndicadorFinancieroResumen | null>(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+  const backendFiltro = useMemo(
+    () => user?.role === 'SUPERADMIN'
+      ? toBackendFiltro(filtro)
+      : { ...toBackendFiltro(filtro), sucursalId: user?.sucursalId },
+    [filtro, user?.role, user?.sucursalId],
+  );
 
   useEffect(() => {
     let active = true;
     const previousFiltro = previousPeriodFiltro(filtro);
     setLoading(true);
     Promise.all([
-      invoke<IndicadorFinancieroResumen>('get_indicador_financiero', { filtro: toBackendFiltro(filtro) }),
+      invoke<IndicadorFinancieroResumen>('get_indicador_financiero', { filtro: backendFiltro }),
       previousFiltro
-        ? invoke<IndicadorFinancieroResumen>('get_indicador_financiero', { filtro: toBackendFiltro(previousFiltro) })
+        ? invoke<IndicadorFinancieroResumen>('get_indicador_financiero', {
+            filtro: user?.role === 'SUPERADMIN'
+              ? toBackendFiltro(previousFiltro)
+              : { ...toBackendFiltro(previousFiltro), sucursalId: user?.sucursalId },
+          })
         : Promise.resolve(null),
     ])
       .then(([result, previous]) => {
@@ -50,7 +62,7 @@ export function IndicadorFinancieroView() {
     return () => {
       active = false;
     };
-  }, [filtro]);
+  }, [backendFiltro, filtro, user?.role, user?.sucursalId]);
 
   return (
     <IndicadorPage title="Indicador financiero" subtitle="Flujo por caja, métodos de pago, compras y cuentas por cobrar.">

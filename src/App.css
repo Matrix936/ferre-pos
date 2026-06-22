@@ -1,1 +1,38 @@
 @import "tailwindcss";
+
+/* ── Scrollbar global (más delgada, colores por modo) ── */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #888;
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #666;
+}
+
+[data-theme="dark"] ::-webkit-scrollbar-thumb {
+  background: #bbb;
+}
+
+[data-theme="dark"] ::-webkit-scrollbar-thumb:hover {
+  background: #e0e0e0;
+}
+
+/* ── Firefox ── */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #888 transparent;
+}
+
+[data-theme="dark"] * {
+  scrollbar-color: #bbb transparent;
+}

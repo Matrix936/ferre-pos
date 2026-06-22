@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Alert, Box, Button, Paper, Table, TableBody, TableCell, TableContainer, TableHead, TableRow } from '@mui/material';
+import { Alert, Box, Button, TableBody, TableCell, TableRow } from '@mui/material';
 import DownloadIcon from '@mui/icons-material/Download';
 import { useAuth } from '../../auth/context/AuthContext';
 import { IndicadorFiltro, IndicadorFiltros, IndicadorLoadingBanner, IndicadorPage, MetricCard, MetricGrid, emptyIndicadorFiltro, money, numberText, toBackendFiltro } from './IndicadoresCommon';
 import { SimpleDonutChart } from '../../shared/components/LazySimpleCharts';
+import { BusinessTable } from '../../shared/components/BusinessTable';
 import { TablePager } from '../../shared/components/TablePager';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { downloadCsv } from '../../shared/utils/csv';
@@ -109,19 +110,16 @@ export function IndicadorInventarioView() {
           Exportar CSV
         </Button>
       </Box>
-      <Paper elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider', overflow: 'hidden' }}>
-        <TableContainer>
-          <Table sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
-            <TableHead sx={{ bgcolor: 'background.default' }}>
-              <TableRow>
-                <TableCell sx={{ fontWeight: 700 }}>Producto</TableCell>
-                <TableCell sx={{ fontWeight: 700 }}>Marca</TableCell>
-                <TableCell sx={{ fontWeight: 700 }}>Sucursal</TableCell>
-                <TableCell sx={{ fontWeight: 700 }}>Stock</TableCell>
-                <TableCell sx={{ fontWeight: 700 }}>Mínimo</TableCell>
-              </TableRow>
-            </TableHead>
-            <TableBody>
+      <BusinessTable
+        headers={[
+          { label: 'Producto' },
+          { label: 'Marca' },
+          { label: 'Sucursal' },
+          { label: 'Stock' },
+          { label: 'Mínimo' },
+        ]}
+      >
+        <TableBody>
               {pager.paginatedRows.map((item) => (
                 <TableRow key={`${item.productoId}-${item.sucursalNombre}`} hover>
                   <TableCell>{item.descripcion}</TableCell>
@@ -131,11 +129,10 @@ export function IndicadorInventarioView() {
                   <TableCell>{item.stockMinimo}</TableCell>
                 </TableRow>
               ))}
-            </TableBody>
-          </Table>
-        </TableContainer>
-        <TablePager {...pagerProps(pager, 'alertas')} />
-      </Paper>
+        </TableBody>
+      </BusinessTable>
+      <TablePager {...pagerProps(pager, 'alertas')}       />
+
     </IndicadorPage>
   );
 }

@@ -14,11 +14,8 @@ import {
   Paper,
   Select,
   Stack,
-  Table,
   TableBody,
   TableCell,
-  TableContainer,
-  TableHead,
   TableRow,
   TextField,
   Typography,
@@ -28,6 +25,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { AsyncButton } from '../../shared/components/AsyncButton';
+import { BusinessTable } from '../../shared/components/BusinessTable';
 import { TablePager } from '../../shared/components/TablePager';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 
@@ -290,7 +288,7 @@ export function TrazabilidadView() {
               </Select>
             </FormControl>
           ) : (
-            <TextField size="small" label="Sucursal" value={sucursalNombre} disabled />
+            <TextField label="Sucursal" value={sucursalNombre} disabled />
           )}
           <FormControl size="small">
             <InputLabel>Tipo</InputLabel>
@@ -306,24 +304,23 @@ export function TrazabilidadView() {
               {estadoOptions.map((option) => <MenuItem key={option} value={option}>{option}</MenuItem>)}
             </Select>
           </FormControl>
-          <TextField size="small" label="Buscar producto, serial o lote" value={busqueda} onChange={(event) => { setBusqueda(event.target.value); setPage(0); }} />
+          <TextField label="Buscar producto, serial o lote" value={busqueda} onChange={(event) => { setBusqueda(event.target.value); setPage(0); }} />
         </Box>
 
-        <TableContainer sx={{ mt: 2 }}>
-          <Table size="small" sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
-            <TableHead>
-              <TableRow>
-                <TableCell>Producto</TableCell>
-                <TableCell>Tipo</TableCell>
-                <TableCell>Identificador</TableCell>
-                <TableCell align="center">Cantidad</TableCell>
-                <TableCell align="center">Estado</TableCell>
-                <TableCell>Sucursal</TableCell>
-                <TableCell>Fecha</TableCell>
-                <TableCell align="center">Acciones</TableCell>
-              </TableRow>
-            </TableHead>
-            <TableBody>
+        <BusinessTable
+          headers={[
+            { label: 'Producto' },
+            { label: 'Tipo' },
+            { label: 'Identificador' },
+            { label: 'Cantidad', align: 'center' },
+            { label: 'Estado', align: 'center' },
+            { label: 'Sucursal' },
+            { label: 'Fecha' },
+            { label: 'Acciones', align: 'center' },
+          ]}
+          sx={{ mt: 2 }}
+        >
+          <TableBody>
               {rows.length === 0 ? (
                 <TableRow>
                   <TableCell colSpan={8} align="center" sx={{ py: 5, color: 'text.secondary' }}>
@@ -351,9 +348,8 @@ export function TrazabilidadView() {
                   </TableRow>
                 ))
               )}
-            </TableBody>
-          </Table>
-        </TableContainer>
+          </TableBody>
+        </BusinessTable>
 
         <TablePager
           page={page}
@@ -383,7 +379,7 @@ export function TrazabilidadView() {
             onInputChange={(_, value) => setProductoSearch(value)}
             getOptionLabel={(option) => option.descripcion}
             noOptionsText="Escribe al menos 3 letras para buscar productos"
-            renderInput={(params) => <TextField {...params} label="Producto" size="small" />}
+            renderInput={(params) => <TextField {...params} label="Producto" />}
           />
           <FormControl size="small">
             <InputLabel>Tipo</InputLabel>
@@ -391,9 +387,9 @@ export function TrazabilidadView() {
               {tipoOptions.map((option) => <MenuItem key={option} value={option}>{option}</MenuItem>)}
             </Select>
           </FormControl>
-          <TextField size="small" label={tipo === 'SERIAL' ? 'Número de serie' : 'Lote'} value={identificador} onChange={(event) => setIdentificador(event.target.value.toUpperCase())} />
-          <TextField size="small" label="Cantidad" type="number" value={cantidad} disabled={tipo === 'SERIAL'} onChange={(event) => setCantidad(event.target.value)} />
-          <TextField size="small" label="Observaciones" value={observaciones} onChange={(event) => setObservaciones(event.target.value)} multiline minRows={2} />
+          <TextField label={tipo === 'SERIAL' ? 'Número de serie' : 'Lote'} value={identificador} onChange={(event) => setIdentificador(event.target.value.toUpperCase())} />
+          <TextField label="Cantidad" type="number" value={cantidad} disabled={tipo === 'SERIAL'} onChange={(event) => setCantidad(event.target.value)} />
+          <TextField label="Observaciones" value={observaciones} onChange={(event) => setObservaciones(event.target.value)} multiline minRows={2} />
         </DialogContent>
         <DialogActions sx={{ p: 2.5 }}>
           <Button onClick={() => setOpen(false)} disabled={saving}>Cancelar</Button>
@@ -412,7 +408,7 @@ export function TrazabilidadView() {
               {estadoOptions.map((option) => <MenuItem key={option} value={option}>{option}</MenuItem>)}
             </Select>
           </FormControl>
-          <TextField size="small" label="Observaciones" value={editingObservaciones} onChange={(event) => setEditingObservaciones(event.target.value)} multiline minRows={2} />
+          <TextField label="Observaciones" value={editingObservaciones} onChange={(event) => setEditingObservaciones(event.target.value)} multiline minRows={2} />
         </DialogContent>
         <DialogActions sx={{ p: 2.5 }}>
           <Button onClick={() => setEditingRow(null)} disabled={saving}>Cancelar</Button>

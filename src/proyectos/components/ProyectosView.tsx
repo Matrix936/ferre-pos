@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
+  Autocomplete,
   Box,
   Button,
   CircularProgress,
@@ -10,12 +11,8 @@ import {
   DialogTitle,
   IconButton,
   MenuItem,
-  Paper,
-  Table,
   TableBody,
   TableCell,
-  TableContainer,
-  TableHead,
   TableRow,
   TextField,
   Typography,
@@ -30,11 +27,14 @@ import {
 } from '@mui/icons-material';
 import { Cliente } from '../../inventario/types';
 import { AsyncButton } from '../../shared/components/AsyncButton';
+import { BusinessTable } from '../../shared/components/BusinessTable';
 import { TablePager } from '../../shared/components/TablePager';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
+import { useDirty } from '../../shared/hooks/useDirty';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
+import { useDebouncedValue } from '../../shared/hooks/useDebouncedValue';
 import { ProyectoRentabilidadView } from './ProyectoRentabilidadView';
 
 interface Proyecto {
@@ -74,6 +74,10 @@ export function ProyectosView() {
   const { confirmAction } = useConfirm();
   const [proyectos, setProyectos] = useState<Proyecto[]>([]);
   const [clientes, setClientes] = useState<Cliente[]>([]);
+  const [clienteOpciones, setClienteOpciones] = useState<Cliente[]>([]);
+  const [clienteBusqueda, setClienteBusqueda] = useState('');
+  const [clienteSeleccionado, setClienteSeleccionado] = useState<Cliente | null>(null);
+  const [loadingClientes, setLoadingClientes] = useState(false);
   const [search, setSearch] = useState('');
   const [loading, setLoading] = useState(true);
 
@@ -88,6 +92,7 @@ export function ProyectosView() {
   const [fechaFinEstimada, setFechaFinEstimada] = useState('');
   const [presupuestoTotal, setPresupuestoTotal] = useState('0');
   const [estado, setEstado] = useState('ACTIVO');
+  const [initialSnapshot, setInitialSnapshot] = useState<{ nombre: string; clienteId: string; descripcion: string; ubicacion: string; fechaInicio: string; fechaFinEstimada: string; presupuestoTotal: string; estado: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const [deletingId, setDeletingId] = useState('');
   const activeRef = useRef(true);
@@ -95,6 +100,7 @@ export function ProyectosView() {
   const [rentabilidadOpen, setRentabilidadOpen] = useState(false);
   const [rentabilidadProyectoId, setRentabilidadProyectoId] = useState('');
   const [rentabilidadProyectoNombre, setRentabilidadProyectoNombre] = useState('');
+  const debouncedClienteBusqueda = useDebouncedValue(clienteBusqueda, 250);
 
   const filtrados = proyectos.filter((p) => {
     const s = search.toLowerCase();
@@ -115,8 +121,9 @@ export function ProyectosView() {
       if (!activeRef.current) return;
       setProyectos(p);
       setClientes(c);
-    } catch {
+    } catch (error) {
       if (!activeRef.current) return;
+      console.error('Error al cargar datos:', error);
       showFeedback('Error al cargar datos', 'error');
     } finally {
       if (activeRef.current) setLoading(false);
@@ -128,11 +135,40 @@ export function ProyectosView() {
     cargarTodo();
     return () => { activeRef.current = false; };
   }, []);
+  useEffect(() => {
+    let active = true;
+    const filtro = debouncedClienteBusqueda.trim();
+    if (!openDialog || filtro.length < 2) {
+      setClienteOpciones(clienteSeleccionado ? [clienteSeleccionado] : []);
+      setLoadingClientes(false);
+      return () => {
+        active = false;
+      };
+    }
+    setLoadingClientes(true);
+    invoke<Cliente[]>('get_clientes', { filtro })
+      .then((data) => {
+        if (!active) return;
+        setClienteOpciones(data.filter((cliente) => cliente.tipoCliente !== 'CONSUMIDOR'));
+      })
+      .catch(() => {
+        if (active) setClienteOpciones(clienteSeleccionado ? [clienteSeleccionado] : []);
+      })
+      .finally(() => {
+        if (active) setLoadingClientes(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [debouncedClienteBusqueda, openDialog, clienteSeleccionado]);
 
   const resetForm = () => {
     setCurrentId('');
     setNombre('');
     setClienteId('');
+    setClienteBusqueda('');
+    setClienteSeleccionado(null);
+    setClienteOpciones([]);
     setDescripcion('');
     setUbicacion('');
     setFechaInicio('');
@@ -144,6 +180,7 @@ export function ProyectosView() {
   const openNew = () => {
     setEditMode(false);
     resetForm();
+    setInitialSnapshot(null);
     setOpenDialog(true);
   };
 
@@ -152,12 +189,17 @@ export function ProyectosView() {
     setCurrentId(p.id);
     setNombre(p.nombre);
     setClienteId(p.clienteId);
+    const clienteActual = clientes.find((c) => c.id === p.clienteId) ?? null;
+    setClienteSeleccionado(clienteActual);
+    setClienteBusqueda(clienteActual?.nombre ?? '');
+    setClienteOpciones(clienteActual ? [clienteActual] : []);
     setDescripcion(p.descripcion);
     setUbicacion(p.ubicacion);
     setFechaInicio(p.fechaInicio ?? '');
     setFechaFinEstimada(p.fechaFinEstimada ?? '');
     setPresupuestoTotal(p.presupuestoTotal.toString());
     setEstado(p.estado);
+    setInitialSnapshot({ nombre: p.nombre, clienteId: p.clienteId, descripcion: p.descripcion, ubicacion: p.ubicacion, fechaInicio: p.fechaInicio ?? '', fechaFinEstimada: p.fechaFinEstimada ?? '', presupuestoTotal: p.presupuestoTotal.toString(), estado: p.estado });
     setOpenDialog(true);
   };
 
@@ -221,7 +263,8 @@ export function ProyectosView() {
     setRentabilidadOpen(true);
   };
 
-  const dialogDisabled = !clienteId || !nombre.trim();
+  const hasChanges = useDirty({ nombre, clienteId, descripcion, ubicacion, fechaInicio, fechaFinEstimada, presupuestoTotal, estado }, initialSnapshot);
+  const dialogDisabled = !clienteId || !nombre.trim() || (editMode && !hasChanges);
 
   useDialogHotkeys({
     open: openDialog,
@@ -269,20 +312,17 @@ export function ProyectosView() {
         sx={{ mb: 2 }}
       />
 
-      <Paper>
-        <TableContainer>
-          <Table size="small">
-            <TableHead>
-              <TableRow>
-                <TableCell sx={{ fontWeight: 600 }}>Nombre</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Cliente</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Ubicación</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Presupuesto</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Estado</TableCell>
-                <TableCell sx={{ fontWeight: 600 }} align="right">Acciones</TableCell>
-              </TableRow>
-            </TableHead>
-            <TableBody>
+      <BusinessTable
+        headers={[
+          { label: 'Nombre' },
+          { label: 'Cliente' },
+          { label: 'Ubicación' },
+          { label: 'Presupuesto' },
+          { label: 'Estado' },
+          { label: 'Acciones', align: 'right' },
+        ]}
+      >
+        <TableBody>
               {pager.paginatedRows.length === 0 ? (
                 <TableRow>
                   <TableCell colSpan={6} align="center">No se encontraron proyectos</TableCell>
@@ -312,10 +352,9 @@ export function ProyectosView() {
                   );
                 })
               )}
-            </TableBody>
-          </Table>
-        </TableContainer>
-        <TablePager
+        </TableBody>
+      </BusinessTable>
+      <TablePager
           page={pager.page}
           pageSize={pager.pageSize}
           totalPages={pager.totalPages}
@@ -329,35 +368,71 @@ export function ProyectosView() {
           onPageSizeChange={pager.setPageSize}
           rowLabel="proyectos"
         />
-      </Paper>
 
-      <Dialog open={openDialog} onClose={() => setOpenDialog(false)} fullWidth maxWidth="sm">
+      <Dialog open={openDialog} onClose={saving ? undefined : () => setOpenDialog(false)} fullWidth maxWidth="sm">
         <DialogTitle>{editMode ? 'Editar proyecto' : 'Nuevo proyecto'}</DialogTitle>
-        <DialogContent>
-          <TextField
-            select
-            fullWidth
-            label="Cliente"
-            size="small"
-            value={clienteId}
-            onChange={(e) => setClienteId(e.target.value)}
-            sx={{ mb: 1.5, mt: 1 }}
-          >
-            {clientes
-              .filter((c) => c.tipoCliente !== 'CONSUMIDOR')
-              .map((c) => (
-                <MenuItem key={c.id} value={c.id}>
-                  {c.nombre}
-                </MenuItem>
-              ))}
-          </TextField>
+        <DialogContent sx={{ gap: 2 }}>
+          <Autocomplete
+            options={clienteOpciones}
+            value={clienteSeleccionado}
+            inputValue={clienteBusqueda}
+            onInputChange={(_, value, reason) => {
+              if (reason === 'reset') return;
+              setClienteBusqueda(value);
+              if (!value.trim()) {
+                setClienteId('');
+                setClienteSeleccionado(null);
+                setClienteOpciones([]);
+              }
+            }}
+            onChange={(_, value) => {
+              setClienteSeleccionado(value);
+              setClienteId(value?.id ?? '');
+              setClienteBusqueda(value?.nombre ?? '');
+            }}
+            getOptionLabel={(option) => {
+              if (typeof option === 'string') return option;
+              return option.tipoCliente && option.tipoCliente !== 'CONSUMIDOR' ? `${option.nombre} · ${option.tipoCliente}` : option.nombre;
+            }}
+            isOptionEqualToValue={(option, value) => option.id === value.id}
+            filterOptions={(options, state) => {
+              const filtro = state.inputValue.trim().toLowerCase();
+              if (filtro.length < 2) return [];
+              return options.filter((cliente) => {
+                const nombre = cliente.nombre.toLowerCase();
+                const tipo = (cliente.tipoCliente || '').toLowerCase();
+                const id = cliente.id.toLowerCase();
+                return nombre.includes(filtro) || tipo.includes(filtro) || id.includes(filtro);
+              });
+            }}
+            loading={loadingClientes}
+            noOptionsText="Escribe al menos 2 letras para buscar clientes"
+            renderOption={(props, option) => (
+              <li {...props} key={option.id}>
+                <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.25 }}>
+                  <Typography variant="body2" sx={{ fontWeight: 700 }}>{option.nombre}</Typography>
+                  <Typography variant="caption" color="text.secondary">
+                    {option.tipoCliente && option.tipoCliente !== 'CONSUMIDOR' ? option.tipoCliente : option.id}
+                  </Typography>
+                </Box>
+              </li>
+            )}
+            renderInput={(params) => (
+              <TextField
+                {...params}
+                fullWidth
+                label="Cliente"
+                size="small"
+                helperText={clienteId ? 'Cliente vinculado al proyecto.' : 'Escribe al menos 2 letras para buscar coincidencias.'}
+              />
+            )}
+          />
           <TextField
             fullWidth
             label="Nombre del proyecto"
             size="small"
             value={nombre}
             onChange={(e) => setNombre(e.target.value)}
-            sx={{ mb: 1.5 }}
           />
           <TextField
             fullWidth
@@ -367,7 +442,6 @@ export function ProyectosView() {
             rows={2}
             value={descripcion}
             onChange={(e) => setDescripcion(e.target.value)}
-            sx={{ mb: 1.5 }}
           />
           <TextField
             fullWidth
@@ -375,9 +449,8 @@ export function ProyectosView() {
             size="small"
             value={ubicacion}
             onChange={(e) => setUbicacion(e.target.value)}
-            sx={{ mb: 1.5 }}
           />
-          <Box sx={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 1.5, mb: 1.5 }}>
+          <Box sx={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 1.5 }}>
             <TextField
               fullWidth
               label="Fecha inicio"

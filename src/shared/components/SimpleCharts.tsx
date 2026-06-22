@@ -1,5 +1,5 @@
 import { Box, Paper, Stack, Typography, alpha, useTheme } from '@mui/material';
-import { ReactNode } from 'react';
+import { ReactNode, useEffect, useState } from 'react';
 import {
   Bar,
   BarChart,
@@ -32,6 +32,8 @@ const chartColors = ['#2563EB', '#16A34A', '#F59E0B', '#7C3AED', '#EF4444', '#08
 
 export function SimpleBarChart({ title, subtitle, data, formatValue = defaultFormat, height = 260 }: ChartProps) {
   const theme = useTheme();
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => { setMounted(true); }, []);
   const cleanData = data.filter((item) => Number(item.value || 0) > 0).slice(0, 8);
   const chartData = cleanData.map((item, index) => ({
     ...item,
@@ -43,6 +45,8 @@ export function SimpleBarChart({ title, subtitle, data, formatValue = defaultFor
     <ChartCard title={title} subtitle={subtitle}>
       {chartData.length === 0 ? (
         <EmptyChart height={height} />
+      ) : !mounted ? (
+        <Box sx={{ height }} />
       ) : (
         <Box sx={{ height }}>
           <ResponsiveContainer width="100%" height="100%">
@@ -80,6 +84,8 @@ export function SimpleBarChart({ title, subtitle, data, formatValue = defaultFor
 
 export function SimpleDonutChart({ title, subtitle, data, formatValue = defaultFormat, height = 260 }: ChartProps) {
   const theme = useTheme();
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => { setMounted(true); }, []);
   const cleanData = data
     .filter((item) => Number(item.value || 0) > 0)
     .map((item, index) => ({ ...item, color: item.color ?? chartColors[index % chartColors.length] }));
@@ -89,6 +95,8 @@ export function SimpleDonutChart({ title, subtitle, data, formatValue = defaultF
     <ChartCard title={title} subtitle={subtitle}>
       {total <= 0 ? (
         <EmptyChart height={height} />
+      ) : !mounted ? (
+        <Box sx={{ minHeight: height }} />
       ) : (
         <Box sx={{ minHeight: height, display: 'grid', gridTemplateColumns: { xs: '1fr', sm: '170px 1fr' }, gap: 2, alignItems: 'center' }}>
           <Box sx={{ height: 170, position: 'relative' }}>

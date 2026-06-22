@@ -19,6 +19,7 @@ interface TicketDetalle {
   marca: string;
   cantidad: number;
   precioVentaPactado: number;
+  cantidadDevuelta?: number;
 }
 
 interface TicketPreviewProps {
@@ -91,8 +92,8 @@ export function TicketPreview({
         maxWidth: 380,
         mx: 'auto',
         p: 2.25,
-        bgcolor: '#fbfbfb',
-        color: '#1f2933',
+        bgcolor: 'background.paper',
+        color: 'text.primary',
         border: '1px solid',
         borderColor: 'grey.300',
         boxShadow: '0 16px 35px rgba(15, 23, 42, 0.16)',
@@ -140,11 +141,16 @@ export function TicketPreview({
               {item.descripcion}
             </Typography>
             {item.marca && (
-              <Typography sx={{ fontFamily: ticketFont, fontSize: '11px', color: '#667085' }}>
+              <Typography sx={{ fontFamily: ticketFont, fontSize: '11px', color: 'text.secondary' }}>
                 {item.marca}
               </Typography>
             )}
             <TicketRow left={`${item.cantidad.toFixed(3)} x ${money(item.precioVentaPactado)}`} right={money(importe)} />
+            {item.cantidadDevuelta !== undefined && item.cantidadDevuelta > 0 && (
+              <Typography sx={{ fontFamily: ticketFont, fontSize: '11px', color: 'success.main', fontWeight: 600 }}>
+                Devuelto: {item.cantidadDevuelta} unidades
+              </Typography>
+            )}
           </Box>
         );
       })}

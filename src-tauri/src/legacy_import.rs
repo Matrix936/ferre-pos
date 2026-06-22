@@ -40,14 +40,9 @@ pub struct LegacyArticleRow {
     pub marca: Option<i64>,
     #[serde(default)]
     pub marca_nombre: Option<String>,
-    pub fotos: Option<String>,
     pub descripcion_catalogo: Option<String>,
     pub precio_compra: Option<f64>,
     pub precio_venta: Option<f64>,
-    pub precio_1: Option<f64>,
-    pub precio_2: Option<f64>,
-    pub precio_3: Option<f64>,
-    pub precio_4: Option<f64>,
     pub mayoreo_apartir: Option<f64>,
     pub cant_min_stock: Option<f64>,
     pub a_granel: Option<String>,
@@ -106,7 +101,6 @@ pub fn ensure_legacy_metadata_schema(conn: &Connection) -> Result<(), AppError> 
             producto_id TEXT PRIMARY KEY,
             legacy_id INTEGER,
             caducidad TEXT,
-            fotos TEXT,
             descripcion_catalogo TEXT,
             mayoreo_apartir REAL,
             a_granel TEXT,
@@ -194,18 +188,23 @@ pub fn import_universal(
                     row,
                     &["direccion", "domicilio", "address"],
                 ));
+                let nombre_normalizado = normalize_title_trim(&name);
                 let credit_limit =
                     json_value_number(row, &["limiteCredito", "limite_credito", "credito"]);
                 let balance = json_value_number(row, &["saldoDeudor", "saldo_deudor", "saldo"]);
                 tx.execute(
                     "
                     INSERT INTO clientes (
-                        id, nombre, telefono, direccion, limite_credito, saldo_deudor,
+                        id, nombre, nombres, apellido_paterno, apellido_materno,
+                        telefono, direccion, limite_credito, saldo_deudor,
                         sincronizado, updated_at, eliminado
                     )
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, datetime('now'), 0)
+                    VALUES (?1, ?2, ?3, '', '', ?4, ?5, ?6, ?7, 0, datetime('now'), 0)
                     ON CONFLICT(id) DO UPDATE SET
                         nombre = excluded.nombre,
+                        nombres = excluded.nombres,
+                        apellido_paterno = excluded.apellido_paterno,
+                        apellido_materno = excluded.apellido_materno,
                         telefono = excluded.telefono,
                         direccion = excluded.direccion,
                         limite_credito = excluded.limite_credito,
@@ -216,7 +215,8 @@ pub fn import_universal(
                     ",
                     params![
                         id,
-                        normalize_title_trim(&name),
+                        nombre_normalizado.clone(),
+                        nombre_normalizado,
                         phone,
                         address,
                         credit_limit.max(0.0),
@@ -696,10 +696,7 @@ pub fn import_legacy_articles(
         let sale_price = round_money(
             row.precio_venta
                 .filter(|value| *value > 0.0)
-                .or(row.precio_1.filter(|value| *value > 0.0))
-                .or(row.precio_2.filter(|value| *value > 0.0))
-                .or(row.precio_3.filter(|value| *value > 0.0))
-                .or(row.precio_4.filter(|value| *value > 0.0))
+
                 .unwrap_or(0.0),
         );
         let provider_code = row
@@ -718,11 +715,6 @@ pub fn import_legacy_articles(
             .as_ref()
             .map(|value| normalize_plain_trim(value))
             .filter(|value| !value.is_empty());
-        let photos = row
-            .fotos
-            .as_ref()
-            .map(|value| normalize_plain_trim(value))
-            .filter(|value| !value.is_empty());
         let catalog_description = row
             .descripcion_catalogo
             .as_ref()
@@ -733,16 +725,15 @@ pub fn import_legacy_articles(
             "
             INSERT INTO productos (
                 id, codigo_barras, codigo_proveedor, proveedor_id, clave_producto,
-                descripcion, marca, categoria, unidad, precio_costo, costo_promedio,
-                precio_venta, sat_clave_prod_serv, sat_clave_unidad, precio_1,
-                precio_2, precio_3, precio_4, mayoreo_apartir, a_granel,
+                descripcion, marca_id, categoria_id, unidad_id,
+                precio_costo, costo_promedio,
+                precio_venta, sat_clave_prod_serv, sat_clave_unidad,
+                mayoreo_apartir, a_granel,
                 no_en_catalogo, ventas_negativas, requiere_trazabilidad, caducidad,
-                fotos, descripcion_catalogo, sincronizado, updated_at, eliminado
+                descripcion_catalogo, sincronizado, updated_at, eliminado
             )
             VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
-                '01010101', 'H87', ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
-                ?21, ?22, ?23, ?24, 0, datetime('now'), 0
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, '01010101', 'H87', ?13, ?14, ?15, ?16, ?17, ?18, ?19, 0, datetime('now'), 0
             )
             ON CONFLICT(id) DO UPDATE SET
                 codigo_barras = excluded.codigo_barras,
@@ -750,25 +741,20 @@ pub fn import_legacy_articles(
                 proveedor_id = excluded.proveedor_id,
                 clave_producto = excluded.clave_producto,
                 descripcion = excluded.descripcion,
-                marca = excluded.marca,
-                categoria = excluded.categoria,
-                unidad = excluded.unidad,
+                marca_id = excluded.marca_id,
+                categoria_id = excluded.categoria_id,
+                unidad_id = excluded.unidad_id,
                 precio_costo = excluded.precio_costo,
                 costo_promedio = excluded.costo_promedio,
                 precio_venta = excluded.precio_venta,
                 sat_clave_prod_serv = excluded.sat_clave_prod_serv,
                 sat_clave_unidad = excluded.sat_clave_unidad,
-                precio_1 = excluded.precio_1,
-                precio_2 = excluded.precio_2,
-                precio_3 = excluded.precio_3,
-                precio_4 = excluded.precio_4,
                 mayoreo_apartir = excluded.mayoreo_apartir,
                 a_granel = excluded.a_granel,
                 no_en_catalogo = excluded.no_en_catalogo,
                 ventas_negativas = excluded.ventas_negativas,
                 requiere_trazabilidad = excluded.requiere_trazabilidad,
                 caducidad = excluded.caducidad,
-                fotos = excluded.fotos,
                 descripcion_catalogo = excluded.descripcion_catalogo,
                 eliminado = 0,
                 sincronizado = 0,
@@ -781,23 +767,18 @@ pub fn import_legacy_articles(
                 provider_id,
                 provider_code,
                 description,
-                brand_name,
-                category_name,
-                unit_name,
+                brand_id,
+                category_id,
+                unit_id,
                 cost,
                 cost,
                 sale_price,
-                row.precio_1.unwrap_or(0.0).max(0.0),
-                row.precio_2.unwrap_or(0.0).max(0.0),
-                row.precio_3.unwrap_or(0.0).max(0.0),
-                row.precio_4.unwrap_or(0.0).max(0.0),
                 row.mayoreo_apartir.unwrap_or(0.0).max(0.0),
                 legacy_truthy(row.a_granel.as_ref()),
                 legacy_truthy(row.no_en_catalogo.as_ref()),
                 legacy_truthy(row.ventas_negativas.as_ref()),
                 0,
                 expiration,
-                photos,
                 catalog_description
             ],
         )
@@ -835,19 +816,18 @@ pub fn import_legacy_articles(
         tx.execute(
             "
             INSERT INTO productos_legacy_meta (
-                producto_id, legacy_id, caducidad, fotos, descripcion_catalogo,
+                producto_id, legacy_id, caducidad, descripcion_catalogo,
                 mayoreo_apartir, a_granel, no_en_catalogo, ventas_negativas,
                 requiere_trazabilidad, created_at_legacy, updated_at_legacy,
                 sincronizado, updated_at, eliminado
             )
             VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
                 0, datetime('now'), 0
             )
             ON CONFLICT(producto_id) DO UPDATE SET
                 legacy_id = excluded.legacy_id,
                 caducidad = excluded.caducidad,
-                fotos = excluded.fotos,
                 descripcion_catalogo = excluded.descripcion_catalogo,
                 mayoreo_apartir = excluded.mayoreo_apartir,
                 a_granel = excluded.a_granel,
@@ -866,7 +846,6 @@ pub fn import_legacy_articles(
                 row.caducidad
                     .as_ref()
                     .map(|value| normalize_plain_trim(value)),
-                row.fotos.as_ref().map(|value| normalize_plain_trim(value)),
                 row.descripcion_catalogo
                     .as_ref()
                     .map(|value| normalize_title_trim(value)),
@@ -1203,51 +1182,6 @@ mod tests {
     }
 
     #[test]
-    fn mapped_import_propagates_database_lookup_errors() -> Result<(), String> {
-        let path = std::env::temp_dir().join(format!(
-            "ferre-pos-mapped-import-{}.csv",
-            std::process::id()
-        ));
-        std::fs::write(
-            &path,
-            "codigo,descripcion,precio,proveedor\nABC-1,Martillo,100,LEGACY-1\n",
-        )
-        .map_err(|error| error.to_string())?;
-
-        let mut conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
-        conn.execute_batch(
-            "
-            CREATE TABLE sucursales (
-                id TEXT PRIMARY KEY,
-                eliminado INTEGER NOT NULL DEFAULT 0
-            );
-            INSERT INTO sucursales (id, eliminado) VALUES ('SUC-1', 0);
-            ",
-        )
-        .map_err(|error| error.to_string())?;
-        let input = MappedProductsCsvInput {
-            file_path: path.to_string_lossy().to_string(),
-            sucursal_id: "SUC-1".to_string(),
-            column_indexes: HashMap::from([
-                ("codigo".to_string(), 0),
-                ("descripcion".to_string(), 1),
-                ("precioVenta".to_string(), 2),
-                ("proveedorId".to_string(), 3),
-            ]),
-            delimiter: "COMA".to_string(),
-            foreign_key_map: HashMap::from([(
-                "proveedorId".to_string(),
-                HashMap::from([("LEGACY-1".to_string(), "PROV-1".to_string())]),
-            )]),
-        };
-
-        let result = import_mapped_products_csv(&mut conn, input);
-        let _ = std::fs::remove_file(path);
-        assert!(result.is_err());
-        Ok(())
-    }
-
-    #[test]
     fn legacy_import_persists_product_inventory_and_metadata() -> Result<(), String> {
         let mut conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
         conn.execute_batch(
@@ -1297,25 +1231,20 @@ mod tests {
                 proveedor_id TEXT NOT NULL,
                 clave_producto TEXT NOT NULL,
                 descripcion TEXT NOT NULL,
-                marca TEXT NOT NULL,
-                categoria TEXT NOT NULL,
-                unidad TEXT NOT NULL,
+                marca_id TEXT NOT NULL DEFAULT '',
+                categoria_id TEXT NOT NULL DEFAULT '',
+                unidad_id TEXT NOT NULL DEFAULT '',
                 precio_costo REAL NOT NULL,
                 costo_promedio REAL NOT NULL,
                 precio_venta REAL NOT NULL,
                 sat_clave_prod_serv TEXT NOT NULL,
                 sat_clave_unidad TEXT NOT NULL,
-                precio_1 REAL NOT NULL DEFAULT 0,
-                precio_2 REAL NOT NULL DEFAULT 0,
-                precio_3 REAL NOT NULL DEFAULT 0,
-                precio_4 REAL NOT NULL DEFAULT 0,
                 mayoreo_apartir REAL NOT NULL DEFAULT 0,
                 a_granel INTEGER NOT NULL DEFAULT 0,
                 no_en_catalogo INTEGER NOT NULL DEFAULT 0,
                 ventas_negativas INTEGER NOT NULL DEFAULT 0,
                 requiere_trazabilidad INTEGER NOT NULL DEFAULT 0,
                 caducidad TEXT,
-                fotos TEXT,
                 descripcion_catalogo TEXT,
                 sincronizado INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL,

@@ -56,6 +56,7 @@ create table if not exists public.perifericos_config (
   ticket_paper_width integer not null default 42 check (ticket_paper_width in (32, 42, 48)),
   ticket_density integer not null default 2 check (ticket_density between 0 and 3),
   ticket_logo_width_dots integer not null default 384 check (ticket_logo_width_dots between 160 and 576),
+  mostrar_subtotal_iva boolean not null default true,
   sincronizado boolean not null default true,
   updated_at timestamptz not null default now()
 );
@@ -80,6 +81,7 @@ create table if not exists public.usuarios (
   sucursal_id text not null references public.sucursales(id) on update cascade on delete restrict,
   password_hash text not null,
   activo boolean not null default true,
+  email_verificado boolean not null default false,
   eliminado boolean not null default false,
   sincronizado boolean not null default true,
   updated_at timestamptz not null default now()
@@ -110,6 +112,19 @@ create table if not exists public.unidades (
   updated_at timestamptz not null default now()
 );
 
+create table if not exists public.configuracion_general (
+  sucursal_id text primary key references public.sucursales(id) on update cascade on delete restrict,
+  mayoreo_global integer not null default 0,
+  smtp_host text not null default '',
+  smtp_port text not null default '587',
+  smtp_usuario text not null default '',
+  smtp_password text not null default '',
+  email_origen text not null default '',
+  email_nombre_remitente text not null default '',
+  sincronizado boolean not null default true,
+  updated_at timestamptz not null default now()
+);
+
 create table if not exists public.productos (
   id text primary key,
   codigo_barras text unique,
@@ -117,26 +132,45 @@ create table if not exists public.productos (
   proveedor_id text not null references public.proveedores(id) on update cascade on delete restrict,
   clave_producto text not null default '',
   descripcion text not null,
-  marca text not null default '',
-  categoria text not null default '',
-  unidad text not null default '',
   precio_costo numeric(12, 2) not null default 0,
   costo_promedio numeric(12, 4) not null default 0,
   precio_venta numeric(12, 2) not null default 0,
   sat_clave_prod_serv varchar(8) not null default '',
   sat_clave_unidad varchar(3) not null default '',
-  precio_1 numeric(12, 2) not null default 0,
-  precio_2 numeric(12, 2) not null default 0,
-  precio_3 numeric(12, 2) not null default 0,
-  precio_4 numeric(12, 2) not null default 0,
   mayoreo_apartir numeric(12, 3) not null default 0,
   a_granel boolean not null default false,
   no_en_catalogo boolean not null default false,
   ventas_negativas boolean not null default false,
   requiere_trazabilidad boolean not null default false,
   caducidad date null,
-  fotos text not null default '',
   descripcion_catalogo text not null default '',
+  precio_contratista numeric(12, 2) not null default 0,
+  precio_constructor numeric(12, 2) not null default 0,
+  precio_empresa numeric(12, 2) not null default 0,
+  unidad_compra text not null default '',
+  unidad_venta text not null default '',
+  factor_conversion numeric(12, 4) not null default 1,
+  margen_mercado numeric(12, 2) not null default 0,
+  caja_inner numeric(12, 2) not null default 0,
+  caja_master numeric(12, 2) not null default 0,
+  precio_base numeric(12, 2) not null default 0,
+  precio_minimo_venta numeric(12, 2) not null default 0,
+  es_alta_rotacion boolean not null default false,
+  precio_distribuidor_con_iva numeric(12, 2) not null default 0,
+  precio_mayoreo_con_iva numeric(12, 2) not null default 0,
+  precio_publico_con_iva numeric(12, 2) not null default 0,
+  precio_medio_mayoreo_con_iva numeric(12, 2) not null default 0,
+  precio_distribuidor_sin_iva numeric(12, 2) not null default 0,
+  precio_mayoreo_sin_iva numeric(12, 2) not null default 0,
+  precio_publico_sin_iva numeric(12, 2) not null default 0,
+  precio_medio_mayoreo_sin_iva numeric(12, 2) not null default 0,
+  familia_codigo text not null default '',
+  familia_descripcion text not null default '',
+  peso_kg numeric(12, 3) not null default 0,
+  volumen_cm3 numeric(12, 2) not null default 0,
+  marca_id text null references public.marcas(id) on update cascade on delete restrict,
+  categoria_id text null references public.categorias(id) on update cascade on delete restrict,
+  unidad_id text null references public.unidades(id) on update cascade on delete restrict,
   eliminado boolean not null default false,
   sincronizado boolean not null default true,
   updated_at timestamptz not null default now()
@@ -146,9 +180,15 @@ create table if not exists public.inventario_sucursal (
   producto_id text not null references public.productos(id) on update cascade on delete cascade,
   sucursal_id text not null references public.sucursales(id) on update cascade on delete restrict,
   stock numeric(12, 3) not null default 0,
-  stock_minimo numeric(12, 3) not null default 0,
+  stock_minimo numeric(12, 3) not null default 5,
   costo_promedio numeric(12, 4) not null default 0,
   precio_venta numeric(12, 2) not null default 0,
+  precio_contratista numeric(12, 2) not null default 0,
+  precio_constructor numeric(12, 2) not null default 0,
+  precio_empresa numeric(12, 2) not null default 0,
+  tiene_caducidad boolean not null default false,
+  ultima_fecha_ingreso date null,
+  fecha_caducidad date null,
   eliminado boolean not null default false,
   sincronizado boolean not null default true,
   updated_at timestamptz not null default now(),
@@ -189,8 +229,13 @@ create table if not exists public.promocion_sucursales (
 create table if not exists public.clientes (
   id text primary key,
   nombre text not null,
+  nombres text not null default '',
+  apellido_paterno text not null default '',
+  apellido_materno text not null default '',
   telefono text not null default '',
   direccion text not null default '',
+  tipo_cliente text not null default 'CONSUMIDOR' check (tipo_cliente in ('CONSUMIDOR', 'CONTRATISTA', 'CONSTRUCTOR', 'EMPRESA')),
+  dias_credito integer not null default 0,
   limite_credito numeric(12, 2) not null default 0,
   saldo_deudor numeric(12, 2) not null default 0,
   eliminado boolean not null default false,
@@ -215,6 +260,10 @@ create table if not exists public.compras (
   sucursal_id text not null references public.sucursales(id) on update cascade on delete restrict,
   fecha timestamptz not null,
   total numeric(12, 2) not null default 0,
+  condicion_pago text not null default 'CONTADO',
+  fecha_vencimiento timestamptz null,
+  estado_pago text not null default 'PENDIENTE',
+  proyecto_id text null,
   sincronizado boolean not null default true,
   updated_at timestamptz not null default now(),
   unique (id, sucursal_id)
@@ -235,6 +284,76 @@ create table if not exists public.detalle_compras (
   unique (id, sucursal_id)
 );
 
+create table if not exists public.pagos_compras (
+  uuid uuid primary key default gen_random_uuid(),
+  id text not null,
+  compra_uuid uuid null references public.compras(uuid) on update cascade on delete restrict,
+  compra_id text not null,
+  sucursal_id text not null references public.sucursales(id) on update cascade on delete restrict,
+  monto numeric(12, 2) not null,
+  fecha timestamptz not null,
+  metodo_pago text not null default 'EFECTIVO',
+  afecta_caja boolean not null default true,
+  sincronizado boolean not null default true,
+  updated_at timestamptz not null default now(),
+  unique (id, sucursal_id)
+);
+
+create table if not exists public.cotizaciones (
+  uuid uuid primary key default gen_random_uuid(),
+  id text not null,
+  cliente_id text not null references public.clientes(id) on update cascade on delete restrict,
+  sucursal_id text not null references public.sucursales(id) on update cascade on delete restrict,
+  usuario_id text not null references public.usuarios(id) on update cascade on delete restrict,
+  fecha timestamptz not null,
+  vigencia_dias integer not null default 15,
+  fecha_vencimiento timestamptz not null,
+  estado text not null default 'BORRADOR' check (estado in ('BORRADOR', 'ENVIADA', 'ACEPTADA', 'VENCIDA', 'CANCELADA')),
+  observaciones text not null default '',
+  venta_id text null,
+  folio text not null default '',
+  subtotal numeric(12, 2) not null default 0,
+  total numeric(12, 2) not null default 0,
+  origen text not null default 'MODULO',
+  nombre_referencia text not null default '',
+  telefono_referencia text not null default '',
+  motivo_cancelacion text not null default '',
+  fecha_aceptacion timestamptz null,
+  fecha_cancelacion timestamptz null,
+  usuario_cancelo text null,
+  sincronizado boolean not null default true,
+  updated_at timestamptz not null default now(),
+  unique (id, sucursal_id)
+);
+
+select public.touch_updated_at('cotizaciones');
+
+create table if not exists public.cotizacion_detalles (
+  uuid uuid primary key default gen_random_uuid(),
+  id text not null,
+  cotizacion_uuid uuid null references public.cotizaciones(uuid) on update cascade on delete cascade,
+  cotizacion_id text not null,
+  sucursal_id text not null references public.sucursales(id) on update cascade on delete restrict,
+  producto_id text not null references public.productos(id) on update cascade on delete restrict,
+  cantidad numeric(12, 3) not null default 0,
+  precio_unitario numeric(12, 2) not null default 0,
+  tipo_precio text not null default 'MOSTRADOR',
+  producto_codigo text not null default '',
+  producto_descripcion text not null default '',
+  producto_marca text not null default '',
+  producto_unidad text not null default '',
+  precio_original numeric(12, 2) not null default 0,
+  descuento_unitario numeric(12, 2) not null default 0,
+  descuento_total numeric(12, 2) not null default 0,
+  promocion_id text not null default '',
+  promocion_nombre text not null default '',
+  sincronizado boolean not null default true,
+  updated_at timestamptz not null default now(),
+  unique (id, cotizacion_id)
+);
+
+select public.touch_updated_at('cotizacion_detalles');
+
 create table if not exists public.ventas (
   uuid uuid primary key default gen_random_uuid(),
   id text not null,
@@ -250,6 +369,8 @@ create table if not exists public.ventas (
   cliente_rapido_telefono text null,
   cliente_rapido_domicilio text null,
   requiere_factura boolean not null default false,
+  fecha_vencimiento timestamptz null,
+  proyecto_id text null,
   usuario_autorizo_cancelacion_id text null references public.usuarios(id) on update cascade on delete restrict,
   motivo_cancelacion text null,
   fecha_cancelacion timestamptz null,
@@ -258,6 +379,49 @@ create table if not exists public.ventas (
   updated_at timestamptz not null default now(),
   unique (id, sucursal_id)
 );
+
+create table if not exists public.proyectos (
+  uuid uuid primary key default gen_random_uuid(),
+  id text not null unique,
+  cliente_id text not null references public.clientes(id) on update cascade on delete restrict,
+  nombre text not null,
+  descripcion text not null default '',
+  ubicacion text not null default '',
+  fecha_inicio timestamptz null,
+  fecha_fin_estimada timestamptz null,
+  presupuesto_total numeric(12, 2) not null default 0,
+  estado text not null default 'ACTIVO' check (estado in ('ACTIVO', 'COMPLETADO', 'CANCELADO')),
+  created_at timestamptz not null default now(),
+  eliminado boolean not null default false,
+  sincronizado boolean not null default true,
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists public.presupuestos_obra (
+  uuid uuid primary key default gen_random_uuid(),
+  id text not null unique,
+  proyecto_id text not null references public.proyectos(id) on update cascade on delete cascade,
+  concepto text not null,
+  categoria text not null default 'MATERIALES' check (categoria in ('MATERIALES', 'MANO_OBRA', 'EQUIPO', 'OTROS')),
+  monto_presupuestado numeric(12, 2) not null default 0,
+  monto_real numeric(12, 2) not null default 0,
+  created_at timestamptz not null default now(),
+  eliminado boolean not null default false,
+  sincronizado boolean not null default true,
+  updated_at timestamptz not null default now()
+);
+
+alter table public.compras
+  drop constraint if exists compras_proyecto_id_fkey;
+alter table public.compras
+  add constraint compras_proyecto_id_fkey
+  foreign key (proyecto_id) references public.proyectos(id) on update cascade on delete set null;
+
+alter table public.ventas
+  drop constraint if exists ventas_proyecto_id_fkey;
+alter table public.ventas
+  add constraint ventas_proyecto_id_fkey
+  foreign key (proyecto_id) references public.proyectos(id) on update cascade on delete set null;
 
 create table if not exists public.detalle_ventas (
   uuid uuid primary key default gen_random_uuid(),
@@ -566,6 +730,15 @@ create table if not exists public.detalle_ordenes_compra_sugeridas (
   foreign key (orden_id, sucursal_id) references public.ordenes_compra_sugeridas(id, sucursal_id) on update cascade on delete cascade
 );
 
+create table if not exists public.catalogo_dun (
+  codigo text primary key,
+  dun14_inner text not null default '',
+  dun14_master text not null default '',
+  sincronizado boolean not null default true,
+  updated_at timestamptz not null default now(),
+  eliminado boolean not null default false
+);
+
 create table if not exists public.movimientos_inventario (
   uuid uuid primary key default gen_random_uuid(),
   producto_id text not null references public.productos(id) on update cascade on delete restrict,
@@ -597,6 +770,9 @@ create index if not exists idx_productos_mayoreo on public.productos(mayoreo_apa
 create index if not exists idx_productos_caducidad on public.productos(caducidad) where caducidad is not null;
 create index if not exists idx_inventario_sucursal_id on public.inventario_sucursal(sucursal_id);
 create index if not exists idx_inventario_sucursal_eliminado on public.inventario_sucursal(eliminado);
+create index if not exists idx_productos_precio_contratista on public.productos(precio_contratista) where precio_contratista > 0;
+create index if not exists idx_productos_precio_constructor on public.productos(precio_constructor) where precio_constructor > 0;
+create index if not exists idx_productos_precio_empresa on public.productos(precio_empresa) where precio_empresa > 0;
 create index if not exists idx_promociones_producto on public.promociones(producto_id);
 create index if not exists idx_promociones_categoria on public.promociones(categoria_id);
 create index if not exists idx_promociones_vigencia on public.promociones(activo, eliminado, fecha_inicio, fecha_fin);
@@ -604,14 +780,21 @@ create index if not exists idx_promocion_sucursales_sucursal on public.promocion
 create index if not exists idx_clientes_eliminado on public.clientes(eliminado);
 create index if not exists idx_clientes_nombre on public.clientes(nombre);
 create index if not exists idx_clientes_updated_at on public.clientes(updated_at);
+create index if not exists idx_proyectos_eliminado on public.proyectos(eliminado);
+create index if not exists idx_proyectos_cliente on public.proyectos(cliente_id);
+create index if not exists idx_proyectos_estado on public.proyectos(estado);
+create index if not exists idx_presupuestos_obra_eliminado on public.presupuestos_obra(eliminado);
+create index if not exists idx_presupuestos_obra_proyecto on public.presupuestos_obra(proyecto_id);
 create index if not exists idx_ventas_sucursal_fecha on public.ventas(sucursal_id, fecha);
 create index if not exists idx_ventas_updated_at on public.ventas(updated_at);
+create index if not exists idx_ventas_proyecto_id on public.ventas(proyecto_id) where proyecto_id is not null;
 create index if not exists idx_detalle_ventas_venta_uuid on public.detalle_ventas(venta_uuid);
 create index if not exists idx_abonos_cliente_fecha on public.creditos_abonos(cliente_id, fecha);
+create index if not exists idx_compras_proyecto_id on public.compras(proyecto_id) where proyecto_id is not null;
 create index if not exists idx_cajas_sesiones_usuario_estado on public.cajas_sesiones(usuario_id, sucursal_id, estado);
 create unique index if not exists idx_cajas_sesiones_abierta_unica
   on public.cajas_sesiones(usuario_id, sucursal_id)
-  where estado = 'ABIERTA' and eliminado = false;
+  where estado = 'ABIERTA';
 create index if not exists idx_caja_movimientos_sesion_uuid on public.caja_movimientos(sesion_uuid);
 create index if not exists idx_traspasos_fecha on public.traspasos(fecha);
 create index if not exists idx_mermas_sucursal on public.mermas_ajustes(sucursal_id);
@@ -643,6 +826,7 @@ select public.touch_updated_at('usuarios');
 select public.touch_updated_at('marcas');
 select public.touch_updated_at('categorias');
 select public.touch_updated_at('unidades');
+select public.touch_updated_at('configuracion_general');
 select public.touch_updated_at('productos');
 select public.touch_updated_at('inventario_sucursal');
 select public.touch_updated_at('promociones');
@@ -651,6 +835,7 @@ select public.touch_updated_at('clientes');
 select public.touch_updated_at('clientes_datos_fiscales');
 select public.touch_updated_at('compras');
 select public.touch_updated_at('detalle_compras');
+select public.touch_updated_at('pagos_compras');
 select public.touch_updated_at('ventas');
 select public.touch_updated_at('detalle_ventas');
 select public.touch_updated_at('creditos_abonos');
@@ -670,4 +855,7 @@ select public.touch_updated_at('detalle_apartados');
 select public.touch_updated_at('apartados_pagos');
 select public.touch_updated_at('ordenes_compra_sugeridas');
 select public.touch_updated_at('detalle_ordenes_compra_sugeridas');
+select public.touch_updated_at('proyectos');
+select public.touch_updated_at('presupuestos_obra');
+select public.touch_updated_at('catalogo_dun');
 select public.touch_updated_at('movimientos_inventario');

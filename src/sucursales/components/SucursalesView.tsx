@@ -3,11 +3,8 @@ import {
   Box, 
   Typography, 
   Paper, 
-  Table, 
   TableBody, 
   TableCell, 
-  TableContainer, 
-  TableHead, 
   TableRow, 
   Button, 
   CircularProgress,
@@ -23,14 +20,16 @@ import { Add as AddIcon, Edit as EditIcon, Delete as DeleteIcon, Save as SaveIco
 import { invoke } from '@tauri-apps/api/core';
 import { Sucursal } from '../types';
 import { AsyncButton } from '../../shared/components/AsyncButton';
+import { BusinessTable } from '../../shared/components/BusinessTable';
 import { ConfirmActionDialog } from '../../shared/components/ConfirmActionDialog';
 import { TablePager } from '../../shared/components/TablePager';
 import { TableActions } from '../../shared/components/TableActions';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
+import { useDirty } from '../../shared/hooks/useDirty';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
-import { dialogActionsSx, dialogContentSx } from '../../shared/ui/patterns';
+
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 
 export function SucursalesView() {
@@ -44,6 +43,7 @@ export function SucursalesView() {
   const [telefono, setTelefono] = useState('');
   const [codigoPostal, setCodigoPostal] = useState('');
   const [search, setSearch] = useState('');
+  const [initialSnapshot, setInitialSnapshot] = useState<{ nombre: string; direccion: string; telefono: string; codigoPostal: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const [deletingId, setDeletingId] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<Sucursal | null>(null);
@@ -58,6 +58,7 @@ export function SucursalesView() {
       setDireccion(sucursal.direccion);
       setTelefono(sucursal.telefono);
       setCodigoPostal(sucursal.codigoPostal || '');
+      setInitialSnapshot({ nombre: sucursal.nombre, direccion: sucursal.direccion, telefono: sucursal.telefono, codigoPostal: sucursal.codigoPostal || '' });
     } else {
       setEditMode(false);
       setCurrentId(crypto.randomUUID());
@@ -65,6 +66,7 @@ export function SucursalesView() {
       setDireccion('');
       setTelefono('');
       setCodigoPostal('');
+      setInitialSnapshot(null);
     }
     setOpen(true);
   };
@@ -135,7 +137,8 @@ export function SucursalesView() {
   });
   const sucursalesPager = useLocalPagination(filteredSucursales);
 
-  const saveDisabled = saving || !nombre || !direccion || !codigoPostal || !currentId;
+  const hasChanges = useDirty({ nombre, direccion, telefono, codigoPostal }, initialSnapshot);
+  const saveDisabled = saving || !nombre || !direccion || !codigoPostal || !currentId || (editMode && !hasChanges);
 
   useDialogHotkeys({
     open,
@@ -188,19 +191,17 @@ export function SucursalesView() {
         </Box>
       </Paper>
 
-      <Paper elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider', overflow: 'hidden' }}>
-        <TableContainer>
-          <Table sx={{ minWidth: 650, '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
-            <TableHead sx={{ bgcolor: 'background.default' }}>
-              <TableRow>
-                <TableCell sx={{ fontWeight: 600 }}>Nombre</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Dirección</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Teléfono</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Código postal</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Acciones</TableCell>
-              </TableRow>
-            </TableHead>
-            <TableBody>
+      <BusinessTable
+        headers={[
+          { label: 'Nombre' },
+          { label: 'Dirección' },
+          { label: 'Teléfono' },
+          { label: 'Código postal' },
+          { label: 'Acciones' },
+        ]}
+        minWidth={650}
+      >
+        <TableBody>
               {sucursalesPager.paginatedRows.map((sucursal) => (
                 <TableRow key={sucursal.id} hover sx={{ '&:last-child td, &:last-child th': { border: 0 } }}>
                   <TableCell>{sucursal.nombre}</TableCell>
@@ -224,10 +225,9 @@ export function SucursalesView() {
                   </TableCell>
                 </TableRow>
               )}
-            </TableBody>
-          </Table>
-        </TableContainer>
-        <TablePager
+        </TableBody>
+      </BusinessTable>
+      <TablePager
           page={sucursalesPager.page}
           pageSize={sucursalesPager.pageSize}
           totalPages={sucursalesPager.totalPages}
@@ -241,14 +241,13 @@ export function SucursalesView() {
           onPageSizeChange={sucursalesPager.setPageSize}
           rowLabel="sucursales"
         />
-      </Paper>
 
-      <Dialog open={open} onClose={saving ? undefined : handleClose} maxWidth="sm" fullWidth slotProps={{ paper: { sx: { borderRadius: 2 } } }}>
+      <Dialog open={open} onClose={saving ? undefined : handleClose} maxWidth="sm" fullWidth>
         <DialogTitle sx={{ fontWeight: 600, pb: 1 }}>
           {editMode ? 'Editar sucursal' : 'Nueva sucursal'}
         </DialogTitle>
         <Divider />
-        <DialogContent sx={dialogContentSx}>
+        <DialogContent>
           <Box component="form" sx={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
             <TextField 
               label="Nombre" 
@@ -280,7 +279,7 @@ export function SucursalesView() {
             />
           </Box>
         </DialogContent>
-        <DialogActions sx={{ ...dialogActionsSx, p: 3, pt: 1 }}>
+        <DialogActions sx={{ p: 3, pt: 1 }}>
           <Button onClick={handleClose} disabled={saving} sx={{ borderRadius: '8px' }}>
             Cancelar
           </Button>

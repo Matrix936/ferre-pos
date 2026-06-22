@@ -15,14 +15,12 @@ const DashboardView = lazy(() => import("./dashboard/components/DashboardView").
 const MiPerfilView = lazy(() => import("./perfil/components/MiPerfilView").then((module) => ({ default: module.MiPerfilView })));
 const NuevaVenta = lazy(() => import("./ventas/components/NuevaVenta").then((module) => ({ default: module.NuevaVenta })));
 const HistorialVentasView = lazy(() => import("./ventas/components/HistorialVentas").then((module) => ({ default: module.HistorialVentasView })));
-const FacturacionHub = lazy(() => import("./facturacion/components/FacturacionHub").then((module) => ({ default: module.FacturacionHub })));
 const CajaView = lazy(() => import("./caja/components/Caja").then((module) => ({ default: module.CajaView })));
 const TurnosView = lazy(() => import("./caja/components/TurnosView").then((module) => ({ default: module.TurnosView })));
 const ClientesView = lazy(() => import("./clientes/components/Clientes").then((module) => ({ default: module.ClientesView })));
 const ApartadosView = lazy(() => import("./apartados/components/ApartadosView").then((module) => ({ default: module.ApartadosView })));
 const ReabastoView = lazy(() => import("./reabasto/components/ReabastoView").then((module) => ({ default: module.ReabastoView })));
 const AuditoriaView = lazy(() => import("./auditoria/components/AuditoriaView").then((module) => ({ default: module.AuditoriaView })));
-const TrazabilidadView = lazy(() => import("./trazabilidad/components/TrazabilidadView").then((module) => ({ default: module.TrazabilidadView })));
 const NuevoTraspasoView = lazy(() => import("./traspasos/components/NuevoTraspaso").then((module) => ({ default: module.NuevoTraspasoView })));
 const InventarioView = lazy(() => import("./inventario/components/InventarioView").then((module) => ({ default: module.InventarioView })));
 const ProductosView = lazy(() => import("./productos/components/ProductosView").then((module) => ({ default: module.ProductosView })));
@@ -40,12 +38,7 @@ const NuevaCompra = lazy(() => import("./compras/components/NuevaCompra").then((
 const SucursalesView = lazy(() => import("./sucursales/components/SucursalesView").then((module) => ({ default: module.SucursalesView })));
 const UsuariosView = lazy(() => import("./usuarios/components/UsuariosView").then((module) => ({ default: module.UsuariosView })));
 const ConfiguracionView = lazy(() => import("./config/components/ConfiguracionView").then((module) => ({ default: module.ConfiguracionView })));
-const FinanzasView = lazy(() => import("./finanzas/components/FinanzasView").then((module) => ({ default: module.FinanzasView })));
-const ProyectosView = lazy(() => import("./proyectos/components/ProyectosView").then((module) => ({ default: module.ProyectosView })));
-const RequisicionesView = lazy(() => import("./requisiciones/components/RequisicionesView").then((module) => ({ default: module.RequisicionesView })));
 const InventarioConsolidadoView = lazy(() => import("./inventario/components/InventarioConsolidadoView").then((module) => ({ default: module.InventarioConsolidadoView })));
-const CotizacionesView = lazy(() => import("./cotizaciones/components/CotizacionesView").then((module) => ({ default: module.CotizacionesView })));
-
 function RouteFallback() {
   return (
     <Box sx={{ minHeight: 220, display: "grid", placeItems: "center", color: "text.secondary" }}>
@@ -75,11 +68,6 @@ function Root() {
           <Route path="/mi-perfil" element={<MiPerfilView />} />
           <Route path="/ventas" element={<NuevaVenta />} />
           <Route path="/ventas/historial" element={<HistorialVentasView />} />
-          <Route path="/facturacion" element={
-            <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
-              <FacturacionHub />
-            </RoleGuard>
-          } />
           <Route path="/caja" element={<CajaView />} />
           <Route path="/turnos" element={
             <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
@@ -99,11 +87,6 @@ function Root() {
           <Route path="/reabasto" element={
             <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
               <ReabastoView />
-            </RoleGuard>
-          } />
-          <Route path="/trazabilidad" element={
-            <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
-              <TrazabilidadView />
             </RoleGuard>
           } />
           <Route path="/traspasos" element={
@@ -146,26 +129,7 @@ function Root() {
               <IndicadorFinancieroView />
             </RoleGuard>
           } />
-          <Route path="/indicadores/finanzas" element={
-            <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
-              <FinanzasView />
-            </RoleGuard>
-          } />
-          <Route path="/proyectos" element={
-            <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
-              <ProyectosView />
-            </RoleGuard>
-          } />
-          <Route path="/requisiciones" element={
-            <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
-              <RequisicionesView />
-            </RoleGuard>
-          } />
-          <Route path="/cotizaciones" element={
-            <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
-              <CotizacionesView />
-            </RoleGuard>
-          } />
+          <Route path="/proyectos" element={<Navigate to="/" replace />} />
           <Route path="/inventario/consolidado" element={
             <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
               <InventarioConsolidadoView />

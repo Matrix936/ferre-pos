@@ -1,0 +1,582 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { invoke } from '@tauri-apps/api/core';
+import {
+  Box,
+  Button,
+  Chip,
+  CircularProgress,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogTitle,
+  IconButton,
+  TableBody,
+  TableCell,
+  TableRow,
+  Typography,
+} from '@mui/material';
+import {
+  Visibility as ViewIcon,
+  Download as DownloadIcon,
+  Cancel as CancelarIcon,
+  ShoppingCart as ConvertirIcon,
+  Today as VencerIcon,
+} from '@mui/icons-material';
+import { AsyncButton } from '../../shared/components/AsyncButton';
+import { SearchInput } from '../../shared/components/SearchInput';
+import { BusinessTable } from '../../shared/components/BusinessTable';
+import { TablePager } from '../../shared/components/TablePager';
+import { useFeedback } from '../../shared/hooks/useFeedback';
+import { useConfirm } from '../../shared/context/ConfirmContext';
+import { useCatalogos } from '../../catalogos/context/CatalogosContext';
+import { useConfig } from '../../config/context/ConfigContext';
+import { buildEscposLogoRaster } from '../utils/escposLogo';
+
+interface CotizacionRow {
+  id: string;
+  clienteId: string;
+  clienteNombre: string;
+  sucursalId: string;
+  sucursalNombre: string;
+  usuarioId: string;
+  usuarioNombre: string;
+  fecha: string;
+  vigenciaDias: number;
+  fechaVencimiento: string;
+  estado: string;
+  observaciones: string;
+  ventaId: string | null;
+  folio: string;
+  subtotal: number;
+  totalCotizacion: number;
+  origen: string;
+  nombreReferencia: string;
+  telefonoReferencia: string;
+}
+
+interface CotizacionFull extends CotizacionRow {
+  detalles: CotizacionDetalleRow[];
+}
+
+interface CotizacionDetalleRow {
+  id: string;
+  cotizacionId: string;
+  productoId: string;
+  productoDescripcion: string;
+  cantidad: number;
+  precioUnitario: number;
+  tipoPrecio: string;
+  productoCodigo: string;
+  productoMarca: string;
+  productoUnidad: string;
+  precioOriginal: number;
+  descuentoUnitario: number;
+  descuentoTotal: number;
+  promocionId: string;
+  promocionNombre: string;
+}
+
+interface CotizacionesPage {
+  rows: CotizacionRow[];
+  total: number;
+}
+
+interface PerifericosConfig {
+  impresoraTickets: string;
+  impresoraEtiquetas: string;
+  ticketPaperWidth: number;
+  ticketDensity: number;
+  ticketLogoWidthDots: number;
+  mostrarSubtotalIva: boolean;
+  updatedAt: string;
+}
+
+interface EmpresaConfigFiscal {
+  rfc: string;
+  razonSocial: string;
+  regimenFiscal: string;
+  registroPatronal?: string | null;
+  actualizadoAt: string;
+}
+
+interface HistorialCotizacionesModalProps {
+  open: boolean;
+  onClose: () => void;
+  sucursalId: string;
+}
+
+const estadosValidos = [
+  { value: 'BORRADOR', label: 'Borrador', color: 'default' },
+  { value: 'ENVIADA', label: 'Enviada', color: 'info' },
+  { value: 'ACEPTADA', label: 'Aceptada', color: 'success' },
+  { value: 'VENCIDA', label: 'Vencida', color: 'error' },
+  { value: 'CANCELADA', label: 'Cancelada', color: 'error' },
+] as const;
+
+export function HistorialCotizacionesModal({ open, onClose, sucursalId }: HistorialCotizacionesModalProps) {
+  const { sucursales } = useCatalogos();
+  const { logo } = useConfig();
+  const { showFeedback } = useFeedback();
+  const { confirmAction } = useConfirm();
+  const navigate = useNavigate();
+  const [cotizaciones, setCotizaciones] = useState<CotizacionRow[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [search, setSearch] = useState('');
+  const [page, setPage] = useState(0);
+  const [pageSize, setPageSizeState] = useState(10);
+  const [totalRows, setTotalRows] = useState(0);
+  const activeRef = useRef(true);
+
+  const [openDetail, setOpenDetail] = useState(false);
+  const [detailCot, setDetailCot] = useState<CotizacionFull | null>(null);
+  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [reprinting, setReprinting] = useState(false);
+
+  const cargar = useCallback(async (pg = page, ps = pageSize) => {
+    setLoading(true);
+    try {
+      const data = await invoke<CotizacionesPage>('get_cotizaciones', {
+        clienteId: null as string | null,
+        sucursalId: sucursalId || null,
+        page: pg,
+        pageSize: ps,
+      });
+      if (!activeRef.current) return;
+      setCotizaciones(data.rows);
+      setTotalRows(data.total);
+    } catch (e: unknown) {
+      if (activeRef.current) showFeedback(`Error al cargar: ${e}`, 'error');
+    } finally {
+      if (activeRef.current) setLoading(false);
+    }
+  }, [pageSize, showFeedback, sucursalId]);
+
+  const prevOpenRef = useRef(false);
+
+  useEffect(() => {
+    activeRef.current = true;
+    if (open) {
+      if (!prevOpenRef.current && page !== 0) {
+        setPage(0);
+      } else {
+        cargar(page, pageSize);
+      }
+    }
+    prevOpenRef.current = open;
+    return () => { activeRef.current = false; };
+  }, [page, pageSize, open, sucursalId]);
+
+  const filtrados = cotizaciones.filter((c) => {
+    const s = search.toLowerCase();
+    return c.clienteNombre.toLowerCase().includes(s)
+      || (c.folio && c.folio.toLowerCase().includes(s))
+      || c.id.slice(0, 8).toLowerCase().includes(s);
+  });
+
+  const totalPages = Math.max(1, Math.ceil(totalRows / pageSize));
+  const fromRow = totalRows === 0 ? 0 : page * pageSize + 1;
+  const toRow = Math.min((page + 1) * pageSize, totalRows);
+
+  const abrirDetalle = async (id: string) => {
+    setOpenDetail(true);
+    setDetailCot(null);
+    setLoadingDetail(true);
+    try {
+      const full = await invoke<CotizacionFull>('get_cotizacion_detalle', { id });
+      setDetailCot(full);
+    } catch (e: unknown) {
+      showFeedback(`Error al cargar: ${e}`, 'error');
+    } finally {
+      setLoadingDetail(false);
+    }
+  };
+
+  const cambiarEstado = async (id: string, nuevoEstado: string) => {
+    const labels: Record<string, string> = { ENVIADA: 'enviar', CANCELADA: 'cancelar', VENCIDA: 'marcar vencida' };
+    const confirmed = await confirmAction({
+      title: `${labels[nuevoEstado]?.charAt(0).toUpperCase() ?? ''}${labels[nuevoEstado]?.slice(1) ?? nuevoEstado} cotización`,
+      message: `¿Confirmas ${labels[nuevoEstado] ?? nuevoEstado} esta cotización?`,
+      confirmText: labels[nuevoEstado]?.charAt(0).toUpperCase() + (labels[nuevoEstado]?.slice(1) ?? nuevoEstado),
+    });
+    if (!confirmed) return;
+    try {
+      await invoke('update_cotizacion_estado', { id, estado: nuevoEstado, observaciones: null as string | null });
+      showFeedback('Cotización actualizada');
+      cargar(page, pageSize);
+      setOpenDetail(false);
+    } catch (e: unknown) {
+      showFeedback(`Error: ${e}`, 'error');
+    }
+  };
+
+  const precargarEnPos = async (id: string) => {
+    const confirmed = await confirmAction({
+      title: 'Precargar cotización en POS',
+      message: 'La cotización se cargará en el punto de venta. El cajero deberá confirmar cliente, método de pago y cobro.',
+      confirmText: 'Precargar',
+    });
+    if (!confirmed) return;
+    try {
+      const cotData = await invoke<CotizacionFull>('precargar_cotizacion_en_pos', { id });
+      setOpenDetail(false);
+      onClose();
+      navigate('/ventas', { state: { cotizacionPrecargada: cotData } });
+    } catch (e: unknown) {
+      showFeedback(`Error al precargar: ${e}`, 'error');
+    }
+  };
+
+  const saveWithPicker = async (defaultName: string, mimeType: string, content: Blob | Uint8Array) => {
+    const win = window as Window & {
+      showSaveFilePicker?: (options: { suggestedName: string; types: Array<{ description: string; accept: Record<string, string[]> }> }) => Promise<{ createWritable: () => Promise<{ write: (data: Blob | Uint8Array) => Promise<void>; close: () => Promise<void> }> }>;
+    };
+    if (win.showSaveFilePicker) {
+      const handle = await win.showSaveFilePicker({ suggestedName: defaultName, types: [{ description: 'Archivo', accept: { [mimeType]: [`.${defaultName.split('.').pop()}`] } }] });
+      const writable = await handle.createWritable();
+      await writable.write(content);
+      await writable.close();
+      return true;
+    }
+    return false;
+  };
+
+  const descargarPDF = async () => {
+    if (!detailCot) return;
+    try {
+      const [empresaConfig] = await Promise.all([
+        invoke<EmpresaConfigFiscal>('get_empresa_config').catch(() => null),
+      ]);
+      const [{ default: jsPDF }, { default: autoTable }] = await Promise.all([
+        import('jspdf'),
+        import('jspdf-autotable'),
+      ]);
+      const doc = new jsPDF();
+      const pw = doc.internal.pageSize.getWidth();
+      const m = 14;
+      const cx = pw / 2;
+      const folio = detailCot.folio || detailCot.id.slice(0, 8).toUpperCase();
+      const sucursal = sucursales.find((s) => s.id === detailCot.sucursalId);
+
+      let y = 25;
+
+      if (logo) {
+        try {
+          const img = new Image();
+          img.src = logo;
+          await img.decode();
+          const ratio = img.width / img.height;
+          let w = 50, h = w / ratio;
+          if (h > 25) { h = 25; w = h * ratio; }
+          doc.addImage(logo, 'PNG', cx - w / 2, y - h / 2, w, h);
+          y += h + 5;
+        } catch { /* ignore */ }
+      }
+
+      doc.setFontSize(12);
+      if (empresaConfig?.razonSocial) doc.text(empresaConfig.razonSocial, cx, y, { align: 'center' });
+      y += 5;
+      doc.setFontSize(8);
+      if (empresaConfig?.rfc) {
+        doc.text(`RFC: ${empresaConfig.rfc}`, cx, y, { align: 'center' });
+        y += 4;
+      }
+
+      y += 6;
+
+      doc.setFontSize(13);
+      doc.text('COTIZACIÓN', cx, y, { align: 'center' });
+      y += 10;
+
+      doc.setFontSize(9);
+      const lx = m;
+      const rx = pw - m;
+      const estadoLabel = estadosValidos.find((e) => e.value === detailCot.estado)?.label ?? detailCot.estado;
+
+      doc.text(`Folio: ${folio}`, lx, y);
+      doc.text(`Fecha: ${new Date(detailCot.fecha).toLocaleDateString()}`, rx, y, { align: 'right' });
+      y += 5;
+      doc.text(`Cliente: ${detailCot.clienteNombre}`, lx, y);
+      doc.text(`Válida hasta: ${new Date(detailCot.fechaVencimiento).toLocaleDateString()}`, rx, y, { align: 'right' });
+      y += 5;
+      if (detailCot.nombreReferencia) {
+        doc.text(`Ref: ${detailCot.nombreReferencia}${detailCot.telefonoReferencia ? ` — Tel: ${detailCot.telefonoReferencia}` : ''}`, lx, y);
+        y += 5;
+      }
+      doc.text(`Sucursal: ${detailCot.sucursalNombre}`, lx, y);
+      doc.text(`Estado: ${estadoLabel}`, rx, y, { align: 'right' });
+      y += 6;
+
+      if (detailCot.observaciones) {
+        doc.setFontSize(8);
+        doc.text(`Observaciones: ${detailCot.observaciones}`, m, y);
+        y += 5;
+      }
+
+      const subtotal = detailCot.subtotal || detailCot.detalles.reduce((s, d) => s + d.cantidad * (d.precioOriginal || d.precioUnitario), 0);
+      const descuento = detailCot.subtotal ? Math.max(0, detailCot.subtotal - detailCot.totalCotizacion) : 0;
+      const total = detailCot.totalCotizacion || detailCot.detalles.reduce((s, d) => s + d.cantidad * d.precioUnitario, 0);
+
+      autoTable(doc, {
+        startY: y,
+        head: [['Código', 'Descripción', 'Cant.', 'P.Unitario', 'Importe']],
+        body: detailCot.detalles.map((d) => [
+          d.productoCodigo || '',
+          d.productoDescripcion || d.productoId,
+          fmt(d.cantidad),
+          `$${fmt(d.precioUnitario)}`,
+          `$${fmt(d.cantidad * d.precioUnitario)}`,
+        ]),
+        foot: [
+          ['', '', '', 'Subtotal', `$${fmt(subtotal)}`],
+          ...(descuento > 0 ? [['', '', '', 'Descuento', `$${fmt(descuento)}`]] : []),
+          ['', '', '', 'Total', `$${fmt(total)}`],
+        ],
+        styles: { fontSize: 8 },
+        headStyles: { fillColor: [66, 66, 66] },
+        footStyles: { fillColor: [255, 255, 255], textColor: [0, 0, 0], fontStyle: 'bold' },
+        margin: { left: m, right: m },
+        columnStyles: {
+          0: { cellWidth: 28 },
+          1: { cellWidth: 'auto' },
+          2: { cellWidth: 14, halign: 'right' },
+          3: { cellWidth: 22, halign: 'right' },
+          4: { cellWidth: 22, halign: 'right' },
+        },
+      });
+
+      const fy = (doc as any).lastAutoTable?.finalY || y + 20;
+
+      doc.setFontSize(8);
+      doc.text('Gracias por su preferencia.', cx, fy + 10, { align: 'center' });
+      if (detailCot.estado === 'BORRADOR') {
+        doc.text('Documento informativo de cotización.', cx, fy + 15, { align: 'center' });
+      }
+
+      if (sucursal) {
+        doc.text(`Dirección: ${sucursal.direccion || ''}`, cx, fy + 23, { align: 'center' });
+        doc.text(`CP: ${sucursal.codigoPostal || ''}  Tel: ${sucursal.telefono || ''}`, cx, fy + 28, { align: 'center' });
+      }
+
+      const pdfBlob = doc.output('blob');
+      const saved = await saveWithPicker(`cotizacion-${folio}.pdf`, 'application/pdf', pdfBlob);
+      if (!saved) doc.save(`cotizacion-${folio}.pdf`);
+    } catch (e: unknown) {
+      showFeedback(`Error al generar PDF: ${e}`, 'error');
+    }
+  };
+
+  const reimprimirCotizacion = async () => {
+    if (!detailCot || reprinting) return;
+    setReprinting(true);
+    try {
+      const [config, empresaConfig] = await Promise.all([
+        invoke<PerifericosConfig>('get_perifericos_config'),
+        invoke<EmpresaConfigFiscal>('get_empresa_config').catch(() => null),
+      ]);
+      const printerName = config.impresoraTickets?.trim();
+      if (!printerName) {
+        throw new Error('No hay impresora de tickets configurada.');
+      }
+      const sucursal = sucursales.find((item) => item.id === detailCot.sucursalId);
+      const paperWidth = config.ticketPaperWidth || 42;
+      const logoBytes = await buildEscposLogoRaster(logo || undefined, paperWidth, config.ticketLogoWidthDots || 384).catch(() => undefined);
+      const subtotal = detailCot.subtotal || detailCot.detalles.reduce((s, d) => s + d.cantidad * (d.precioOriginal || d.precioUnitario), 0);
+      const total = detailCot.totalCotizacion || detailCot.detalles.reduce((s, d) => s + d.cantidad * d.precioUnitario, 0);
+      const descuento = detailCot.subtotal ? Math.max(0, detailCot.subtotal - detailCot.totalCotizacion) : 0;
+
+      await invoke('imprimir_ticket_y_abrir_caja', {
+        printerName,
+        paperWidth,
+        ticketDensity: config.ticketDensity ?? 2,
+        abrirCajon: false,
+        ticket: {
+          tituloDocumento: 'COTIZACION',
+          folio: detailCot.folio || detailCot.id.slice(0, 8).toUpperCase(),
+          fecha: new Date(detailCot.fecha).toLocaleString(),
+          cajero: detailCot.usuarioNombre,
+          sucursal: detailCot.sucursalNombre,
+          logoBytes,
+          empresaNombre: empresaConfig?.razonSocial,
+          rfc: empresaConfig?.rfc,
+          regimenFiscal: empresaConfig?.regimenFiscal,
+          codigoPostal: sucursal?.codigoPostal,
+          metodoPago: 'COTIZACION',
+          estado: detailCot.estado,
+          productos: detailCot.detalles.map((item) => ({
+            descripcion: item.productoDescripcion,
+            marca: item.productoMarca || undefined,
+            cantidad: item.cantidad,
+            precioUnitario: item.precioUnitario,
+            importe: Number((item.cantidad * item.precioUnitario).toFixed(2)),
+          })),
+          subtotal: Number(subtotal.toFixed(2)),
+          descuento: Number(descuento.toFixed(2)),
+          total: Number(total.toFixed(2)),
+          mensaje: detailCot.estado === 'BORRADOR' ? 'Documento informativo de cotización.' : 'Gracias por su preferencia.',
+          mostrarSubtotalIva: config.mostrarSubtotalIva ?? true,
+        },
+      });
+      showFeedback('Cotización enviada a impresión.');
+    } catch (e: unknown) {
+      showFeedback(`Error al reimprimir cotización: ${e}`, 'error');
+    } finally {
+      setReprinting(false);
+    }
+  };
+
+  const estadoChip = (estado: string) => {
+    const found = estadosValidos.find((e) => e.value === estado);
+    return <Chip label={found?.label ?? estado} size="small" color={(found?.color ?? 'default') as 'warning' | 'info' | 'primary' | 'success' | 'error' | 'default'} variant="outlined" />;
+  };
+
+  const accionesEstado = (estado: string) => {
+    if (estado === 'BORRADOR') return ['PDF', 'CANCELADA', 'CONVERTIR'];
+    if (estado === 'ENVIADA') return ['PDF', 'CANCELADA', 'VENCIDA', 'CONVERTIR'];
+    return [];
+  };
+
+  const fmt = (v: number) => {
+    if (Number.isInteger(v)) return v.toString();
+    return v.toFixed(2);
+  };
+
+  return (
+    <>
+      <Dialog open={open} onClose={onClose} maxWidth="lg" fullWidth>
+        <DialogTitle>Historial de cotizaciones</DialogTitle>
+        <DialogContent>
+          <SearchInput
+            fullWidth
+            placeholder="Buscar por cliente, folio o ID..."
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            sx={{ mb: 2 }}
+          />
+
+          <BusinessTable
+            headers={[
+              { label: 'Folio' },
+              { label: 'Cliente' },
+              { label: 'Fecha' },
+              { label: 'Total' },
+              { label: 'Estado' },
+              { label: 'Acciones', align: 'right' },
+            ]}
+            maxHeight={400}
+          >
+            <TableBody>
+              {loading ? (
+                <TableRow>
+                  <TableCell colSpan={6} align="center" sx={{ py: 4, color: 'text.secondary' }}>Cargando...</TableCell>
+                </TableRow>
+              ) : filtrados.length === 0 ? (
+                <TableRow>
+                  <TableCell colSpan={6} align="center" sx={{ py: 4, color: 'text.secondary' }}>
+                    {search ? 'Sin resultados.' : 'No hay cotizaciones registradas.'}
+                  </TableCell>
+                </TableRow>
+              ) : (
+                filtrados.map((c) => (
+                  <TableRow key={c.id} hover>
+                    <TableCell sx={{ fontWeight: 600 }}>{c.folio || c.id.slice(0, 8)}</TableCell>
+                    <TableCell>{c.clienteNombre}{c.nombreReferencia ? ` — ${c.nombreReferencia}` : ''}</TableCell>
+                    <TableCell>{new Date(c.fecha).toLocaleDateString()}</TableCell>
+                    <TableCell>${(c.totalCotizacion || 0).toFixed(2)}</TableCell>
+                    <TableCell>{estadoChip(c.estado)}</TableCell>
+                    <TableCell align="right">
+                      <IconButton size="small" onClick={() => abrirDetalle(c.id)}><ViewIcon fontSize="small" /></IconButton>
+                    </TableCell>
+                  </TableRow>
+                ))
+              )}
+            </TableBody>
+          </BusinessTable>
+
+          {!loading && totalRows > 0 && (
+            <TablePager
+              page={page} pageSize={pageSize} totalPages={totalPages} totalRows={totalRows}
+              fromRow={fromRow} toRow={toRow} canPreviousPage={page > 0} canNextPage={page < totalPages - 1}
+              onPreviousPage={() => setPage((p) => Math.max(0, p - 1))} onNextPage={() => setPage((p) => p + 1)} onPageSizeChange={(s: number) => { setPageSizeState(s); setPage(0); }}
+              rowLabel="cotizaciones"
+            />
+          )}
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={onClose} color="inherit">Cerrar</Button>
+        </DialogActions>
+      </Dialog>
+
+      <Dialog open={openDetail} onClose={() => setOpenDetail(false)} fullWidth maxWidth="md">
+        <DialogTitle>{detailCot ? `Cotización — ${detailCot.clienteNombre}` : 'Cargando...'}</DialogTitle>
+        <DialogContent>
+          {loadingDetail ? (
+            <Box sx={{ display: 'flex', justifyContent: 'center', py: 4 }}><CircularProgress /></Box>
+          ) : !detailCot ? (
+            <Typography color="text.secondary">Sin datos</Typography>
+          ) : (
+            <Box>
+              <Box sx={{ display: 'flex', gap: 2, mb: 0.5, flexWrap: 'wrap' }}>
+                <Typography variant="body2">Estado: {estadoChip(detailCot.estado)}</Typography>
+                <Typography variant="body2">Sucursal: {detailCot.sucursalNombre}</Typography>
+                <Typography variant="body2">Vence: {new Date(detailCot.fechaVencimiento).toLocaleDateString()}</Typography>
+                {detailCot.folio && <Typography variant="body2">Folio: {detailCot.folio}</Typography>}
+                {detailCot.ventaId && <Typography variant="body2">Venta: {detailCot.ventaId.slice(0, 8)}</Typography>}
+                {detailCot.origen && <Typography variant="body2">Origen: {detailCot.origen}</Typography>}
+              </Box>
+              {detailCot.nombreReferencia && (
+                <Typography variant="body2" color="primary">
+                  Referencia: {detailCot.nombreReferencia}{detailCot.telefonoReferencia ? ` — Tel: ${detailCot.telefonoReferencia}` : ''}
+                </Typography>
+              )}
+              <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>{detailCot.observaciones}</Typography>
+
+              <BusinessTable
+                headers={[
+                  { label: 'Código' },
+                  { label: 'Producto' },
+                  { label: 'Tipo' },
+                  { label: 'Cantidad', align: 'right' },
+                  { label: 'Precio', align: 'right' },
+                  { label: 'Importe', align: 'right' },
+                ]}
+                sx={{ mb: 3 }}
+              >
+                <TableBody>
+                  {detailCot.detalles.map((d) => (
+                    <TableRow key={d.id}>
+                      <TableCell>{d.productoCodigo || '-'}</TableCell>
+                      <TableCell>{d.productoDescripcion || d.productoId}</TableCell>
+                      <TableCell>{d.tipoPrecio}</TableCell>
+                      <TableCell align="right">{fmt(d.cantidad)}</TableCell>
+                      <TableCell align="right">${fmt(d.precioUnitario)}</TableCell>
+                      <TableCell align="right" sx={{ fontWeight: 600 }}>${fmt(d.cantidad * d.precioUnitario)}</TableCell>
+                    </TableRow>
+                  ))}
+                  <TableRow>
+                    <TableCell colSpan={5} align="right" sx={{ fontWeight: 600 }}>Total</TableCell>
+                    <TableCell align="right" sx={{ fontWeight: 700 }}>${fmt(detailCot.totalCotizacion || detailCot.detalles.reduce((s, d) => s + d.cantidad * d.precioUnitario, 0))}</TableCell>
+                  </TableRow>
+                </TableBody>
+              </BusinessTable>
+
+              <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap', mt: 2 }}>
+                {accionesEstado(detailCot.estado).map((accion) => {
+                  if (accion === 'PDF') return <Button key={accion} size="small" variant="outlined" color="primary" startIcon={<DownloadIcon />} onClick={() => descargarPDF()}>Descargar PDF</Button>;
+                  if (accion === 'CANCELADA') return <Button key={accion} size="small" variant="outlined" color="error" startIcon={<CancelarIcon />} onClick={() => cambiarEstado(detailCot.id, accion)}>Cancelar</Button>;
+                  if (accion === 'VENCIDA') return <Button key={accion} size="small" variant="outlined" color="error" startIcon={<VencerIcon />} onClick={() => cambiarEstado(detailCot.id, accion)}>Vencida</Button>;
+                  if (accion === 'CONVERTIR') return <Button key={accion} size="small" variant="contained" color="primary" startIcon={<ConvertirIcon />} onClick={() => precargarEnPos(detailCot.id)}>Precargar en POS</Button>;
+                  return null;
+                })}
+              </Box>
+            </Box>
+          )}
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setOpenDetail(false)} color="inherit">Cerrar</Button>
+          <AsyncButton variant="outlined" onClick={reimprimirCotizacion} loading={reprinting} loadingText="Reimprimiendo...">Reimprimir</AsyncButton>
+        </DialogActions>
+      </Dialog>
+    </>
+  );
+}

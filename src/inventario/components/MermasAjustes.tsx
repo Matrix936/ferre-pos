@@ -3,14 +3,13 @@ import { invoke } from '@tauri-apps/api/core';
 import {
   Autocomplete,
   Box,
-  Button,
-  CircularProgress,
   MenuItem,
   Paper,
   TextField,
   Typography,
 } from '@mui/material';
 import { BuildCircle as AjusteIcon } from '@mui/icons-material';
+import { AsyncButton } from '../../shared/components/AsyncButton';
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { ProductoInventario } from '../types';
@@ -257,14 +256,16 @@ export function MermasAjustesView() {
         </Box>
 
         <Box sx={{ display: 'flex', justifyContent: 'flex-end', mt: 2 }}>
-          <Button
+          <AsyncButton
             variant="contained"
-            startIcon={loading ? <CircularProgress size={18} color="inherit" /> : <AjusteIcon />}
+            startIcon={<AjusteIcon />}
             onClick={handleRegistrar}
-            disabled={loading || !productoSeleccionado?.id || !cantidadValida || !motivo.trim()}
+            disabled={!productoSeleccionado?.id || !cantidadValida || !motivo.trim()}
+            loading={loading}
+            loadingText="Registrando..."
           >
-            {loading ? 'Registrando...' : 'Registrar Ajuste'}
-          </Button>
+            Registrar Ajuste
+          </AsyncButton>
         </Box>
       </Paper>
 

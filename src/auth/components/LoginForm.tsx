@@ -2,13 +2,13 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useAuth } from "../context/AuthContext";
 import { useConfig } from "../../config/context/ConfigContext";
+import { useFeedback } from "../../shared/hooks/useFeedback";
 import { User } from "../types";
 import { InitialSetupDialog } from "./InitialSetupDialog";
 import { 
   Alert,
   Box, 
   Button, 
-  CircularProgress,
   Container, 
   Dialog,
   DialogActions,
@@ -21,6 +21,8 @@ import {
   Paper,
   keyframes
 } from "@mui/material";
+import { AsyncButton } from '../../shared/components/AsyncButton';
+import { RecuperarPasswordDialog } from './RecuperarPasswordDialog';
 import logoDefecto from "../../images/logoDefecto.png";
 
 interface SucursalRemota {
@@ -46,12 +48,11 @@ export function LoginForm() {
   const displayLogo = logo || logoDefecto;
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [error, setError] = useState("");
   const [cargando, setCargando] = useState(false);
   const [setupRequired, setSetupRequired] = useState(false);
   const [setupOpen, setSetupOpen] = useState(false);
-  const [setupSuccess, setSetupSuccess] = useState(false);
-  const [restoreSuccess, setRestoreSuccess] = useState(false);
+  const { showFeedback } = useFeedback();
+  const [, setSetupSuccess] = useState(false);
   const [checkingSetup, setCheckingSetup] = useState(true);
   const [connectOpen, setConnectOpen] = useState(false);
   const [connectUrl, setConnectUrl] = useState("");
@@ -61,6 +62,8 @@ export function LoginForm() {
   const [remoteSucursales, setRemoteSucursales] = useState<SucursalRemota[]>([]);
   const [selectedSucursalId, setSelectedSucursalId] = useState("");
   const [connectStep, setConnectStep] = useState<"credentials" | "branch">("credentials");
+  const [openRecuperar, setOpenRecuperar] = useState(false);
+  const [smtpConfigurado, setSmtpConfigurado] = useState(false);
 
   const checkInitialSetup = async () => {
     try {
@@ -77,22 +80,23 @@ export function LoginForm() {
     checkInitialSetup();
   }, []);
 
+  useEffect(() => {
+    invoke<boolean>('verificar_smtp_configurado').then(setSmtpConfigurado).catch((error) => { console.error('Error verificando SMTP:', error); });
+  }, []);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setError("");
     setCargando(true);
 
     try {
-      // Llamamos al comando de Rust
       const usuario = await invoke<User>("iniciar_sesion", { 
         email, 
         clave: password 
       });
       
-      // Si Rust responde bien, actualizamos el Contexto Global
       login(usuario);
     } catch (err) {
-      setError(err as string);
+      showFeedback(err as string, 'error');
     } finally {
       setCargando(false);
     }
@@ -140,7 +144,7 @@ export function LoginForm() {
     localStorage.setItem("defaultSucursalId", selectedSucursalId);
     setConnectOpen(false);
     setSetupRequired(false);
-    setRestoreSuccess(true);
+    showFeedback('Empresa conectada exitosamente. Inicia sesión con un usuario de la base restaurada.', 'success');
     setSetupSuccess(false);
     setConnectUrl("");
     setConnectKey("");
@@ -188,28 +192,11 @@ export function LoginForm() {
             backfaceVisibility: 'visible'
             }} 
           />
-          <Typography component="h2" variant="body1" sx={{ color: '#5f6368', mb: 4 }}>
+          <Typography component="h2" variant="body1" sx={{ color: 'text.secondary', mb: 4 }}>
             Gestión de Inventario y Ventas
           </Typography>
 
           <Box component="form" onSubmit={handleSubmit} sx={{ mt: 1, width: '100%' }}>
-            {error && (
-              <Alert severity="error" sx={{ mb: 3 }}>
-                {error}
-              </Alert>
-            )}
-
-            {setupSuccess && (
-              <Alert severity="success" sx={{ mb: 3 }}>
-                Configuración inicial creada. Inicia sesión con el usuario registrado.
-              </Alert>
-            )}
-
-            {restoreSuccess && (
-              <Alert severity="success" sx={{ mb: 3 }}>
-                Empresa conectada y datos descargados. Inicia sesión con un usuario de la base restaurada.
-              </Alert>
-            )}
             
             <TextField
               margin="normal"
@@ -237,11 +224,24 @@ export function LoginForm() {
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               disabled={cargando}
-              sx={{ mb: 3 }}
+              sx={{ mb: 2 }}
             />
             
-            <Box sx={{ display: 'flex', justifyContent: 'flex-end' }}>
+            {smtpConfigurado && (
+            <Box sx={{ textAlign: 'right', mb: 2 }}>
               <Button
+                size="small"
+                color="inherit"
+                onClick={() => setOpenRecuperar(true)}
+                sx={{ fontSize: '0.8rem', textTransform: 'none' }}
+              >
+                ¿Olvidaste tu contraseña?
+              </Button>
+            </Box>
+            )}
+
+            <Box sx={{ display: 'flex', justifyContent: 'flex-end' }}>
+              <AsyncButton
                 type="submit"
                 variant="contained"
                 disableElevation
@@ -250,11 +250,11 @@ export function LoginForm() {
                   px: 3,
                   fontWeight: 500
                 }}
-                disabled={cargando}
-                startIcon={cargando ? <CircularProgress size={18} color="inherit" /> : undefined}
+                loading={cargando}
+                loadingText="Verificando..."
               >
-                {cargando ? "Verificando..." : "Ingresar"}
-              </Button>
+                Ingresar
+              </AsyncButton>
             </Box>
 
             {!checkingSetup && setupRequired && (
@@ -294,6 +294,7 @@ export function LoginForm() {
           setSetupOpen(false);
           setSetupRequired(false);
           setSetupSuccess(true);
+          showFeedback('Configuración inicial creada. Inicia sesión con el usuario registrado.', 'success');
           setEmail(createdEmail);
           setPassword("");
         }}
@@ -355,18 +356,18 @@ export function LoginForm() {
           )}
         </DialogContent>
         <DialogActions sx={{ p: 3, pt: 1 }}>
-          <Button onClick={() => setConnectOpen(false)} disabled={connectBusy}>
+          <Button onClick={() => setConnectOpen(false)} disabled={connectBusy} color="inherit">
             Cancelar
           </Button>
           {connectStep === "credentials" ? (
-            <Button
+            <AsyncButton
               variant="contained"
               onClick={handleConnectAndDownload}
-              disabled={connectBusy}
-              startIcon={connectBusy ? <CircularProgress size={18} color="inherit" /> : undefined}
+              loading={connectBusy}
+              loadingText="Descargando..."
             >
-              {connectBusy ? "Descargando..." : "Conectar y descargar"}
-            </Button>
+              Conectar y descargar
+            </AsyncButton>
           ) : (
             <Button variant="contained" onClick={handleFinishConnectExisting} disabled={!selectedSucursalId}>
               Usar esta sucursal
@@ -374,6 +375,9 @@ export function LoginForm() {
           )}
         </DialogActions>
       </Dialog>
+
+      <RecuperarPasswordDialog open={openRecuperar} onClose={() => setOpenRecuperar(false)} />
+
     </Box>
   );
 }

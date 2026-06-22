@@ -11,11 +11,8 @@ import {
   Divider,
   IconButton,
   Paper,
-  Table,
   TableBody,
   TableCell,
-  TableContainer,
-  TableHead,
   TableRow,
   TextField,
   Typography,
@@ -24,14 +21,16 @@ import { Add as AddIcon, Delete as DeleteIcon, Edit as EditIcon, Save as SaveIco
 import { useCatalogos } from '../context/CatalogosContext';
 import { UnidadMedida } from '../../inventario/types';
 import { AsyncButton } from '../../shared/components/AsyncButton';
+import { BusinessTable } from '../../shared/components/BusinessTable';
 import { ConfirmActionDialog } from '../../shared/components/ConfirmActionDialog';
 import { TablePager } from '../../shared/components/TablePager';
 import { TableActions } from '../../shared/components/TableActions';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
+import { useDirty } from '../../shared/hooks/useDirty';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
-import { dialogActionsSx, dialogContentSx } from '../../shared/ui/patterns';
+
 
 export function UnidadesView() {
   const { unidades, refreshCatalogos } = useCatalogos();
@@ -41,6 +40,7 @@ export function UnidadesView() {
   const [currentId, setCurrentId] = useState('');
   const [nombre, setNombre] = useState('');
   const [claveSat, setClaveSat] = useState('');
+  const [initialSnapshot, setInitialSnapshot] = useState<{ nombre: string; claveSat: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const [deletingId, setDeletingId] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<UnidadMedida | null>(null);
@@ -60,6 +60,7 @@ export function UnidadesView() {
     setCurrentId(unidad?.id ?? crypto.randomUUID());
     setNombre(unidad?.nombre ?? '');
     setClaveSat(unidad?.claveSat ?? '');
+    setInitialSnapshot(unidad ? { nombre: unidad.nombre, claveSat: unidad.claveSat } : null);
     setOpen(true);
   };
 
@@ -105,7 +106,8 @@ export function UnidadesView() {
 
   const claveSatLimpia = claveSat.trim();
   const claveSatInvalida = claveSatLimpia.length > 0 && claveSatLimpia.length !== 3;
-  const saveDisabled = saving || !nombre.trim() || claveSatInvalida;
+  const hasChanges = useDirty({ nombre, claveSat: claveSatLimpia }, initialSnapshot);
+  const saveDisabled = saving || !nombre.trim() || claveSatInvalida || (editMode && !hasChanges);
 
   useDialogHotkeys({
     open,
@@ -138,17 +140,14 @@ export function UnidadesView() {
         </Box>
       </Paper>
 
-      <Paper elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider', overflow: 'hidden' }}>
-        <TableContainer>
-          <Table sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
-            <TableHead sx={{ bgcolor: 'background.default' }}>
-              <TableRow>
-                <TableCell sx={{ fontWeight: 600 }}>Nombre</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Clave SAT</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Acciones</TableCell>
-              </TableRow>
-            </TableHead>
-            <TableBody>
+      <BusinessTable
+        headers={[
+          { label: 'Nombre' },
+          { label: 'Clave SAT' },
+          { label: 'Acciones' },
+        ]}
+      >
+        <TableBody>
               {unidadesPager.paginatedRows.map((unidad) => (
                 <TableRow key={unidad.id} hover>
                   <TableCell>{unidad.nombre}</TableCell>
@@ -170,10 +169,9 @@ export function UnidadesView() {
                   </TableCell>
                 </TableRow>
               )}
-            </TableBody>
-          </Table>
-        </TableContainer>
-        <TablePager
+        </TableBody>
+      </BusinessTable>
+      <TablePager
           page={unidadesPager.page}
           pageSize={unidadesPager.pageSize}
           totalPages={unidadesPager.totalPages}
@@ -187,12 +185,11 @@ export function UnidadesView() {
           onPageSizeChange={unidadesPager.setPageSize}
           rowLabel="unidades"
         />
-      </Paper>
 
       <Dialog open={open} onClose={saving ? undefined : () => setOpen(false)} maxWidth="xs" fullWidth>
         <DialogTitle sx={{ fontWeight: 600 }}>{editMode ? 'Editar unidad' : 'Nueva unidad'}</DialogTitle>
         <Divider />
-        <DialogContent sx={dialogContentSx}>
+        <DialogContent sx={{ gap: 2 }}>
           <TextField label="Nombre" value={nombre} onChange={(event) => setNombre(event.target.value)} fullWidth required />
           <TextField
             label="Clave Unidad SAT"
@@ -204,7 +201,7 @@ export function UnidadesView() {
             slotProps={{ htmlInput: { maxLength: 3 } }}
           />
         </DialogContent>
-        <DialogActions sx={{ ...dialogActionsSx, p: 3, pt: 1 }}>
+        <DialogActions sx={{ p: 3, pt: 1 }}>
           <Button onClick={() => setOpen(false)} disabled={saving}>Cancelar</Button>
           <AsyncButton
             variant="contained"

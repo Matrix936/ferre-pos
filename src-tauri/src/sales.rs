@@ -262,6 +262,15 @@ pub fn register_sale(
         (0, None)
     };
 
+    let mayoreo_global: f64 = tx
+        .query_row(
+            "SELECT COALESCE(mayoreo_global, 0) FROM configuracion_general WHERE sucursal_id = ?1",
+            [&sale.sucursal_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(0.0) as f64;
+
     for line in &sale.detalles {
         let mut product: ProductoConStock = tx
             .query_row(
@@ -273,9 +282,9 @@ pub fn register_sale(
                     TRIM(COALESCE(p.proveedor_id, '')),
                     TRIM(COALESCE(p.clave_producto, '')),
                     TRIM(COALESCE(p.descripcion, '')),
-                    TRIM(COALESCE(p.marca, '')),
-                    TRIM(COALESCE(p.categoria, '')),
-                    TRIM(COALESCE(p.unidad, '')),
+                    COALESCE(m.nombre, ''),
+                    COALESCE(c.nombre, ''),
+                    COALESCE(u.nombre, ''),
                     COALESCE(NULLIF(i.costo_promedio, 0), NULLIF(p.costo_promedio, 0), p.precio_costo),
                     COALESCE(NULLIF(i.costo_promedio, 0), NULLIF(p.costo_promedio, 0), p.precio_costo),
                     COALESCE(NULLIF(i.precio_venta, 0), p.precio_venta),
@@ -284,17 +293,12 @@ pub fn register_sale(
                     i.sucursal_id,
                     i.stock,
                     i.stock_minimo,
-                    COALESCE(p.precio_1, 0),
-                    COALESCE(p.precio_2, 0),
-                    COALESCE(p.precio_3, 0),
-                    COALESCE(p.precio_4, 0),
                     COALESCE(p.mayoreo_apartir, 0),
                     COALESCE(p.a_granel, 0),
                     COALESCE(p.no_en_catalogo, 0),
                     COALESCE(p.ventas_negativas, 0),
                     COALESCE(p.requiere_trazabilidad, 0),
                     p.caducidad,
-                    TRIM(COALESCE(p.fotos, '')),
                     TRIM(COALESCE(p.descripcion_catalogo, '')),
                     COALESCE(NULLIF(i.precio_contratista, 0), p.precio_contratista),
                     COALESCE(NULLIF(i.precio_constructor, 0), p.precio_constructor),
@@ -319,8 +323,17 @@ pub fn register_sale(
                     TRIM(COALESCE(p.familia_codigo, '')),
                     TRIM(COALESCE(p.familia_descripcion, '')),
                     COALESCE(p.peso_kg, 0),
-                    COALESCE(p.volumen_cm3, 0)
+                    COALESCE(p.volumen_cm3, 0),
+                    COALESCE(p.marca_id, ''),
+                    COALESCE(p.categoria_id, ''),
+                    COALESCE(p.unidad_id, ''),
+                    COALESCE(i.tiene_caducidad, 0),
+                    i.ultima_fecha_ingreso,
+                    i.fecha_caducidad
                 FROM productos p
+                LEFT JOIN marcas m ON m.id = p.marca_id
+                LEFT JOIN categorias c ON c.id = p.categoria_id
+                LEFT JOIN unidades u ON u.id = p.unidad_id
                 INNER JOIN inventario_sucursal i ON i.producto_id = p.id
                 WHERE p.id = ?1
                   AND i.sucursal_id = ?2
@@ -365,14 +378,20 @@ pub fn register_sale(
                     if tipo_nombre != "MOSTRADOR" {
                         (tipo_precio, tipo_nombre)
                     } else {
-                        precio_base_por_cantidad(&product, line.cantidad)
+                        precio_base_por_cantidad(&product, line.cantidad, mayoreo_global)
                     }
                 }
-                _ => precio_base_por_cantidad(&product, line.cantidad),
+                _ => precio_base_por_cantidad(&product, line.cantidad, mayoreo_global),
             };
             product.precio_venta = base_price;
             apply_active_promotion(&tx, &mut product)?;
             let final_price = round_money(product.precio_venta);
+            if product.precio_minimo_venta > 0.0 && final_price + 0.0001 < product.precio_minimo_venta {
+                return Err(AppError::Validation(format!(
+                    "El precio de venta (${:.2}) para {} es menor al mínimo configurado (${:.2}).",
+                    final_price, product.descripcion, product.precio_minimo_venta
+                )));
+            }
             let price_type = if product.promocion_id.is_some() {
                 format!("{base_type}+PROMO")
             } else {
@@ -396,6 +415,7 @@ pub fn register_sale(
             id: line.id.clone(),
             product_id: line.producto_id.clone(),
             quantity: line.cantidad,
+            factor_conversion: product.factor_conversion,
             server_price,
             unit_cost: round_money(product.costo_promedio),
             sold_price_type,
@@ -428,7 +448,7 @@ pub fn register_sale(
             &tx,
             &line.product_id,
             &sale.sucursal_id,
-            line.quantity,
+            stock_quantity(line.quantity, line.factor_conversion),
             &sale.id,
             &sale.usuario_id,
         )?;
@@ -439,7 +459,7 @@ pub fn register_sale(
             "VENTA",
             "VENTA",
             &sale.id,
-            -line.quantity,
+            -stock_quantity(line.quantity, line.factor_conversion),
             Some(line.unit_cost),
             Some(&sale.usuario_id),
             &sale.fecha,
@@ -519,6 +539,22 @@ pub fn cancel_sale(
         ));
     }
 
+    let devoluciones_count: i64 = tx
+        .query_row(
+            "
+            SELECT COUNT(*)
+            FROM devoluciones
+            WHERE venta_id = ?1 AND estado = 'REGISTRADA' AND eliminado = 0
+            ",
+            [&input.sale_id],
+            |row| row.get(0),
+        )?;
+    if devoluciones_count > 0 {
+        return Err(AppError::Conflict(
+            "No puedes cancelar una venta que ya tiene devoluciones registradas.".to_string(),
+        ));
+    }
+
     validate_cancellation_authorizer(&tx, &input, &branch_id)?;
     let cash_session_id: String = tx
         .query_row(
@@ -587,12 +623,17 @@ pub fn cancel_sale(
             "La venta no contiene productos y no puede cancelarse automáticamente.".to_string(),
         ));
     }
-    for (product_id, quantity, unit_cost) in sale_lines {
+    for (product_id, quantity, unit_cost, factor_conversion) in sale_lines {
+        let stock_qty = if factor_conversion > 0.0 && (factor_conversion - 1.0).abs() > 0.001 {
+            quantity * factor_conversion
+        } else {
+            quantity
+        };
         restore_from_sale(
             &tx,
             &product_id,
             &branch_id,
-            quantity,
+            stock_qty,
             &input.sale_id,
             &input.authorized_user_id,
             "DISPONIBLE",
@@ -612,7 +653,7 @@ pub fn cancel_sale(
                 sincronizado = 0,
                 updated_at = datetime('now')
             ",
-            params![product_id, branch_id, quantity, unit_cost],
+            params![product_id, branch_id, stock_qty, unit_cost],
         )
         .map_err(|error| map_write_error(error, "inventario"))?;
         insertar_movimiento_inventario(
@@ -622,7 +663,7 @@ pub fn cancel_sale(
             "CANCELACION_VENTA",
             "VENTA",
             &input.sale_id,
-            quantity,
+            stock_qty,
             Some(unit_cost),
             Some(&input.authorized_user_id),
             &input.cancelled_at,
@@ -762,15 +803,17 @@ fn validate_cancellation_authorizer(
 fn load_cancellable_lines(
     tx: &rusqlite::Transaction<'_>,
     sale_id: &str,
-) -> Result<Vec<(String, f64, f64)>, AppError> {
+) -> Result<Vec<(String, f64, f64, f64)>, AppError> {
     let mut statement = tx.prepare(
         "
-        SELECT producto_id, cantidad, costo_unitario_pactado
-        FROM detalle_ventas
-        WHERE venta_id = ?1
+        SELECT dv.producto_id, dv.cantidad, dv.costo_unitario_pactado,
+               COALESCE(NULLIF(p.factor_conversion, 0), 1.0)
+        FROM detalle_ventas dv
+        INNER JOIN productos p ON p.id = dv.producto_id
+        WHERE dv.venta_id = ?1
         ",
     )?;
-    let rows = statement.query_map([sale_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    let rows = statement.query_map([sale_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?;
     let mut result = Vec::new();
     for row in rows {
         result.push(row?);
@@ -792,6 +835,7 @@ struct CalculatedSaleLine {
     id: String,
     product_id: String,
     quantity: f64,
+    factor_conversion: f64,
     server_price: f64,
     unit_cost: f64,
     sold_price_type: String,
@@ -799,6 +843,14 @@ struct CalculatedSaleLine {
     applied_discount: f64,
     allows_negative_stock: bool,
     unidad_venta: String,
+}
+
+fn stock_quantity(quantity: f64, factor_conversion: f64) -> f64 {
+    if factor_conversion > 0.0 && (factor_conversion - 1.0).abs() > 0.001 {
+        quantity * factor_conversion
+    } else {
+        quantity
+    }
 }
 
 fn calculate_cash_payment(
@@ -1007,6 +1059,7 @@ fn decrease_inventory(
     branch_id: &str,
     line: &CalculatedSaleLine,
 ) -> Result<(), AppError> {
+    let qty = stock_quantity(line.quantity, line.factor_conversion);
     let affected = if line.allows_negative_stock {
         tx.execute(
             "
@@ -1014,9 +1067,11 @@ fn decrease_inventory(
             SET stock = stock - ?1,
                 sincronizado = 0,
                 updated_at = datetime('now')
-            WHERE producto_id = ?2 AND sucursal_id = ?3
+            WHERE producto_id = ?2
+              AND sucursal_id = ?3
+              AND (stock - ?1) >= -ABS(COALESCE(stock_minimo, 0)) * 2
             ",
-            params![line.quantity, line.product_id, branch_id],
+            params![qty, line.product_id, branch_id],
         )
     } else {
         tx.execute(
@@ -1029,7 +1084,7 @@ fn decrease_inventory(
               AND sucursal_id = ?3
               AND stock >= ?1
             ",
-            params![line.quantity, line.product_id, branch_id],
+            params![qty, line.product_id, branch_id],
         )
     }
     .map_err(|error| map_write_error(error, "inventario"))?;
@@ -1043,7 +1098,7 @@ fn decrease_inventory(
     Ok(())
 }
 
-fn is_admin_role(role: &str) -> bool {
+pub(crate) fn is_admin_role(role: &str) -> bool {
     matches!(role.to_ascii_uppercase().as_str(), "ADMIN" | "SUPERADMIN")
 }
 
@@ -1092,25 +1147,20 @@ mod tests {
                 proveedor_id TEXT,
                 clave_producto TEXT,
                 descripcion TEXT,
-                marca TEXT,
-                categoria TEXT,
-                unidad TEXT,
+                marca_id TEXT,
+                categoria_id TEXT,
+                unidad_id TEXT,
                 costo_promedio REAL,
                 precio_costo REAL,
                 precio_venta REAL,
                 sat_clave_prod_serv TEXT,
                 sat_clave_unidad TEXT,
-                precio_1 REAL DEFAULT 0,
-                precio_2 REAL DEFAULT 0,
-                precio_3 REAL DEFAULT 0,
-                precio_4 REAL DEFAULT 0,
                 mayoreo_apartir REAL DEFAULT 0,
                 a_granel INTEGER DEFAULT 0,
                 no_en_catalogo INTEGER DEFAULT 0,
                 ventas_negativas INTEGER DEFAULT 0,
                 requiere_trazabilidad INTEGER DEFAULT 0,
                 caducidad TEXT,
-                fotos TEXT,
                 descripcion_catalogo TEXT,
                 eliminado INTEGER NOT NULL DEFAULT 0
             );
@@ -1240,6 +1290,12 @@ mod tests {
                 sincronizado INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL
             );
+            CREATE TABLE marcas (id TEXT PRIMARY KEY, nombre TEXT);
+            CREATE TABLE categorias (id TEXT PRIMARY KEY, nombre TEXT);
+            CREATE TABLE unidades (id TEXT PRIMARY KEY, nombre TEXT);
+            INSERT INTO marcas (id, nombre) VALUES ('MARCA-TEST', 'Marca');
+            INSERT INTO categorias (id, nombre) VALUES ('CAT-TEST', 'Herramientas');
+            INSERT INTO unidades (id, nombre) VALUES ('UNI-TEST', 'Pieza');
             INSERT INTO usuarios (id, role) VALUES ('USR-1', 'ADMIN');
             INSERT INTO sucursales (id) VALUES ('SUC-1');
             INSERT INTO cajas_sesiones (
@@ -1251,12 +1307,12 @@ mod tests {
             );
             INSERT INTO productos (
                 id, codigo_barras, codigo_proveedor, proveedor_id, clave_producto,
-                descripcion, marca, categoria, unidad, costo_promedio, precio_costo,
-                precio_venta, sat_clave_prod_serv, sat_clave_unidad, a_granel,
-                ventas_negativas, requiere_trazabilidad, eliminado
+                descripcion, marca_id, categoria_id, unidad_id,
+                costo_promedio, precio_costo, precio_venta, sat_clave_prod_serv,
+                sat_clave_unidad, a_granel, ventas_negativas, requiere_trazabilidad, eliminado
             ) VALUES (
                 'PROD-1', '750000000001', 'P-1', 'PROV-1', 'MARTILLO',
-                'Martillo', 'Marca', 'Herramientas', 'Pieza', 30, 30,
+                'Martillo', 'MARCA-TEST', 'CAT-TEST', 'UNI-TEST', 30, 30,
                 50, '27111602', 'H87', 0, 0, 0, 0
             );
             INSERT INTO inventario_sucursal (

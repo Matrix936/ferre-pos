@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
+  Autocomplete,
   Box,
   Button,
   Chip,
@@ -11,12 +12,8 @@ import {
   DialogTitle,
   IconButton,
   MenuItem,
-  Paper,
-  Table,
   TableBody,
   TableCell,
-  TableContainer,
-  TableHead,
   TableRow,
   TextField,
   Typography,
@@ -33,7 +30,11 @@ import {
   TaskAlt as RecibirIcon,
 } from '@mui/icons-material';
 import { AsyncButton } from '../../shared/components/AsyncButton';
+import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
+import { SearchInput } from '../../shared/components/SearchInput';
+import { BusinessTable } from '../../shared/components/BusinessTable';
 import { TablePager } from '../../shared/components/TablePager';
+import { useDebouncedValue } from '../../shared/hooks/useDebouncedValue';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useConfirm } from '../../shared/context/ConfirmContext';
@@ -90,8 +91,24 @@ export function RequisicionesView() {
   const [openNew, setOpenNew] = useState(false);
   const [sucursalBodegaId, setSucursalBodegaId] = useState('');
   const [obs, setObs] = useState('');
-  const [detalles, setDetalles] = useState<{ productoId: string; cantidadSolicitada: string }[]>([]);
+  const [detalles, setDetalles] = useState<{ productoId: string; cantidadSolicitada: string; descripcion: string }[]>([]);
   const [saving, setSaving] = useState(false);
+  const [busqueda, setBusqueda] = useState('');
+  const [opcionesBusqueda, setOpcionesBusqueda] = useState<{ id: string; descripcion: string; codigoProveedor?: string }[]>([]);
+  const debouncedBusqueda = useDebouncedValue(busqueda, 300);
+
+  useEffect(() => {
+    const q = debouncedBusqueda.trim();
+    const searchSucursal = sucursalBodegaId || user?.sucursalId;
+    if (q.length < 2 || !searchSucursal) { setOpcionesBusqueda([]); return; }
+    let active = true;
+    invoke<{ id: string; descripcion: string; codigoProveedor?: string }[]>('buscar_productos_por_sucursal', {
+      sucursalId: searchSucursal,
+      query: q,
+    }).then((data) => { if (active) setOpcionesBusqueda(data); })
+      .catch(() => { if (active) setOpcionesBusqueda([]); });
+    return () => { active = false; };
+  }, [debouncedBusqueda, sucursalBodegaId, user?.sucursalId]);
 
   const [openDetail, setOpenDetail] = useState(false);
   const [detailReq, setDetailReq] = useState<RequisicionFull | null>(null);
@@ -124,10 +141,9 @@ export function RequisicionesView() {
   const resetNewForm = () => {
     setSucursalBodegaId('');
     setObs('');
-    setDetalles([{ productoId: '', cantidadSolicitada: '1' }]);
+    setDetalles([{ productoId: '', cantidadSolicitada: '1', descripcion: '' }]);
   };
 
-  const agregarLinea = () => setDetalles([...detalles, { productoId: '', cantidadSolicitada: '1' }]);
   const quitarLinea = (i: number) => setDetalles(detalles.filter((_, idx) => idx !== i));
   const updateLinea = (i: number, field: 'productoId' | 'cantidadSolicitada', value: string) => {
     const next = [...detalles];
@@ -239,21 +255,18 @@ export function RequisicionesView() {
         </Button>
       </Box>
 
-      <TextField fullWidth size="small" placeholder="Buscar..." value={search} onChange={(e) => setSearch(e.target.value)} sx={{ mb: 2 }} />
+      <SearchInput fullWidth placeholder="Buscar..." value={search} onChange={(e) => setSearch(e.target.value)} sx={{ mb: 2 }} />
 
-      <Paper>
-        <TableContainer>
-          <Table size="small">
-            <TableHead>
-              <TableRow>
-                <TableCell sx={{ fontWeight: 600 }}>Sucursal</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Bodega</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Fecha</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Estado</TableCell>
-                <TableCell sx={{ fontWeight: 600 }} align="right">Acciones</TableCell>
-              </TableRow>
-            </TableHead>
-            <TableBody>
+      <BusinessTable
+        headers={[
+          { label: 'Sucursal' },
+          { label: 'Bodega' },
+          { label: 'Fecha' },
+          { label: 'Estado' },
+          { label: 'Acciones', align: 'right' },
+        ]}
+      >
+        <TableBody>
               {pager.paginatedRows.length === 0 ? (
                 <TableRow><TableCell colSpan={5} align="center">No se encontraron requisiciones</TableCell></TableRow>
               ) : (
@@ -269,33 +282,75 @@ export function RequisicionesView() {
                   </TableRow>
                 ))
               )}
-            </TableBody>
-          </Table>
-        </TableContainer>
-        <TablePager
+        </TableBody>
+      </BusinessTable>
+      <TablePager
           page={pager.page} pageSize={pager.pageSize} totalPages={pager.totalPages} totalRows={pager.totalRows}
           fromRow={pager.fromRow} toRow={pager.toRow} canPreviousPage={pager.canPreviousPage} canNextPage={pager.canNextPage}
           onPreviousPage={pager.previousPage} onNextPage={pager.nextPage} onPageSizeChange={pager.setPageSize}
           rowLabel="requisiciones"
         />
-      </Paper>
 
-      <Dialog open={openNew} onClose={() => setOpenNew(false)} fullWidth maxWidth="sm">
+      <Dialog open={openNew} onClose={saving ? undefined : () => setOpenNew(false)} fullWidth maxWidth="sm">
         <DialogTitle>Nueva requisición</DialogTitle>
-        <DialogContent>
-          <TextField select fullWidth label="Bodega proveedora" size="small" value={sucursalBodegaId} onChange={(e) => setSucursalBodegaId(e.target.value)} sx={{ mb: 1.5, mt: 1 }}>
+        <DialogContent sx={{ gap: 2 }}>
+          <TextField select fullWidth label="Bodega proveedora" value={sucursalBodegaId} onChange={(e) => setSucursalBodegaId(e.target.value)}>
             {sucursales.map((s) => <MenuItem key={s.id} value={s.id}>{s.nombre}</MenuItem>)}
           </TextField>
-          <TextField fullWidth label="Observaciones" size="small" multiline rows={2} value={obs} onChange={(e) => setObs(e.target.value)} sx={{ mb: 1.5 }} />
-          <Typography variant="subtitle2" sx={{ fontWeight: 600, mb: 1 }}>Productos solicitados</Typography>
+          <TextField fullWidth label="Observaciones" multiline rows={2} value={obs} onChange={(e) => setObs(e.target.value)} />
+          <Typography variant="subtitle2" sx={{ fontWeight: 600 }}>Productos solicitados</Typography>
+          <Autocomplete
+            options={opcionesBusqueda}
+            value={null}
+            getOptionLabel={(option) => `${option.descripcion}${option.codigoProveedor ? ` (${option.codigoProveedor})` : ''}`}
+            isOptionEqualToValue={(option, value) => option.id === value.id}
+            filterOptions={(options) => options}
+            noOptionsText={!sucursalBodegaId ? 'Selecciona una bodega proveedora primero' : (busqueda.trim().length < 2 ? 'Escribe al menos 2 letras' : 'Sin resultados')}
+            inputValue={busqueda}
+            onInputChange={(_, value, reason) => {
+              if (reason === 'reset') { setBusqueda(''); return; }
+              setBusqueda(value);
+              if (reason !== 'input' || !value.trim()) setOpcionesBusqueda([]);
+            }}
+            onChange={(_, value) => {
+              if (!value) return;
+              setDetalles((prev) => {
+                const exists = prev.some((d) => d.productoId === value.id);
+                if (exists) return prev;
+                return [...prev, { productoId: value.id, cantidadSolicitada: '1', descripcion: value.descripcion }];
+              });
+              setBusqueda('');
+              setOpcionesBusqueda([]);
+            }}
+            renderOption={(props, option) => (
+              <Box component="li" {...props} sx={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+                <AvatarProductoTruper codigo={option.codigoProveedor || option.id} descripcion={option.descripcion} sx={{ width: 36, height: 36 }} />
+                <Box>
+                  <Typography variant="body2" sx={{ fontWeight: 600 }}>{option.descripcion}</Typography>
+                  {option.codigoProveedor && <Typography variant="caption" color="text.secondary">Código: {option.codigoProveedor}</Typography>}
+                </Box>
+              </Box>
+            )}
+            renderInput={(params) => <TextField {...params} label="Buscar producto" />}
+            sx={{ mb: 1 }}
+          />
           {detalles.map((d, i) => (
-            <Box key={i} sx={{ display: 'flex', gap: 1, mb: 1, alignItems: 'center' }}>
-              <TextField size="small" label="ID Producto" value={d.productoId} onChange={(e) => updateLinea(i, 'productoId', e.target.value)} sx={{ flex: 2 }} />
-              <TextField size="small" label="Cantidad" type="number" value={d.cantidadSolicitada} onChange={(e) => updateLinea(i, 'cantidadSolicitada', e.target.value)} sx={{ flex: 1 }} />
+            <Box key={i} sx={{ display: 'flex', gap: 1, alignItems: 'center', mb: 0.5 }}>
+              <Box sx={{ flex: 2, display: 'flex', alignItems: 'center', gap: 1 }}>
+                {d.productoId ? (
+                  <>
+                    <AvatarProductoTruper codigo={d.productoId} descripcion={d.descripcion} sx={{ width: 28, height: 28 }} />
+                    <Typography variant="body2" sx={{ fontWeight: 600 }}>{d.descripcion}</Typography>
+                  </>
+                ) : (
+                  <Typography variant="body2" color="text.secondary">Producto no seleccionado</Typography>
+                )}
+              </Box>
+              <TextField label="Cantidad" type="number" value={d.cantidadSolicitada} onChange={(e) => updateLinea(i, 'cantidadSolicitada', e.target.value)} sx={{ width: 100 }} />
               <IconButton size="small" onClick={() => quitarLinea(i)} disabled={detalles.length <= 1}><DeleteIcon fontSize="small" /></IconButton>
             </Box>
           ))}
-          <Button size="small" onClick={agregarLinea}>+ Agregar producto</Button>
+          {detalles.length === 0 && <Typography variant="caption" color="text.secondary">Busca y selecciona productos arriba.</Typography>}
         </DialogContent>
         <DialogActions>
           <Button onClick={() => setOpenNew(false)} color="inherit">Cancelar</Button>
@@ -318,16 +373,15 @@ export function RequisicionesView() {
                 <Typography variant="body2" color="text.secondary">{detailReq.observaciones}</Typography>
               </Box>
 
-              <TableContainer component={Paper} variant="outlined" sx={{ mb: 2 }}>
-                <Table size="small">
-                  <TableHead>
-                    <TableRow>
-                      <TableCell sx={{ fontWeight: 600 }}>Producto</TableCell>
-                      <TableCell sx={{ fontWeight: 600 }} align="right">Solicitado</TableCell>
-                      <TableCell sx={{ fontWeight: 600 }} align="right">Despachado</TableCell>
-                    </TableRow>
-                  </TableHead>
-                  <TableBody>
+              <BusinessTable
+                headers={[
+                  { label: 'Producto' },
+                  { label: 'Solicitado', align: 'right' },
+                  { label: 'Despachado', align: 'right' },
+                ]}
+                sx={{ mb: 2 }}
+              >
+                <TableBody>
                     {detailReq.detalles.map((d) => (
                       <TableRow key={d.id}>
                         <TableCell>{d.productoDescripcion || d.productoId}</TableCell>
@@ -336,8 +390,7 @@ export function RequisicionesView() {
                       </TableRow>
                     ))}
                   </TableBody>
-                </Table>
-              </TableContainer>
+              </BusinessTable>
 
               <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap' }}>
                 {accionesEstado(detailReq.estado).map((est) => {

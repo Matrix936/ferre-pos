@@ -14,6 +14,7 @@ pub(crate) struct TicketProductoInput {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TicketPayloadInput {
+    pub(crate) titulo_documento: Option<String>,
     pub(crate) folio: String,
     pub(crate) fecha: String,
     pub(crate) cajero: String,
@@ -230,10 +231,15 @@ pub(crate) fn build_ticket_escpos(
         ),
     );
     escpos_text_line(&mut buffer, &fit_text(&ticket.sucursal, width));
-    escpos_text_line(
-        &mut buffer,
-        &fit_text(&format!("FOLIO: {}", ticket.folio), width),
-    );
+    if let Some(titulo) = ticket
+        .titulo_documento
+        .as_ref()
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        escpos_text_line(&mut buffer, &fit_text(titulo, width));
+    }
+    escpos_text_line(&mut buffer, &fit_text(&format!("FOLIO: {}", ticket.folio), width));
     escpos_text_line(&mut buffer, &separator);
 
     buffer.extend_from_slice(&[0x1B, 0x61, 0x00]);
@@ -363,6 +369,7 @@ mod tests {
 
     fn valid_ticket() -> TicketPayloadInput {
         TicketPayloadInput {
+            titulo_documento: None,
             folio: "TEST-1".to_string(),
             fecha: "2026-06-14 12:00".to_string(),
             cajero: "Caja".to_string(),

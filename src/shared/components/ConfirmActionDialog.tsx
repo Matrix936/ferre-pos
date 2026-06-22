@@ -1,6 +1,6 @@
 import { Button, Dialog, DialogActions, DialogContent, DialogContentText, DialogTitle } from '@mui/material';
 import { AsyncButton } from './AsyncButton';
-import { dialogActionsSx, dialogContentSx } from '../ui/patterns';
+
 
 interface ConfirmActionDialogProps {
   open: boolean;
@@ -25,11 +25,11 @@ export function ConfirmActionDialog({
 }: ConfirmActionDialogProps) {
   return (
     <Dialog open={open} onClose={loading ? undefined : onCancel} maxWidth="xs" fullWidth>
-      <DialogTitle sx={{ fontWeight: 700 }}>{title}</DialogTitle>
-      <DialogContent sx={dialogContentSx}>
+      <DialogTitle>{title}</DialogTitle>
+      <DialogContent>
         <DialogContentText>{message}</DialogContentText>
       </DialogContent>
-      <DialogActions sx={dialogActionsSx}>
+      <DialogActions>
         <Button onClick={onCancel} disabled={loading}>
           Cancelar
         </Button>

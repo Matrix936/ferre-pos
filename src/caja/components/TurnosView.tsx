@@ -6,15 +6,13 @@ import {
   CircularProgress,
   MenuItem,
   Paper,
-  Table,
   TableBody,
   TableCell,
-  TableContainer,
-  TableHead,
   TableRow,
   TextField,
   Typography,
 } from '@mui/material';
+import { BusinessTable } from '../../shared/components/BusinessTable';
 import { TablePager } from '../../shared/components/TablePager';
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
@@ -194,26 +192,26 @@ export function TurnosView() {
         </Box>
       </Paper>
 
-      <Paper elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider', overflow: 'hidden' }}>
-        <TableContainer>
-          <Table sx={{ minWidth: 1080, '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
-            <TableHead sx={{ bgcolor: 'background.default' }}>
-              <TableRow>
-                <TableCell sx={{ fontWeight: 700 }}>Apertura</TableCell>
-                <TableCell sx={{ fontWeight: 700 }}>Cierre</TableCell>
-                <TableCell sx={{ fontWeight: 700 }}>Usuario</TableCell>
-                <TableCell sx={{ fontWeight: 700 }}>Sucursal</TableCell>
-                <TableCell align="center" sx={{ fontWeight: 700 }}>Estado</TableCell>
-                <TableCell align="right" sx={{ fontWeight: 700 }}>Inicial</TableCell>
-                <TableCell align="right" sx={{ fontWeight: 700 }}>Ventas efectivo</TableCell>
-                <TableCell align="right" sx={{ fontWeight: 700 }}>Ingresos</TableCell>
-                <TableCell align="right" sx={{ fontWeight: 700 }}>Egresos</TableCell>
-                <TableCell align="right" sx={{ fontWeight: 700 }}>Esperado</TableCell>
-                <TableCell align="right" sx={{ fontWeight: 700 }}>Contado</TableCell>
-                <TableCell align="right" sx={{ fontWeight: 700 }}>Diferencia</TableCell>
-              </TableRow>
-            </TableHead>
-            <TableBody>
+      <BusinessTable
+        stickyHeader
+        maxHeight={500}
+        headers={[
+          { label: 'Apertura' },
+          { label: 'Cierre' },
+          { label: 'Usuario' },
+          { label: 'Sucursal' },
+          { label: 'Estado', align: 'center' },
+          { label: 'Inicial', align: 'right' },
+          { label: 'Ventas efectivo', align: 'right' },
+          { label: 'Ingresos', align: 'right' },
+          { label: 'Egresos', align: 'right' },
+          { label: 'Esperado', align: 'right' },
+          { label: 'Contado', align: 'right' },
+          { label: 'Diferencia', align: 'right' },
+        ]}
+        minWidth={1080}
+      >
+        <TableBody>
               {rows.map((turno) => (
                 <TableRow key={turno.id} hover>
                   <TableCell>{formatDate(turno.fechaApertura)}</TableCell>
@@ -265,10 +263,9 @@ export function TurnosView() {
                   </TableCell>
                 </TableRow>
               )}
-            </TableBody>
-          </Table>
-        </TableContainer>
-        <TablePager
+        </TableBody>
+      </BusinessTable>
+      <TablePager
           page={page}
           pageSize={pageSize}
           totalPages={totalPages}
@@ -286,7 +283,6 @@ export function TurnosView() {
           rowLabel="turnos"
           summary={`Mostrando ${fromRow}-${toRow} de ${totalRows} turnos · Abiertos en página: ${resumen.abiertos} · Diferencia visible: ${formatMoney(resumen.diferencia)}`}
         />
-      </Paper>
     </Box>
   );
 }

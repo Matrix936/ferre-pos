@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Box, Button, CircularProgress, Divider, Paper, TextField, Typography } from '@mui/material';
+import { Box, Divider, Paper, TextField, Typography } from '@mui/material';
 import { Business as BusinessIcon, Save as SaveIcon } from '@mui/icons-material';
+import { AsyncButton } from '../../shared/components/AsyncButton';
 import { configActionButtonSx, configIconBadgeSx, configPanelSx, configSectionHeaderSx } from '../components/configSectionStyles';
 import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useFeedback } from '../../shared/hooks/useFeedback';
@@ -116,16 +117,18 @@ export function ConfiguracionFiscalView() {
       </Box>
 
       <Box sx={{ display: 'flex', justifyContent: 'flex-end', mt: 3 }}>
-        <Button
+        <AsyncButton
           variant="contained"
-          startIcon={loading ? <CircularProgress size={18} color="inherit" /> : <SaveIcon />}
+          startIcon={<SaveIcon />}
           onClick={handleSave}
-          disabled={loading || !rfc.trim() || !razonSocial.trim() || !regimenFiscal.trim()}
+          disabled={!rfc.trim() || !razonSocial.trim() || !regimenFiscal.trim()}
+          loading={loading}
+          loadingText="Guardando..."
           disableElevation
           sx={configActionButtonSx}
         >
-          {loading ? 'Guardando...' : 'Guardar configuración fiscal'}
-        </Button>
+          Guardar configuración fiscal
+        </AsyncButton>
       </Box>
     </Paper>
   );

@@ -11,11 +11,8 @@ import {
   Divider,
   IconButton,
   Paper,
-  Table,
   TableBody,
   TableCell,
-  TableContainer,
-  TableHead,
   TableRow,
   TextField,
   Typography,
@@ -24,14 +21,16 @@ import { Add as AddIcon, Delete as DeleteIcon, Edit as EditIcon, Save as SaveIco
 import { useCatalogos } from '../context/CatalogosContext';
 import { Marca } from '../../inventario/types';
 import { AsyncButton } from '../../shared/components/AsyncButton';
+import { BusinessTable } from '../../shared/components/BusinessTable';
 import { ConfirmActionDialog } from '../../shared/components/ConfirmActionDialog';
 import { TablePager } from '../../shared/components/TablePager';
 import { TableActions } from '../../shared/components/TableActions';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
+import { useDirty } from '../../shared/hooks/useDirty';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
-import { dialogActionsSx, dialogContentSx } from '../../shared/ui/patterns';
+
 
 export function MarcasView() {
   const { marcas, refreshCatalogos } = useCatalogos();
@@ -40,6 +39,7 @@ export function MarcasView() {
   const [editMode, setEditMode] = useState(false);
   const [currentId, setCurrentId] = useState('');
   const [nombre, setNombre] = useState('');
+  const [initialSnapshot, setInitialSnapshot] = useState<{ nombre: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const [deletingId, setDeletingId] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<Marca | null>(null);
@@ -56,6 +56,7 @@ export function MarcasView() {
     setEditMode(Boolean(marca));
     setCurrentId(marca?.id ?? crypto.randomUUID());
     setNombre(marca?.nombre ?? '');
+    setInitialSnapshot(marca ? { nombre: marca.nombre } : null);
     setOpen(true);
   };
 
@@ -99,7 +100,8 @@ export function MarcasView() {
     }
   };
 
-  const saveDisabled = saving || !nombre.trim();
+  const hasChanges = useDirty({ nombre }, initialSnapshot);
+  const saveDisabled = saving || !nombre.trim() || (editMode && !hasChanges);
 
   useDialogHotkeys({
     open,
@@ -129,16 +131,13 @@ export function MarcasView() {
         </Box>
       </Paper>
 
-      <Paper elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider', overflow: 'hidden' }}>
-        <TableContainer>
-          <Table sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
-            <TableHead sx={{ bgcolor: 'background.default' }}>
-              <TableRow>
-                <TableCell sx={{ fontWeight: 600 }}>Nombre</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Acciones</TableCell>
-              </TableRow>
-            </TableHead>
-            <TableBody>
+      <BusinessTable
+        headers={[
+          { label: 'Nombre' },
+          { label: 'Acciones' },
+        ]}
+      >
+        <TableBody>
               {marcasPager.paginatedRows.map((marca) => (
                 <TableRow key={marca.id} hover>
                   <TableCell>{marca.nombre}</TableCell>
@@ -159,10 +158,9 @@ export function MarcasView() {
                   </TableCell>
                 </TableRow>
               )}
-            </TableBody>
-          </Table>
-        </TableContainer>
-        <TablePager
+        </TableBody>
+      </BusinessTable>
+      <TablePager
           page={marcasPager.page}
           pageSize={marcasPager.pageSize}
           totalPages={marcasPager.totalPages}
@@ -176,15 +174,14 @@ export function MarcasView() {
           onPageSizeChange={marcasPager.setPageSize}
           rowLabel="marcas"
         />
-      </Paper>
 
       <Dialog open={open} onClose={saving ? undefined : () => setOpen(false)} maxWidth="xs" fullWidth>
         <DialogTitle sx={{ fontWeight: 600 }}>{editMode ? 'Editar marca' : 'Nueva marca'}</DialogTitle>
         <Divider />
-        <DialogContent sx={dialogContentSx}>
+        <DialogContent>
           <TextField label="Nombre" value={nombre} onChange={(event) => setNombre(event.target.value)} fullWidth required />
         </DialogContent>
-        <DialogActions sx={{ ...dialogActionsSx, p: 3, pt: 1 }}>
+        <DialogActions sx={{ p: 3, pt: 1 }}>
           <Button onClick={() => setOpen(false)} disabled={saving}>Cancelar</Button>
           <AsyncButton
             variant="contained"

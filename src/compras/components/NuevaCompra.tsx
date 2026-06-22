@@ -4,59 +4,109 @@ import {
   Autocomplete,
   Box,
   Button,
+  Checkbox,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogTitle,
   MenuItem,
   Paper,
-  Table,
   TableBody,
   TableCell,
-  TableContainer,
-  TableHead,
   TableRow,
   TextField,
   Typography,
 } from '@mui/material';
-import { Delete as DeleteIcon, Save as SaveIcon } from '@mui/icons-material';
+import { Delete as DeleteIcon, DescriptionOutlined as DescriptionOutlinedIcon, Save as SaveIcon } from '@mui/icons-material';
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
+import { useConfig } from '../../config/context/ConfigContext';
 import { ProductoInventario, RegistrarCompraPayload } from '../../inventario/types';
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
+import { PresentacionSelector, calcularCantidadBase, type Presentacion } from '../../shared/components/PresentacionSelector';
+import { CuentasPorPagarModal } from './CuentasPorPagarModal';
+import { BusinessTable } from '../../shared/components/BusinessTable';
 import { TablePager } from '../../shared/components/TablePager';
 import { useDebouncedValue } from '../../shared/hooks/useDebouncedValue';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
+import { buildEscposLogoRaster } from '../../ventas/utils/escposLogo';
 
 interface CompraRow {
   productoId: string;
   codigoProveedor?: string;
   descripcion: string;
   marca: string;
+  marcaId: string;
+  categoria: string;
+  categoriaId: string;
+  unidad: string;
+  unidadId: string;
   cantidad: string;
   precioCostoPactado: string;
+  caducidadChecked: boolean;
+  ultimaFechaIngreso: string;
+  fechaCaducidad: string;
+  cajaInner: number;
+  cajaMaster: number;
+  presentacion: Presentacion;
 }
 
 const QUANTITY_PATTERN = /^\d+(\.\d{0,3})?$/;
 const MONEY_PATTERN = /^\d+(\.\d{0,2})?$/;
 
+interface PerifericosConfig {
+  impresoraTickets: string;
+  impresoraEtiquetas: string;
+  ticketPaperWidth: number;
+  ticketDensity: number;
+  ticketLogoWidthDots: number;
+  mostrarSubtotalIva: boolean;
+  updatedAt: string;
+}
+
+interface EmpresaConfigFiscal {
+  rfc: string;
+  razonSocial: string;
+  regimenFiscal: string;
+  registroPatronal?: string | null;
+  actualizadoAt: string;
+}
+
 export function NuevaCompra() {
   const { user } = useAuth();
   const { proveedores, sucursales } = useCatalogos();
+  const { logo } = useConfig();
   const [productosBusqueda, setProductosBusqueda] = useState<ProductoInventario[]>([]);
   const [detalle, setDetalle] = useState<CompraRow[]>([]);
   const [search, setSearch] = useState('');
   const [proveedorId, setProveedorId] = useState('');
+  const [proveedorBusqueda, setProveedorBusqueda] = useState('');
   const [condicionPago, setCondicionPago] = useState('CONTADO');
-  const [proyectoId, setProyectoId] = useState('');
-  const [proyectos, setProyectos] = useState<{ id: string; nombre: string }[]>([]);
   const [selectedSucursalId, setSelectedSucursalId] = useState(user?.sucursalId ?? '');
-  const [loading, setLoading] = useState(false);
+  const [fechaVencimientoPersonalizada, setFechaVencimientoPersonalizada] = useState('');
+  const [openCuentasPorPagar, setOpenCuentasPorPagar] = useState(false);
+  const [loadingAction, setLoadingAction] = useState<'compra' | 'cotizacion' | null>(null);
+  const loading = loadingAction !== null;
   const { showFeedback } = useFeedback();
   const { confirmAction } = useConfirm();
 
   const isSuperAdmin = user?.role === 'SUPERADMIN';
   const sucursalCompraId = isSuperAdmin ? selectedSucursalId : user?.sucursalId ?? '';
   const searchDebounced = useDebouncedValue(search, 300);
+  const proveedoresFiltrados = useMemo(() => {
+    const query = proveedorBusqueda.trim().toLowerCase();
+    if (query.length < 2) return [];
+    return proveedores
+      .filter((proveedor) => proveedor.nombre.toLowerCase().includes(query))
+      .slice(0, 20);
+  }, [proveedorBusqueda, proveedores]);
+  const proveedorSeleccionado = useMemo(
+    () => proveedores.find((proveedor) => proveedor.id === proveedorId) ?? null,
+    [proveedorId, proveedores],
+  );
 
   useEffect(() => {
     if (!selectedSucursalId && sucursales.length > 0) {
@@ -71,33 +121,23 @@ export function NuevaCompra() {
       return;
     }
     let active = true;
-    invoke<ProductoInventario[]>('buscar_productos_para_compra', { sucursalId: sucursalCompraId, query })
+    invoke<ProductoInventario[]>('buscar_productos_para_compra', { sucursalId: sucursalCompraId, query, proveedorId: proveedorId || undefined })
       .then((data) => {
         if (active) setProductosBusqueda(data);
       })
       .catch((error) => {
-        console.error('Error productos:', error);
+        console.error('Error buscando productos para compra:', error);
         if (active) setProductosBusqueda([]);
       });
     return () => {
       active = false;
     };
-  }, [searchDebounced, sucursalCompraId]);
-
-  useEffect(() => {
-    let active = true;
-    invoke<{ id: string; nombre: string }[]>('get_proyectos', { clienteId: null })
-      .then((data) => {
-        if (active) setProyectos(data);
-      })
-      .catch(() => {});
-    return () => { active = false; };
-  }, []);
+  }, [searchDebounced, sucursalCompraId, proveedorId]);
 
   const total = useMemo(
     () =>
       detalle.reduce((acc, row) => {
-        const cantidad = Number(row.cantidad || 0);
+        const cantidad = calcularCantidadBase(Number(row.cantidad || 0), row.presentacion, row.cajaInner, row.cajaMaster);
         const costo = Number(row.precioCostoPactado || 0);
         return acc + cantidad * costo;
       }, 0),
@@ -114,6 +154,12 @@ export function NuevaCompra() {
       Number(costo) > 0
     );
   });
+  const [modalCaducidad, setModalCaducidad] = useState<{
+    row: CompraRow;
+    ingreso: string;
+    caducidad: string;
+    index: number;
+  } | null>(null);
 
   const addProducto = (producto: ProductoInventario) => {
     const exists = detalle.some((row) => row.productoId === producto.id);
@@ -125,14 +171,63 @@ export function NuevaCompra() {
         codigoProveedor: producto.codigoProveedor,
         descripcion: producto.descripcion,
         marca: producto.marca,
+        marcaId: producto.marcaId,
+        categoria: producto.categoria,
+        categoriaId: producto.categoriaId,
+        unidad: producto.unidad,
+        unidadId: producto.unidadId,
         cantidad: '1',
         precioCostoPactado: String(producto.precioCosto ?? 0),
+        caducidadChecked: false,
+        ultimaFechaIngreso: '',
+        fechaCaducidad: '',
+        cajaInner: producto.cajaInner ?? 0,
+        cajaMaster: producto.cajaMaster ?? 0,
+        presentacion: 'unidad',
       },
     ]);
   };
 
   const updateRow = (productoId: string, field: 'cantidad' | 'precioCostoPactado', value: string) => {
     setDetalle((prev) => prev.map((row) => (row.productoId === productoId ? { ...row, [field]: value } : row)));
+  };
+
+  const updatePresentacion = (productoId: string, presentacion: Presentacion) => {
+    setDetalle((prev) => prev.map((row) => (row.productoId === productoId ? { ...row, presentacion } : row)));
+  };
+
+  const openCaducidadModal = (row: CompraRow, index: number) => {
+    const todayStr = new Date().toISOString().split('T')[0];
+    setModalCaducidad({
+      row,
+      index,
+      ingreso: row.ultimaFechaIngreso || todayStr,
+      caducidad: row.fechaCaducidad || '',
+    });
+  };
+
+  const saveCaducidadModal = () => {
+    if (!modalCaducidad) return;
+    const { index, ingreso, caducidad } = modalCaducidad;
+    setDetalle((prev) =>
+      prev.map((r, i) =>
+        i === index
+          ? { ...r, caducidadChecked: true, ultimaFechaIngreso: ingreso, fechaCaducidad: caducidad }
+          : r,
+      ),
+    );
+    setModalCaducidad(null);
+  };
+
+  const toggleCaducidadCheck = (row: CompraRow) => {
+    if (row.caducidadChecked) {
+      setDetalle((prev) =>
+        prev.map((r) => (r.productoId === row.productoId ? { ...r, caducidadChecked: false } : r)),
+      );
+    } else {
+      const index = detalle.findIndex((r) => r.productoId === row.productoId);
+      if (index >= 0) openCaducidadModal(row, index);
+    }
   };
 
   const removeRow = (productoId: string) => {
@@ -143,6 +238,75 @@ export function NuevaCompra() {
     setSearch('');
     setDetalle([]);
     setProveedorId('');
+    setProveedorBusqueda('');
+  };
+
+  const buildCompraPayload = (): RegistrarCompraPayload => ({
+    id: crypto.randomUUID(),
+    proveedorId,
+    sucursalId: sucursalCompraId,
+    fecha: new Date().toISOString(),
+    condicionPago,
+    fechaVencimientoPersonalizada: fechaVencimientoPersonalizada || undefined,
+    detalles: detalle.map((row) => ({
+      id: crypto.randomUUID(),
+      productoId: row.productoId,
+      cantidad: calcularCantidadBase(Number(row.cantidad || 0), row.presentacion, row.cajaInner, row.cajaMaster),
+      precioCostoPactado: Number(row.precioCostoPactado || 0),
+      tieneCaducidad: row.caducidadChecked,
+      ultimaFechaIngreso: row.caducidadChecked ? row.ultimaFechaIngreso : undefined,
+      fechaCaducidad: row.caducidadChecked ? row.fechaCaducidad : undefined,
+    })),
+  });
+
+  const imprimirCotizacionCompra = async (payload: RegistrarCompraPayload) => {
+    const [config, empresaConfig] = await Promise.all([
+      invoke<PerifericosConfig>('get_perifericos_config'),
+      invoke<EmpresaConfigFiscal>('get_empresa_config').catch(() => null),
+    ]);
+    const printerName = config.impresoraTickets?.trim();
+    if (!printerName) {
+      throw new Error('No hay impresora de tickets configurada.');
+    }
+    const sucursal = sucursales.find((item) => item.id === payload.sucursalId);
+    const paperWidth = config.ticketPaperWidth || 42;
+    const logoBytes = await buildEscposLogoRaster(logo, paperWidth, config.ticketLogoWidthDots || 384).catch(() => undefined);
+    await invoke('imprimir_ticket_y_abrir_caja', {
+      printerName,
+      paperWidth,
+      ticketDensity: config.ticketDensity ?? 2,
+      abrirCajon: false,
+      ticket: {
+        tituloDocumento: 'COTIZACION',
+        folio: payload.id.slice(0, 8).toUpperCase(),
+        fecha: new Date(payload.fecha).toLocaleString(),
+        cajero: user?.nombre ?? '',
+        sucursal: sucursal?.nombre ?? payload.sucursalId,
+        logoBytes,
+        empresaNombre: empresaConfig?.razonSocial,
+        rfc: empresaConfig?.rfc,
+        regimenFiscal: empresaConfig?.regimenFiscal,
+        codigoPostal: sucursal?.codigoPostal,
+        metodoPago: payload.condicionPago ?? 'CONTADO',
+        estado: 'COTIZACION',
+        productos: detalle.map((row) => {
+          const cantidad = calcularCantidadBase(Number(row.cantidad || 0), row.presentacion, row.cajaInner, row.cajaMaster);
+          const precioUnitario = Number(row.precioCostoPactado || 0);
+          return {
+            descripcion: row.descripcion,
+            marca: row.marca || undefined,
+            cantidad,
+            precioUnitario,
+            total: Number((cantidad * precioUnitario).toFixed(2)),
+          };
+        }),
+        subtotal: Number((total / 1.16).toFixed(2)),
+        descuento: 0,
+        total: Number(total.toFixed(2)),
+        mensaje: 'Documento informativo. No afecta inventario.',
+        mostrarSubtotalIva: config.mostrarSubtotalIva ?? true,
+      },
+    });
   };
 
   const handleRegistrar = async () => {
@@ -158,22 +322,9 @@ export function NuevaCompra() {
       confirmText: 'Registrar',
     });
     if (!confirmed) return;
-    setLoading(true);
+    setLoadingAction('compra');
     try {
-      const payload: RegistrarCompraPayload = {
-        id: crypto.randomUUID(),
-        proveedorId,
-        sucursalId: sucursalCompraId,
-        fecha: new Date().toISOString(),
-        condicionPago,
-        proyectoId: proyectoId || undefined,
-        detalles: detalle.map((row) => ({
-          id: crypto.randomUUID(),
-          productoId: row.productoId,
-          cantidad: Number(row.cantidad || 0),
-          precioCostoPactado: Number(row.precioCostoPactado || 0),
-        })),
-      };
+      const payload = buildCompraPayload();
       await invoke('registrar_compra', { compra: payload });
       clearForm();
       showFeedback('Entrada registrada correctamente.');
@@ -182,7 +333,42 @@ export function NuevaCompra() {
       console.error('Error al registrar compra:', error);
       showFeedback(`Error al registrar compra: ${error}`, 'error');
     } finally {
-      setLoading(false);
+      setLoadingAction(null);
+    }
+  };
+
+  const handleGuardarCotizacion = async () => {
+    if (loading) return;
+    if (!proveedorId || !sucursalCompraId || detalle.length === 0) return;
+    if (!detalleValido) {
+      showFeedback('Revisa cantidades y costos. Cantidad máximo 3 decimales y costo máximo 2 decimales.', 'warning');
+      return;
+    }
+    const confirmed = await confirmAction({
+      title: 'Guardar cotización',
+      message: `¿Confirmas guardar esta cotización con ${detalle.length} producto(s)? No afectará inventario y se intentará imprimir el comprobante.`,
+      confirmText: 'Guardar cotización',
+    });
+    if (!confirmed) return;
+    setLoadingAction('cotizacion');
+    try {
+      const payload = buildCompraPayload();
+      const savedId = await invoke<string>('registrar_cotizacion_compra', { compra: payload });
+      const payloadImpresion = { ...payload, id: savedId || payload.id };
+      clearForm();
+      setProductosBusqueda([]);
+      try {
+        await imprimirCotizacionCompra(payloadImpresion);
+        showFeedback('Cotización guardada e impresa correctamente.');
+      } catch (printError) {
+        console.error('Error al imprimir cotización de compra:', printError);
+        showFeedback(`Cotización guardada, pero no se pudo imprimir: ${printError}`, 'warning');
+      }
+    } catch (error) {
+      console.error('Error al guardar cotización de compra:', error);
+      showFeedback(`Error al guardar cotización: ${error}`, 'error');
+    } finally {
+      setLoadingAction(null);
     }
   };
 
@@ -194,17 +380,54 @@ export function NuevaCompra() {
         Compras (Entradas de Almacén)
       </Typography>
 
-      <Paper elevation={0} sx={{ p: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider', mb: 2 }}>
-        <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', md: '1fr 1fr 2fr' } }}>
-          <TextField select label="Proveedor" value={proveedorId} onChange={(e) => setProveedorId(e.target.value)} required>
-            {proveedores.map((proveedor) => (
-              <MenuItem key={proveedor.id} value={proveedor.id}>
-                {proveedor.nombre}
-              </MenuItem>
-            ))}
-          </TextField>
+      <Paper elevation={0} sx={{ p: 2.5, borderRadius: 2, border: '1px solid', borderColor: 'divider', mb: 2 }}>
+        <Box sx={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 2, flexWrap: 'wrap', mb: 2 }}>
+          <Box>
+            <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
+              Datos de compra
+            </Typography>
+            <Typography variant="body2" color="text.secondary">
+              Define el proveedor, sucursal y condiciones antes de agregar productos.
+            </Typography>
+          </Box>
+          {loading && (
+            <Typography variant="body2" color="text.secondary" sx={{ alignSelf: 'center' }}>
+              {loadingAction === 'cotizacion' ? 'Guardando cotización...' : 'Guardando compra...'}
+            </Typography>
+          )}
+        </Box>
+
+        <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', md: '1fr 1fr 1fr 1fr' }, mb: 2, alignItems: 'start' }}>
+          <Autocomplete
+            options={proveedoresFiltrados}
+            value={proveedorSeleccionado}
+            inputValue={proveedorBusqueda}
+            onInputChange={(_, value, reason) => {
+              if (reason === 'reset') return;
+              setProveedorBusqueda(value);
+              if (!value.trim()) setProveedorId('');
+            }}
+            onChange={(_, value) => {
+              setProveedorId(value?.id ?? '');
+              setProveedorBusqueda(value?.nombre ?? '');
+            }}
+            getOptionLabel={(option) => option.nombre}
+            isOptionEqualToValue={(option, value) => option.id === value.id}
+            filterOptions={(options) => options}
+            noOptionsText="Escribe al menos 2 letras para buscar proveedor"
+            renderInput={(params) => (
+              <TextField
+                {...params}
+                label="Proveedor"
+                placeholder="Busca por nombre"
+                helperText="Escribe al menos 2 letras para buscar coincidencias"
+                fullWidth
+                required
+              />
+            )}
+          />
           {isSuperAdmin ? (
-            <TextField select label="Sucursal" value={selectedSucursalId} onChange={(e) => setSelectedSucursalId(e.target.value)}>
+            <TextField select label="Sucursal" value={selectedSucursalId} onChange={(e) => setSelectedSucursalId(e.target.value)} fullWidth>
               {sucursales.map((sucursal) => (
                 <MenuItem key={sucursal.id} value={sucursal.id}>
                   {sucursal.nombre}
@@ -212,34 +435,35 @@ export function NuevaCompra() {
               ))}
             </TextField>
           ) : (
-            <TextField label="Sucursal" value={sucursales.find((s) => s.id === sucursalCompraId)?.nombre || ''} disabled />
+            <TextField label="Sucursal" value={sucursales.find((s) => s.id === sucursalCompraId)?.nombre || ''} disabled fullWidth />
           )}
-          <TextField select label="Condición de pago" value={condicionPago} onChange={(e) => setCondicionPago(e.target.value)}>
+          <TextField select label="Condición de pago" value={condicionPago} onChange={(e) => setCondicionPago(e.target.value)} fullWidth>
             <MenuItem value="CONTADO">Contado</MenuItem>
             <MenuItem value="CREDITO_15">Crédito 15 días</MenuItem>
             <MenuItem value="CREDITO_30">Crédito 30 días</MenuItem>
             <MenuItem value="CREDITO_60">Crédito 60 días</MenuItem>
             <MenuItem value="CREDITO_90">Crédito 90 días</MenuItem>
+            <MenuItem value="CREDITO_PERSONALIZADO">Crédito personalizado</MenuItem>
           </TextField>
-          {proyectos.length > 0 && (
-            <TextField
-              select
-              label="Proyecto / Obra"
-              value={proyectoId}
-              onChange={(e) => setProyectoId(e.target.value)}
-            >
-              <MenuItem value="">Sin proyecto</MenuItem>
-              {proyectos.map((p) => (
-                <MenuItem key={p.id} value={p.id}>{p.nombre}</MenuItem>
-              ))}
-            </TextField>
-          )}
+          <TextField
+            label="Fecha de vencimiento"
+            type="date"
+            value={fechaVencimientoPersonalizada}
+            onChange={(e) => setFechaVencimientoPersonalizada(e.target.value)}
+            slotProps={{ inputLabel: { shrink: true } }}
+            disabled={condicionPago !== 'CREDITO_PERSONALIZADO'}
+            fullWidth
+          />
+        </Box>
+
+        <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', md: '2fr 1fr' }, alignItems: 'start', mb: 2 }}>
           <Autocomplete
             options={productosBusqueda}
             value={null}
             getOptionLabel={(option) => option.descripcion}
             isOptionEqualToValue={(option, value) => option.id === value.id}
             filterOptions={(options) => options}
+            slotProps={{ listbox: { style: { maxHeight: 360 } } }}
             noOptionsText="Escribe al menos 3 caracteres para buscar coincidencias"
             inputValue={search}
             onInputChange={(_, value, reason) => {
@@ -261,10 +485,10 @@ export function NuevaCompra() {
             }}
             renderOption={(props, option) => (
               <Box component="li" {...props} sx={{ display: 'flex', alignItems: 'center', gap: 2 }}>
-                <AvatarProductoTruper 
-                  codigo={option.codigoProveedor || option.id} 
-                  descripcion={option.descripcion} 
-                  sx={{ width: 40, height: 40 }} 
+                <AvatarProductoTruper
+                  codigo={option.codigoProveedor || option.id}
+                  descripcion={option.descripcion}
+                  sx={{ width: 40, height: 40 }}
                   hoverZoom
                 />
                 <Box sx={{ display: 'flex', justifyContent: 'space-between', width: '100%', gap: 2, alignItems: 'center' }}>
@@ -277,7 +501,8 @@ export function NuevaCompra() {
                     </Typography>
                   </Box>
                   <Typography variant="body2" sx={{ fontWeight: 700 }}>
-                    ${option.precioVenta.toFixed(2)}
+                    $
+                    {option.precioVenta.toFixed(2)}
                   </Typography>
                 </Box>
               </Box>
@@ -293,23 +518,22 @@ export function NuevaCompra() {
         </Box>
       </Paper>
 
-      <Paper elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider', overflow: 'hidden' }}>
-        <TableContainer>
-          <Table sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
-            <TableHead sx={{ bgcolor: 'background.default' }}>
-              <TableRow>
-                <TableCell sx={{ width: 64, p: 1 }}></TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Descripción</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Marca</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Cantidad</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Costo pactado</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Subtotal</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Acciones</TableCell>
-              </TableRow>
-            </TableHead>
-            <TableBody>
+      <BusinessTable
+        headers={[
+          { label: '', width: 64, sx: { p: 1 } },
+          { label: 'Descripción' },
+          { label: 'Marca' },
+          { label: 'Cantidad' },
+          { label: 'Costo pactado' },
+          { label: 'Caducidad' },
+          { label: 'Subtotal' },
+          { label: 'Acciones' },
+        ]}
+      >
+        <TableBody>
               {detallePager.paginatedRows.map((row) => {
-                const subtotal = Number(row.cantidad || 0) * Number(row.precioCostoPactado || 0);
+                const baseCant = calcularCantidadBase(Number(row.cantidad || 0), row.presentacion, row.cajaInner, row.cajaMaster);
+                const subtotal = baseCant * Number(row.precioCostoPactado || 0);
                 const cantidadInvalida =
                   Boolean(row.cantidad) &&
                   (!QUANTITY_PATTERN.test(row.cantidad.trim()) || Number(row.cantidad) <= 0);
@@ -327,26 +551,40 @@ export function NuevaCompra() {
                     </TableCell>
                     <TableCell>{row.descripcion}</TableCell>
                     <TableCell>{row.marca || '-'}</TableCell>
-                    <TableCell sx={{ width: 140 }}>
-                      <TextField
-                        type="number"
-                        size="small"
-                        value={row.cantidad}
-                        onChange={(e) => updateRow(row.productoId, 'cantidad', e.target.value)}
-                        error={cantidadInvalida}
-                        helperText={cantidadInvalida ? 'Mayor a 0, máximo 3 decimales.' : ' '}
-                        slotProps={{ htmlInput: { min: 0, step: '1', inputMode: 'decimal' } }}
-                      />
+                    <TableCell sx={{ width: 280 }}>
+                      <Box sx={{ display: 'flex', gap: 1, alignItems: 'center', flexWrap: 'nowrap' }}>
+                        <TextField
+                          type="number"
+                          value={row.cantidad}
+                          onChange={(e) => updateRow(row.productoId, 'cantidad', e.target.value)}
+                          error={cantidadInvalida}
+                          helperText={cantidadInvalida ? 'Mayor a 0, máximo 3 decimales.' : undefined}
+                          slotProps={{ htmlInput: { min: 0, step: '1', inputMode: 'decimal' } }}
+                          sx={{ width: 110 }}
+                        />
+                        <PresentacionSelector
+                          cajaInner={row.cajaInner}
+                          cajaMaster={row.cajaMaster}
+                          value={row.presentacion}
+                          onChange={(v) => updatePresentacion(row.productoId, v)}
+                          size="small"
+                        />
+                      </Box>
                     </TableCell>
                     <TableCell sx={{ width: 180 }}>
                       <TextField
                         type="number"
-                        size="small"
                         value={row.precioCostoPactado}
                         onChange={(e) => updateRow(row.productoId, 'precioCostoPactado', e.target.value)}
                         error={costoInvalido}
-                        helperText={costoInvalido ? 'Mayor a 0, máximo 2 decimales.' : ' '}
+                        helperText={costoInvalido ? 'Mayor a 0, máximo 2 decimales.' : undefined}
                         slotProps={{ htmlInput: { min: 0.01, step: '0.01', inputMode: 'decimal' } }}
+                      />
+                    </TableCell>
+                    <TableCell>
+                      <Checkbox
+                        checked={row.caducidadChecked}
+                        onChange={() => toggleCaducidadCheck(row)}
                       />
                     </TableCell>
                     <TableCell>${subtotal.toFixed(2)}</TableCell>
@@ -360,15 +598,14 @@ export function NuevaCompra() {
               })}
               {detalle.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={7} align="center" sx={{ py: 4, color: 'text.secondary' }}>
+                  <TableCell colSpan={8} align="center" sx={{ py: 4, color: 'text.secondary' }}>
                     Agrega productos para registrar la entrada.
                   </TableCell>
                 </TableRow>
               )}
-            </TableBody>
-          </Table>
-        </TableContainer>
-        <TablePager
+        </TableBody>
+      </BusinessTable>
+      <TablePager
           page={detallePager.page}
           pageSize={detallePager.pageSize}
           totalPages={detallePager.totalPages}
@@ -382,23 +619,78 @@ export function NuevaCompra() {
           onPageSizeChange={detallePager.setPageSize}
           rowLabel="productos"
         />
-      </Paper>
 
-      <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mt: 2 }}>
+      <Dialog open={!!modalCaducidad} onClose={loading ? undefined : () => setModalCaducidad(null)} maxWidth="xs" fullWidth>
+        <DialogTitle>
+          Caducidad - {modalCaducidad?.row.descripcion}
+        </DialogTitle>
+        <DialogContent sx={{ display: 'flex', flexDirection: 'column', gap: 2, pt: 2 }}>
+          <TextField
+            label="Fecha de ingreso"
+            type="date"
+            fullWidth
+            value={modalCaducidad?.ingreso ?? ''}
+            onChange={(e) =>
+              setModalCaducidad((prev) => (prev ? { ...prev, ingreso: e.target.value } : null))
+            }
+            slotProps={{ inputLabel: { shrink: true } }}
+          />
+          <TextField
+            label="Fecha de caducidad"
+            type="date"
+            fullWidth
+            value={modalCaducidad?.caducidad ?? ''}
+            onChange={(e) =>
+              setModalCaducidad((prev) => (prev ? { ...prev, caducidad: e.target.value } : null))
+            }
+            slotProps={{ inputLabel: { shrink: true } }}
+          />
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setModalCaducidad(null)}>Cancelar</Button>
+          <Button variant="contained" onClick={saveCaducidadModal}>
+            Guardar
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mt: 2, gap: 2, flexWrap: 'wrap' }}>
         <Typography variant="h6" sx={{ fontWeight: 700 }}>
           Total: ${total.toFixed(2)}
         </Typography>
-        <AsyncButton
-          variant="contained"
-          startIcon={<SaveIcon />}
-          onClick={handleRegistrar}
-          disabled={registrarDisabled}
-          loading={loading}
-          loadingText="Registrando..."
-        >
-          Registrar entrada
-        </AsyncButton>
+        <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+          <Button variant="outlined" onClick={() => setOpenCuentasPorPagar(true)} disabled={!sucursalCompraId || loading}>
+            Cuentas
+          </Button>
+          <AsyncButton
+            variant="outlined"
+            color="inherit"
+            startIcon={<DescriptionOutlinedIcon />}
+            onClick={handleGuardarCotizacion}
+            disabled={registrarDisabled}
+            loading={loadingAction === 'cotizacion'}
+            loadingText="Guardando cotización..."
+          >
+            Guardar cotización
+          </AsyncButton>
+          <AsyncButton
+            variant="contained"
+            startIcon={<SaveIcon />}
+            onClick={handleRegistrar}
+            disabled={registrarDisabled}
+            loading={loadingAction === 'compra'}
+            loadingText="Registrando compra..."
+          >
+            Registrar entrada
+          </AsyncButton>
+        </Box>
       </Box>
+
+      <CuentasPorPagarModal
+        open={openCuentasPorPagar}
+        onClose={() => setOpenCuentasPorPagar(false)}
+        sucursalId={sucursalCompraId}
+      />
 
     </Box>
   );

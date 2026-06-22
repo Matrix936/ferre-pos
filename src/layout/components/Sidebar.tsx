@@ -27,10 +27,7 @@ import {
   People as PeopleIcon,
   PointOfSale as SalesIcon,
   ReceiptLong as HistorialVentasIcon,
-  ReportProblem as MermasIcon,
-  RequestQuote as FacturacionIcon,
-  QrCodeScanner as TrazabilidadIcon,
-  Sell as MarcasIcon,
+  ReportProblem as MermasIcon,  Sell as MarcasIcon,
   ShoppingCart as ComprasIcon,
   Warehouse as ReabastoIcon,
   SquareFoot as UnidadesIcon,
@@ -38,9 +35,6 @@ import {
   SyncAlt as TraspasosIcon,
   TrendingUp as RentabilidadIcon,
   WorkHistory as TurnosIcon,
-  Payments as FinanzasIcon,
-  Construction as ProyectosIcon,
-  Description as CotizacionesIcon,
 } from "@mui/icons-material";
 import { Theme } from "@mui/material/styles";
 import { ReactNode, useCallback, useEffect, useState } from "react";
@@ -106,8 +100,6 @@ const navGroups: NavGroup[] = [
       { label: "Traspasos", tooltip: "Traspasos entre sucursales", to: "/traspasos", icon: <TraspasosIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
       { label: "Mermas y Ajustes", tooltip: "Mermas y ajustes de inventario", to: "/inventario/mermas", icon: <MermasIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
       { label: "Consolidado", tooltip: "Inventario consolidado multi-sucursal", to: "/inventario/consolidado", icon: <InventoryIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
-      { label: "Requisiciones", tooltip: "Requisiciones a bodega central", to: "/requisiciones", icon: <TraspasosIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
-      { label: "Trazabilidad", tooltip: "Seriales y lotes", to: "/trazabilidad", icon: <TrazabilidadIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
     ],
   },
   {
@@ -116,10 +108,7 @@ const navGroups: NavGroup[] = [
       { label: "Clientes", tooltip: "Clientes y crédito", to: "/clientes", icon: <ClientesIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
       { label: "Reabasto", tooltip: "Sugerencias y órdenes de compra", to: "/reabasto", icon: <ReabastoIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
       { label: "Apartados", tooltip: "Apartados y anticipos", to: "/apartados", icon: <ApartadosIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
-      { label: "Facturación", tooltip: "Facturación electrónica", to: "/facturacion", icon: <FacturacionIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
       { label: "Promociones", tooltip: "Promociones y descuentos", to: "/promociones", icon: <PromocionesIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
-      { label: "Proyectos", tooltip: "Obras y proyectos", to: "/proyectos", icon: <ProyectosIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
-      { label: "Cotizaciones", tooltip: "Cotizaciones y presupuestos", to: "/cotizaciones", icon: <CotizacionesIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
     ],
   },
   {
@@ -129,7 +118,6 @@ const navGroups: NavGroup[] = [
       { label: "Ventas", tooltip: "Indicador de ventas", to: "/indicadores/ventas", icon: <IndicadorVentasIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
       { label: "Inventario", tooltip: "Indicador de inventario", to: "/indicadores/inventario", icon: <InventoryIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
       { label: "Financiero", tooltip: "Indicador financiero", to: "/indicadores/financiero", icon: <IndicadoresIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
-      { label: "Finanzas", tooltip: "Cuentas por cobrar y pagar", to: "/indicadores/finanzas", icon: <FinanzasIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
     ],
   },
   {
@@ -247,7 +235,6 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
           <ListItemButton
             component={NavLink}
             to={item.to}
-            title={!isOpen ? item.tooltip || item.label : undefined}
             onClick={onClose}
             sx={navItemSx}
           >

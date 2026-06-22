@@ -3,7 +3,6 @@ import { invoke } from '@tauri-apps/api/core';
 import {
   Alert,
   Box,
-  Button,
   Card,
   CardContent,
   Chip,
@@ -20,13 +19,12 @@ import {
   CloudUpload as CloudUploadSyncIcon,
   CloudDownload as CloudDownloadIcon,
   Download as DownloadIcon,
-  Info as InfoIcon,
   PowerSettingsNew as PowerSettingsNewIcon,
   Security as SecurityIcon,
   Storage as StorageIcon,
   Upload as UploadIcon,
-  WarningAmber as WarningIcon,
 } from '@mui/icons-material';
+import { AsyncButton } from '../../shared/components/AsyncButton';
 import { ConfirmActionDialog } from '../../shared/components/ConfirmActionDialog';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { configActionButtonSx, configIconBadgeSx, configPanelSx, configSectionHeaderSx } from '../components/configSectionStyles';
@@ -313,10 +311,10 @@ export function SincronizacionConfigView() {
     p: 2,
     borderRadius: '12px',
     borderColor: 'divider',
-    bgcolor: isDark ? 'background.default' : '#f8f9fa',
+    bgcolor: 'background.default',
     color: 'text.primary',
     '&:hover': {
-      bgcolor: isDark ? 'action.hover' : '#f1f3f4',
+      bgcolor: 'action.hover',
       borderColor: 'divider',
     },
   };
@@ -367,7 +365,7 @@ export function SincronizacionConfigView() {
                   borderRadius: 3,
                   border: '1px solid',
                   borderColor: 'divider',
-                  bgcolor: isDark ? 'rgba(255,255,255,0.03)' : 'grey.50',
+                  bgcolor: 'action.hover',
                 }}
               >
                 <CircularProgress size={34} sx={{ mb: 2 }} />
@@ -385,7 +383,7 @@ export function SincronizacionConfigView() {
                   borderRadius: 3,
                   border: '1px solid',
                   borderColor: 'divider',
-                  bgcolor: isDark ? 'background.default' : '#f8f9fa',
+                  bgcolor: 'background.default',
                 }}
               >
                 <Box sx={{ position: 'relative', display: 'inline-flex', mb: 2 }}>
@@ -474,22 +472,23 @@ export function SincronizacionConfigView() {
                 </Box>
 
                 <Box>
-                  <Button
-                    color="error"
-                    variant="outlined"
-                    size="small"
-                    startIcon={isBusy ? <CircularProgress size={16} /> : <PowerSettingsNewIcon />}
-                    onClick={handleDisconnect}
-                    disabled={isBusy}
-                    sx={configActionButtonSx}
-                  >
-                    Desconectar
-                  </Button>
+                <AsyncButton
+                  color="error"
+                  variant="outlined"
+                  size="small"
+                  startIcon={<PowerSettingsNewIcon />}
+                  onClick={handleDisconnect}
+                  loading={isBusy}
+                  loadingText="Desconectando..."
+                  sx={configActionButtonSx}
+                >
+                  Desconectar
+                </AsyncButton>
                 </Box>
               </Box>
             ) : (
               <Box>
-                <Alert severity="info" icon={<InfoIcon />} sx={{ mb: 3 }}>
+                <Alert severity="info" sx={{ mb: 2 }}>
                   Ve a <strong>Settings &gt; API</strong> en tu panel de Supabase para obtener las credenciales.
                 </Alert>
 
@@ -511,18 +510,19 @@ export function SincronizacionConfigView() {
                   sx={{ mb: 3 }}
                 />
 
-                <Button
+                <AsyncButton
                   fullWidth
                   variant="contained"
                   size="large"
                   onClick={handleConnect}
-                  disabled={isBusy}
-                  endIcon={isBusy ? <CircularProgress size={18} color="inherit" /> : <ArrowForwardIcon />}
+                  loading={isBusy}
+                  loadingText="Conectando..."
+                  endIcon={<ArrowForwardIcon />}
                   disableElevation
                   sx={{ ...configActionButtonSx, py: 1.4 }}
                 >
-                  {isBusy ? 'Conectando...' : 'Conectar servicio'}
-                </Button>
+                  Conectar servicio
+                </AsyncButton>
               </Box>
             )}
           </CardContent>
@@ -548,64 +548,69 @@ export function SincronizacionConfigView() {
             </Box>
 
             <Box sx={{ display: 'grid', gap: 2 }}>
-              <Button
+              <AsyncButton
                 variant="outlined"
                 onClick={handleDownloadBackup}
                 disabled={isBusyBackup}
                 sx={actionCardSx}
-                startIcon={backupAction === 'download' ? <CircularProgress size={16} /> : <DownloadIcon color="primary" />}
+                startIcon={<DownloadIcon color="primary" />}
+                loading={backupAction === 'download'}
+                loadingText="Guardando respaldo..."
               >
                 <Box>
                   <Typography variant="body2" sx={{ fontWeight: 700 }}>
-                    {backupAction === 'download' ? 'Guardando respaldo...' : 'Guardar respaldo'}
+                    Guardar respaldo
                   </Typography>
                   <Typography variant="caption" color="text.secondary">
                     Exportar archivo .JSON local
                   </Typography>
                 </Box>
-              </Button>
+              </AsyncButton>
 
               <input ref={fileInputRef} hidden type="file" accept="application/json,.json" onChange={handleApplyBackup} />
-              <Button
+              <AsyncButton
                 variant="outlined"
                 onClick={() => fileInputRef.current?.click()}
                 disabled={isBusyBackup}
                 sx={actionCardSx}
-                startIcon={backupAction === 'apply' ? <CircularProgress size={16} /> : <UploadIcon color="success" />}
+                startIcon={<UploadIcon color="success" />}
+                loading={backupAction === 'apply'}
+                loadingText="Restaurando archivo..."
               >
                 <Box>
                   <Typography variant="body2" sx={{ fontWeight: 700 }}>
-                    {backupAction === 'apply' ? 'Restaurando archivo...' : 'Restaurar archivo'}
+                    Restaurar archivo
                   </Typography>
                   <Typography variant="caption" color="text.secondary">
                     Importar desde .JSON
                   </Typography>
                 </Box>
-              </Button>
+              </AsyncButton>
 
               {!checkingStatus && isConnected && (
                 <>
                   <Divider sx={{ my: 0.5 }} />
-                  <Button
+                  <AsyncButton
                     variant="outlined"
                     onClick={handleUploadToCloud}
                     disabled={isBusyBackup}
                     sx={actionCardSx}
-                    startIcon={backupAction === 'upload' ? <CircularProgress size={16} /> : <CloudUploadSyncIcon color="primary" />}
+                    startIcon={<CloudUploadSyncIcon color="primary" />}
+                    loading={backupAction === 'upload'}
+                    loadingText="Subiendo cambios..."
                   >
                     <Box>
                       <Typography variant="body2" sx={{ fontWeight: 700 }}>
-                        {backupAction === 'upload' ? 'Subiendo cambios...' : 'Subir cambios'}
+                        Subir cambios
                       </Typography>
                       <Typography variant="caption" color="text.secondary">
                         Enviar pendientes locales a Supabase
                       </Typography>
                     </Box>
-                  </Button>
+                  </AsyncButton>
 
                   <Alert
                     severity="warning"
-                    icon={<WarningIcon />}
                     sx={{
                       border: 'none',
                       bgcolor: isDark ? 'rgba(255, 193, 7, 0.12)' : 'rgba(255, 193, 7, 0.16)',
@@ -618,29 +623,33 @@ export function SincronizacionConfigView() {
                       Descargar la base de datos completa de la nube sobrescribirá los datos locales.
                     </Typography>
                     <Box sx={{ display: 'grid', gap: 1 }}>
-                      <Button
+                      <AsyncButton
                         fullWidth
                         color="warning"
                         variant="contained"
-                        startIcon={backupAction === 'restore' ? <CircularProgress size={16} color="inherit" /> : <CloudDownloadIcon />}
+                        startIcon={<CloudDownloadIcon />}
                         onClick={handleRestoreFromCloud}
                         disabled={isBusyBackup}
+                        loading={backupAction === 'restore'}
+                        loadingText="Restaurando nube..."
                         disableElevation
                         sx={configActionButtonSx}
                       >
-                        {backupAction === 'restore' ? 'Restaurando nube...' : 'Restaurar nube'}
-                      </Button>
-                      <Button
+                        Restaurar nube
+                      </AsyncButton>
+                      <AsyncButton
                         fullWidth
                         color="error"
                         variant="outlined"
-                        startIcon={backupAction === 'uploadFull' ? <CircularProgress size={16} color="inherit" /> : <CloudUploadSyncIcon />}
+                        startIcon={<CloudUploadSyncIcon />}
                         onClick={handleUploadFullToCloud}
                         disabled={isBusyBackup}
+                        loading={backupAction === 'uploadFull'}
+                        loadingText="Subiendo local..."
                         sx={configActionButtonSx}
                       >
-                        {backupAction === 'uploadFull' ? 'Subiendo local...' : 'Subir local a nube'}
-                      </Button>
+                        Subir local a nube
+                      </AsyncButton>
                     </Box>
                   </Alert>
                 </>

@@ -14,6 +14,9 @@ use std::path::PathBuf;
 pub(crate) const BACKUP_TABLES: &[&str] = &[
     "sucursales",
     "empresa_config_fiscal",
+    "configuracion_general",
+    "requisiciones",
+    "requisicion_detalles",
     "usuarios",
     "proveedores",
     "marcas",
@@ -26,6 +29,7 @@ pub(crate) const BACKUP_TABLES: &[&str] = &[
     "clientes_datos_fiscales",
     "compras",
     "detalle_compras",
+    "pagos_compras",
     "ventas",
     "detalle_ventas",
     "creditos_abonos",
@@ -48,6 +52,8 @@ pub(crate) const BACKUP_TABLES: &[&str] = &[
     "ordenes_compra_sugeridas",
     "detalle_ordenes_compra_sugeridas",
     "producto_trazabilidad",
+    "cotizaciones",
+    "cotizacion_detalles",
 ];
 
 const LOCAL_ONLY_BACKUP_TABLES: &[&str] = &["notificaciones"];

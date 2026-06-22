@@ -7,4 +7,5 @@ export interface Usuario {
   role: Role;
   sucursalId: string;
   activo: boolean;
+  emailVerificado?: boolean;
 }

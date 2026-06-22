@@ -15,6 +15,12 @@ pub(crate) struct CompraDetalleInput {
     pub(crate) producto_id: String,
     pub(crate) cantidad: f64,
     pub(crate) precio_costo_pactado: f64,
+    #[serde(default)]
+    pub(crate) tiene_caducidad: bool,
+    #[serde(default)]
+    pub(crate) ultima_fecha_ingreso: Option<String>,
+    #[serde(default)]
+    pub(crate) fecha_caducidad: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -29,6 +35,8 @@ pub(crate) struct RegistrarCompraInput {
     pub(crate) detalles: Vec<CompraDetalleInput>,
     #[serde(default)]
     pub(crate) proyecto_id: Option<String>,
+    #[serde(default)]
+    pub(crate) fecha_vencimiento_personalizada: Option<String>,
 }
 
 fn default_condicion_pago() -> String {
@@ -144,6 +152,13 @@ pub(crate) fn consolidate_purchase_lines(
             }
             existing.cantidad = total_quantity;
             existing.precio_costo_pactado = round_money(total_cost / total_quantity);
+            existing.tiene_caducidad = existing.tiene_caducidad || detail.tiene_caducidad;
+            if existing.ultima_fecha_ingreso.is_none() {
+                existing.ultima_fecha_ingreso = detail.ultima_fecha_ingreso.clone();
+            }
+            if existing.fecha_caducidad.is_none() {
+                existing.fecha_caducidad = detail.fecha_caducidad.clone();
+            }
         } else {
             index_by_product.insert(product_id.clone(), consolidated.len());
             consolidated.push(CompraDetalleInput {
@@ -151,6 +166,9 @@ pub(crate) fn consolidate_purchase_lines(
                 producto_id: product_id,
                 cantidad: detail.cantidad,
                 precio_costo_pactado: round_money(detail.precio_costo_pactado),
+                tiene_caducidad: detail.tiene_caducidad,
+                ultima_fecha_ingreso: detail.ultima_fecha_ingreso.clone(),
+                fecha_caducidad: detail.fecha_caducidad.clone(),
             });
         }
     }
@@ -190,6 +208,7 @@ pub(crate) fn post_purchase(
     ensure_active_reference(tx, "sucursales", &input.sucursal_id, "sucursal")?;
 
     let condicion = input.condicion_pago.trim().to_uppercase();
+    let vencimiento_custom = input.fecha_vencimiento_personalizada.as_deref().unwrap_or("");
 
     tx.execute(
         "
@@ -203,6 +222,7 @@ pub(crate) fn post_purchase(
                 WHEN ?6 = 'CREDITO_30' THEN datetime(?4, '+30 days')
                 WHEN ?6 = 'CREDITO_60' THEN datetime(?4, '+60 days')
                 WHEN ?6 = 'CREDITO_90' THEN datetime(?4, '+90 days')
+                WHEN ?6 = 'CREDITO_PERSONALIZADO' AND ?9 != '' THEN ?9
                 ELSE NULL
               END,
               CASE WHEN ?6 = 'CONTADO' THEN 'PAGADO' ELSE 'PENDIENTE' END,
@@ -216,23 +236,25 @@ pub(crate) fn post_purchase(
             total,
             condicion,
             input.proyecto_id.as_deref(),
-            generate_uuid_like()
+            generate_uuid_like(),
+            vencimiento_custom,
         ],
     )
     .map_err(|error| map_write_error(error, "compra"))?;
 
     for detail in &details {
-        let product_supplier: Option<String> = tx
+        let (product_supplier, factor_conversion): (Option<String>, f64) = tx
             .query_row(
                 "
-                SELECT proveedor_id
+                SELECT proveedor_id, COALESCE(NULLIF(factor_conversion, 0), 1.0)
                 FROM productos
                 WHERE id = ?1 AND eliminado = 0
                 ",
                 [&detail.producto_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .optional()?;
+            .optional()?
+            .unwrap_or((None, 1.0));
         let product_supplier = product_supplier.ok_or_else(|| {
             AppError::Validation(format!(
                 "El producto {} no existe o fue eliminado.",
@@ -247,11 +269,16 @@ pub(crate) fn post_purchase(
             )));
         }
 
+        let stock_qty = if factor_conversion > 0.0 && (factor_conversion - 1.0).abs() > 0.001 {
+            detail.cantidad * factor_conversion
+        } else {
+            detail.cantidad
+        };
         let unit_cost = round_money(detail.precio_costo_pactado);
         let (current_stock, current_cost) =
             inventory_average_cost(tx, &detail.producto_id, &input.sucursal_id)?;
-        let new_stock = current_stock + detail.cantidad;
-        let weighted_value = (current_stock * current_cost) + (detail.cantidad * unit_cost);
+        let new_stock = current_stock + stock_qty;
+        let weighted_value = (current_stock * current_cost) + (stock_qty * unit_cost);
         if !new_stock.is_finite() || !weighted_value.is_finite() || new_stock <= 0.0 {
             return Err(AppError::Validation(
                 "La compra excede la capacidad numérica permitida.".to_string(),
@@ -287,16 +314,21 @@ pub(crate) fn post_purchase(
             "
             INSERT INTO inventario_sucursal (
                 producto_id, sucursal_id, stock, stock_minimo, costo_promedio, precio_venta,
+                tiene_caducidad, ultima_fecha_ingreso, fecha_caducidad,
                 eliminado, sincronizado, updated_at
             )
             VALUES (
                 ?1, ?2, ?3, 5, ?4,
                 COALESCE((SELECT precio_venta FROM productos WHERE id = ?1), 0),
+                ?5, ?6, ?7,
                 0, 0, datetime('now')
             )
             ON CONFLICT(producto_id, sucursal_id) DO UPDATE SET
                 stock = inventario_sucursal.stock + excluded.stock,
                 costo_promedio = excluded.costo_promedio,
+                tiene_caducidad = inventario_sucursal.tiene_caducidad OR excluded.tiene_caducidad,
+                ultima_fecha_ingreso = COALESCE(excluded.ultima_fecha_ingreso, inventario_sucursal.ultima_fecha_ingreso),
+                fecha_caducidad = COALESCE(excluded.fecha_caducidad, inventario_sucursal.fecha_caducidad),
                 eliminado = 0,
                 sincronizado = 0,
                 updated_at = datetime('now')
@@ -304,8 +336,11 @@ pub(crate) fn post_purchase(
             params![
                 detail.producto_id,
                 input.sucursal_id,
-                detail.cantidad,
-                new_average_cost
+                stock_qty,
+                new_average_cost,
+                detail.tiene_caducidad,
+                detail.ultima_fecha_ingreso.as_deref(),
+                detail.fecha_caducidad.as_deref(),
             ],
         )
         .map_err(|error| map_write_error(error, "inventario"))?;
@@ -555,7 +590,7 @@ fn inventory_average_cost(
 fn valid_condicion_pago(condicion: &str) -> bool {
     matches!(
         condicion.trim(),
-        "CONTADO" | "CREDITO_15" | "CREDITO_30" | "CREDITO_60" | "CREDITO_90"
+        "CONTADO" | "CREDITO_15" | "CREDITO_30" | "CREDITO_60" | "CREDITO_90" | "CREDITO_PERSONALIZADO"
     )
 }
 
@@ -570,6 +605,9 @@ mod tests {
             producto_id: "PROD-1".to_string(),
             cantidad: quantity,
             precio_costo_pactado: cost,
+            tiene_caducidad: false,
+            ultima_fecha_ingreso: None,
+            fecha_caducidad: None,
         }
     }
 

@@ -3,18 +3,15 @@ import { invoke } from '@tauri-apps/api/core';
 import {
   Box,
   CircularProgress,
-  Paper,
   Tab,
-  Table,
   TableBody,
   TableCell,
-  TableContainer,
-  TableHead,
   TableRow,
   Tabs,
   Typography,
 } from '@mui/material';
 import { useAuth } from '../../auth/context/AuthContext';
+import { BusinessTable } from '../../shared/components/BusinessTable';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 
 interface ArAgingRow {
@@ -101,21 +98,18 @@ export function FinanzasView() {
       </Tabs>
 
       {tab === 0 && (
-        <Paper>
-          <TableContainer>
-            <Table size="small">
-              <TableHead>
-                <TableRow>
-                  <TableCell>Cliente</TableCell>
-                  <TableCell align="right">Lím. Crédito</TableCell>
-                  <TableCell align="right">Vigente</TableCell>
-                  <TableCell align="right">1-30 días</TableCell>
-                  <TableCell align="right">31-60 días</TableCell>
-                  <TableCell align="right">60+ días</TableCell>
-                  <TableCell align="right" sx={{ fontWeight: 700 }}>Total</TableCell>
-                </TableRow>
-              </TableHead>
-              <TableBody>
+        <BusinessTable
+          headers={[
+            { label: 'Cliente' },
+            { label: 'Lím. Crédito', align: 'right' },
+            { label: 'Vigente', align: 'right' },
+            { label: '1-30 días', align: 'right' },
+            { label: '31-60 días', align: 'right' },
+            { label: '60+ días', align: 'right' },
+            { label: 'Total', align: 'right' },
+          ]}
+        >
+          <TableBody>
                 {arRows.length === 0 ? (
                   <TableRow>
                     <TableCell colSpan={7} align="center" sx={{ py: 4 }}>
@@ -165,27 +159,22 @@ export function FinanzasView() {
                   </TableRow>
                 )}
               </TableBody>
-            </Table>
-          </TableContainer>
-        </Paper>
+        </BusinessTable>
       )}
 
       {tab === 1 && (
-        <Paper>
-          <TableContainer>
-            <Table size="small">
-              <TableHead>
-                <TableRow>
-                  <TableCell>Proveedor</TableCell>
-                  <TableCell align="right">Compras pend.</TableCell>
-                  <TableCell align="right">Vigente</TableCell>
-                  <TableCell align="right">1-30 días</TableCell>
-                  <TableCell align="right">31-60 días</TableCell>
-                  <TableCell align="right">60+ días</TableCell>
-                  <TableCell align="right" sx={{ fontWeight: 700 }}>Total</TableCell>
-                </TableRow>
-              </TableHead>
-              <TableBody>
+        <BusinessTable
+          headers={[
+            { label: 'Proveedor' },
+            { label: 'Compras pend.', align: 'right' },
+            { label: 'Vigente', align: 'right' },
+            { label: '1-30 días', align: 'right' },
+            { label: '31-60 días', align: 'right' },
+            { label: '60+ días', align: 'right' },
+            { label: 'Total', align: 'right' },
+          ]}
+        >
+          <TableBody>
                 {cxpRows.length === 0 ? (
                   <TableRow>
                     <TableCell colSpan={7} align="center" sx={{ py: 4 }}>
@@ -235,9 +224,7 @@ export function FinanzasView() {
                   </TableRow>
                 )}
               </TableBody>
-            </Table>
-          </TableContainer>
-        </Paper>
+        </BusinessTable>
       )}
     </Box>
   );

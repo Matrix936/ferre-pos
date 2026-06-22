@@ -17,22 +17,21 @@ import {
   Select,
   SelectChangeEvent,
   Stack,
-  Table,
   TableBody,
   TableCell,
-  TableContainer,
-  TableHead,
   TableRow,
   TextField,
   Typography,
 } from '@mui/material';
-import { AddShoppingCart, CheckCircle, LocalShipping, RemoveShoppingCart, Refresh } from '@mui/icons-material';
+import { AddShoppingCart, CheckCircle, Download, LocalShipping, RemoveShoppingCart, Refresh } from '@mui/icons-material';
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { AsyncButton } from '../../shared/components/AsyncButton';
+import { BusinessTable } from '../../shared/components/BusinessTable';
 import { TablePager } from '../../shared/components/TablePager';
 import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useFeedback } from '../../shared/hooks/useFeedback';
+import { useConfig } from '../../config/context/ConfigContext';
 
 interface ReabastoSugeridoItem {
   productoId: string;
@@ -90,6 +89,25 @@ interface ReabastoOrdenDetalleDraft {
   ventas30Dias: number;
 }
 
+interface OrdenCompraDetalleRow {
+  productoId: string;
+  descripcion: string;
+  codigoBarras: string;
+  marca: string;
+  unidad: string;
+  cantidadSugerida: number;
+  cantidadConfirmada: number;
+  precioCostoSugerido: number;
+}
+
+interface EmpresaConfigFiscal {
+  rfc: string;
+  razonSocial: string;
+  regimenFiscal: string;
+  registroPatronal?: string | null;
+  actualizadoAt: string;
+}
+
 const money = new Intl.NumberFormat('es-MX', { style: 'currency', currency: 'MXN' });
 
 function formatMoney(value: number) {
@@ -120,6 +138,7 @@ export function ReabastoView() {
   const { sucursales } = useCatalogos();
   const { confirmAction } = useConfirm();
   const { showFeedback } = useFeedback();
+  const { logo } = useConfig();
 
   const isSuperAdmin = user?.role === 'SUPERADMIN';
   const [selectedSucursalId, setSelectedSucursalId] = useState(user?.sucursalId ?? '');
@@ -374,6 +393,143 @@ export function ReabastoView() {
     }
   };
 
+  const saveWithPicker = async (defaultName: string, mimeType: string, content: Blob | Uint8Array) => {
+    const win = window as Window & {
+      showSaveFilePicker?: (options: { suggestedName: string; types: Array<{ description: string; accept: Record<string, string[]> }> }) => Promise<{ createWritable: () => Promise<{ write: (data: Blob | Uint8Array) => Promise<void>; close: () => Promise<void> }> }>;
+    };
+    if (win.showSaveFilePicker) {
+      const handle = await win.showSaveFilePicker({ suggestedName: defaultName, types: [{ description: 'Archivo', accept: { [mimeType]: [`.${defaultName.split('.').pop()}`] } }] });
+      const writable = await handle.createWritable();
+      await writable.write(content);
+      await writable.close();
+      return true;
+    }
+    return false;
+  };
+
+  const fmt = (v: number) => {
+    if (Number.isInteger(v)) return v.toString();
+    return v.toFixed(2);
+  };
+
+  const descargarPDF = async (orden: OrdenCompraSugeridaResumen) => {
+    try {
+      const [empresaConfig, detalles] = await Promise.all([
+        invoke<EmpresaConfigFiscal>('get_empresa_config').catch(() => null),
+        invoke<OrdenCompraDetalleRow[]>('get_orden_compra_detalle', { ordenId: orden.id }),
+      ]);
+      const [{ default: jsPDF }, { default: autoTable }] = await Promise.all([
+        import('jspdf'),
+        import('jspdf-autotable'),
+      ]);
+      const doc = new jsPDF();
+      const pw = doc.internal.pageSize.getWidth();
+      const m = 14;
+      const cx = pw / 2;
+      const sucursal = sucursales.find((s) => s.id === orden.sucursalId);
+
+      let y = 25;
+
+      if (logo) {
+        try {
+          const img = new Image();
+          img.src = logo;
+          await img.decode();
+          const ratio = img.width / img.height;
+          let w = 50, h = w / ratio;
+          if (h > 25) { h = 25; w = h * ratio; }
+          doc.addImage(logo, 'PNG', cx - w / 2, y - h / 2, w, h);
+          y += h + 5;
+        } catch { /* ignore */ }
+      }
+
+      doc.setFontSize(12);
+      if (empresaConfig?.razonSocial) doc.text(empresaConfig.razonSocial, cx, y, { align: 'center' });
+      y += 5;
+      doc.setFontSize(8);
+      if (empresaConfig?.rfc) {
+        doc.text(`RFC: ${empresaConfig.rfc}`, cx, y, { align: 'center' });
+        y += 4;
+      }
+
+      y += 6;
+
+      doc.setFontSize(13);
+      doc.text('ORDEN DE COMPRA', cx, y, { align: 'center' });
+      y += 10;
+
+      doc.setFontSize(9);
+      const lx = m;
+      const rx = pw - m;
+
+      doc.text(`Folio: ${orden.id.slice(0, 8).toUpperCase()}`, lx, y);
+      doc.text(`Fecha: ${new Date(orden.fecha).toLocaleDateString()}`, rx, y, { align: 'right' });
+      y += 5;
+      doc.text(`Proveedor: ${orden.proveedorNombre}`, lx, y);
+      doc.text(`Sucursal: ${orden.sucursalNombre}`, rx, y, { align: 'right' });
+      y += 5;
+      doc.text(`Estado: ${orden.estado}`, lx, y);
+      y += 6;
+
+      if (orden.observaciones) {
+        doc.text(`Observaciones: ${orden.observaciones}`, m, y);
+        y += 5;
+      }
+
+      const totalDetalles = detalles.reduce((s, d) => {
+        const cantidad = d.cantidadConfirmada > 0 ? d.cantidadConfirmada : d.cantidadSugerida;
+        return s + cantidad * d.precioCostoSugerido;
+      }, 0);
+
+      autoTable(doc, {
+        startY: y,
+        head: [['Código', 'Descripción', 'Cant. Sug.', 'Cant. Conf.', 'Costo Unit.', 'Importe']],
+        body: detalles.map((d) => {
+          const cantidad = d.cantidadConfirmada > 0 ? d.cantidadConfirmada : d.cantidadSugerida;
+          return [
+            d.codigoBarras || d.productoId.slice(0, 8),
+            d.descripcion,
+            fmt(d.cantidadSugerida),
+            fmt(d.cantidadConfirmada),
+            `$${fmt(d.precioCostoSugerido)}`,
+            `$${fmt(cantidad * d.precioCostoSugerido)}`,
+          ];
+        }),
+        foot: [
+          ['', '', '', '', 'Total estimado', `$${fmt(totalDetalles)}`],
+        ],
+        styles: { fontSize: 8 },
+        headStyles: { fillColor: [66, 66, 66] },
+        footStyles: { fillColor: [255, 255, 255], textColor: [0, 0, 0], fontStyle: 'bold' },
+        margin: { left: m, right: m },
+        columnStyles: {
+          0: { cellWidth: 22 },
+          1: { cellWidth: 'auto' },
+          2: { cellWidth: 16, halign: 'right' },
+          3: { cellWidth: 16, halign: 'right' },
+          4: { cellWidth: 20, halign: 'right' },
+          5: { cellWidth: 22, halign: 'right' },
+        },
+      });
+
+      const fy = (doc as any).lastAutoTable?.finalY || y + 20;
+
+      doc.setFontSize(8);
+      doc.text('Gracias por su preferencia.', cx, fy + 10, { align: 'center' });
+
+      if (sucursal) {
+        doc.text(`Dirección: ${sucursal.direccion || ''}`, cx, fy + 20, { align: 'center' });
+        doc.text(`CP: ${sucursal.codigoPostal || ''}  Tel: ${sucursal.telefono || ''}`, cx, fy + 25, { align: 'center' });
+      }
+
+      const pdfBlob = doc.output('blob');
+      const saved = await saveWithPicker(`orden-compra-${orden.id.slice(0, 8)}.pdf`, 'application/pdf', pdfBlob);
+      if (!saved) doc.save(`orden-compra-${orden.id.slice(0, 8)}.pdf`);
+    } catch (e: unknown) {
+      showFeedback(`Error al generar PDF: ${e}`, 'error');
+    }
+  };
+
   const refreshSuggestions = async () => {
     if (!sucursalScope) return;
     setLoadingSuggestions(true);
@@ -485,27 +641,25 @@ export function ReabastoView() {
               </Select>
             </FormControl>
           ) : (
-            <TextField value={user?.sucursalId ?? ''} label="Sucursal" size="small" disabled sx={{ minWidth: 260 }} />
+            <TextField value={user?.sucursalId ?? ''} label="Sucursal" disabled sx={{ minWidth: 260 }} />
           )}
         </Stack>
 
-        <TableContainer component={Paper} variant="outlined" sx={{ borderRadius: 2 }}>
-          <Table size="small" sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
-            <TableHead>
-              <TableRow>
-                <TableCell padding="checkbox" align="center">Sel.</TableCell>
-                <TableCell align="center">Producto</TableCell>
-                <TableCell align="center">Proveedor</TableCell>
-                <TableCell align="center">Sucursal</TableCell>
-                <TableCell align="center">Stock</TableCell>
-                <TableCell align="center">Mínimo</TableCell>
-                <TableCell align="center">Ventas 30d</TableCell>
-                <TableCell align="center">Sugerido</TableCell>
-                <TableCell align="center">Costo estimado</TableCell>
-                <TableCell align="center">Motivo</TableCell>
-              </TableRow>
-            </TableHead>
-            <TableBody>
+        <BusinessTable
+          headers={[
+            { label: 'Sel.', align: 'center' },
+            { label: 'Producto', align: 'center' },
+            { label: 'Proveedor', align: 'center' },
+            { label: 'Sucursal', align: 'center' },
+            { label: 'Stock', align: 'center' },
+            { label: 'Mínimo', align: 'center' },
+            { label: 'Ventas 30d', align: 'center' },
+            { label: 'Sugerido', align: 'center' },
+            { label: 'Costo estimado', align: 'center' },
+            { label: 'Motivo', align: 'center' },
+          ]}
+        >
+          <TableBody>
               {loadingSuggestions ? (
                 <TableRow>
                   <TableCell colSpan={10} align="center">
@@ -539,12 +693,11 @@ export function ReabastoView() {
                   );
                 })
               )}
-            </TableBody>
-          </Table>
-        </TableContainer>
+        </TableBody>
+      </BusinessTable>
 
-        <TablePager
-          page={suggestionPage}
+      <TablePager
+        page={suggestionPage}
           pageSize={suggestionPageSize}
           totalPages={totalSuggestionsPages}
           totalRows={suggestionTotal}
@@ -576,21 +729,19 @@ export function ReabastoView() {
           </Box>
         </Box>
 
-        <TableContainer component={Paper} variant="outlined" sx={{ borderRadius: 2 }}>
-          <Table size="small" sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
-            <TableHead>
-              <TableRow>
-                <TableCell align="center">Folio</TableCell>
-                <TableCell align="center">Proveedor</TableCell>
-                <TableCell align="center">Sucursal</TableCell>
-                <TableCell align="center">Estado</TableCell>
-                <TableCell align="center">Items</TableCell>
-                <TableCell align="center">Total</TableCell>
-                <TableCell align="center">Fecha</TableCell>
-                <TableCell align="center">Acciones</TableCell>
-              </TableRow>
-            </TableHead>
-            <TableBody>
+        <BusinessTable
+          headers={[
+            { label: 'Folio', align: 'center' },
+            { label: 'Proveedor', align: 'center' },
+            { label: 'Sucursal', align: 'center' },
+            { label: 'Estado', align: 'center' },
+            { label: 'Items', align: 'center' },
+            { label: 'Total', align: 'center' },
+            { label: 'Fecha', align: 'center' },
+            { label: 'Acciones', align: 'center' },
+          ]}
+        >
+          <TableBody>
               {loadingOrders ? (
                 <TableRow>
                   <TableCell colSpan={8} align="center">
@@ -636,14 +787,21 @@ export function ReabastoView() {
                         >
                           Cancelar
                         </Button>
+                        <Button
+                          size="small"
+                          variant="outlined"
+                          onClick={() => descargarPDF(orden)}
+                          startIcon={<Download fontSize="small" />}
+                        >
+                          PDF
+                        </Button>
                       </Box>
                     </TableCell>
                   </TableRow>
                 ))
               )}
-            </TableBody>
-          </Table>
-        </TableContainer>
+          </TableBody>
+        </BusinessTable>
 
         <TablePager
           page={ordersPage}
@@ -677,18 +835,16 @@ export function ReabastoView() {
               minRows={2}
               fullWidth
             />
-            <TableContainer component={Paper} variant="outlined" sx={{ borderRadius: 2 }}>
-              <Table size="small" sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
-                <TableHead>
-                  <TableRow>
-                    <TableCell align="center">Producto</TableCell>
-                    <TableCell align="center">Sugerido</TableCell>
-                    <TableCell align="center">Confirmado</TableCell>
-                    <TableCell align="center">Costo</TableCell>
-                    <TableCell align="center">Total</TableCell>
-                  </TableRow>
-                </TableHead>
-                <TableBody>
+            <BusinessTable
+              headers={[
+                { label: 'Producto', align: 'center' },
+                { label: 'Sugerido', align: 'center' },
+                { label: 'Confirmado', align: 'center' },
+                { label: 'Costo', align: 'center' },
+                { label: 'Total', align: 'center' },
+              ]}
+            >
+              <TableBody>
                   {draftRows.map((row) => {
                     const cantidad = Number(row.cantidadConfirmada || row.cantidadSugerida || 0);
                     const totalLinea = cantidad * row.precioCostoSugerido;
@@ -701,7 +857,6 @@ export function ReabastoView() {
                             value={row.cantidadConfirmada}
                             onChange={(event) => updateDraftQuantity(row.productoId, event.target.value)}
                             type="number"
-                            size="small"
                             slotProps={{
                               htmlInput: {
                                 min: 0,
@@ -716,9 +871,8 @@ export function ReabastoView() {
                       </TableRow>
                     );
                   })}
-                </TableBody>
-              </Table>
-            </TableContainer>
+            </TableBody>
+          </BusinessTable>
           </Stack>
         </DialogContent>
         <DialogActions>

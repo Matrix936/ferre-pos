@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import {
   Box,
   Button,
+  Chip,
   CircularProgress,
   Dialog,
   DialogActions,
@@ -12,11 +13,8 @@ import {
   IconButton,
   MenuItem,
   Paper,
-  Table,
   TableBody,
   TableCell,
-  TableContainer,
-  TableHead,
   TableRow,
   TextField,
   Typography,
@@ -25,13 +23,15 @@ import { Add as AddIcon, Delete as DeleteIcon, Edit as EditIcon, FactCheck as Fi
 import { useAuth } from '../../auth/context/AuthContext';
 import { Cliente } from '../../inventario/types';
 import { AsyncButton } from '../../shared/components/AsyncButton';
+import { BusinessTable } from '../../shared/components/BusinessTable';
 import { ConfirmActionDialog } from '../../shared/components/ConfirmActionDialog';
 import { TablePager } from '../../shared/components/TablePager';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
+import { useDirty } from '../../shared/hooks/useDirty';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
-import { dialogActionsSx, dialogContentSx } from '../../shared/ui/patterns';
+
 
 interface ClienteDatosFiscales {
   clienteId: string;
@@ -39,6 +39,17 @@ interface ClienteDatosFiscales {
   razonSocial: string;
   regimenFiscal: string;
   codigoPostal: string;
+}
+
+interface ArAgingRow {
+  clienteId: string;
+  clienteNombre: string;
+  totalDeuda: number;
+  deuda_0_30: number;
+  deuda_31_60: number;
+  deuda_61_90: number;
+  deuda_90_plus: number;
+  limiteCredito: number;
 }
 
 const regimenesFiscales = [
@@ -50,15 +61,38 @@ const regimenesFiscales = [
 
 const MONEY_PATTERN = /^\d+(\.\d{0,2})?$/;
 
+function buildNombreCompleto(nombres: string, apellidoPaterno: string, apellidoMaterno: string) {
+  return [nombres, apellidoPaterno, apellidoMaterno]
+    .map((value) => value.trim())
+    .filter(Boolean)
+    .join(' ');
+}
+
+function splitNombreCliente(nombreCompleto: string) {
+  const parts = nombreCompleto.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return { nombres: '', apellidoPaterno: '', apellidoMaterno: '' };
+  if (parts.length === 1) return { nombres: parts[0], apellidoPaterno: '', apellidoMaterno: '' };
+  if (parts.length === 2) return { nombres: parts[0], apellidoPaterno: parts[1], apellidoMaterno: '' };
+  return {
+    nombres: parts.slice(0, -2).join(' '),
+    apellidoPaterno: parts[parts.length - 2],
+    apellidoMaterno: parts[parts.length - 1],
+  };
+}
+
 export function ClientesView() {
   const { user } = useAuth();
   const [clientes, setClientes] = useState<Cliente[]>([]);
+  const [agingRows, setAgingRows] = useState<ArAgingRow[]>([]);
   const [search, setSearch] = useState('');
+  const [estadoFiltro, setEstadoFiltro] = useState('TODOS');
 
   const [openCliente, setOpenCliente] = useState(false);
   const [editMode, setEditMode] = useState(false);
   const [currentId, setCurrentId] = useState('');
-  const [nombre, setNombre] = useState('');
+  const [nombres, setNombres] = useState('');
+  const [apellidoPaterno, setApellidoPaterno] = useState('');
+  const [apellidoMaterno, setApellidoMaterno] = useState('');
   const [telefono, setTelefono] = useState('');
   const [direccion, setDireccion] = useState('');
   const [limiteCredito, setLimiteCredito] = useState('0');
@@ -66,6 +100,8 @@ export function ClientesView() {
   const [diasCredito, setDiasCredito] = useState('0');
   const [saldoEdicion, setSaldoEdicion] = useState(0);
 
+  const [initialSnapshotCliente, setInitialSnapshotCliente] = useState<{ nombres: string; apellidoPaterno: string; apellidoMaterno: string; telefono: string; direccion: string; limiteCredito: string; diasCredito: string; tipoCliente: string } | null>(null);
+  const [initialSnapshotFiscal, setInitialSnapshotFiscal] = useState<{ rfc: string; razonSocial: string; regimenFiscal: string; codigoPostalFiscal: string } | null>(null);
   const [openAbono, setOpenAbono] = useState(false);
   const [clienteAbono, setClienteAbono] = useState<Cliente | null>(null);
   const [montoAbono, setMontoAbono] = useState('');
@@ -94,12 +130,18 @@ export function ClientesView() {
     editMode &&
     Number(limiteCredito || 0) > 0 &&
     Math.round(Number(limiteCredito || 0) * 100) < Math.round(saldoEdicion * 100);
-  const clienteFormInvalido = !nombre.trim() || !limiteCreditoValido || limiteCreditoMenorASaldo;
+  const clienteFormInvalido = !nombres.trim() || !apellidoPaterno.trim() || !limiteCreditoValido || limiteCreditoMenorASaldo;
 
   const fetchClientes = async () => {
     try {
-      const data = await invoke<Cliente[]>('get_clientes');
+      const isSuperAdmin = user?.role === 'SUPERADMIN';
+      const sucursalId = isSuperAdmin ? null : (user?.sucursalId ?? null);
+      const [data, aging] = await Promise.all([
+        invoke<Cliente[]>('get_clientes'),
+        invoke<ArAgingRow[]>('get_ar_aging', { sucursalId }),
+      ]);
       setClientes(data);
+      setAgingRows(aging);
     } catch (error) {
       console.error('Error al obtener clientes:', error);
     }
@@ -107,37 +149,74 @@ export function ClientesView() {
 
   useEffect(() => {
     fetchClientes();
-  }, []);
+  }, [user?.role, user?.sucursalId]);
+
+  const agingMap = new Map(agingRows.map((row) => [row.clienteId, row]));
+
+  const clientesEnriquecidos = clientes.map((cliente) => {
+    const aging = agingMap.get(cliente.id);
+    const saldo = Number(cliente.saldoDeudor || 0);
+    const limite = Number(cliente.limiteCredito || 0);
+    const disponible = Math.max(limite - saldo, 0);
+    const montoVencido = Number((aging?.deuda_31_60 ?? 0) + (aging?.deuda_61_90 ?? 0) + (aging?.deuda_90_plus ?? 0));
+    const usoCredito = limite > 0 ? saldo / limite : 0;
+    let estadoCredito = 'SIN_SALDO';
+    if (montoVencido > 0) estadoCredito = 'VENCIDO';
+    else if (saldo > 0 && usoCredito >= 0.8) estadoCredito = 'POR_VENCER';
+    else if (saldo > 0) estadoCredito = 'AL_DIA';
+    else if (limite <= 0) estadoCredito = 'SIN_CREDITO';
+    return {
+      ...cliente,
+      disponible,
+      montoVencido,
+      estadoCredito,
+      deudaVigente: Number(aging?.deuda_0_30 ?? 0),
+    };
+  });
 
   const handleOpenCliente = (cliente?: Cliente) => {
     if (cliente) {
+      const nombreSeparado =
+        cliente.nombres || cliente.apellidoPaterno
+          ? {
+              nombres: cliente.nombres || '',
+              apellidoPaterno: cliente.apellidoPaterno || '',
+              apellidoMaterno: cliente.apellidoMaterno || '',
+            }
+          : splitNombreCliente(cliente.nombre);
       setEditMode(true);
       setCurrentId(cliente.id);
-      setNombre(cliente.nombre);
+      setNombres(nombreSeparado.nombres);
+      setApellidoPaterno(nombreSeparado.apellidoPaterno);
+      setApellidoMaterno(nombreSeparado.apellidoMaterno);
       setTelefono(cliente.telefono);
       setDireccion(cliente.direccion);
       setLimiteCredito(String(cliente.limiteCredito));
       setTipoCliente(cliente.tipoCliente || 'CONSUMIDOR');
       setDiasCredito(String(cliente.diasCredito || 0));
       setSaldoEdicion(cliente.saldoDeudor);
+      setInitialSnapshotCliente({ nombres: nombreSeparado.nombres, apellidoPaterno: nombreSeparado.apellidoPaterno, apellidoMaterno: nombreSeparado.apellidoMaterno, telefono: cliente.telefono, direccion: cliente.direccion, limiteCredito: String(cliente.limiteCredito), diasCredito: String(cliente.diasCredito || 0), tipoCliente: cliente.tipoCliente || 'CONSUMIDOR' });
     } else {
       setEditMode(false);
       setCurrentId(crypto.randomUUID());
-      setNombre('');
+      setNombres('');
+      setApellidoPaterno('');
+      setApellidoMaterno('');
       setTelefono('');
       setDireccion('');
       setLimiteCredito('0');
       setTipoCliente('CONSUMIDOR');
       setDiasCredito('0');
       setSaldoEdicion(0);
+      setInitialSnapshotCliente(null);
     }
     setOpenCliente(true);
   };
 
   const handleSaveCliente = async () => {
     if (savingCliente) return;
-    if (!nombre.trim()) {
-      showFeedback('Captura el nombre del cliente.', 'warning');
+    if (!nombres.trim() || !apellidoPaterno.trim()) {
+      showFeedback('Captura nombre(s) y apellido paterno del cliente.', 'warning');
       return;
     }
     if (!limiteCreditoValido) {
@@ -148,9 +227,13 @@ export function ClientesView() {
       showFeedback(`El límite de crédito no puede ser menor al saldo deudor actual ($${saldoEdicion.toFixed(2)}).`, 'warning');
       return;
     }
+    const nombreCompleto = buildNombreCompleto(nombres, apellidoPaterno, apellidoMaterno);
     const cliente: Cliente = {
       id: currentId,
-      nombre: nombre.trim(),
+      nombre: nombreCompleto,
+      nombres: nombres.trim(),
+      apellidoPaterno: apellidoPaterno.trim(),
+      apellidoMaterno: apellidoMaterno.trim(),
       telefono: telefono.trim(),
       direccion: direccion.trim(),
       limiteCredito: Number(limiteCredito || 0),
@@ -219,7 +302,9 @@ export function ClientesView() {
         setRegimenFiscal(data.regimenFiscal);
         setCodigoPostalFiscal(data.codigoPostal);
       }
+      setInitialSnapshotFiscal({ rfc: data?.rfc ?? '', razonSocial: data?.razonSocial ?? (cliente.nombre), regimenFiscal: data?.regimenFiscal ?? '626', codigoPostalFiscal: data?.codigoPostal ?? '' });
     } catch (error) {
+      setInitialSnapshotFiscal({ rfc: '', razonSocial: cliente.nombre, regimenFiscal: '626', codigoPostalFiscal: '' });
       showFeedback(`Error al cargar datos fiscales: ${error}`, 'error');
     } finally {
       setLoadingFiscalId('');
@@ -291,21 +376,44 @@ export function ClientesView() {
     }
   };
 
-  const filtered = clientes.filter((cliente) => {
+  const filtered = clientesEnriquecidos.filter((cliente) => {
     const q = search.trim().toLowerCase();
-    if (!q) return true;
-    return (
+    const matchesSearch = !q || (
       cliente.nombre.toLowerCase().includes(q) ||
       cliente.telefono.toLowerCase().includes(q) ||
       cliente.direccion.toLowerCase().includes(q)
     );
+    const matchesEstado =
+      estadoFiltro === 'TODOS' ||
+      (estadoFiltro === 'CON_DEUDA' && cliente.saldoDeudor > 0) ||
+      (estadoFiltro === 'VENCIDOS' && cliente.montoVencido > 0) ||
+      (estadoFiltro === 'AL_DIA' && cliente.saldoDeudor > 0 && cliente.montoVencido <= 0) ||
+      (estadoFiltro === 'SIN_CREDITO' && cliente.limiteCredito <= 0);
+    return matchesSearch && matchesEstado;
   });
   const clientesPager = useLocalPagination(filtered);
 
-  const clienteSaveDisabled = savingCliente || clienteFormInvalido;
+  const resumen = {
+    clientesConSaldo: clientesEnriquecidos.filter((cliente) => cliente.saldoDeudor > 0).length,
+    carteraActiva: clientesEnriquecidos.reduce((acc, cliente) => acc + cliente.saldoDeudor, 0),
+    carteraVencida: clientesEnriquecidos.reduce((acc, cliente) => acc + cliente.montoVencido, 0),
+    creditoDisponible: clientesEnriquecidos.reduce((acc, cliente) => acc + cliente.disponible, 0),
+  };
+
+  const estadoChip = (estado: string) => {
+    if (estado === 'VENCIDO') return <Chip size="small" color="error" variant="outlined" label="Vencido" />;
+    if (estado === 'POR_VENCER') return <Chip size="small" color="warning" variant="outlined" label="Por vencer" />;
+    if (estado === 'AL_DIA') return <Chip size="small" color="success" variant="outlined" label="Al día" />;
+    if (estado === 'SIN_CREDITO') return <Chip size="small" variant="outlined" label="Sin crédito" />;
+    return <Chip size="small" variant="outlined" label="Sin saldo" />;
+  };
+
+  const clienteHasChanges = useDirty({ nombres, apellidoPaterno, apellidoMaterno, telefono, direccion, limiteCredito, diasCredito, tipoCliente }, initialSnapshotCliente);
+  const clienteSaveDisabled = savingCliente || clienteFormInvalido || (editMode && !clienteHasChanges);
   const abonoSaveDisabled = savingAbono || !montoAbonoValido;
+  const fiscalHasChanges = useDirty({ rfc, razonSocial, regimenFiscal, codigoPostalFiscal }, initialSnapshotFiscal);
   const fiscalSaveDisabled =
-    savingFiscal || rfc.trim().length < 12 || !razonSocial.trim() || !regimenFiscal || codigoPostalFiscal.trim().length !== 5;
+    savingFiscal || rfc.trim().length < 12 || !razonSocial.trim() || !regimenFiscal || codigoPostalFiscal.trim().length !== 5 || !fiscalHasChanges;
 
   useDialogHotkeys({
     open: openCliente,
@@ -339,34 +447,70 @@ export function ClientesView() {
       </Box>
 
       <Paper elevation={0} sx={{ p: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider', mb: 2 }}>
-        <TextField
-          label="Buscar cliente por nombre, teléfono o dirección"
-          value={search}
-          onChange={(event) => setSearch(event.target.value)}
-          fullWidth
-        />
+        <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', md: 'repeat(4, 1fr)' }, mb: 2 }}>
+          <Paper elevation={0} sx={{ p: 1.5, borderRadius: 2, border: '1px solid', borderColor: 'divider' }}>
+            <Typography variant="caption" color="text.secondary">Clientes con saldo</Typography>
+            <Typography variant="h6" sx={{ fontWeight: 800 }}>{resumen.clientesConSaldo}</Typography>
+          </Paper>
+          <Paper elevation={0} sx={{ p: 1.5, borderRadius: 2, border: '1px solid', borderColor: 'divider' }}>
+            <Typography variant="caption" color="text.secondary">Cartera activa</Typography>
+            <Typography variant="h6" sx={{ fontWeight: 800 }}>${resumen.carteraActiva.toFixed(2)}</Typography>
+          </Paper>
+          <Paper elevation={0} sx={{ p: 1.5, borderRadius: 2, border: '1px solid', borderColor: 'divider' }}>
+            <Typography variant="caption" color="text.secondary">Cartera vencida</Typography>
+            <Typography variant="h6" sx={{ fontWeight: 800, color: resumen.carteraVencida > 0 ? 'error.main' : 'text.primary' }}>${resumen.carteraVencida.toFixed(2)}</Typography>
+          </Paper>
+          <Paper elevation={0} sx={{ p: 1.5, borderRadius: 2, border: '1px solid', borderColor: 'divider' }}>
+            <Typography variant="caption" color="text.secondary">Crédito disponible</Typography>
+            <Typography variant="h6" sx={{ fontWeight: 800 }}>${resumen.creditoDisponible.toFixed(2)}</Typography>
+          </Paper>
+        </Box>
+        <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', md: '2fr 1fr' } }}>
+          <TextField
+            label="Buscar cliente por nombre, teléfono o dirección"
+            value={search}
+            onChange={(event) => setSearch(event.target.value)}
+            fullWidth
+          />
+          <TextField
+            select
+            label="Estado de cartera"
+            value={estadoFiltro}
+            onChange={(event) => setEstadoFiltro(event.target.value)}
+            fullWidth
+          >
+            <MenuItem value="TODOS">Todos</MenuItem>
+            <MenuItem value="CON_DEUDA">Con deuda</MenuItem>
+            <MenuItem value="VENCIDOS">Vencidos</MenuItem>
+            <MenuItem value="AL_DIA">Al día</MenuItem>
+            <MenuItem value="SIN_CREDITO">Sin crédito</MenuItem>
+          </TextField>
+        </Box>
       </Paper>
 
-      <Paper elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider', overflow: 'hidden' }}>
-        <TableContainer>
-          <Table sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
-            <TableHead sx={{ bgcolor: 'background.default' }}>
-              <TableRow>
-                <TableCell sx={{ fontWeight: 600 }}>Cliente</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Teléfono</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Límite Crédito</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Saldo Deudor</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Acciones</TableCell>
-              </TableRow>
-            </TableHead>
-            <TableBody>
+      <BusinessTable
+        headers={[
+          { label: 'Cliente' },
+          { label: 'Tipo' },
+          { label: 'Teléfono' },
+          { label: 'Límite Crédito' },
+          { label: 'Disponible' },
+          { label: 'Saldo Deudor' },
+          { label: 'Estado', align: 'center' },
+          { label: 'Acciones', align: 'center' },
+        ]}
+      >
+        <TableBody>
               {clientesPager.paginatedRows.map((cliente) => (
                 <TableRow key={cliente.id} hover>
                   <TableCell>{cliente.nombre}</TableCell>
+                  <TableCell>{cliente.tipoCliente || 'CONSUMIDOR'}</TableCell>
                   <TableCell>{cliente.telefono || '-'}</TableCell>
                   <TableCell>${cliente.limiteCredito.toFixed(2)}</TableCell>
+                  <TableCell>${cliente.disponible.toFixed(2)}</TableCell>
                   <TableCell>${cliente.saldoDeudor.toFixed(2)}</TableCell>
-                  <TableCell>
+                  <TableCell align="center">{estadoChip(cliente.estadoCredito)}</TableCell>
+                  <TableCell align="center">
                     <IconButton color="primary" size="small" sx={{ mr: 1 }} onClick={() => handleOpenCliente(cliente)} disabled={Boolean(deletingClienteId)}>
                       <EditIcon fontSize="small" />
                     </IconButton>
@@ -384,15 +528,14 @@ export function ClientesView() {
               ))}
               {filtered.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={5} align="center" sx={{ py: 4, color: 'text.secondary' }}>
+                  <TableCell colSpan={8} align="center" sx={{ py: 4, color: 'text.secondary' }}>
                     No hay clientes registrados.
                   </TableCell>
                 </TableRow>
               )}
-            </TableBody>
-          </Table>
-        </TableContainer>
-        <TablePager
+        </TableBody>
+      </BusinessTable>
+      <TablePager
           page={clientesPager.page}
           pageSize={clientesPager.pageSize}
           totalPages={clientesPager.totalPages}
@@ -406,14 +549,15 @@ export function ClientesView() {
           onPageSizeChange={clientesPager.setPageSize}
           rowLabel="clientes"
         />
-      </Paper>
 
       <Dialog open={openCliente} onClose={savingCliente ? undefined : () => setOpenCliente(false)} maxWidth="sm" fullWidth>
         <DialogTitle>{editMode ? 'Editar cliente' : 'Nuevo cliente'}</DialogTitle>
         <Divider />
-        <DialogContent sx={{ ...dialogContentSx, gap: 2.5 }}>
+        <DialogContent sx={{ gap: 2.5 }}>
           <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2.5 }}>
-            <TextField label="Nombre" value={nombre} onChange={(e) => setNombre(e.target.value)} required />
+            <TextField label="Nombre(s)" value={nombres} onChange={(e) => setNombres(e.target.value)} required />
+            <TextField label="Apellido paterno" value={apellidoPaterno} onChange={(e) => setApellidoPaterno(e.target.value)} required />
+            <TextField label="Apellido materno" value={apellidoMaterno} onChange={(e) => setApellidoMaterno(e.target.value)} />
             <TextField label="Teléfono" value={telefono} onChange={(e) => setTelefono(e.target.value)} />
             <TextField label="Dirección" value={direccion} onChange={(e) => setDireccion(e.target.value)} />
             <TextField
@@ -453,7 +597,7 @@ export function ClientesView() {
             />
           </Box>
         </DialogContent>
-        <DialogActions sx={{ ...dialogActionsSx, p: 3, pt: 1 }}>
+        <DialogActions sx={{ p: 3, pt: 1 }}>
           <Button onClick={() => setOpenCliente(false)} disabled={savingCliente}>Cancelar</Button>
           <AsyncButton
             onClick={handleSaveCliente}
@@ -471,11 +615,11 @@ export function ClientesView() {
 
       <Dialog open={openAbono} onClose={savingAbono ? undefined : () => setOpenAbono(false)} maxWidth="xs" fullWidth>
         <DialogTitle>Registrar abono</DialogTitle>
-        <DialogContent sx={dialogContentSx}>
-          <Typography variant="body2" sx={{ mb: 1.5 }}>
+        <DialogContent sx={{ gap: 2 }}>
+          <Typography variant="body2">
             Cliente: <strong>{clienteAbono?.nombre}</strong>
           </Typography>
-          <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+          <Typography variant="body2" color="text.secondary">
             Saldo pendiente: ${clienteAbono?.saldoDeudor.toFixed(2) ?? '0.00'}
           </Typography>
           <TextField
@@ -493,7 +637,7 @@ export function ClientesView() {
             slotProps={{ htmlInput: { min: 0.01, step: '0.01', inputMode: 'decimal' } }}
           />
         </DialogContent>
-        <DialogActions sx={dialogActionsSx}>
+        <DialogActions>
           <Button onClick={() => setOpenAbono(false)} disabled={savingAbono}>Cancelar</Button>
           <AsyncButton
             variant="contained"
@@ -510,8 +654,8 @@ export function ClientesView() {
       <Dialog open={openFiscal} onClose={savingFiscal ? undefined : () => setOpenFiscal(false)} maxWidth="sm" fullWidth>
         <DialogTitle>Datos Fiscales (SAT)</DialogTitle>
         <Divider />
-        <DialogContent sx={dialogContentSx}>
-          <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+        <DialogContent sx={{ gap: 2 }}>
+          <Typography variant="body2" color="text.secondary">
             Cliente: <strong>{clienteFiscal?.nombre}</strong>
           </Typography>
           <Box sx={{ display: 'grid', gap: 2.5, gridTemplateColumns: { xs: '1fr', md: '1fr 1fr' } }}>
@@ -551,7 +695,7 @@ export function ClientesView() {
             />
           </Box>
         </DialogContent>
-        <DialogActions sx={{ ...dialogActionsSx, p: 3, pt: 1 }}>
+        <DialogActions sx={{ p: 3, pt: 1 }}>
           <Button onClick={() => setOpenFiscal(false)} disabled={savingFiscal}>Cancelar</Button>
           <AsyncButton
             variant="contained"

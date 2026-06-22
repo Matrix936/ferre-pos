@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import {
   Box,
   Button,
+  Chip,
   Dialog,
   DialogActions,
   DialogContent,
@@ -16,9 +17,10 @@ import { Save as SaveIcon } from '@mui/icons-material';
 import { User } from '../../auth/types';
 import { useAuth } from '../../auth/context/AuthContext';
 import { AsyncButton } from '../../shared/components/AsyncButton';
+import { OtpInput } from '../../shared/components/OtpInput';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
 import { useFeedback } from '../../shared/hooks/useFeedback';
-import { dialogActionsSx, dialogContentSx } from '../../shared/ui/patterns';
+
 
 function splitNombreCompleto(nombreCompleto: string) {
   const parts = nombreCompleto.trim().split(/\s+/).filter(Boolean);
@@ -54,6 +56,10 @@ export function MiPerfilView() {
   const [confirmarPassword, setConfirmarPassword] = useState('');
   const [saving, setSaving] = useState(false);
   const [passwordDialogOpen, setPasswordDialogOpen] = useState(false);
+  const [openVerificarEmail, setOpenVerificarEmail] = useState(false);
+  const [codigoVerificacion, setCodigoVerificacion] = useState('');
+  const [enviandoCodigo, setEnviandoCodigo] = useState(false);
+  const [verificandoEmail, setVerificandoEmail] = useState(false);
 
   useEffect(() => {
     if (!user) return;
@@ -118,6 +124,36 @@ export function MiPerfilView() {
     }
   };
 
+  const handleEnviarCodigo = async () => {
+    if (!email.trim()) return;
+    setEnviandoCodigo(true);
+    try {
+      await invoke('enviar_codigo_verificacion', { email: email.trim() });
+      showFeedback('Código enviado. Revisa tu correo.', 'success');
+      setOpenVerificarEmail(true);
+    } catch (error) {
+      showFeedback(`Error al enviar código: ${error}`, 'error');
+    } finally {
+      setEnviandoCodigo(false);
+    }
+  };
+
+  const handleVerificarCodigo = async () => {
+    if (!codigoVerificacion.trim()) return;
+    setVerificandoEmail(true);
+    try {
+      await invoke('verificar_codigo', { email: email.trim(), codigo: codigoVerificacion.trim() });
+      setOpenVerificarEmail(false);
+      setCodigoVerificacion('');
+      updateUser({ ...user!, emailVerificado: true });
+      showFeedback('Correo verificado exitosamente.', 'success');
+    } catch (error) {
+      showFeedback(`Código inválido: ${error}`, 'error');
+    } finally {
+      setVerificandoEmail(false);
+    }
+  };
+
   useDialogHotkeys({
     open: passwordDialogOpen,
     disabled: saving || !passwordActual.trim(),
@@ -167,9 +203,30 @@ export function MiPerfilView() {
             value={email}
             onChange={(event) => setEmail(event.target.value)}
             required
-            fullWidth
-          />
-        </Box>
+              fullWidth
+            />
+          </Box>
+
+          <Box sx={{ mt: 2, display: 'flex', alignItems: 'center', gap: 1 }}>
+            <Chip
+              label={user?.emailVerificado ? 'Verificado' : 'Pendiente'}
+              size="small"
+              color={user?.emailVerificado ? 'success' : 'warning'}
+              variant="outlined"
+            />
+            {!user?.emailVerificado && (
+              <AsyncButton
+                size="small"
+                variant="outlined"
+                onClick={handleEnviarCodigo}
+                loading={enviandoCodigo}
+                loadingText="Enviando..."
+                disabled={!email.trim()}
+              >
+                Verificar email
+              </AsyncButton>
+            )}
+          </Box>
 
         <Divider sx={{ my: 4 }} />
 
@@ -210,8 +267,8 @@ export function MiPerfilView() {
 
       <Dialog open={passwordDialogOpen} onClose={closePasswordDialog} fullWidth maxWidth="xs">
         <DialogTitle>Confirmar cambios</DialogTitle>
-        <DialogContent sx={dialogContentSx}>
-          <Typography variant="body2" color="text.secondary">
+        <DialogContent>
+          <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
             Ingresa tu contraseña actual para guardar los cambios de tu perfil.
           </Typography>
           <TextField
@@ -224,7 +281,7 @@ export function MiPerfilView() {
             fullWidth
           />
         </DialogContent>
-        <DialogActions sx={dialogActionsSx}>
+        <DialogActions>
           <Button onClick={closePasswordDialog} disabled={saving}>
             Cancelar
           </Button>
@@ -240,6 +297,29 @@ export function MiPerfilView() {
           </AsyncButton>
         </DialogActions>
       </Dialog>
+
+      <Dialog open={openVerificarEmail} onClose={() => setOpenVerificarEmail(false)} maxWidth="xs" fullWidth>
+        <DialogTitle sx={{ fontWeight: 600 }}>Verificar correo</DialogTitle>
+        <DialogContent sx={{ display: 'flex', flexDirection: 'column', gap: 2, pt: 2 }}>
+          <Typography variant="body2" color="text.secondary" sx={{ textAlign: 'center' }}>
+            Se envió un código de 6 dígitos a <strong>{email}</strong>. Ingrésalo aquí:
+          </Typography>
+          <OtpInput value={codigoVerificacion} onChange={setCodigoVerificacion} autoFocus />
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setOpenVerificarEmail(false)}>Cancelar</Button>
+          <AsyncButton
+            variant="contained"
+            onClick={handleVerificarCodigo}
+            disabled={codigoVerificacion.length !== 6}
+            loading={verificandoEmail}
+            loadingText="Verificando..."
+          >
+            Verificar
+          </AsyncButton>
+        </DialogActions>
+      </Dialog>
+
     </Box>
   );
 }

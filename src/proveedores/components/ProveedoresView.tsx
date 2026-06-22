@@ -10,11 +10,8 @@ import {
   Divider,
   IconButton,
   Paper,
-  Table,
   TableBody,
   TableCell,
-  TableContainer,
-  TableHead,
   TableRow,
   TextField,
   Typography,
@@ -23,14 +20,16 @@ import { Add as AddIcon, Delete as DeleteIcon, Edit as EditIcon, Save as SaveIco
 import { invoke } from '@tauri-apps/api/core';
 import { Proveedor } from '../../inventario/types';
 import { AsyncButton } from '../../shared/components/AsyncButton';
+import { BusinessTable } from '../../shared/components/BusinessTable';
 import { ConfirmActionDialog } from '../../shared/components/ConfirmActionDialog';
 import { TablePager } from '../../shared/components/TablePager';
 import { TableActions } from '../../shared/components/TableActions';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
+import { useDirty } from '../../shared/hooks/useDirty';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
-import { dialogActionsSx, dialogContentSx } from '../../shared/ui/patterns';
+
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 
 export function ProveedoresView() {
@@ -44,6 +43,7 @@ export function ProveedoresView() {
   const [telefono, setTelefono] = useState('');
   const [email, setEmail] = useState('');
   const [direccion, setDireccion] = useState('');
+  const [initialSnapshot, setInitialSnapshot] = useState<{ nombre: string; telefono: string; direccion: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const [deletingId, setDeletingId] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<Proveedor | null>(null);
@@ -59,6 +59,7 @@ export function ProveedoresView() {
       setTelefono(proveedor.telefono);
       setEmail(proveedor.email);
       setDireccion(proveedor.direccion);
+      setInitialSnapshot({ nombre: proveedor.nombre, telefono: proveedor.telefono, direccion: proveedor.direccion });
     } else {
       setEditMode(false);
       setCurrentId(crypto.randomUUID());
@@ -67,6 +68,7 @@ export function ProveedoresView() {
       setTelefono('');
       setEmail('');
       setDireccion('');
+      setInitialSnapshot(null);
     }
     setOpen(true);
   };
@@ -136,7 +138,8 @@ export function ProveedoresView() {
   });
   const proveedoresPager = useLocalPagination(filtered);
 
-  const saveDisabled = saving || !nombre.trim();
+  const hasChanges = useDirty({ nombre, telefono, direccion }, initialSnapshot);
+  const saveDisabled = saving || !nombre.trim() || (editMode && !hasChanges);
 
   useDialogHotkeys({
     open,
@@ -185,20 +188,18 @@ export function ProveedoresView() {
         </Box>
       </Paper>
 
-      <Paper elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider', overflow: 'hidden' }}>
-        <TableContainer>
-          <Table sx={{ minWidth: 860, '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
-            <TableHead sx={{ bgcolor: 'background.default' }}>
-              <TableRow>
-                <TableCell sx={{ fontWeight: 600 }}>Nombre</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Contacto</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Teléfono</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Email</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Dirección</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Acciones</TableCell>
-              </TableRow>
-            </TableHead>
-            <TableBody>
+      <BusinessTable
+        headers={[
+          { label: 'Nombre' },
+          { label: 'Contacto' },
+          { label: 'Teléfono' },
+          { label: 'Email' },
+          { label: 'Dirección' },
+          { label: 'Acciones' },
+        ]}
+        minWidth={860}
+      >
+        <TableBody>
               {proveedoresPager.paginatedRows.map((proveedor) => (
                 <TableRow key={proveedor.id} hover>
                   <TableCell>{proveedor.nombre}</TableCell>
@@ -223,10 +224,9 @@ export function ProveedoresView() {
                   </TableCell>
                 </TableRow>
               )}
-            </TableBody>
-          </Table>
-        </TableContainer>
-        <TablePager
+        </TableBody>
+      </BusinessTable>
+      <TablePager
           page={proveedoresPager.page}
           pageSize={proveedoresPager.pageSize}
           totalPages={proveedoresPager.totalPages}
@@ -240,12 +240,11 @@ export function ProveedoresView() {
           onPageSizeChange={proveedoresPager.setPageSize}
           rowLabel="proveedores"
         />
-      </Paper>
 
-      <Dialog open={open} onClose={saving ? undefined : handleClose} maxWidth="sm" fullWidth slotProps={{ paper: { sx: { borderRadius: 2 } } }}>
+      <Dialog open={open} onClose={saving ? undefined : handleClose} maxWidth="sm" fullWidth>
         <DialogTitle sx={{ fontWeight: 600, pb: 1 }}>{editMode ? 'Editar proveedor' : 'Nuevo proveedor'}</DialogTitle>
         <Divider />
-        <DialogContent sx={dialogContentSx}>
+        <DialogContent>
           <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2.5 }}>
             <TextField label="Nombre de la empresa" value={nombre} onChange={(e) => setNombre(e.target.value)} required fullWidth />
             <TextField label="Nombre del responsable" value={contactoNombre} onChange={(e) => setContactoNombre(e.target.value)} fullWidth />
@@ -254,7 +253,7 @@ export function ProveedoresView() {
             <TextField label="Dirección" value={direccion} onChange={(e) => setDireccion(e.target.value)} fullWidth multiline minRows={2} />
           </Box>
         </DialogContent>
-        <DialogActions sx={{ ...dialogActionsSx, p: 3, pt: 1 }}>
+        <DialogActions sx={{ p: 3, pt: 1 }}>
           <Button onClick={handleClose} disabled={saving}>Cancelar</Button>
           <AsyncButton
             onClick={handleSave}

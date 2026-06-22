@@ -4,7 +4,6 @@ import {
   Alert,
   Box,
   Button,
-  CircularProgress,
   Dialog,
   DialogActions,
   DialogContent,
@@ -18,6 +17,7 @@ import {
   Typography,
 } from "@mui/material";
 import { Business, CloudUpload, CorporateFare, PersonAdd, Save } from "@mui/icons-material";
+import { AsyncButton } from '../../shared/components/AsyncButton';
 import { Role } from "../types";
 import { Usuario } from "../../usuarios/types";
 import { Sucursal } from "../../sucursales/types";
@@ -150,7 +150,7 @@ export function InitialSetupDialog({ open, onClose, onComplete }: InitialSetupDi
         </Stepper>
 
         {error && (
-          <Alert severity="error" sx={{ mb: 3 }}>
+          <Alert severity="error">
             {error}
           </Alert>
         )}
@@ -372,7 +372,7 @@ export function InitialSetupDialog({ open, onClose, onComplete }: InitialSetupDi
         )}
       </DialogContent>
       <DialogActions sx={{ px: 3, pb: 3 }}>
-        <Button onClick={onClose} disabled={saving}>
+        <Button onClick={onClose} disabled={saving} color="inherit">
           Cancelar
         </Button>
         {activeStep > 0 && (
@@ -389,14 +389,16 @@ export function InitialSetupDialog({ open, onClose, onComplete }: InitialSetupDi
             Continuar
           </Button>
         ) : (
-          <Button
+          <AsyncButton
             variant="contained"
-            startIcon={saving ? <CircularProgress size={18} color="inherit" /> : <Save />}
+            startIcon={<Save />}
             onClick={handleSubmit}
-            disabled={!canCreateUser || saving}
+            disabled={!canCreateUser}
+            loading={saving}
+            loadingText="Creando..."
           >
-            {saving ? "Creando..." : "Crear administrador"}
-          </Button>
+            Crear administrador
+          </AsyncButton>
         )}
       </DialogActions>
     </Dialog>

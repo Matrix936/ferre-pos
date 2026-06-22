@@ -3,7 +3,6 @@ import { invoke } from '@tauri-apps/api/core';
 import {
   Alert,
   Box,
-  Button,
   CircularProgress,
   Divider,
   FormControlLabel,
@@ -14,6 +13,7 @@ import {
   Typography,
 } from '@mui/material';
 import { Print as PrintIcon, Refresh as RefreshIcon, Save as SaveIcon } from '@mui/icons-material';
+import { AsyncButton } from '../../shared/components/AsyncButton';
 import { configActionButtonSx, configIconBadgeSx, configPanelSx, configSectionHeaderSx } from '../components/configSectionStyles';
 import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useFeedback } from '../../shared/hooks/useFeedback';
@@ -171,14 +171,16 @@ export function PerifericosConfigView() {
             </Typography>
           </Box>
         </Box>
-        <Button
-          startIcon={loading ? <CircularProgress size={16} color="inherit" /> : <RefreshIcon />}
+        <AsyncButton
+          startIcon={<RefreshIcon />}
           onClick={() => void load()}
-          disabled={loading || saving}
+          disabled={saving}
+          loading={loading}
+          loadingText="Buscando..."
           sx={configActionButtonSx}
         >
-          {loading ? 'Buscando...' : 'Actualizar'}
-        </Button>
+          Actualizar
+        </AsyncButton>
       </Box>
       <Divider sx={{ mb: 3 }} />
 
@@ -288,35 +290,41 @@ export function PerifericosConfigView() {
 
       <Box sx={{ display: 'flex', justifyContent: 'space-between', gap: 1.5, flexWrap: 'wrap', mt: 3 }}>
         <Box sx={{ display: 'flex', gap: 1.5, flexWrap: 'wrap' }}>
-          <Button
+          <AsyncButton
             variant="outlined"
-            startIcon={testingTicket ? <CircularProgress size={18} color="inherit" /> : <PrintIcon />}
+            startIcon={<PrintIcon />}
             onClick={handleTestTicket}
-            disabled={loading || saving || testingTicket || !config.impresoraTickets}
+            disabled={loading || saving || !config.impresoraTickets}
+            loading={testingTicket}
+            loadingText="Imprimiendo..."
             sx={configActionButtonSx}
           >
-            {testingTicket ? 'Imprimiendo...' : 'Probar ticket'}
-          </Button>
-          <Button
+            Probar ticket
+          </AsyncButton>
+          <AsyncButton
             variant="outlined"
-            startIcon={testingLabel ? <CircularProgress size={18} color="inherit" /> : <PrintIcon />}
+            startIcon={<PrintIcon />}
             onClick={handleTestLabel}
-            disabled={loading || saving || testingLabel || !config.impresoraEtiquetas}
+            disabled={loading || saving || !config.impresoraEtiquetas}
+            loading={testingLabel}
+            loadingText="Imprimiendo..."
             sx={configActionButtonSx}
           >
-            {testingLabel ? 'Imprimiendo...' : 'Probar etiqueta'}
-          </Button>
+            Probar etiqueta
+          </AsyncButton>
         </Box>
-        <Button
+        <AsyncButton
           variant="contained"
-          startIcon={saving ? <CircularProgress size={18} color="inherit" /> : <SaveIcon />}
+          startIcon={<SaveIcon />}
           onClick={handleSave}
-          disabled={loading || saving}
+          disabled={loading}
+          loading={saving}
+          loadingText="Guardando..."
           disableElevation
           sx={configActionButtonSx}
         >
-          {saving ? 'Guardando...' : 'Guardar periféricos'}
-        </Button>
+          Guardar periféricos
+        </AsyncButton>
       </Box>
 
       <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mt: 2, color: 'text.secondary' }}>

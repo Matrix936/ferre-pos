@@ -5,28 +5,26 @@ pub type AppResult<T> = Result<T, String>;
 
 #[derive(Debug)]
 pub enum AppError {
+    #[allow(dead_code)]
     Db(String),
+    #[allow(dead_code)]
     Pool(String),
     Auth(String),
     Validation(String),
     Conflict(String),
+    #[allow(dead_code)]
     Crypto(String),
 }
 
 impl fmt::Display for AppError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            AppError::Db(message) => write!(f, "Error de base de datos: {message}"),
-            AppError::Pool(message) => write!(
-                f,
-                "No se pudo obtener conexión a la base de datos: {message}"
-            ),
+            AppError::Db(message) => write!(f, "{message}"),
+            AppError::Pool(_) => write!(f, "No se pudo obtener conexión a la base de datos."),
             AppError::Auth(message) => write!(f, "{message}"),
             AppError::Validation(message) => write!(f, "{message}"),
             AppError::Conflict(message) => write!(f, "{message}"),
-            AppError::Crypto(message) => {
-                write!(f, "Error de seguridad al procesar contraseña: {message}")
-            }
+            AppError::Crypto(_) => write!(f, "Error interno de seguridad."),
         }
     }
 }
@@ -69,6 +67,6 @@ pub fn map_write_error(error: SqliteError, entity: &str) -> AppError {
                 "La operación viola una relación requerida entre los registros.".to_string(),
             )
         }
-        other => AppError::from(other),
+        _ => AppError::Db("Error interno al guardar.".to_string()),
     }
 }

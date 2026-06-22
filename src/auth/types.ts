@@ -5,8 +5,9 @@ export interface User {
   email: string;
   nombre: string;
   role: Role;
-  sucursalId: string; // Para el filtrado multisede
+  sucursalId: string;
   activo?: boolean;
+  emailVerificado?: boolean;
 }
 
 export interface AuthState {

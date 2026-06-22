@@ -1,0 +1,142 @@
+import { useState } from 'react';
+import {
+  Dialog,
+  DialogTitle,
+  DialogContent,
+  DialogActions,
+  Button,
+  Box,
+  Typography,
+  Stack,
+  IconButton,
+} from '@mui/material';
+import { WarningAmber as WarningIcon, ChevronLeft as ChevronLeftIcon, ChevronRight as ChevronRightIcon } from '@mui/icons-material';
+import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
+
+interface AlternativaSugerida {
+  id: string;
+  descripcion: string;
+  marca: string;
+  stock: number;
+  precioVenta: number;
+  codigoProveedor: string;
+}
+
+interface StockAgotadoModalProps {
+  open: boolean;
+  onClose: () => void;
+  productoDescripcion: string;
+  productoCodigo: string;
+  alternativas: AlternativaSugerida[];
+  onAgregar: (productoId: string) => void;
+}
+
+const fmt = (v: number) => {
+  if (Number.isInteger(v)) return v.toString();
+  return v.toFixed(2);
+};
+
+export function StockAgotadoModal({
+  open,
+  onClose,
+  productoDescripcion,
+  productoCodigo,
+  alternativas,
+  onAgregar,
+}: StockAgotadoModalProps) {
+  const [pagina, setPagina] = useState(0);
+  const totalPaginas = Math.max(1, Math.ceil(alternativas.length / 3));
+  const visibles = alternativas.slice(pagina * 3, pagina * 3 + 3);
+
+  return (
+    <Dialog open={open} onClose={onClose} maxWidth="sm" fullWidth>
+      <DialogTitle sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+        <WarningIcon color="warning" />
+        Stock agotado
+      </DialogTitle>
+      <DialogContent sx={{ textAlign: 'center', gap: 2 }}>
+        <AvatarProductoTruper
+          codigo={productoCodigo}
+          descripcion={productoDescripcion}
+          sx={{ width: 120, height: 120, mx: 'auto' }}
+        />
+        <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
+          {productoDescripcion}
+        </Typography>
+        <Typography variant="body2" color="text.secondary">
+          No hay existencia en esta sucursal.
+        </Typography>
+
+        {alternativas.length > 0 ? (
+          <Box sx={{ mt: 1 }}>
+            <Typography variant="subtitle2" sx={{ fontWeight: 800, mb: 1.5 }}>
+              Podría servirte...
+            </Typography>
+            <Stack spacing={1}>
+              {visibles.map((alt) => (
+                <Box
+                  key={alt.id}
+                  sx={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 1.5,
+                    p: 1,
+                    borderRadius: 1.5,
+                    border: '1px solid',
+                    borderColor: 'divider',
+                    flexWrap: 'nowrap',
+                  }}
+                >
+                  <AvatarProductoTruper
+                    codigo={alt.codigoProveedor || alt.id}
+                    descripcion={alt.descripcion}
+                    sx={{ width: 40, height: 40, flexShrink: 0 }}
+                  />
+                  <Box sx={{ flex: 1, minWidth: 0 }}>
+                    <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                      {alt.descripcion}
+                    </Typography>
+                    <Typography variant="caption" color="text.secondary">
+                      {alt.marca || '-'}
+                    </Typography>
+                  </Box>
+                  <Box sx={{ textAlign: 'right', minWidth: 80 }}>
+                    <Typography variant="body2" sx={{ fontWeight: 800 }}>
+                      ${fmt(alt.precioVenta)}
+                    </Typography>
+                    <Typography variant="caption" color="text.secondary">
+                      Stock: {fmt(alt.stock)}
+                    </Typography>
+                  </Box>
+                  <Button size="small" variant="outlined" onClick={() => onAgregar(alt.id)} sx={{ flexShrink: 0 }}>
+                    Agregar
+                  </Button>
+                </Box>
+              ))}
+            </Stack>
+            {totalPaginas > 1 && (
+              <Box sx={{ display: 'flex', justifyContent: 'center', alignItems: 'center', gap: 2, mt: 1 }}>
+                <IconButton size="small" disabled={pagina === 0} onClick={() => setPagina((p) => p - 1)}>
+                  <ChevronLeftIcon />
+                </IconButton>
+                <Typography variant="body2" color="text.secondary" sx={{ fontWeight: 600 }}>
+                  {pagina + 1} / {totalPaginas}
+                </Typography>
+                <IconButton size="small" disabled={pagina >= totalPaginas - 1} onClick={() => setPagina((p) => p + 1)}>
+                  <ChevronRightIcon />
+                </IconButton>
+              </Box>
+            )}
+          </Box>
+        ) : (
+          <Typography variant="body2" color="text.secondary" sx={{ mt: 2 }}>
+            No hay productos similares disponibles en esta sucursal.
+          </Typography>
+        )}
+      </DialogContent>
+      <DialogActions>
+        <Button onClick={onClose} color="inherit">Ignorar</Button>
+      </DialogActions>
+    </Dialog>
+  );
+}

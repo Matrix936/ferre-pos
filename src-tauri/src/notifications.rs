@@ -224,9 +224,10 @@ pub fn upsert_notification(
 fn evaluate_inventory_alerts(conn: &Connection) -> Result<(), AppError> {
     let mut stmt = conn.prepare(
         "
-        SELECT p.id, p.descripcion, p.marca, i.sucursal_id, s.nombre, i.stock, i.stock_minimo
+        SELECT p.id, p.descripcion, COALESCE(m.nombre, ''), i.sucursal_id, s.nombre, i.stock, i.stock_minimo
         FROM inventario_sucursal i
         INNER JOIN productos p ON p.id = i.producto_id
+        LEFT JOIN marcas m ON m.id = p.marca_id
         INNER JOIN sucursales s ON s.id = i.sucursal_id
         WHERE p.eliminado = 0
           AND i.eliminado = 0
@@ -451,7 +452,6 @@ mod tests {
             CREATE TABLE productos (
                 id TEXT PRIMARY KEY,
                 descripcion TEXT NOT NULL,
-                marca TEXT NOT NULL DEFAULT '',
                 eliminado INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE inventario_sucursal (
@@ -501,7 +501,7 @@ mod tests {
             [],
         )?;
         conn.execute(
-            "INSERT INTO productos (id, descripcion, marca) VALUES ('P1', 'Martillo', 'Truper')",
+            "INSERT INTO productos (id, descripcion) VALUES ('P1', 'Martillo')",
             [],
         )?;
         conn.execute(

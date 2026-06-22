@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from 'react';
 import {
   Box,
   Button,
-  CircularProgress,
   Divider,
   FormControlLabel,
   Paper,
@@ -11,6 +10,7 @@ import {
   Typography,
 } from '@mui/material';
 import { CloudUpload as CloudUploadIcon, Palette as PaletteIcon, Save as SaveIcon } from '@mui/icons-material';
+import { AsyncButton } from '../../shared/components/AsyncButton';
 import { useConfig } from '../../config/context/ConfigContext';
 import { validateLogoFile } from '../../shared/utils/logoValidation';
 import { configActionButtonSx, configIconBadgeSx, configPanelSx, configSectionHeaderSx } from './configSectionStyles';
@@ -195,16 +195,17 @@ export function SeccionApariencia() {
           />
 
           <Box sx={{ display: 'flex', justifyContent: 'flex-end', mt: 2 }}>
-            <Button
+            <AsyncButton
               variant="contained"
-              startIcon={saving ? <CircularProgress size={18} color="inherit" /> : <SaveIcon />}
+              startIcon={<SaveIcon />}
               onClick={handleSave}
-              disabled={saving}
+              loading={saving}
+              loadingText="Guardando..."
           disableElevation
           sx={configActionButtonSx}
         >
-              {saving ? 'Guardando...' : 'Guardar cambios'}
-            </Button>
+              Guardar cambios
+            </AsyncButton>
           </Box>
         </Box>
       </Box>

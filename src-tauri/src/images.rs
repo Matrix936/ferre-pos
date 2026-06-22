@@ -1,11 +1,14 @@
 
-use tauri::{AppHandle, Manager};
+use crate::{SesionActual, current_session_user};
+use tauri::{AppHandle, Manager, State};
 
 #[tauri::command]
 pub async fn obtener_foto_producto(
+    state_sesion: State<'_, SesionActual>,
     app_handle: AppHandle,
     codigo: String,
 ) -> Result<String, String> {
+    current_session_user(&state_sesion)?;
     println!("[Cache] Solicitando foto para código: {}", codigo);
     
     let cache_dir = app_handle

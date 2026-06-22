@@ -3,22 +3,24 @@ import { invoke } from '@tauri-apps/api/core';
 import {
   Box,
   CircularProgress,
-  Paper,
   Tab,
-  Table,
   TableBody,
   TableCell,
-  TableContainer,
-  TableHead,
   TableRow,
   Tabs,
   TextField,
   Typography,
   Collapse,
   IconButton,
+  Table,
+  TableHead,
 } from '@mui/material';
 import { KeyboardArrowDown as ExpandIcon, KeyboardArrowUp as CollapseIcon } from '@mui/icons-material';
+import { BusinessTable } from '../../shared/components/BusinessTable';
+import { TablePager } from '../../shared/components/TablePager';
 import { useFeedback } from '../../shared/hooks/useFeedback';
+import { useDebouncedValue } from '../../shared/hooks/useDebouncedValue';
+import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 
 interface StockPorSucursal {
   sucursalId: string;
@@ -107,8 +109,10 @@ export function InventarioConsolidadoView() {
   const [search, setSearch] = useState('');
   const [rows, setRows] = useState<InventarioConsolidadoRow[]>([]);
   const [criticoRows, setCriticoRows] = useState<StockCriticoRow[]>([]);
+  const [criticoSearch, setCriticoSearch] = useState('');
   const [loading, setLoading] = useState(false);
   const activeRef = useRef(true);
+  const debouncedSearch = useDebouncedValue(search, 250);
 
   const cargarConsolidado = async (q?: string) => {
     setLoading(true);
@@ -138,12 +142,29 @@ export function InventarioConsolidadoView() {
 
   useEffect(() => {
     activeRef.current = true;
-    cargarConsolidado();
     cargarCritico();
     return () => { activeRef.current = false; };
   }, []);
 
-  const handleSearch = () => cargarConsolidado(search || undefined);
+  useEffect(() => {
+    const q = debouncedSearch.trim();
+    if (!q || q.length >= 2) {
+      cargarConsolidado(q || undefined);
+    }
+  }, [debouncedSearch]);
+
+  const filteredCriticos = criticoRows.filter((r) => {
+    const q = criticoSearch.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      r.descripcion.toLowerCase().includes(q) ||
+      r.marca.toLowerCase().includes(q) ||
+      r.sucursalNombre.toLowerCase().includes(q)
+    );
+  });
+
+  const consolidadoPager = useLocalPagination(rows);
+  const criticoPager = useLocalPagination(filteredCriticos);
 
   return (
     <Box sx={{ width: '100%' }}>
@@ -165,67 +186,99 @@ export function InventarioConsolidadoView() {
               label="Buscar producto"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && handleSearch()}
             />
           </Box>
-          <Paper>
-            <TableContainer>
-              <Table size="small">
-                <TableHead>
-                  <TableRow>
-                    <TableCell sx={{ fontWeight: 600 }}>Producto</TableCell>
-                    <TableCell sx={{ fontWeight: 600 }}>Marca</TableCell>
-                    <TableCell sx={{ fontWeight: 600 }}>Categoría</TableCell>
-                    <TableCell sx={{ fontWeight: 600 }} align="right">Stock total</TableCell>
-                    <TableCell sx={{ fontWeight: 600 }} align="right">Stock mín total</TableCell>
-                    <TableCell sx={{ fontWeight: 600 }} align="right">Costo prom.</TableCell>
-                    <TableCell />
-                  </TableRow>
-                </TableHead>
-                <TableBody>
-                  {rows.length === 0 ? (
-                    <TableRow><TableCell colSpan={7} align="center">Sin resultados. Presiona Enter para buscar.</TableCell></TableRow>
+          <BusinessTable
+            headers={[
+              { label: 'Producto' },
+              { label: 'Marca' },
+              { label: 'Categoría' },
+              { label: 'Stock total', align: 'right' },
+              { label: 'Stock mín total', align: 'right' },
+              { label: 'Costo prom.', align: 'right' },
+              { label: '' },
+            ]}
+          >
+            <TableBody>
+                    {rows.length === 0 ? (
+                      <TableRow><TableCell colSpan={7} align="center">No se encontraron productos.</TableCell></TableRow>
                   ) : (
-                    rows.map((r) => <ExpandableRow key={r.productoId} row={r} />)
+                    consolidadoPager.paginatedRows.map((r) => <ExpandableRow key={r.productoId} row={r} />)
                   )}
-                </TableBody>
-              </Table>
-            </TableContainer>
-          </Paper>
+            </TableBody>
+          </BusinessTable>
+          {rows.length > 0 && (
+            <TablePager
+              page={consolidadoPager.page}
+              pageSize={consolidadoPager.pageSize}
+              totalPages={consolidadoPager.totalPages}
+              totalRows={consolidadoPager.totalRows}
+              fromRow={consolidadoPager.fromRow}
+              toRow={consolidadoPager.toRow}
+              canPreviousPage={consolidadoPager.canPreviousPage}
+              canNextPage={consolidadoPager.canNextPage}
+              onPreviousPage={consolidadoPager.previousPage}
+              onNextPage={consolidadoPager.nextPage}
+              onPageSizeChange={consolidadoPager.setPageSize}
+              rowLabel="productos"
+            />
+          )}
         </Box>
       )}
 
       {!loading && tab === 1 && (
-        <Paper>
-          <TableContainer>
-            <Table size="small">
-              <TableHead>
-                <TableRow>
-                  <TableCell sx={{ fontWeight: 600 }}>Producto</TableCell>
-                  <TableCell sx={{ fontWeight: 600 }}>Sucursal</TableCell>
-                  <TableCell sx={{ fontWeight: 600 }} align="right">Stock</TableCell>
-                  <TableCell sx={{ fontWeight: 600 }} align="right">Mínimo</TableCell>
-                  <TableCell sx={{ fontWeight: 600 }} align="right">Déficit</TableCell>
-                </TableRow>
-              </TableHead>
-              <TableBody>
-                {criticoRows.length === 0 ? (
-                  <TableRow><TableCell colSpan={5} align="center">No hay productos con stock bajo.</TableCell></TableRow>
-                ) : (
-                  criticoRows.map((r) => (
-                    <TableRow key={`${r.productoId}-${r.sucursalId}`} hover>
-                      <TableCell sx={{ fontWeight: 600 }}>{r.descripcion}</TableCell>
-                      <TableCell>{r.sucursalNombre}</TableCell>
-                      <TableCell align="right" sx={{ color: 'error.main', fontWeight: 600 }}>{fmt(r.stock)}</TableCell>
-                      <TableCell align="right">{fmt(r.stockMinimo)}</TableCell>
-                      <TableCell align="right" sx={{ color: 'error.main' }}>{fmt(r.stock - r.stockMinimo)}</TableCell>
-                    </TableRow>
-                  ))
-                )}
-              </TableBody>
-            </Table>
-          </TableContainer>
-        </Paper>
+        <Box>
+          <Box sx={{ display: 'flex', gap: 1, mb: 2 }}>
+            <TextField
+              fullWidth
+              size="small"
+              label="Buscar por producto, marca o sucursal"
+              value={criticoSearch}
+              onChange={(e) => setCriticoSearch(e.target.value)}
+            />
+          </Box>
+          <BusinessTable
+            headers={[
+              { label: 'Producto' },
+              { label: 'Sucursal' },
+              { label: 'Stock', align: 'right' },
+              { label: 'Mínimo', align: 'right' },
+              { label: 'Déficit', align: 'right' },
+            ]}
+          >
+            <TableBody>
+                  {filteredCriticos.length === 0 ? (
+                    <TableRow><TableCell colSpan={5} align="center">No hay productos con stock bajo.</TableCell></TableRow>
+                  ) : (
+                    criticoPager.paginatedRows.map((r) => (
+                      <TableRow key={`${r.productoId}-${r.sucursalId}`} hover>
+                        <TableCell sx={{ fontWeight: 600 }}>{r.descripcion}</TableCell>
+                        <TableCell>{r.sucursalNombre}</TableCell>
+                        <TableCell align="right" sx={{ color: 'error.main', fontWeight: 600 }}>{fmt(r.stock)}</TableCell>
+                        <TableCell align="right">{fmt(r.stockMinimo)}</TableCell>
+                        <TableCell align="right" sx={{ color: 'error.main' }}>{fmt(r.stock - r.stockMinimo)}</TableCell>
+                      </TableRow>
+                    ))
+                  )}
+            </TableBody>
+          </BusinessTable>
+          {filteredCriticos.length > 0 && (
+            <TablePager
+              page={criticoPager.page}
+              pageSize={criticoPager.pageSize}
+              totalPages={criticoPager.totalPages}
+              totalRows={criticoPager.totalRows}
+              fromRow={criticoPager.fromRow}
+              toRow={criticoPager.toRow}
+              canPreviousPage={criticoPager.canPreviousPage}
+              canNextPage={criticoPager.canNextPage}
+              onPreviousPage={criticoPager.previousPage}
+              onNextPage={criticoPager.nextPage}
+              onPageSizeChange={criticoPager.setPageSize}
+              rowLabel="productos"
+            />
+          )}
+        </Box>
       )}
     </Box>
   );

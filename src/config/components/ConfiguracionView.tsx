@@ -6,9 +6,11 @@ import {
   CloudUpload as CloudUploadIcon,
   Palette as PaletteIcon,
   Print as PrintIcon,
+  Settings as SettingsIcon,
 } from '@mui/icons-material';
 import { SeccionApariencia } from './SeccionApariencia';
 import { SeccionFiscal } from './SeccionFiscal';
+import { SeccionGeneral } from './SeccionGeneral';
 import { SeccionMigracionLegacy } from './SeccionMigracionLegacy';
 import { SeccionPerifericos } from './SeccionPerifericos';
 import { SeccionSincronizacion } from './SeccionSincronizacion';
@@ -101,6 +103,7 @@ export function ConfiguracionView() {
           <Tab icon={<CloudSyncIcon fontSize="small" />} iconPosition="start" label="Sincronización y Respaldos" {...a11yProps(2)} />
           <Tab icon={<BusinessIcon fontSize="small" />} iconPosition="start" label="Configuración Fiscal" {...a11yProps(3)} />
           <Tab icon={<CloudUploadIcon fontSize="small" />} iconPosition="start" label="Migración Legacy" {...a11yProps(4)} />
+          <Tab icon={<SettingsIcon fontSize="small" />} iconPosition="start" label="Configuración General" {...a11yProps(5)} />
         </Tabs>
       </Paper>
 
@@ -118,6 +121,9 @@ export function ConfiguracionView() {
       </CustomTabPanel>
       <CustomTabPanel value={value} index={4}>
         <SeccionMigracionLegacy />
+      </CustomTabPanel>
+      <CustomTabPanel value={value} index={5}>
+        <SeccionGeneral />
       </CustomTabPanel>
     </Box>
   );

@@ -1,5 +1,17 @@
 use crate::errors::AppError;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
+
+pub(crate) fn table_exists(conn: &Connection, table: &str) -> Result<bool, AppError> {
+    let exists = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+            [table],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    Ok(exists)
+}
 
 pub(crate) fn table_has_column(
     conn: &Connection,
@@ -34,6 +46,9 @@ pub(crate) fn add_column_if_missing(
     column: &str,
     definition: &str,
 ) -> Result<(), AppError> {
+    if !table_exists(conn, table)? {
+        return Ok(());
+    }
     if !table_has_column(conn, table, column)? {
         conn.execute(
             &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),

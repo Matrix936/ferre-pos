@@ -1,9 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Alert, Box, Button, Paper, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Typography } from '@mui/material';
+import { Alert, Box, Button, Paper, TableBody, TableCell, TableRow, Typography } from '@mui/material';
 import DownloadIcon from '@mui/icons-material/Download';
+import { useAuth } from '../../auth/context/AuthContext';
 import { IndicadorFiltro, IndicadorFiltros, IndicadorLoadingBanner, IndicadorPage, MetricCard, MetricGrid, comparisonText, emptyIndicadorFiltro, money, numberText, previousPeriodFiltro, toBackendFiltro } from './IndicadoresCommon';
 import { SimpleBarChart, SimpleDonutChart } from '../../shared/components/LazySimpleCharts';
+import { BusinessTable } from '../../shared/components/BusinessTable';
 import { TablePager } from '../../shared/components/TablePager';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { downloadCsv } from '../../shared/utils/csv';
@@ -33,21 +35,32 @@ interface IndicadorVentasResumen {
 }
 
 export function IndicadorVentasView() {
+  const { user } = useAuth();
   const [filtro, setFiltro] = useState<IndicadorFiltro>(() => emptyIndicadorFiltro());
   const [data, setData] = useState<IndicadorVentasResumen | null>(null);
   const [previousData, setPreviousData] = useState<IndicadorVentasResumen | null>(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const productosPager = useLocalPagination(data?.productosMasVendidos ?? []);
+  const backendFiltro = useMemo(
+    () => user?.role === 'SUPERADMIN'
+      ? toBackendFiltro(filtro)
+      : { ...toBackendFiltro(filtro), sucursalId: user?.sucursalId },
+    [filtro, user?.role, user?.sucursalId],
+  );
 
   useEffect(() => {
     let active = true;
     const previousFiltro = previousPeriodFiltro(filtro);
     setLoading(true);
     Promise.all([
-      invoke<IndicadorVentasResumen>('get_indicador_ventas', { filtro: toBackendFiltro(filtro) }),
+      invoke<IndicadorVentasResumen>('get_indicador_ventas', { filtro: backendFiltro }),
       previousFiltro
-        ? invoke<IndicadorVentasResumen>('get_indicador_ventas', { filtro: toBackendFiltro(previousFiltro) })
+        ? invoke<IndicadorVentasResumen>('get_indicador_ventas', {
+            filtro: user?.role === 'SUPERADMIN'
+              ? toBackendFiltro(previousFiltro)
+              : { ...toBackendFiltro(previousFiltro), sucursalId: user?.sucursalId },
+          })
         : Promise.resolve(null),
     ])
       .then(([result, previous]) => {
@@ -65,7 +78,7 @@ export function IndicadorVentasView() {
     return () => {
       active = false;
     };
-  }, [filtro]);
+  }, [backendFiltro, filtro, user?.role, user?.sucursalId]);
 
   return (
     <IndicadorPage title="Indicador de ventas" subtitle="Comportamiento de ventas por periodo, método de pago y productos.">
@@ -123,14 +136,13 @@ export function IndicadorVentasView() {
       <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', lg: '0.8fr 1.2fr' }, gap: 2 }}>
         <Paper elevation={0} sx={{ p: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider' }}>
           <Typography variant="subtitle2" sx={{ fontWeight: 800, mb: 1.5 }}>Métodos de pago</Typography>
-          <Table size="small" sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
-            <TableHead>
-              <TableRow>
-                <TableCell>Método</TableCell>
-                <TableCell>Total</TableCell>
-                <TableCell>Tickets</TableCell>
-              </TableRow>
-            </TableHead>
+          <BusinessTable
+            headers={[
+              { label: 'Método' },
+              { label: 'Total' },
+              { label: 'Tickets' },
+            ]}
+          >
             <TableBody>
               {(data?.metodos ?? []).map((item) => (
                 <TableRow key={item.metodoPago}>
@@ -140,19 +152,16 @@ export function IndicadorVentasView() {
                 </TableRow>
               ))}
             </TableBody>
-          </Table>
+          </BusinessTable>
         </Paper>
-        <Paper elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider', overflow: 'hidden' }}>
-          <TableContainer>
-            <Table sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
-              <TableHead sx={{ bgcolor: 'background.default' }}>
-                <TableRow>
-                  <TableCell sx={{ fontWeight: 700 }}>Producto</TableCell>
-                  <TableCell sx={{ fontWeight: 700 }}>Marca</TableCell>
-                  <TableCell sx={{ fontWeight: 700 }}>Unidades</TableCell>
-                </TableRow>
-              </TableHead>
-              <TableBody>
+        <BusinessTable
+          headers={[
+            { label: 'Producto' },
+            { label: 'Marca' },
+            { label: 'Unidades' },
+          ]}
+        >
+          <TableBody>
                 {productosPager.paginatedRows.map((item) => (
                   <TableRow key={item.productoId} hover>
                     <TableCell>{item.descripcion}</TableCell>
@@ -160,12 +169,10 @@ export function IndicadorVentasView() {
                     <TableCell>{item.unidadesVendidas}</TableCell>
                   </TableRow>
                 ))}
-              </TableBody>
-            </Table>
-          </TableContainer>
-          <TablePager {...pagerProps(productosPager, 'productos')} />
-        </Paper>
-      </Box>
+        </TableBody>
+      </BusinessTable>
+      <TablePager {...pagerProps(productosPager, 'productos')} />
+    </Box>
     </IndicadorPage>
   );
 }

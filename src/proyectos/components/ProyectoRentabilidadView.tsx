@@ -11,11 +11,8 @@ import {
   IconButton,
   MenuItem,
   Paper,
-  Table,
   TableBody,
   TableCell,
-  TableContainer,
-  TableHead,
   TableRow,
   TextField,
   Typography,
@@ -29,7 +26,9 @@ import {
   Save as SaveIcon,
 } from '@mui/icons-material';
 import { AsyncButton } from '../../shared/components/AsyncButton';
+import { BusinessTable } from '../../shared/components/BusinessTable';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
+import { useDirty } from '../../shared/hooks/useDirty';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useConfirm } from '../../shared/context/ConfirmContext';
 
@@ -88,6 +87,7 @@ export function ProyectoRentabilidadView({ open, onClose, proyectoId, proyectoNo
   const [concepto, setConcepto] = useState('');
   const [categoria, setCategoria] = useState('MATERIALES');
   const [montoPresupuestado, setMontoPresupuestado] = useState('0');
+  const [initialSnapshot, setInitialSnapshot] = useState<{ concepto: string; categoria: string; montoPresupuestado: string } | null>(null);
   const [savingPartida, setSavingPartida] = useState(false);
   const [deletingPartidaId, setDeletingPartidaId] = useState('');
 
@@ -118,6 +118,7 @@ export function ProyectoRentabilidadView({ open, onClose, proyectoId, proyectoNo
   const openNewPartida = () => {
     setEditPartidaMode(false);
     resetPartidaForm();
+    setInitialSnapshot(null);
     setDialogPartidaOpen(true);
   };
 
@@ -127,6 +128,7 @@ export function ProyectoRentabilidadView({ open, onClose, proyectoId, proyectoNo
     setConcepto(p.concepto);
     setCategoria(p.categoria);
     setMontoPresupuestado(p.montoPresupuestado.toString());
+    setInitialSnapshot({ concepto: p.concepto, categoria: p.categoria, montoPresupuestado: p.montoPresupuestado.toString() });
     setDialogPartidaOpen(true);
   };
 
@@ -180,9 +182,10 @@ export function ProyectoRentabilidadView({ open, onClose, proyectoId, proyectoNo
     }
   };
 
+  const hasChanges = useDirty({ concepto, categoria, montoPresupuestado }, initialSnapshot);
   useDialogHotkeys({
     open: dialogPartidaOpen,
-    disabled: !concepto.trim(),
+    disabled: !concepto.trim() || (editPartidaMode && !hasChanges),
     cancelDisabled: savingPartida,
     onConfirm: guardarPartida,
     onCancel: () => setDialogPartidaOpen(false),
@@ -264,19 +267,18 @@ export function ProyectoRentabilidadView({ open, onClose, proyectoId, proyectoNo
               </Button>
             </Box>
 
-            <TableContainer component={Paper} variant="outlined" sx={{ mb: 2 }}>
-              <Table size="small">
-                <TableHead>
-                  <TableRow>
-                    <TableCell sx={{ fontWeight: 600 }}>Concepto</TableCell>
-                    <TableCell sx={{ fontWeight: 600 }}>Categoría</TableCell>
-                    <TableCell sx={{ fontWeight: 600 }} align="right">Presupuesto</TableCell>
-                    <TableCell sx={{ fontWeight: 600 }} align="right">Real</TableCell>
-                    <TableCell sx={{ fontWeight: 600 }} align="right">Diferencia</TableCell>
-                    <TableCell sx={{ fontWeight: 600 }} align="right">Acciones</TableCell>
-                  </TableRow>
-                </TableHead>
-                <TableBody>
+            <BusinessTable
+              headers={[
+                { label: 'Concepto' },
+                { label: 'Categoría' },
+                { label: 'Presupuesto', align: 'right' },
+                { label: 'Real', align: 'right' },
+                { label: 'Diferencia', align: 'right' },
+                { label: 'Acciones', align: 'right' },
+              ]}
+              sx={{ mb: 2 }}
+            >
+              <TableBody>
                   {partidas.length === 0 ? (
                     <TableRow>
                       <TableCell colSpan={6} align="center">Sin partidas registradas</TableCell>
@@ -304,22 +306,19 @@ export function ProyectoRentabilidadView({ open, onClose, proyectoId, proyectoNo
                       </TableRow>
                     ))
                   )}
-                </TableBody>
-              </Table>
-            </TableContainer>
+              </TableBody>
+            </BusinessTable>
 
             <Typography variant="subtitle1" sx={{ fontWeight: 600, mb: 1 }}>Resumen por categoría</Typography>
-            <TableContainer component={Paper} variant="outlined">
-              <Table size="small">
-                <TableHead>
-                  <TableRow>
-                    <TableCell sx={{ fontWeight: 600 }}>Categoría</TableCell>
-                    <TableCell sx={{ fontWeight: 600 }} align="right">Presupuestado</TableCell>
-                    <TableCell sx={{ fontWeight: 600 }} align="right">Real</TableCell>
-                    <TableCell sx={{ fontWeight: 600 }} align="right">Diferencia</TableCell>
-                  </TableRow>
-                </TableHead>
-                <TableBody>
+            <BusinessTable
+              headers={[
+                { label: 'Categoría' },
+                { label: 'Presupuestado', align: 'right' },
+                { label: 'Real', align: 'right' },
+                { label: 'Diferencia', align: 'right' },
+              ]}
+            >
+              <TableBody>
                   {Array.from(partidasPorCategoria.entries()).map(([cat, vals]) => (
                     <TableRow key={cat}>
                       <TableCell>
@@ -332,9 +331,8 @@ export function ProyectoRentabilidadView({ open, onClose, proyectoId, proyectoNo
                       </TableCell>
                     </TableRow>
                   ))}
-                </TableBody>
-              </Table>
-            </TableContainer>
+              </TableBody>
+            </BusinessTable>
           </Box>
         )}
       </DialogContent>
@@ -342,16 +340,15 @@ export function ProyectoRentabilidadView({ open, onClose, proyectoId, proyectoNo
         <Button onClick={onClose} color="inherit">Cerrar</Button>
       </DialogActions>
 
-      <Dialog open={dialogPartidaOpen} onClose={() => setDialogPartidaOpen(false)} fullWidth maxWidth="xs">
+      <Dialog open={dialogPartidaOpen} onClose={savingPartida ? undefined : () => setDialogPartidaOpen(false)} fullWidth maxWidth="xs">
         <DialogTitle>{editPartidaMode ? 'Editar partida' : 'Nueva partida'}</DialogTitle>
-        <DialogContent>
+        <DialogContent sx={{ gap: 2 }}>
           <TextField
             fullWidth
             label="Concepto"
             size="small"
             value={concepto}
             onChange={(e) => setConcepto(e.target.value)}
-            sx={{ mb: 1.5, mt: 1 }}
           />
           <TextField
             select
@@ -360,7 +357,6 @@ export function ProyectoRentabilidadView({ open, onClose, proyectoId, proyectoNo
             size="small"
             value={categoria}
             onChange={(e) => setCategoria(e.target.value)}
-            sx={{ mb: 1.5 }}
           >
             {categorias.map((c) => (
               <MenuItem key={c.value} value={c.value}>{c.label}</MenuItem>

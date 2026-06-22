@@ -6,8 +6,11 @@ export interface ProductoInventario {
   claveProducto: string;
   descripcion: string;
   marca: string;
+  marcaId: string;
   categoria: string;
+  categoriaId: string;
   unidad: string;
+  unidadId: string;
   precioCosto: number;
   precioVenta: number;
   satClaveProdServ: string;
@@ -22,21 +25,28 @@ export interface ProductoInventario {
   promocionId?: string | null;
   promoTipoDescuento?: string | null;
   promoValor?: number | null;
-  precio1?: number;
-  precio2?: number;
-  precio3?: number;
-  precio4?: number;
+  precioMedioMayoreoConIva?: number;
+  precioMayoreoConIva?: number;
+  precioDistribuidorConIva?: number;
   mayoreoApartir?: number;
+  cajaInner?: number;
+  cajaMaster?: number;
   aGranel?: boolean;
   noEnCatalogo?: boolean;
   ventasNegativas?: boolean;
   requiereTrazabilidad?: boolean;
   caducidad?: string | null;
-  fotos?: string;
   descripcionCatalogo?: string;
   precioContratista?: number;
   precioConstructor?: number;
   precioEmpresa?: number;
+  tieneCaducidad?: boolean;
+  ultimaFechaIngreso?: string | null;
+  fechaCaducidad?: string | null;
+  esAltaRotacion?: boolean;
+  pesoKg?: number;
+  volumenCm3?: number;
+  margenMercado?: string;
 }
 
 export interface ProductoPayload {
@@ -47,27 +57,34 @@ export interface ProductoPayload {
   claveProducto: string;
   descripcion: string;
   marca: string;
+  marcaId: string;
   categoria: string;
+  categoriaId: string;
   unidad: string;
+  unidadId: string;
   precioCosto: number;
   precioVenta: number;
   satClaveProdServ: string;
   satClaveUnidad: string;
-  precio1?: number;
-  precio2?: number;
-  precio3?: number;
-  precio4?: number;
+  precioMedioMayoreoConIva?: number;
+  precioMayoreoConIva?: number;
+  precioDistribuidorConIva?: number;
   mayoreoApartir?: number;
+  cajaInner?: number;
+  cajaMaster?: number;
   aGranel?: boolean;
   noEnCatalogo?: boolean;
   ventasNegativas?: boolean;
   requiereTrazabilidad?: boolean;
   caducidad?: string | null;
-  fotos?: string;
   descripcionCatalogo?: string;
   precioContratista?: number;
   precioConstructor?: number;
   precioEmpresa?: number;
+  esAltaRotacion?: boolean;
+  pesoKg?: number;
+  volumenCm3?: number;
+  margenMercado?: string;
 }
 export type ProductoCatalogo = ProductoPayload;
 
@@ -90,6 +107,9 @@ export interface InventarioSucursalPayload {
   precioContratista?: number;
   precioConstructor?: number;
   precioEmpresa?: number;
+  tieneCaducidad?: boolean;
+  ultimaFechaIngreso?: string | null;
+  fechaCaducidad?: string | null;
 }
 
 export interface Proveedor {
@@ -122,6 +142,9 @@ export interface CompraDetallePayload {
   productoId: string;
   cantidad: number;
   precioCostoPactado: number;
+  tieneCaducidad?: boolean;
+  ultimaFechaIngreso?: string | null;
+  fechaCaducidad?: string | null;
 }
 
 export interface RegistrarCompraPayload {
@@ -132,6 +155,7 @@ export interface RegistrarCompraPayload {
   condicionPago?: string;
   detalles: CompraDetallePayload[];
   proyectoId?: string;
+  fechaVencimientoPersonalizada?: string;
 }
 
 export interface VentaDetallePayload {
@@ -164,6 +188,9 @@ export interface RegistrarVentaPayload {
 export interface Cliente {
   id: string;
   nombre: string;
+  nombres: string;
+  apellidoPaterno: string;
+  apellidoMaterno: string;
   telefono: string;
   direccion: string;
   limiteCredito: number;

@@ -16,6 +16,10 @@ import './App.css';
 function AppThemeProvider({ children }: { children: React.ReactNode }) {
   const [mode, setMode] = React.useState<PaletteMode>('light');
 
+  React.useEffect(() => {
+    document.documentElement.setAttribute('data-theme', mode);
+  }, [mode]);
+
   const colorMode = React.useMemo(
     () => ({
       toggleColorMode: () => {

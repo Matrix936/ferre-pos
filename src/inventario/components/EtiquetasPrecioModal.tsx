@@ -20,7 +20,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { useConfig } from '../../config/context/ConfigContext';
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
-import { dialogActionsSx, dialogContentSx } from '../../shared/ui/patterns';
+
 import { ProductoInventario } from '../types';
 
 interface EtiquetasPrecioModalProps {
@@ -104,9 +104,10 @@ function EtiquetaPreview({
         width: 290,
         height: 160,
         p: 1.25,
-        bgcolor: '#fff',
-        color: '#111',
-        border: '1px solid #d0d5dd',
+        bgcolor: 'background.paper',
+        color: 'text.primary',
+        border: '1px solid',
+        borderColor: 'divider',
         borderRadius: 1,
         display: 'flex',
         flexDirection: 'column',
@@ -222,9 +223,9 @@ export function EtiquetasPrecioModal({ open, productos, onClose }: EtiquetasPrec
 
   return (
     <Dialog open={open} onClose={onClose} maxWidth="md" fullWidth>
-      <DialogTitle sx={{ fontWeight: 700 }}>Etiquetas de precio</DialogTitle>
+      <DialogTitle>Etiquetas de precio</DialogTitle>
       <Divider />
-      <DialogContent sx={dialogContentSx}>
+      <DialogContent>
         {printError && <Alert severity="error" sx={{ mb: 2 }}>{printError}</Alert>}
         {productoPreview && (
           <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: '280px 1fr' }, gap: 3, alignItems: 'start' }}>
@@ -260,7 +261,7 @@ export function EtiquetasPrecioModal({ open, productos, onClose }: EtiquetasPrec
           </Box>
         )}
       </DialogContent>
-      <DialogActions sx={{ ...dialogActionsSx, p: 3, pt: 1 }}>
+        <DialogActions sx={{ p: 3, pt: 1 }}>
         <Button onClick={onClose} disabled={printing}>Cancelar</Button>
         <AsyncButton
           variant="contained"

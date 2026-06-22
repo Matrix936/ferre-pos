@@ -4,17 +4,13 @@ import { invoke } from '@tauri-apps/api/core';
 import {
   Box,
   Button,
-  Card,
-  CardContent,
   CircularProgress,
   Alert,
   MenuItem,
   Paper,
   Chip,
-  Table,
   TableBody,
   TableCell,
-  TableHead,
   TableRow,
   TextField,
   Typography,
@@ -23,6 +19,7 @@ import { ShoppingCart as ReabastecerIcon } from '@mui/icons-material';
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { SimpleBarChart, SimpleDonutChart } from '../../shared/components/LazySimpleCharts';
+import { BusinessTable } from '../../shared/components/BusinessTable';
 import { TablePager } from '../../shared/components/TablePager';
 
 interface DashboardStats {
@@ -41,6 +38,7 @@ interface ProductoBajoStock {
   sucursalNombre: string;
   stock: number;
   stockMinimo: number;
+  unidad: string;
 }
 
 interface ProductosBajoStockPage {
@@ -108,44 +106,54 @@ export function DashboardView() {
 
   const filtro = useMemo(
     () => ({
-      sucursalId: selectedSucursalId || undefined,
+      sucursalId: isSuperAdmin ? selectedSucursalId || undefined : user?.sucursalId || undefined,
       fechaInicio: fechaInicio ? `${fechaInicio}T00:00:00.000Z` : undefined,
       fechaFin: fechaFin ? `${fechaFin}T23:59:59.999Z` : undefined,
     }),
-    [selectedSucursalId, fechaInicio, fechaFin],
+    [selectedSucursalId, fechaInicio, fechaFin, isSuperAdmin, user?.sucursalId],
   );
 
-  const fetchData = async () => {
-    setLoading(true);
-    setError('');
-    try {
-      const [statsData, lowStockData, topData, inventarioData, financieroData] = await Promise.all([
-        invoke<DashboardStats>('get_dashboard_stats', { filtro }),
-        invoke<ProductosBajoStockPage>('get_productos_bajo_stock_page', {
-          sucursalId: filtro.sucursalId,
-          page: bajoStockPage,
-          pageSize: bajoStockPageSize,
-        }),
-        invoke<ProductoMasVendido[]>('get_productos_mas_vendidos', { filtro }),
-        invoke<IndicadorInventarioResumen>('get_indicador_inventario', { filtro }),
-        invoke<IndicadorFinancieroResumen>('get_indicador_financiero', { filtro }),
-      ]);
-      setStats(statsData);
-      setBajoStock(lowStockData.rows);
-      setBajoStockTotalRows(lowStockData.total);
-      setTopVendidos(topData);
-      setInventario(inventarioData);
-      setFinanciero(financieroData);
-    } catch (err) {
-      setError(String(err));
-    } finally {
-      setLoading(false);
-    }
-  };
+  useEffect(() => {
+    setBajoStockPage(0);
+  }, [selectedSucursalId, fechaInicio, fechaFin]);
 
   useEffect(() => {
     if (!canViewDashboard) return;
-    fetchData();
+    let active = true;
+    setLoading(true);
+    setError('');
+
+    Promise.all([
+      invoke<DashboardStats>('get_dashboard_stats', { filtro }),
+      invoke<ProductosBajoStockPage>('get_productos_bajo_stock_page', {
+        sucursalId: filtro.sucursalId,
+        page: bajoStockPage,
+        pageSize: bajoStockPageSize,
+      }),
+      invoke<ProductoMasVendido[]>('get_productos_mas_vendidos', { filtro }),
+      invoke<IndicadorInventarioResumen>('get_indicador_inventario', { filtro }),
+      invoke<IndicadorFinancieroResumen>('get_indicador_financiero', { filtro }),
+    ])
+      .then(([statsData, lowStockData, topData, inventarioData, financieroData]) => {
+        if (!active) return;
+        setStats(statsData);
+        setBajoStock(lowStockData.rows);
+        setBajoStockTotalRows(lowStockData.total);
+        setTopVendidos(topData);
+        setInventario(inventarioData);
+        setFinanciero(financieroData);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setError(String(err));
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
   }, [canViewDashboard, filtro, bajoStockPage, bajoStockPageSize]);
 
   const bajoStockTotalPages = Math.max(1, Math.ceil(bajoStockTotalRows / bajoStockPageSize));
@@ -288,31 +296,34 @@ export function DashboardView() {
         </Box>
       </Paper>
 
-      <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', lg: '1.2fr 1fr' } }}>
-        <Paper elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider', overflow: 'hidden' }}>
-          <Box sx={{ p: 2, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>Productos Bajo Stock</Typography>
+      <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', lg: '1.2fr 0.8fr' } }}>
+        <Box sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider', overflow: 'hidden', bgcolor: 'background.paper' }}>
+          <Box sx={{ p: 2, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 2, flexWrap: 'wrap' }}>
+            <Box>
+              <Typography variant="subtitle1" sx={{ fontWeight: 800 }}>Productos bajo stock</Typography>
+              <Typography variant="body2" color="text.secondary">Alertas activas por inventario mínimo</Typography>
+            </Box>
             <Button size="small" variant="contained" startIcon={<ReabastecerIcon />} onClick={() => navigate('/compras')}>
               Reabastecer
             </Button>
           </Box>
-          <Table size="small" sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
-            <TableHead>
-              <TableRow>
-                <TableCell>Producto</TableCell>
-                <TableCell>Marca</TableCell>
-                <TableCell>Sucursal</TableCell>
-                <TableCell align="right">Stock</TableCell>
-                <TableCell align="right">Mín.</TableCell>
-              </TableRow>
-            </TableHead>
+          <BusinessTable
+            headers={[
+              { label: 'Producto' },
+              { label: 'Marca' },
+              { label: 'Sucursal' },
+              { label: 'Stock', align: 'right' },
+              { label: 'Mín.', align: 'right' },
+            ]}
+            sx={{ borderTop: '1px solid', borderColor: 'divider' }}
+          >
             <TableBody>
               {bajoStock.map((item) => (
                 <TableRow key={`${item.productoId}-${item.sucursalId}`} hover>
                   <TableCell>{item.descripcion}</TableCell>
                   <TableCell>{item.marca || '-'}</TableCell>
                   <TableCell>{item.sucursalNombre}</TableCell>
-                  <TableCell align="right">{item.stock}</TableCell>
+                  <TableCell align="right">{item.stock} {item.unidad}</TableCell>
                   <TableCell align="right">{item.stockMinimo}</TableCell>
                 </TableRow>
               ))}
@@ -324,7 +335,7 @@ export function DashboardView() {
                 </TableRow>
               )}
             </TableBody>
-          </Table>
+          </BusinessTable>
           <TablePager
             page={bajoStockPage}
             pageSize={bajoStockPageSize}
@@ -339,13 +350,23 @@ export function DashboardView() {
             onPageSizeChange={setBajoStockPageSize}
             rowLabel="alertas"
           />
-        </Paper>
+        </Box>
 
         <Paper elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider', overflow: 'hidden' }}>
+          <Box sx={{ p: 2, borderBottom: '1px solid', borderColor: 'divider' }}>
+            <Typography variant="subtitle1" sx={{ fontWeight: 800 }}>Top 5 más vendidos</Typography>
+            <Typography variant="body2" color="text.secondary">Movimiento principal del periodo actual</Typography>
+          </Box>
           <Box sx={{ p: 2 }}>
-            <Typography variant="subtitle1" sx={{ fontWeight: 700, mb: 1 }}>Top 5 Más Vendidos</Typography>
             {topVendidos.map((item, index) => (
-              <Box key={item.productoId} sx={{ py: 1.2, borderBottom: index < topVendidos.length - 1 ? '1px solid' : 'none', borderColor: 'divider' }}>
+              <Box
+                key={item.productoId}
+                sx={{
+                  py: 1.2,
+                  borderBottom: index < topVendidos.length - 1 ? '1px solid' : 'none',
+                  borderColor: 'divider',
+                }}
+              >
                 <Typography variant="body2" sx={{ fontWeight: 600 }}>{item.descripcion}</Typography>
                 <Typography variant="caption" color="text.secondary">
                   {item.marca || 'Sin marca'} · {item.unidadesVendidas} unidades
@@ -377,12 +398,12 @@ function ExecutiveCard({
   onClick: () => void;
 }) {
   return (
-    <Card
-      elevation={0}
+    <Paper
       onClick={onClick}
       sx={{
         border: '1px solid',
         borderColor: 'divider',
+        borderRadius: 2,
         cursor: 'pointer',
         transition: 'transform 160ms ease, border-color 160ms ease, background-color 160ms ease',
         '&:hover': {
@@ -392,7 +413,7 @@ function ExecutiveCard({
         },
       }}
     >
-      <CardContent>
+      <Box sx={{ p: 2 }}>
         <Typography color="text.secondary" variant="subtitle2" sx={{ fontWeight: 800 }}>
           {label}
         </Typography>
@@ -402,7 +423,7 @@ function ExecutiveCard({
         <Typography variant="caption" color="text.secondary">
           {helper}
         </Typography>
-      </CardContent>
-    </Card>
+      </Box>
+    </Paper>
   );
 }

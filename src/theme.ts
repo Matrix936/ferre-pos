@@ -10,10 +10,30 @@ export const createAppTheme = (mode: PaletteMode) => createTheme({
   palette: {
     mode,
     primary: {
-      main: '#1a73e8', // Google Blue
+      main: '#1a73e8',
     },
     secondary: {
-      main: '#ea4335', // Google Red
+      main: '#ea4335',
+    },
+    error: {
+      main: '#d32f2f',
+      light: '#ef5350',
+      dark: '#c62828',
+    },
+    warning: {
+      main: '#ed6c02',
+      light: '#ff9800',
+      dark: '#e65100',
+    },
+    info: {
+      main: '#0288d1',
+      light: '#03a9f4',
+      dark: '#01579b',
+    },
+    success: {
+      main: '#2e7d32',
+      light: '#4caf50',
+      dark: '#1b5e20',
     },
     background: {
       default: mode === 'light' ? '#f8f9fa' : '#121212',
@@ -27,12 +47,27 @@ export const createAppTheme = (mode: PaletteMode) => createTheme({
       'Arial',
       'sans-serif',
     ].join(','),
+    h3: { fontWeight: 800 },
+    h4: { fontWeight: 900 },
+    h5: { fontWeight: 700, fontSize: '1.5rem' },
+    h6: { fontWeight: 600, fontSize: '1.25rem' },
+    subtitle1: { fontWeight: 700 },
+    subtitle2: { fontWeight: 600 },
+    caption: { fontWeight: 500 },
+    h1: { fontWeight: 900, fontSize: '3.75rem' },
+    h2: { fontWeight: 800, fontSize: '2.5rem' },
+    body1: { fontWeight: 400, fontSize: '1rem' },
+    body2: { fontWeight: 400, fontSize: '0.875rem' },
+    button: { fontWeight: 500, fontSize: '0.875rem' },
   },
   components: {
     MuiButton: {
+      defaultProps: {
+        disableElevation: true,
+      },
       styleOverrides: {
         root: {
-          textTransform: 'none', // Modern Google apps prefer no uppercase
+          textTransform: 'none',
           borderRadius: '8px',
           fontWeight: 500,
         },
@@ -49,6 +84,12 @@ export const createAppTheme = (mode: PaletteMode) => createTheme({
     MuiTextField: {
       defaultProps: {
         variant: 'outlined',
+        size: 'small',
+      },
+    },
+    MuiAutocomplete: {
+      defaultProps: {
+        size: 'small',
       },
     },
     MuiAlert: {
@@ -101,6 +142,26 @@ export const createAppTheme = (mode: PaletteMode) => createTheme({
         },
       },
     },
+    MuiTable: {
+      defaultProps: {
+        size: 'small',
+      },
+      styleOverrides: {
+        root: {
+          '& th, & td': {
+            textAlign: 'center',
+            verticalAlign: 'middle',
+          },
+        },
+      },
+    },
+    MuiTableHead: {
+      styleOverrides: {
+        root: ({ theme }) => ({
+          backgroundColor: theme.palette.background.default,
+        }),
+      },
+    },
     MuiTableCell: {
       defaultProps: {
         align: 'center',
@@ -120,6 +181,48 @@ export const createAppTheme = (mode: PaletteMode) => createTheme({
         head: {
           fontWeight: 700,
           whiteSpace: 'nowrap',
+        },
+      },
+    },
+    MuiDialog: {
+      styleOverrides: {
+        paper: {
+          borderRadius: 16,
+        },
+      },
+    },
+    MuiDialogTitle: {
+      styleOverrides: {
+        root: {
+          fontWeight: 700,
+          fontSize: '1.25rem',
+        },
+      },
+    },
+    MuiDialogContent: {
+      styleOverrides: {
+        root: {
+          display: 'flex',
+          flexDirection: 'column',
+          paddingTop: '20px !important',
+        },
+      },
+    },
+    MuiDialogActions: {
+      styleOverrides: {
+        root: {
+          padding: 16,
+        },
+      },
+    },
+    MuiCssBaseline: {
+      styleOverrides: {
+        body: {
+          scrollbarWidth: 'thin',
+          scrollbarColor: 'rgba(0,0,0,0.2) transparent',
+        },
+        '& *': {
+          boxSizing: 'border-box',
         },
       },
     },

@@ -3,7 +3,6 @@ import { invoke } from '@tauri-apps/api/core';
 import {
   Box,
   Button,
-  CircularProgress,
   Dialog,
   DialogActions,
   DialogContent,
@@ -18,7 +17,7 @@ import { AsyncButton } from '../../shared/components/AsyncButton';
 import { ConfirmActionDialog } from '../../shared/components/ConfirmActionDialog';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
 import { useFeedback } from '../../shared/hooks/useFeedback';
-import { dialogActionsSx, dialogContentSx } from '../../shared/ui/patterns';
+
 
 interface CajaSesion {
   id: string;
@@ -249,14 +248,15 @@ export function CajaView() {
             sx={{ mb: 2 }}
             slotProps={{ htmlInput: { min: 0, step: '0.01', inputMode: 'decimal' } }}
           />
-          <Button
+          <AsyncButton
             variant="contained"
             onClick={handleAbrirCaja}
-            disabled={loading || !montoInicialValido}
-            startIcon={loading ? <CircularProgress size={18} color="inherit" /> : undefined}
+            disabled={!montoInicialValido}
+            loading={loading}
+            loadingText="Abriendo..."
           >
-            {loading ? 'Abriendo...' : 'Abrir caja'}
-          </Button>
+            Abrir caja
+          </AsyncButton>
         </Paper>
       ) : (
         <>
@@ -304,7 +304,7 @@ export function CajaView() {
 
       <Dialog open={openMovimiento} onClose={loading ? undefined : () => setOpenMovimiento(false)} maxWidth="xs" fullWidth>
         <DialogTitle>{tipoMovimiento === 'INGRESO' ? 'Registrar ingreso' : 'Registrar egreso'}</DialogTitle>
-        <DialogContent sx={dialogContentSx}>
+        <DialogContent>
           <TextField
             label="Monto"
             type="number"
@@ -322,8 +322,8 @@ export function CajaView() {
           />
           <TextField label="Motivo" value={motivoMovimiento} onChange={(e) => setMotivoMovimiento(e.target.value)} />
         </DialogContent>
-        <DialogActions sx={dialogActionsSx}>
-          <Button onClick={() => setOpenMovimiento(false)} disabled={loading}>Cancelar</Button>
+        <DialogActions>
+          <Button onClick={() => setOpenMovimiento(false)} disabled={loading} color="inherit">Cancelar</Button>
           <AsyncButton
             variant="contained"
             onClick={handleGuardarMovimiento}
@@ -362,8 +362,8 @@ export function CajaView() {
             disabled
           />
         </DialogContent>
-        <DialogActions sx={dialogActionsSx}>
-          <Button onClick={() => setOpenCorte(false)} disabled={loading}>Cancelar</Button>
+        <DialogActions>
+          <Button onClick={() => setOpenCorte(false)} disabled={loading} color="inherit">Cancelar</Button>
           <AsyncButton
             variant="contained"
             color="error"

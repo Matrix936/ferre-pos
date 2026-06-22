@@ -7,7 +7,6 @@ import {
   Button,
   Checkbox,
   Chip,
-  CircularProgress,
   Dialog,
   DialogActions,
   DialogContent,
@@ -16,13 +15,9 @@ import {
   FormControlLabel,
   InputAdornment,
   MenuItem,
-  Paper,
   Stack,
-  Table,
   TableBody,
   TableCell,
-  TableContainer,
-  TableHead,
   TableRow,
   TextField,
   Typography,
@@ -35,13 +30,15 @@ import {
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { AsyncButton } from '../../shared/components/AsyncButton';
+import { BusinessTable } from '../../shared/components/BusinessTable';
 import { ConfirmActionDialog } from '../../shared/components/ConfirmActionDialog';
 import { TablePager } from '../../shared/components/TablePager';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
+import { useDirty } from '../../shared/hooks/useDirty';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
-import { dialogActionsSx, dialogContentSx } from '../../shared/ui/patterns';
+
 
 type TipoDescuento = 'PORCENTAJE' | 'MONTO_FIJO';
 type TipoAlcance = '' | 'PRODUCTO' | 'CATEGORIA' | 'MARCA';
@@ -69,6 +66,9 @@ interface ProductoPromocionPrecio {
   marca: string;
   categoria: string;
   unidad: string;
+  marcaId: string;
+  categoriaId: string;
+  unidadId: string;
   precioCosto: number;
   precioVenta: number;
   precioCostoMin: number;
@@ -115,6 +115,7 @@ export function PromocionesView() {
   const [fechaError, setFechaError] = useState('');
   const [sucursalesError, setSucursalesError] = useState('');
   const [sucursalIds, setSucursalIds] = useState<string[]>([]);
+  const [initialSnapshot, setInitialSnapshot] = useState<{ nombre: string; tipoDescuento: TipoDescuento; valor: string; fechaInicio: string; fechaFin: string; activo: boolean; productoId: string; categoriaId: string; marcaId: string; tipoAlcance: TipoAlcance; sucursalIds: string[] } | null>(null);
   const [deletingId, setDeletingId] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<Promocion | null>(null);
   const dataRequestRef = useRef(0);
@@ -128,12 +129,20 @@ export function PromocionesView() {
   const allSelected = sucursalesDisponibles.length > 0 && sucursalIds.length === sucursalesDisponibles.length;
 
   const categorias = useMemo(
-    () => Array.from(new Set(productos.map((producto) => producto.categoria).filter(Boolean))).sort(),
+    () => {
+      const map = new Map<string, string>();
+      productos.forEach((p) => { if (p.categoriaId && p.categoria) map.set(p.categoriaId, p.categoria); });
+      return Array.from(map.entries()).map(([id, nombre]) => ({ id, nombre })).sort((a, b) => a.nombre.localeCompare(b.nombre));
+    },
     [productos],
   );
 
   const marcas = useMemo(
-    () => Array.from(new Set(productos.map((producto) => producto.marca).filter(Boolean))).sort(),
+    () => {
+      const map = new Map<string, string>();
+      productos.forEach((p) => { if (p.marcaId && p.marca) map.set(p.marcaId, p.marca); });
+      return Array.from(map.entries()).map(([id, nombre]) => ({ id, nombre })).sort((a, b) => a.nombre.localeCompare(b.nombre));
+    },
     [productos],
   );
 
@@ -150,14 +159,14 @@ export function PromocionesView() {
 
   const categoriasOpciones = useMemo(() => {
     const query = categoriaInput.trim().toLowerCase();
-    if (query.length < 2) return categoriaId ? [categoriaId] : [];
-    return categorias.filter((categoria) => categoria.toLowerCase().includes(query)).slice(0, 20);
+    if (query.length < 2) return categoriaId ? categorias.filter((c) => c.id === categoriaId) : [];
+    return categorias.filter((categoria) => categoria.nombre.toLowerCase().includes(query)).slice(0, 20);
   }, [categoriaInput, categoriaId, categorias]);
 
   const marcasOpciones = useMemo(() => {
     const query = marcaInput.trim().toLowerCase();
-    if (query.length < 2) return marcaId ? [marcaId] : [];
-    return marcas.filter((marca) => marca.toLowerCase().includes(query)).slice(0, 20);
+    if (query.length < 2) return marcaId ? marcas.filter((m) => m.id === marcaId) : [];
+    return marcas.filter((marca) => marca.nombre.toLowerCase().includes(query)).slice(0, 20);
   }, [marcaInput, marcaId, marcas]);
 
   const productoSeleccionado = useMemo(
@@ -242,9 +251,9 @@ export function PromocionesView() {
       setProductoId(promo.productoId || '');
       setProductoInput(productos.find((producto) => producto.id === promo.productoId)?.descripcion ?? '');
       setCategoriaId(promo.categoriaId || '');
-      setCategoriaInput(promo.categoriaId || '');
+      setCategoriaInput(productos.find((p) => p.categoriaId === promo.categoriaId)?.categoria ?? promo.categoriaId ?? '');
       setMarcaId(promo.marca || '');
-      setMarcaInput(promo.marca || '');
+      setMarcaInput(productos.find((p) => p.marcaId === promo.marca)?.marca ?? promo.marca ?? '');
       setTipoAlcance(promo.productoId ? 'PRODUCTO' : promo.categoriaId ? 'CATEGORIA' : promo.marca ? 'MARCA' : '');
       setValorError('');
       setAlcanceError('');
@@ -252,9 +261,23 @@ export function PromocionesView() {
       setSucursalesError('');
       setSucursalIds(isSuperAdmin ? promo.sucursalIds : user?.sucursalId ? [user.sucursalId] : []);
       setError('');
+      setInitialSnapshot({
+        nombre: promo.nombre,
+        tipoDescuento: promo.tipoDescuento,
+        valor: String(promo.valor),
+        fechaInicio: toLocalInput(promo.fechaInicio),
+        fechaFin: toLocalInput(promo.fechaFin),
+        activo: promo.activo,
+        productoId: promo.productoId || '',
+        categoriaId: promo.categoriaId || '',
+        marcaId: promo.marca || '',
+        tipoAlcance: promo.productoId ? 'PRODUCTO' : promo.categoriaId ? 'CATEGORIA' : promo.marca ? 'MARCA' : '',
+        sucursalIds: isSuperAdmin ? promo.sucursalIds : user?.sucursalId ? [user.sucursalId] : [],
+      });
       fetchProductosPromociones(isSuperAdmin ? promo.sucursalIds : user?.sucursalId ? [user.sucursalId] : []).catch((err) => setError(String(err)));
     } else {
       resetForm();
+      setInitialSnapshot(null);
       fetchProductosPromociones(isSuperAdmin ? [] : user?.sucursalId ? [user.sucursalId] : []).catch((err) => setError(String(err)));
     }
     setOpen(true);
@@ -411,8 +434,14 @@ export function PromocionesView() {
 
   const getAlcanceLabel = (promo: Promocion) => {
     if (promo.productoId) return getProductoNombre(promo.productoId);
-    if (promo.categoriaId) return `Categoría: ${promo.categoriaId}`;
-    if (promo.marca) return `Marca: ${promo.marca}`;
+    if (promo.categoriaId) {
+      const cat = categorias.find((c) => c.id === promo.categoriaId)?.nombre ?? productos.find((p) => p.categoriaId === promo.categoriaId)?.categoria;
+      return `Categoría: ${cat ?? promo.categoriaId}`;
+    }
+    if (promo.marca) {
+      const m = marcas.find((mar) => mar.id === promo.marca)?.nombre ?? productos.find((p) => p.marcaId === promo.marca)?.marca;
+      return `Marca: ${m ?? promo.marca}`;
+    }
     return 'Sin alcance';
   };
 
@@ -427,7 +456,9 @@ export function PromocionesView() {
   };
 
   const promocionesPager = useLocalPagination(promociones);
-  const saveDisabled = saving || !nombre || !valor || !fechaInicio || !fechaFin || !tipoAlcance || (isSuperAdmin && sucursalIds.length === 0);
+  const isEditingPromotion = promociones.some((promo) => promo.id === currentId);
+  const hasChanges = useDirty({ nombre, tipoDescuento, valor, fechaInicio, fechaFin, activo, productoId, categoriaId, marcaId, tipoAlcance, sucursalIds }, initialSnapshot);
+  const saveDisabled = saving || !nombre || !valor || !fechaInicio || !fechaFin || !tipoAlcance || (isSuperAdmin && sucursalIds.length === 0) || (isEditingPromotion && !hasChanges);
 
   useDialogHotkeys({
     open,
@@ -455,21 +486,18 @@ export function PromocionesView() {
 
       {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
 
-      <Paper elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider', overflow: 'hidden' }}>
-        <TableContainer>
-          <Table sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
-            <TableHead sx={{ bgcolor: 'background.default' }}>
-              <TableRow>
-                <TableCell sx={{ fontWeight: 600 }}>Promoción</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Alcance</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Descuento</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Vigencia</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Estado</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Sucursales</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Acciones</TableCell>
-              </TableRow>
-            </TableHead>
-            <TableBody>
+      <BusinessTable
+        headers={[
+          { label: 'Promoción' },
+          { label: 'Alcance' },
+          { label: 'Descuento' },
+          { label: 'Vigencia' },
+          { label: 'Estado' },
+          { label: 'Sucursales' },
+          { label: 'Acciones' },
+        ]}
+      >
+        <TableBody>
               {promocionesPager.paginatedRows.map((promo) => {
                 const estado = getEstadoPromo(promo);
                 return (
@@ -512,15 +540,17 @@ export function PromocionesView() {
                   </TableCell>
                   <TableCell>
                     <Button size="small" onClick={() => handleOpen(promo)} disabled={Boolean(deletingId)}>Editar</Button>
-                    <Button
+                    <AsyncButton
                       size="small"
                       color="error"
-                      startIcon={deletingId === promo.id ? <CircularProgress size={16} /> : <DeleteIcon />}
+                      startIcon={<DeleteIcon />}
                       onClick={() => setDeleteTarget(promo)}
                       disabled={Boolean(deletingId)}
+                      loading={deletingId === promo.id}
+                      loadingText="Eliminando..."
                     >
-                      {deletingId === promo.id ? 'Eliminando...' : 'Eliminar'}
-                    </Button>
+                      Eliminar
+                    </AsyncButton>
                   </TableCell>
                 </TableRow>
                 );
@@ -532,10 +562,9 @@ export function PromocionesView() {
                   </TableCell>
                 </TableRow>
               )}
-            </TableBody>
-          </Table>
-        </TableContainer>
-        <TablePager
+        </TableBody>
+      </BusinessTable>
+      <TablePager
           page={promocionesPager.page}
           pageSize={promocionesPager.pageSize}
           totalPages={promocionesPager.totalPages}
@@ -549,17 +578,16 @@ export function PromocionesView() {
           onPageSizeChange={promocionesPager.setPageSize}
           rowLabel="promociones"
         />
-      </Paper>
 
       <Dialog open={open} onClose={saving ? undefined : () => setOpen(false)} maxWidth="md" fullWidth>
-        <DialogTitle sx={{ fontWeight: 700, pb: 1 }}>
+        <DialogTitle sx={{ pb: 1 }}>
           {currentId ? 'Promoción' : 'Nueva promoción'}
           <Typography variant="body2" color="text.secondary">
             Define descuento, alcance, vigencia y sucursales.
           </Typography>
         </DialogTitle>
         <Divider />
-        <DialogContent sx={{ ...dialogContentSx, gap: 3 }}>
+        <DialogContent sx={{ gap: 3 }}>
           <Stack spacing={3}>
             <Box>
               <Typography variant="subtitle2" sx={{ fontWeight: 800, mb: 1.5 }}>
@@ -658,7 +686,7 @@ export function PromocionesView() {
                 {tipoAlcance === 'CATEGORIA' && (
                   <Autocomplete
                     options={categoriasOpciones}
-                    value={categoriaId || null}
+                    value={categorias.find((c) => c.id === categoriaId) ?? null}
                     inputValue={categoriaInput}
                     onInputChange={(_, value, reason) => {
                       setCategoriaInput(value);
@@ -666,10 +694,12 @@ export function PromocionesView() {
                       setAlcanceError('');
                     }}
                     onChange={(_, value) => {
-                      setCategoriaId(value ?? '');
-                      setCategoriaInput(value ?? '');
+                      setCategoriaId(value?.id ?? '');
+                      setCategoriaInput(value?.nombre ?? '');
                       setAlcanceError('');
                     }}
+                    getOptionLabel={(option) => option.nombre}
+                    isOptionEqualToValue={(option, value) => option.id === value.id}
                     filterOptions={(options) => options}
                     noOptionsText="Escribe al menos 2 letras para buscar categoría"
                     renderInput={(params) => <TextField {...params} label="Categoría" error={Boolean(alcanceError)} helperText={alcanceError} />}
@@ -679,7 +709,7 @@ export function PromocionesView() {
                 {tipoAlcance === 'MARCA' && (
                   <Autocomplete
                     options={marcasOpciones}
-                    value={marcaId || null}
+                    value={marcas.find((m) => m.id === marcaId) ?? null}
                     inputValue={marcaInput}
                     onInputChange={(_, value, reason) => {
                       setMarcaInput(value);
@@ -687,10 +717,12 @@ export function PromocionesView() {
                       setAlcanceError('');
                     }}
                     onChange={(_, value) => {
-                      setMarcaId(value ?? '');
-                      setMarcaInput(value ?? '');
+                      setMarcaId(value?.id ?? '');
+                      setMarcaInput(value?.nombre ?? '');
                       setAlcanceError('');
                     }}
+                    getOptionLabel={(option) => option.nombre}
+                    isOptionEqualToValue={(option, value) => option.id === value.id}
                     filterOptions={(options) => options}
                     noOptionsText="Escribe al menos 2 letras para buscar marca"
                     renderInput={(params) => <TextField {...params} label="Marca" error={Boolean(alcanceError)} helperText={alcanceError} />}
@@ -738,9 +770,9 @@ export function PromocionesView() {
               Sucursales
             </Typography>
             {sucursalesError && (
-              <Typography variant="body2" color="error" sx={{ mb: 1 }}>
+              <Alert severity="error" sx={{ mb: 1 }}>
                 {sucursalesError}
-              </Typography>
+              </Alert>
             )}
             {isSuperAdmin && (
               <FormControlLabel
@@ -769,7 +801,7 @@ export function PromocionesView() {
           </Box>
           </Stack>
         </DialogContent>
-        <DialogActions sx={{ ...dialogActionsSx, p: 3, pt: 1 }}>
+        <DialogActions sx={{ p: 3, pt: 1 }}>
           <Button onClick={() => setOpen(false)} disabled={saving}>Cancelar</Button>
           <AsyncButton
             variant="contained"

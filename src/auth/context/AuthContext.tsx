@@ -65,7 +65,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const logout = useCallback(async () => {
     sessionRequestIdRef.current += 1;
-    await invoke('cerrar_sesion_local');
+    try {
+      await invoke('cerrar_sesion_local');
+    } catch (error) {
+      console.error('Error al cerrar sesión local:', error);
+    }
 
     try {
       const maybeSupabase = (globalThis as { supabase?: { auth?: { signOut?: () => Promise<unknown> } } }).supabase;

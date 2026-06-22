@@ -1,38 +1,42 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { invoke } from '@tauri-apps/api/core';
 import {
   Alert,
   Box,
   Button,
   Checkbox,
+  Chip,
   Dialog,
   DialogActions,
   DialogContent,
   DialogTitle,
+  FormControlLabel,
+  IconButton,
   MenuItem,
   Paper,
-  Table,
   TableBody,
   TableCell,
-  TableContainer,
-  TableHead,
   TableRow,
   TextField,
   Typography,
 } from '@mui/material';
-import { Print as PrintIcon } from '@mui/icons-material';
+import { BookmarkBorder as BookmarkBorderIcon, Delete as DeleteIcon, Print as PrintIcon } from '@mui/icons-material';
 import { RoleGuard } from '../../auth/components/RoleGuard';
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { useConfig } from '../../config/context/ConfigContext';
 import { AsyncButton } from '../../shared/components/AsyncButton';
+import { BusinessTable } from '../../shared/components/BusinessTable';
 import { TablePager } from '../../shared/components/TablePager';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
 import { useDebouncedValue } from '../../shared/hooks/useDebouncedValue';
 import { useFeedback } from '../../shared/hooks/useFeedback';
-import { dialogActionsSx, dialogContentSx } from '../../shared/ui/patterns';
+
 import { TicketPreview } from './TicketPreview';
 import { buildEscposLogoRaster } from '../utils/escposLogo';
+import { HistorialDevolucionesModal } from './HistorialDevolucionesModal';
+import { HistorialCotizacionesModal } from './HistorialCotizacionesModal';
 
 interface HistorialVenta {
   id: string;
@@ -58,6 +62,7 @@ interface HistorialVentaDetalle {
   marca: string;
   cantidad: number;
   precioVentaPactado: number;
+  cantidadDevuelta?: number;
 }
 
 interface DevolucionFormRow {
@@ -68,6 +73,7 @@ interface DevolucionFormRow {
   precioVentaPactado: number;
   cantidad: string;
   reintegrarStock: boolean;
+  motivo: string;
 }
 
 interface EmpresaConfigFiscal {
@@ -97,11 +103,72 @@ const toCents = (value: number) => Math.round((Number.isFinite(value) ? value : 
 const fromCents = (value: number) => value / 100;
 const roundMoney = (value: number) => fromCents(toCents(value));
 
+interface ApartadoResumen {
+  id: string;
+  clienteNombre: string;
+  sucursalNombre: string;
+  usuarioNombre: string;
+  fecha: string;
+  fechaVencimiento: string | null;
+  total: number;
+  anticipoTotal: number;
+  saldoPendiente: number;
+  estado: string;
+}
+
+const statusChipColor = (estado: string): 'default' | 'success' | 'warning' | 'error' | 'info' => {
+  switch (estado) {
+    case 'ABIERTO': return 'warning';
+    case 'LIQUIDADO': return 'success';
+    case 'CANCELADO': return 'error';
+    default: return 'default';
+  }
+};
+
+const money = new Intl.NumberFormat('es-MX', { style: 'currency', currency: 'MXN' });
+const fmt = (v: number) => money.format(Number.isFinite(v) ? v : 0);
+
+function HistorialApartadosList() {
+  const [apartados, setApartados] = useState<ApartadoResumen[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    invoke<ApartadoResumen[]>('get_apartados')
+      .then((data) => { if (active) setApartados(data); })
+      .catch(() => {})
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, []);
+
+  if (loading) return <Typography color="text.secondary">Cargando...</Typography>;
+  if (apartados.length === 0) return <Typography color="text.secondary">No hay apartados registrados.</Typography>;
+
+  return (
+    <Box sx={{ maxHeight: 400, overflow: 'auto' }}>
+      {apartados.map((a) => (
+        <Paper key={a.id} sx={{ p: 1.5, mb: 1, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 1 }}>
+          <Box sx={{ flex: 1 }}>
+            <Typography variant="body2" sx={{ fontWeight: 600 }}>{a.clienteNombre || 'Mostrador'}</Typography>
+            <Typography variant="caption" color="text.secondary">
+              {new Date(a.fecha).toLocaleDateString()} — {fmt(a.total)}
+              {a.saldoPendiente > 0 ? ` — Saldo: ${fmt(a.saldoPendiente)}` : ''}
+            </Typography>
+          </Box>
+          <Chip label={a.estado} size="small" color={statusChipColor(a.estado)} />
+        </Paper>
+      ))}
+    </Box>
+  );
+}
+
 export function HistorialVentasView() {
   const { user } = useAuth();
   const { sucursales, usuarios } = useCatalogos();
   const { logo } = useConfig();
   const { showFeedback } = useFeedback();
+  const navigate = useNavigate();
   const isSuperAdmin = user?.role === 'SUPERADMIN';
   const [ventas, setVentas] = useState<HistorialVenta[]>([]);
   const [fechaInicio, setFechaInicio] = useState('');
@@ -120,13 +187,13 @@ export function HistorialVentasView() {
   const [detailError, setDetailError] = useState('');
   const [openDevolucionDialog, setOpenDevolucionDialog] = useState(false);
   const [devolucionRows, setDevolucionRows] = useState<DevolucionFormRow[]>([]);
-  const [motivoDevolucion, setMotivoDevolucion] = useState('');
   const [claveDevolucion, setClaveDevolucion] = useState('');
   const [loadingDevolucion, setLoadingDevolucion] = useState(false);
-  const [openGarantiaDialog, setOpenGarantiaDialog] = useState(false);
-  const [garantiaDetalleId, setGarantiaDetalleId] = useState('');
-  const [motivoGarantia, setMotivoGarantia] = useState('');
-  const [loadingGarantia, setLoadingGarantia] = useState(false);
+  const [openHistorialDevoluciones, setOpenHistorialDevoluciones] = useState(false);
+  const [openCotizaciones, setOpenCotizaciones] = useState(false);
+  const [openApartados, setOpenApartados] = useState(false);
+  const [openConfirmarDevolucion, setOpenConfirmarDevolucion] = useState(false);
+  const [busquedaDevolucion, setBusquedaDevolucion] = useState('');
   const [empresaConfig, setEmpresaConfig] = useState<EmpresaConfigFiscal | null>(null);
   const [mostrarSubtotalIva, setMostrarSubtotalIva] = useState(true);
   const [page, setPage] = useState(0);
@@ -197,7 +264,7 @@ export function HistorialVentasView() {
   };
 
   const handleCloseDetalle = () => {
-    if (printing || loadingCancel || loadingDevolucion || loadingGarantia) return;
+    if (printing || loadingCancel || loadingDevolucion) return;
     detalleRequestRef.current += 1;
     setSelectedVenta(null);
     setDetalle([]);
@@ -251,6 +318,7 @@ export function HistorialVentasView() {
           mostrarSubtotalIva,
         },
       });
+      showFeedback('Ticket reimpreso correctamente.');
     } catch (error) {
       setDetailError(`Error al reimprimir ticket: ${error}`);
     } finally {
@@ -318,9 +386,10 @@ export function HistorialVentasView() {
         precioVentaPactado: item.precioVentaPactado,
         cantidad: '',
         reintegrarStock: true,
+        motivo: '',
       })),
     );
-    setMotivoDevolucion('');
+    setBusquedaDevolucion('');
     setClaveDevolucion('');
     setOpenDevolucionDialog(true);
   };
@@ -338,10 +407,30 @@ export function HistorialVentasView() {
   );
   const devolucionDisabled =
     loadingDevolucion ||
-    !motivoDevolucion.trim() ||
-    !claveDevolucion.trim() ||
     devolucionSeleccionada.length === 0 ||
-    devolucionSeleccionada.some((row) => row.cantidadNumber > row.cantidadVendida);
+    devolucionSeleccionada.some((row) => row.cantidadNumber > row.cantidadVendida) ||
+    devolucionSeleccionada.some((row) => !row.motivo.trim());
+
+  const addedDetalleIds = useMemo(() => new Set(devolucionRows.filter((r) => Number(r.cantidad || 0) > 0).map((r) => r.detalleVentaId)), [devolucionRows]);
+
+  const busquedaExcede = devolucionSeleccionada.some((row) => row.cantidadNumber > row.cantidadVendida);
+
+  const addDevolucionRow = (detalleVentaId: string) => {
+    setDevolucionRows((prev) => prev.map((row) =>
+      row.detalleVentaId === detalleVentaId ? { ...row, cantidad: String(row.cantidadVendida) } : row
+    ));
+  };
+
+  const removeDevolucionRow = (detalleVentaId: string) => {
+    setDevolucionRows((prev) => prev.map((row) =>
+      row.detalleVentaId === detalleVentaId ? { ...row, cantidad: '', motivo: '' } : row
+    ));
+  };
+
+  const handleOpenConfirmarDevolucion = () => {
+    setClaveDevolucion('');
+    setOpenConfirmarDevolucion(true);
+  };
 
   const handleRegistrarDevolucion = async () => {
     if (!selectedVenta || !user || devolucionDisabled) return;
@@ -355,7 +444,7 @@ export function HistorialVentasView() {
           usuarioSolicitoId: user.id,
           usuarioAutorizoId: user.id,
           usuarioAutorizoClave: claveDevolucion.trim(),
-          motivo: motivoDevolucion.trim(),
+          motivo: devolucionSeleccionada.map((r) => r.motivo).filter(Boolean).join('; ') || 'Devolución de productos',
           fecha: new Date().toISOString(),
           detalles: devolucionSeleccionada.map((row) => ({
             id: crypto.randomUUID(),
@@ -363,50 +452,18 @@ export function HistorialVentasView() {
             productoId: row.productoId,
             cantidad: row.cantidadNumber,
             reintegrarStock: row.reintegrarStock,
+            motivo: row.motivo,
           })),
         },
       });
       setOpenDevolucionDialog(false);
+      setOpenConfirmarDevolucion(false);
+      if (selectedVenta) openDetalle(selectedVenta);
       showFeedback('Devolución registrada correctamente.');
     } catch (error) {
       showFeedback(`Error al registrar devolución: ${error}`, 'error');
     } finally {
       setLoadingDevolucion(false);
-    }
-  };
-
-  const openGarantia = () => {
-    if (detalle.length === 0) return;
-    setGarantiaDetalleId(detalle[0]?.id ?? '');
-    setMotivoGarantia('');
-    setOpenGarantiaDialog(true);
-  };
-
-  const garantiaDisabled = loadingGarantia || !garantiaDetalleId || !motivoGarantia.trim();
-
-  const handleRegistrarGarantia = async () => {
-    if (!selectedVenta || !user || garantiaDisabled) return;
-    const detalleSeleccionado = detalle.find((item) => item.id === garantiaDetalleId);
-    if (!detalleSeleccionado) return;
-    setLoadingGarantia(true);
-    try {
-      await invoke('registrar_garantia', {
-        garantia: {
-          id: crypto.randomUUID(),
-          ventaId: selectedVenta.id,
-          detalleVentaId: detalleSeleccionado.id,
-          productoId: detalleSeleccionado.productoId,
-          usuarioRegistroId: user.id,
-          fechaRegistro: new Date().toISOString(),
-          motivo: motivoGarantia.trim(),
-        },
-      });
-      setOpenGarantiaDialog(false);
-      showFeedback('Garantía registrada correctamente.');
-    } catch (error) {
-      showFeedback(`Error al registrar garantía: ${error}`, 'error');
-    } finally {
-      setLoadingGarantia(false);
     }
   };
 
@@ -425,24 +482,25 @@ export function HistorialVentasView() {
       </Typography>
 
       <Paper elevation={0} sx={{ p: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider', mb: 2 }}>
-        <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', md: 'repeat(5, minmax(180px, 1fr))' } }}>
-          <TextField label="Fecha inicio" type="date" value={fechaInicio} onChange={(e) => { setFechaInicio(e.target.value); resetPage(); }} slotProps={{ inputLabel: { shrink: true } }} />
-          <TextField label="Fecha fin" type="date" value={fechaFin} onChange={(e) => { setFechaFin(e.target.value); resetPage(); }} slotProps={{ inputLabel: { shrink: true } }} />
+        <Box sx={{ display: 'flex', gap: 2, flexWrap: 'wrap' }}>
+          <TextField label="Fecha inicio" type="date" value={fechaInicio} onChange={(e) => { setFechaInicio(e.target.value); resetPage(); }} slotProps={{ inputLabel: { shrink: true } }} sx={{ flex: '1 1 180px', minWidth: { xs: '100%', sm: 200, md: 180 } }} />
+          <TextField label="Fecha fin" type="date" value={fechaFin} onChange={(e) => { setFechaFin(e.target.value); resetPage(); }} slotProps={{ inputLabel: { shrink: true } }} sx={{ flex: '1 1 180px', minWidth: { xs: '100%', sm: 200, md: 180 } }} />
           <TextField
             label="Buscar por folio"
             value={folioSearch}
             onChange={(e) => { setFolioSearch(e.target.value); resetPage(); }}
             placeholder="Ej: A1B2C3D4"
+            sx={{ flex: '1 1 180px', minWidth: { xs: '100%', sm: 200, md: 180 } }}
           />
           {isSuperAdmin && (
-            <TextField select label="Sucursal" value={sucursalId} onChange={(e) => { setSucursalId(e.target.value); resetPage(); }}>
+            <TextField select label="Sucursal" value={sucursalId} onChange={(e) => { setSucursalId(e.target.value); resetPage(); }} sx={{ flex: '1 1 180px', minWidth: { xs: '100%', sm: 200, md: 180 } }}>
               <MenuItem value="">Todas</MenuItem>
               {sucursales.map((sucursal) => (
                 <MenuItem key={sucursal.id} value={sucursal.id}>{sucursal.nombre}</MenuItem>
               ))}
             </TextField>
           )}
-          <TextField select label="Usuario" value={usuarioId} onChange={(e) => { setUsuarioId(e.target.value); resetPage(); }}>
+          <TextField select label="Usuario" value={usuarioId} onChange={(e) => { setUsuarioId(e.target.value); resetPage(); }} sx={{ flex: '1 1 180px', minWidth: { xs: '100%', sm: 200, md: 180 } }}>
             <MenuItem value="">Todos</MenuItem>
             {usuarios.map((usuario) => (
               <MenuItem key={usuario.id} value={usuario.id}>{usuario.nombre}</MenuItem>
@@ -451,22 +509,31 @@ export function HistorialVentasView() {
         </Box>
       </Paper>
 
-      <Paper elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider', overflow: 'hidden' }}>
-        <TableContainer>
-          <Table sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
-            <TableHead sx={{ bgcolor: 'background.default' }}>
-              <TableRow>
-                <TableCell sx={{ fontWeight: 600 }}>Folio</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Fecha</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Sucursal</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Usuario</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Método</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Estado</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Total</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Detalle</TableCell>
-              </TableRow>
-            </TableHead>
-            <TableBody>
+      <Box sx={{ display: 'flex', justifyContent: 'flex-end', mb: 2, gap: 1 }}>
+        <Button variant="outlined" onClick={() => setOpenCotizaciones(true)}>
+          Cotizaciones
+        </Button>
+        <Button variant="outlined" startIcon={<BookmarkBorderIcon />} onClick={() => setOpenApartados(true)}>
+          Apartados
+        </Button>
+        <Button variant="outlined" onClick={() => setOpenHistorialDevoluciones(true)} disabled={isSuperAdmin ? !sucursalId : !user?.sucursalId}>
+          Historial de devoluciones
+        </Button>
+      </Box>
+
+      <BusinessTable
+        headers={[
+          { label: 'Folio' },
+          { label: 'Fecha' },
+          { label: 'Sucursal' },
+          { label: 'Usuario' },
+          { label: 'Método' },
+          { label: 'Estado' },
+          { label: 'Total' },
+          { label: 'Detalle' },
+        ]}
+      >
+        <TableBody>
               {ventas.map((venta) => (
                 <TableRow key={venta.id} hover>
                   <TableCell>{venta.id.slice(0, 8)}</TableCell>
@@ -488,11 +555,10 @@ export function HistorialVentasView() {
                   </TableCell>
                 </TableRow>
               )}
-            </TableBody>
-          </Table>
-        </TableContainer>
-        <TablePager
-          page={page}
+        </TableBody>
+      </BusinessTable>
+      <TablePager
+        page={page}
           pageSize={pageSize}
           totalPages={totalPages}
           totalRows={totalRows}
@@ -505,12 +571,16 @@ export function HistorialVentasView() {
           onPageSizeChange={setPageSize}
           rowLabel="ventas"
         />
-      </Paper>
 
       <Dialog open={Boolean(selectedVenta)} onClose={handleCloseDetalle} maxWidth="md" fullWidth>
         <DialogTitle>Detalle de Venta</DialogTitle>
-        <DialogContent sx={dialogContentSx}>
+        <DialogContent>
           {detailError && <Alert severity="error" sx={{ mb: 2 }}>{detailError}</Alert>}
+          {detalle.some((d) => (d.cantidadDevuelta ?? 0) > 0) && (
+            <Alert severity="info" sx={{ mb: 2 }}>
+              Esta venta tiene devoluciones registradas. Los productos con cantidad devuelta están marcados.
+            </Alert>
+          )}
           {selectedVenta && (
             <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: 'minmax(320px, 380px) 1fr' }, gap: 3, alignItems: 'start' }}>
               <TicketPreview
@@ -544,7 +614,7 @@ export function HistorialVentasView() {
             </Box>
           )}
         </DialogContent>
-        <DialogActions sx={dialogActionsSx}>
+        <DialogActions>
           <RoleGuard allowedRoles={['SUPERADMIN', 'ADMIN']}>
             <AsyncButton
               variant="outlined"
@@ -555,15 +625,7 @@ export function HistorialVentasView() {
             >
               Devolver
             </AsyncButton>
-            <AsyncButton
-              variant="outlined"
-              onClick={openGarantia}
-              disabled={!selectedVenta || selectedVenta.estado === 'CANCELADA' || detalle.length === 0 || loadingGarantia}
-              loading={loadingGarantia}
-              loadingText="Registrando..."
-            >
-              Garantía
-            </AsyncButton>
+
             <AsyncButton
               color="error"
               variant="contained"
@@ -591,7 +653,7 @@ export function HistorialVentasView() {
 
       <Dialog open={openCancelDialog} onClose={loadingCancel ? undefined : () => setOpenCancelDialog(false)} maxWidth="xs" fullWidth>
         <DialogTitle>Autorizar cancelación</DialogTitle>
-        <DialogContent sx={dialogContentSx}>
+        <DialogContent sx={{ gap: 2 }}>
           <Alert severity="warning">
             La venta se cancelará, el stock regresará a la sucursal y se registrará la salida de efectivo en caja.
           </Alert>
@@ -611,8 +673,8 @@ export function HistorialVentasView() {
             onChange={(e) => setUsuarioAutorizoClave(e.target.value)}
           />
         </DialogContent>
-        <DialogActions sx={dialogActionsSx}>
-          <Button onClick={() => setOpenCancelDialog(false)} disabled={loadingCancel}>Cancelar</Button>
+        <DialogActions>
+          <Button onClick={() => setOpenCancelDialog(false)} disabled={loadingCancel} color="inherit">Cancelar</Button>
           <AsyncButton
             color="error"
             variant="contained"
@@ -627,74 +689,107 @@ export function HistorialVentasView() {
       </Dialog>
 
       <Dialog open={openDevolucionDialog} onClose={loadingDevolucion ? undefined : () => setOpenDevolucionDialog(false)} maxWidth="md" fullWidth>
-        <DialogTitle>Registrar devolución</DialogTitle>
-        <DialogContent sx={dialogContentSx}>
+        <DialogTitle sx={{ fontWeight: 600 }}>Registrar devolución</DialogTitle>
+        <DialogContent sx={{ gap: 2 }}>
           <Alert severity="info">
-            Captura solo las cantidades que regresan. Si el producto vuelve al anaquel, deja activa la casilla de reintegrar stock.
+            Captura solo las cantidades que regresan y el motivo por producto. Marca "Reintegrar stock" si el producto vuelve al anaquel.
           </Alert>
-          <TableContainer component={Paper} elevation={0} sx={{ border: '1px solid', borderColor: 'divider' }}>
-            <Table size="small" sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
-              <TableHead>
-                <TableRow>
-                  <TableCell>Producto</TableCell>
-                  <TableCell align="right">Vendido</TableCell>
-                  <TableCell align="right">Devolver</TableCell>
-                  <TableCell align="center">Stock</TableCell>
-                </TableRow>
-              </TableHead>
-              <TableBody>
-                {devolucionRows.map((row) => (
-                  <TableRow key={row.detalleVentaId}>
-                    <TableCell>
-                      <Typography variant="body2" sx={{ fontWeight: 700 }}>{row.descripcion}</Typography>
-                      <Typography variant="caption" color="text.secondary">${row.precioVentaPactado.toFixed(2)} c/u</Typography>
-                    </TableCell>
-                    <TableCell align="right">{row.cantidadVendida}</TableCell>
-                    <TableCell align="right">
-                      <TextField
-                        size="small"
-                        type="number"
-                        value={row.cantidad}
-                        onChange={(event) => updateDevolucionRow(row.detalleVentaId, { cantidad: event.target.value })}
-                        slotProps={{ htmlInput: { min: 0, max: row.cantidadVendida, step: 1 } }}
-                        sx={{ width: 110 }}
-                      />
-                    </TableCell>
-                    <TableCell align="center">
-                      <Checkbox
-                        checked={row.reintegrarStock}
-                        onChange={(event) => updateDevolucionRow(row.detalleVentaId, { reintegrarStock: event.target.checked })}
-                      />
-                    </TableCell>
-                  </TableRow>
+
+          <TextField
+            fullWidth
+            label="Buscar producto a devolver"
+            value={busquedaDevolucion}
+            onChange={(e) => setBusquedaDevolucion(e.target.value)}
+            sx={{ mb: 1 }}
+          />
+
+          {busquedaDevolucion.trim() && (
+            <Box sx={{ mb: 1, maxHeight: 160, overflowY: 'auto', border: '1px solid', borderColor: 'divider', borderRadius: 1, p: 1 }}>
+              {devolucionRows
+                .filter((row) => !addedDetalleIds.has(row.detalleVentaId) && row.descripcion.toLowerCase().includes(busquedaDevolucion.trim().toLowerCase()))
+                .map((row) => (
+                  <Box key={row.detalleVentaId} sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', p: 0.5 }}>
+                    <Typography variant="body2" sx={{ fontWeight: 600 }}>{row.descripcion}</Typography>
+                    <Button size="small" onClick={() => {
+                      addDevolucionRow(row.detalleVentaId);
+                      setBusquedaDevolucion('');
+                    }}>+ Agregar</Button>
+                  </Box>
                 ))}
-              </TableBody>
-            </Table>
-          </TableContainer>
-          <TextField
-            label="Motivo de devolución"
-            value={motivoDevolucion}
-            onChange={(event) => setMotivoDevolucion(event.target.value)}
-            multiline
-            minRows={3}
-            fullWidth
-          />
-          <TextField
-            label="Contraseña/PIN autorizador"
-            type="password"
-            value={claveDevolucion}
-            onChange={(event) => setClaveDevolucion(event.target.value)}
-            fullWidth
-          />
+              {devolucionRows.filter((row) => row.descripcion.toLowerCase().includes(busquedaDevolucion.trim().toLowerCase())).length === 0 && (
+                <Typography variant="body2" color="text.secondary">Sin resultados.</Typography>
+              )}
+            </Box>
+          )}
+
+          <Box sx={{ maxHeight: 320, overflowY: 'auto', border: '1px solid', borderColor: busquedaExcede ? 'error.main' : 'divider', borderRadius: 1, p: 1 }}>
+            {devolucionRows
+              .filter((row) => addedDetalleIds.has(row.detalleVentaId))
+              .length === 0 ? (
+              <Typography variant="body2" color="text.secondary" sx={{ py: 4, textAlign: 'center' }}>
+                Busca y agrega productos a devolver.
+              </Typography>
+            ) : (
+              devolucionRows
+                .filter((row) => addedDetalleIds.has(row.detalleVentaId))
+                .map((row) => {
+                  const cantidadNum = Number(row.cantidad || 0);
+                  const excede = cantidadNum > row.cantidadVendida;
+                  return (
+                    <Box key={row.detalleVentaId} sx={{ p: 1, mb: 1, border: '1px solid', borderColor: 'divider', borderRadius: 1 }}>
+                      <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 0.5 }}>
+                        <Typography variant="body2" sx={{ fontWeight: 700, flex: 1 }}>{row.descripcion}</Typography>
+                        <Typography variant="caption" color="text.secondary">Vendido: {row.cantidadVendida}</Typography>
+                        <IconButton size="small" onClick={() => removeDevolucionRow(row.detalleVentaId)} sx={{ ml: 1 }}>
+                          <DeleteIcon fontSize="small" />
+                        </IconButton>
+                      </Box>
+                      <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap', alignItems: 'center' }}>
+                        <TextField
+                          size="small"
+                          label="Devolver"
+                          type="number"
+                          value={row.cantidad}
+                          onChange={(e) => updateDevolucionRow(row.detalleVentaId, { cantidad: e.target.value })}
+                          error={excede}
+                          helperText={excede ? 'Supera lo vendido' : undefined}
+                          slotProps={{ htmlInput: { min: 0, max: row.cantidadVendida, step: 1 } }}
+                          sx={{ width: 120 }}
+                        />
+                        <FormControlLabel
+                          control={<Checkbox checked={row.reintegrarStock} onChange={(e) => updateDevolucionRow(row.detalleVentaId, { reintegrarStock: e.target.checked })} />}
+                          label="Reintegrar"
+                          sx={{ '& .MuiTypography-root': { fontSize: '0.8rem' } }}
+                        />
+                        <TextField
+                          size="small"
+                          label="Motivo"
+                          value={row.motivo}
+                          onChange={(e) => updateDevolucionRow(row.detalleVentaId, { motivo: e.target.value })}
+                          sx={{ flex: 1, minWidth: 200 }}
+                        />
+                      </Box>
+                    </Box>
+                  );
+                })
+            )}
+          </Box>
+
+          {busquedaExcede && (
+            <Alert severity="warning">
+              Hay productos con cantidad mayor a la vendida. Corrígelos antes de registrar.
+            </Alert>
+          )}
+
           <Typography variant="subtitle1" sx={{ fontWeight: 900 }}>
             Total estimado a devolver: ${roundMoney(totalDevolucionPreview).toFixed(2)}
           </Typography>
         </DialogContent>
-        <DialogActions sx={dialogActionsSx}>
-          <Button onClick={() => setOpenDevolucionDialog(false)} disabled={loadingDevolucion}>Cancelar</Button>
+        <DialogActions>
+          <Button onClick={() => setOpenDevolucionDialog(false)} disabled={loadingDevolucion} color="inherit">Cancelar</Button>
           <AsyncButton
             variant="contained"
-            onClick={handleRegistrarDevolucion}
+            onClick={handleOpenConfirmarDevolucion}
             disabled={devolucionDisabled}
             loading={loadingDevolucion}
             loadingText="Registrando..."
@@ -704,42 +799,55 @@ export function HistorialVentasView() {
         </DialogActions>
       </Dialog>
 
-      <Dialog open={openGarantiaDialog} onClose={loadingGarantia ? undefined : () => setOpenGarantiaDialog(false)} maxWidth="sm" fullWidth>
-        <DialogTitle>Registrar garantía</DialogTitle>
-        <DialogContent sx={dialogContentSx}>
+      <Dialog open={openConfirmarDevolucion} onClose={() => setOpenConfirmarDevolucion(false)} maxWidth="xs" fullWidth>
+        <DialogTitle sx={{ fontWeight: 600 }}>Confirmar devolución</DialogTitle>
+        <DialogContent>
+          <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+            Se devolverán {devolucionSeleccionada.length} producto(s) por ${roundMoney(totalDevolucionPreview).toFixed(2)}.
+          </Typography>
           <TextField
-            select
-            label="Producto"
-            value={garantiaDetalleId}
-            onChange={(event) => setGarantiaDetalleId(event.target.value)}
-            fullWidth
-          >
-            {detalle.map((item) => (
-              <MenuItem key={item.id} value={item.id}>
-                {item.descripcion}
-              </MenuItem>
-            ))}
-          </TextField>
-          <TextField
-            label="Motivo / falla reportada"
-            value={motivoGarantia}
-            onChange={(event) => setMotivoGarantia(event.target.value)}
-            multiline
-            minRows={4}
+            label="Contraseña/PIN autorizador"
+            type="password"
+            value={claveDevolucion}
+            onChange={(e) => setClaveDevolucion(e.target.value)}
+            autoFocus
             fullWidth
           />
         </DialogContent>
-        <DialogActions sx={dialogActionsSx}>
-          <Button onClick={() => setOpenGarantiaDialog(false)} disabled={loadingGarantia}>Cancelar</Button>
+        <DialogActions>
+          <Button onClick={() => setOpenConfirmarDevolucion(false)} disabled={loadingDevolucion}>Cancelar</Button>
           <AsyncButton
             variant="contained"
-            onClick={handleRegistrarGarantia}
-            disabled={garantiaDisabled}
-            loading={loadingGarantia}
+            onClick={handleRegistrarDevolucion}
+            disabled={!claveDevolucion.trim()}
+            loading={loadingDevolucion}
             loadingText="Registrando..."
           >
-            Registrar garantía
+            Confirmar devolución
           </AsyncButton>
+        </DialogActions>
+      </Dialog>
+
+      <HistorialDevolucionesModal
+        open={openHistorialDevoluciones}
+        onClose={() => setOpenHistorialDevoluciones(false)}
+        sucursalId={sucursalId}
+      />
+      <HistorialCotizacionesModal
+        open={openCotizaciones}
+        onClose={() => setOpenCotizaciones(false)}
+        sucursalId={sucursalId}
+      />
+      <Dialog open={openApartados} onClose={() => setOpenApartados(false)} maxWidth="md" fullWidth>
+        <DialogTitle>Historial de apartados</DialogTitle>
+        <DialogContent>
+          <HistorialApartadosList />
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => { setOpenApartados(false); navigate('/apartados'); }} color="primary">
+            Ir a gestión de apartados
+          </Button>
+          <Button onClick={() => setOpenApartados(false)} color="inherit">Cerrar</Button>
         </DialogActions>
       </Dialog>
     </Box>

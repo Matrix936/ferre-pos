@@ -1,9 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Alert, Box, Button, Paper, Table, TableBody, TableCell, TableContainer, TableHead, TableRow } from '@mui/material';
+import { Alert, Box, Button, TableBody, TableCell, TableRow } from '@mui/material';
 import DownloadIcon from '@mui/icons-material/Download';
+import { useAuth } from '../../auth/context/AuthContext';
 import { IndicadorFiltro, IndicadorFiltros, IndicadorLoadingBanner, IndicadorPage, MetricCard, MetricGrid, comparisonText, emptyIndicadorFiltro, money, numberText, percent, previousPeriodFiltro, toBackendFiltro } from './IndicadoresCommon';
 import { SimpleBarChart } from '../../shared/components/LazySimpleCharts';
+import { BusinessTable } from '../../shared/components/BusinessTable';
 import { TablePager } from '../../shared/components/TablePager';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { downloadCsv } from '../../shared/utils/csv';
@@ -28,21 +30,32 @@ interface RentabilidadResumen {
 }
 
 export function RentabilidadView() {
+  const { user } = useAuth();
   const [filtro, setFiltro] = useState<IndicadorFiltro>(() => emptyIndicadorFiltro());
   const [data, setData] = useState<RentabilidadResumen | null>(null);
   const [previousData, setPreviousData] = useState<RentabilidadResumen | null>(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const pager = useLocalPagination(data?.productos ?? []);
+  const backendFiltro = useMemo(
+    () => user?.role === 'SUPERADMIN'
+      ? toBackendFiltro(filtro)
+      : { ...toBackendFiltro(filtro), sucursalId: user?.sucursalId },
+    [filtro, user?.role, user?.sucursalId],
+  );
 
   useEffect(() => {
     let active = true;
     const previousFiltro = previousPeriodFiltro(filtro);
     setLoading(true);
     Promise.all([
-      invoke<RentabilidadResumen>('get_rentabilidad', { filtro: toBackendFiltro(filtro) }),
+      invoke<RentabilidadResumen>('get_rentabilidad', { filtro: backendFiltro }),
       previousFiltro
-        ? invoke<RentabilidadResumen>('get_rentabilidad', { filtro: toBackendFiltro(previousFiltro) })
+        ? invoke<RentabilidadResumen>('get_rentabilidad', {
+            filtro: user?.role === 'SUPERADMIN'
+              ? toBackendFiltro(previousFiltro)
+              : { ...toBackendFiltro(previousFiltro), sucursalId: user?.sucursalId },
+          })
         : Promise.resolve(null),
     ])
       .then(([result, previous]) => {
@@ -60,7 +73,7 @@ export function RentabilidadView() {
     return () => {
       active = false;
     };
-  }, [filtro]);
+  }, [backendFiltro, filtro, user?.role, user?.sucursalId]);
 
   return (
     <IndicadorPage title="Rentabilidad" subtitle="Utilidad bruta, margen y productos que más aportan al negocio.">
@@ -105,21 +118,18 @@ export function RentabilidadView() {
           Exportar CSV
         </Button>
       </Box>
-      <Paper elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider', overflow: 'hidden' }}>
-        <TableContainer>
-          <Table sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
-            <TableHead sx={{ bgcolor: 'background.default' }}>
-              <TableRow>
-                <TableCell sx={{ fontWeight: 700 }}>Producto</TableCell>
-                <TableCell sx={{ fontWeight: 700 }}>Marca</TableCell>
-                <TableCell sx={{ fontWeight: 700 }}>Unidades</TableCell>
-                <TableCell sx={{ fontWeight: 700 }}>Venta</TableCell>
-                <TableCell sx={{ fontWeight: 700 }}>Costo</TableCell>
-                <TableCell sx={{ fontWeight: 700 }}>Utilidad</TableCell>
-                <TableCell sx={{ fontWeight: 700 }}>Margen</TableCell>
-              </TableRow>
-            </TableHead>
-            <TableBody>
+      <BusinessTable
+        headers={[
+          { label: 'Producto' },
+          { label: 'Marca' },
+          { label: 'Unidades' },
+          { label: 'Venta' },
+          { label: 'Costo' },
+          { label: 'Utilidad' },
+          { label: 'Margen' },
+        ]}
+      >
+        <TableBody>
               {pager.paginatedRows.map((item) => (
                 <TableRow key={item.productoId} hover>
                   <TableCell>{item.descripcion}</TableCell>
@@ -134,11 +144,10 @@ export function RentabilidadView() {
               {pager.totalRows === 0 && (
                 <TableRow><TableCell colSpan={7} sx={{ py: 4, color: 'text.secondary' }}>Sin ventas para calcular rentabilidad.</TableCell></TableRow>
               )}
-            </TableBody>
-          </Table>
-        </TableContainer>
-        <TablePager {...pagerProps(pager, 'productos')} />
-      </Paper>
+        </TableBody>
+      </BusinessTable>
+      <TablePager {...pagerProps(pager, 'productos')}       />
+
     </IndicadorPage>
   );
 }

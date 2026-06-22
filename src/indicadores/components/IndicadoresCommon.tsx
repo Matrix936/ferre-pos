@@ -150,6 +150,10 @@ export function IndicadorFiltros({
   const { user } = useAuth();
   const { sucursales, marcas, categorias, proveedores, usuarios } = useCatalogos();
   const isSuperAdmin = user?.role === 'SUPERADMIN';
+  const scopedSucursalId = isSuperAdmin ? filtro.sucursalId : user?.sucursalId ?? '';
+  const usuariosFiltrados = usuarios.filter((usuario) =>
+    !scopedSucursalId || usuario.sucursalId === scopedSucursalId,
+  );
 
   return (
     <Paper elevation={0} sx={{ p: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider', mb: 2 }}>
@@ -221,11 +225,11 @@ export function IndicadorFiltros({
           <>
             <TextField select label="Marca" value={filtro.marca} onChange={(event) => onChange({ ...filtro, marca: event.target.value })}>
               <MenuItem value="">Todas</MenuItem>
-              {marcas.map((marca) => <MenuItem key={marca.id} value={marca.nombre}>{marca.nombre}</MenuItem>)}
+              {marcas.map((marca) => <MenuItem key={marca.id} value={marca.id}>{marca.nombre}</MenuItem>)}
             </TextField>
             <TextField select label="Categoría" value={filtro.categoria} onChange={(event) => onChange({ ...filtro, categoria: event.target.value })}>
               <MenuItem value="">Todas</MenuItem>
-              {categorias.map((categoria) => <MenuItem key={categoria.id} value={categoria.nombre}>{categoria.nombre}</MenuItem>)}
+              {categorias.map((categoria) => <MenuItem key={categoria.id} value={categoria.id}>{categoria.nombre}</MenuItem>)}
             </TextField>
             <TextField select label="Proveedor" value={filtro.proveedorId} onChange={(event) => onChange({ ...filtro, proveedorId: event.target.value })}>
               <MenuItem value="">Todos</MenuItem>
@@ -245,7 +249,7 @@ export function IndicadorFiltros({
         {showUserFilter && (
           <TextField select label="Cajero/usuario" value={filtro.usuarioId} onChange={(event) => onChange({ ...filtro, usuarioId: event.target.value })}>
             <MenuItem value="">Todos</MenuItem>
-            {usuarios.map((usuario) => <MenuItem key={usuario.id} value={usuario.id}>{usuario.nombre}</MenuItem>)}
+            {usuariosFiltrados.map((usuario) => <MenuItem key={usuario.id} value={usuario.id}>{usuario.nombre}</MenuItem>)}
           </TextField>
         )}
       </Box>

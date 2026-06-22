@@ -48,7 +48,7 @@ export class AppErrorBoundary extends Component<AppErrorBoundaryProps, AppErrorB
           }}
         >
           <Stack spacing={2}>
-            <Alert severity="error" variant="outlined">
+            <Alert severity="error">
               No se pudo renderizar este módulo. El sistema sigue activo; puedes intentar recargar la vista.
             </Alert>
             <Box>

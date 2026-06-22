@@ -1,7 +1,6 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
-  Autocomplete,
   Box,
   Button,
   Chip,
@@ -10,26 +9,20 @@ import {
   DialogContent,
   DialogTitle,
   MenuItem,
-  Paper,
-  Table,
   TableBody,
   TableCell,
-  TableContainer,
-  TableHead,
   TableRow,
   TextField,
   Typography,
 } from '@mui/material';
-import { Add as AddIcon, Delete as DeleteIcon, Payments as PaymentsIcon } from '@mui/icons-material';
+import { Payments as PaymentsIcon, Visibility as ViewIcon } from '@mui/icons-material';
 import { useAuth } from '../../auth/context/AuthContext';
-import { Cliente, ProductoInventario } from '../../inventario/types';
 import { AsyncButton } from '../../shared/components/AsyncButton';
+import { BusinessTable } from '../../shared/components/BusinessTable';
 import { TablePager } from '../../shared/components/TablePager';
 import { useConfirm } from '../../shared/context/ConfirmContext';
-import { useDebouncedValue } from '../../shared/hooks/useDebouncedValue';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
-import { dialogActionsSx, dialogContentSx } from '../../shared/ui/patterns';
 
 interface ApartadoResumen {
   id: string;
@@ -47,171 +40,124 @@ interface ApartadoResumen {
   estado: string;
 }
 
-interface ApartadoRow {
+interface ApartadoDetalleProducto {
   id: string;
+  apartadoId: string;
   productoId: string;
   descripcion: string;
   marca: string;
-  stock: number;
-  precioVenta: number;
-  cantidad: string;
+  cantidad: number;
+  precioVentaPactado: number;
+  total: number;
+}
+
+interface PagoApartado {
+  id: string;
+  apartadoId: string;
+  fecha: string;
+  monto: number;
+  metodoPago: string;
 }
 
 const money = (value: number) => `$${Number(value || 0).toFixed(2)}`;
-const today = () => new Date().toISOString().slice(0, 10);
+
+const statusChipColor = (estado: string): 'primary' | 'success' | 'default' | 'error' => {
+  switch (estado) {
+    case 'ABIERTO': return 'primary';
+    case 'LIQUIDADO': return 'success';
+    case 'CANCELADO': return 'error';
+    default: return 'default';
+  }
+};
+
+function diasParaVencer(fechaVencimiento: string | null | undefined): number | null {
+  if (!fechaVencimiento) return null;
+  const venc = new Date(fechaVencimiento);
+  const hoy = new Date();
+  const diff = Math.ceil((venc.getTime() - hoy.getTime()) / (1000 * 60 * 60 * 24));
+  return diff;
+}
+
+function ChipVencimiento({ fechaVencimiento }: { fechaVencimiento: string | null | undefined }) {
+  const dias = diasParaVencer(fechaVencimiento);
+  if (dias === null) return <Typography variant="body2">-</Typography>;
+  const label = dias <= 0 ? 'Vencido' : `${dias}d`;
+  return (
+    <Chip
+      size="small"
+      label={label}
+      color={dias <= 0 ? 'error' : dias <= 7 ? 'warning' : 'default'}
+      variant={dias <= 0 ? 'filled' : 'outlined'}
+    />
+  );
+}
 
 export function ApartadosView() {
   const { user } = useAuth();
   const { showFeedback } = useFeedback();
   const { confirmAction } = useConfirm();
   const [apartados, setApartados] = useState<ApartadoResumen[]>([]);
-  const [clientes, setClientes] = useState<Cliente[]>([]);
   const [loading, setLoading] = useState(false);
-  const [openForm, setOpenForm] = useState(false);
-  const [clienteId, setClienteId] = useState('');
-  const [clienteRapido, setClienteRapido] = useState('');
-  const [fechaVencimiento, setFechaVencimiento] = useState('');
-  const [anticipo, setAnticipo] = useState('0');
-  const [query, setQuery] = useState('');
-  const [opciones, setOpciones] = useState<ProductoInventario[]>([]);
-  const [productoSeleccionado, setProductoSeleccionado] = useState<ProductoInventario | null>(null);
-  const [rows, setRows] = useState<ApartadoRow[]>([]);
-  const [saving, setSaving] = useState(false);
   const [pagoTarget, setPagoTarget] = useState<ApartadoResumen | null>(null);
   const [pagoMonto, setPagoMonto] = useState('');
   const [pagoMetodo, setPagoMetodo] = useState('EFECTIVO');
   const [cancelTarget, setCancelTarget] = useState<ApartadoResumen | null>(null);
   const [cancelMotivo, setCancelMotivo] = useState('');
   const [devolverAnticipo, setDevolverAnticipo] = useState(true);
-  const debouncedQuery = useDebouncedValue(query, 250);
+  const [saving, setSaving] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [detailTarget, setDetailTarget] = useState<ApartadoResumen | null>(null);
+  const [detailProductos, setDetailProductos] = useState<ApartadoDetalleProducto[]>([]);
+  const [detailPagos, setDetailPagos] = useState<PagoApartado[]>([]);
+  const [loadingDetail, setLoadingDetail] = useState(false);
 
-  const sucursalId = user?.sucursalId ?? '';
-  const filteredPager = useLocalPagination(apartados);
-  const total = useMemo(
-    () => rows.reduce((sum, row) => sum + Number(row.cantidad || 0) * row.precioVenta, 0),
-    [rows],
-  );
-  const saldo = Math.max(0, total - Number(anticipo || 0));
+  const filtrados = useMemo(() => {
+    const s = searchQuery.toLowerCase();
+    if (!s) return apartados;
+    return apartados.filter(
+      (a) =>
+        a.clienteNombre.toLowerCase().includes(s) ||
+        a.id.slice(0, 8).toLowerCase().includes(s) ||
+        a.usuarioNombre.toLowerCase().includes(s),
+    );
+  }, [apartados, searchQuery]);
+  const filteredPager = useLocalPagination(filtrados);
 
-  const fetchData = async (shouldUpdate: () => boolean = () => true) => {
+  const fetchData = useCallback(async (shouldUpdate: () => boolean = () => true) => {
     if (shouldUpdate()) setLoading(true);
     try {
-      const [apartadosData, clientesData] = await Promise.all([
-        invoke<ApartadoResumen[]>('get_apartados'),
-        invoke<Cliente[]>('get_clientes'),
-      ]);
+      const apartadosData = await invoke<ApartadoResumen[]>('get_apartados');
       if (!shouldUpdate()) return;
       setApartados(apartadosData);
-      setClientes(clientesData);
     } catch (error) {
       if (shouldUpdate()) showFeedback(`Error al cargar apartados: ${error}`, 'error');
     } finally {
       if (shouldUpdate()) setLoading(false);
     }
-  };
+  }, [showFeedback]);
 
   useEffect(() => {
     let active = true;
     fetchData(() => active);
-    return () => {
-      active = false;
-    };
-  }, []);
+    return () => { active = false; };
+  }, [fetchData]);
 
-  useEffect(() => {
-    let active = true;
-    const q = debouncedQuery.trim();
-    if (!sucursalId || q.length < 2) {
-      setOpciones([]);
-      return;
-    }
-    invoke<ProductoInventario[]>('buscar_productos_por_sucursal', { sucursalId, query: q })
-      .then((data) => {
-        if (active) setOpciones(data);
-      })
-      .catch(() => {
-        if (active) setOpciones([]);
-      });
-    return () => {
-      active = false;
-    };
-  }, [debouncedQuery, sucursalId]);
-
-  const resetForm = () => {
-    setClienteId('');
-    setClienteRapido('');
-    setFechaVencimiento('');
-    setAnticipo('0');
-    setQuery('');
-    setProductoSeleccionado(null);
-    setRows([]);
-  };
-
-  const addProducto = () => {
-    if (!productoSeleccionado) return;
-    if (rows.some((row) => row.productoId === productoSeleccionado.id)) {
-      showFeedback('El producto ya está en el apartado.', 'warning');
-      return;
-    }
-    setRows((prev) => [
-      ...prev,
-      {
-        id: crypto.randomUUID(),
-        productoId: productoSeleccionado.id,
-        descripcion: productoSeleccionado.descripcion,
-        marca: productoSeleccionado.marca,
-        stock: productoSeleccionado.stock,
-        precioVenta: productoSeleccionado.precioVenta,
-        cantidad: '1',
-      },
-    ]);
-    setProductoSeleccionado(null);
-    setQuery('');
-  };
-
-  const saveDisabled =
-    saving ||
-    rows.length === 0 ||
-    (!clienteId && !clienteRapido.trim()) ||
-    rows.some((row) => Number(row.cantidad || 0) <= 0 || Number(row.cantidad || 0) > row.stock) ||
-    Number(anticipo || 0) < 0 ||
-    Number(anticipo || 0) > total;
-
-  const handleCrearApartado = async () => {
-    if (!user || saveDisabled) return;
-    const confirmed = await confirmAction({
-      title: 'Crear apartado',
-      message: `¿Confirmas crear el apartado por ${money(total)}?`,
-      confirmText: 'Crear',
-    });
-    if (!confirmed) return;
-    setSaving(true);
+  const abrirDetalle = async (apartado: ApartadoResumen) => {
+    setDetailTarget(apartado);
+    setDetailProductos([]);
+    setDetailPagos([]);
+    setLoadingDetail(true);
     try {
-      await invoke('crear_apartado', {
-        apartado: {
-          id: crypto.randomUUID(),
-          clienteId: clienteId || undefined,
-          clienteNombreRapido: clienteRapido.trim() || undefined,
-          sucursalId,
-          usuarioId: user.id,
-          fecha: new Date().toISOString(),
-          fechaVencimiento: fechaVencimiento ? `${fechaVencimiento}T23:59:59.999Z` : undefined,
-          anticipo: Number(anticipo || 0),
-          detalles: rows.map((row) => ({
-            id: row.id,
-            productoId: row.productoId,
-            cantidad: Number(row.cantidad || 0),
-          })),
-        },
-      });
-      setOpenForm(false);
-      resetForm();
-      fetchData();
-      showFeedback('Apartado creado correctamente.');
+      const [productos, pagos] = await Promise.all([
+        invoke<ApartadoDetalleProducto[]>('get_detalle_apartado', { apartadoId: apartado.id }),
+        invoke<PagoApartado[]>('get_pagos_apartado', { apartadoId: apartado.id }),
+      ]);
+      setDetailProductos(productos);
+      setDetailPagos(pagos);
     } catch (error) {
-      showFeedback(`Error al crear apartado: ${error}`, 'error');
+      showFeedback(`Error al cargar detalle: ${error}`, 'error');
     } finally {
-      setSaving(false);
+      setLoadingDetail(false);
     }
   };
 
@@ -250,6 +196,9 @@ export function ApartadosView() {
     try {
       await invoke('liquidar_apartado', { apartadoId: apartado.id });
       fetchData();
+      if (detailTarget?.id === apartado.id) {
+        setDetailTarget({ ...apartado, estado: 'LIQUIDADO' });
+      }
       showFeedback('Apartado liquidado correctamente.');
     } catch (error) {
       showFeedback(`Error al liquidar apartado: ${error}`, 'error');
@@ -272,6 +221,9 @@ export function ApartadosView() {
       setCancelTarget(null);
       setCancelMotivo('');
       fetchData();
+      if (detailTarget?.id === cancelTarget.id) {
+        setDetailTarget(null);
+      }
       showFeedback('Apartado cancelado correctamente.');
     } catch (error) {
       showFeedback(`Error al cancelar apartado: ${error}`, 'error');
@@ -287,48 +239,52 @@ export function ApartadosView() {
           <Typography variant="h5" sx={{ fontWeight: 800 }}>Apartados</Typography>
           <Typography variant="body2" color="text.secondary">Reserva mercancía, controla anticipos y liquida pedidos pendientes.</Typography>
         </Box>
-        <Button variant="contained" startIcon={<AddIcon />} onClick={() => { resetForm(); setOpenForm(true); }}>
-          Nuevo apartado
-        </Button>
       </Box>
 
-      <Paper elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider', overflow: 'hidden' }}>
-        <TableContainer>
-          <Table sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
-            <TableHead sx={{ bgcolor: 'background.default' }}>
-              <TableRow>
-                <TableCell>Folio</TableCell>
-                <TableCell>Cliente</TableCell>
-                <TableCell>Sucursal</TableCell>
-                <TableCell>Fecha</TableCell>
-                <TableCell align="right">Total</TableCell>
-                <TableCell align="right">Saldo</TableCell>
-                <TableCell align="center">Estado</TableCell>
-                <TableCell align="center">Acciones</TableCell>
-              </TableRow>
-            </TableHead>
-            <TableBody>
+      <TextField
+        fullWidth
+        placeholder="Buscar por cliente, folio o usuario..."
+        value={searchQuery}
+        onChange={(e) => setSearchQuery(e.target.value)}
+        sx={{ mb: 2 }}
+      />
+
+      <BusinessTable
+        headers={[
+          { label: 'Folio' },
+          { label: 'Cliente' },
+          { label: 'Usuario' },
+          { label: 'Anticipo', align: 'right' },
+          { label: 'Saldo', align: 'right' },
+          { label: 'Vence', align: 'center' },
+          { label: 'Estado', align: 'center' },
+          { label: 'Acciones', align: 'center' },
+        ]}
+      >
+        <TableBody>
               {filteredPager.paginatedRows.map((apartado) => (
-                <TableRow key={apartado.id} hover>
+                <TableRow key={apartado.id} hover sx={{ cursor: 'pointer' }} onClick={() => abrirDetalle(apartado)}>
                   <TableCell>{apartado.id.slice(0, 8)}</TableCell>
-                  <TableCell>{apartado.clienteNombre || '-'}</TableCell>
-                  <TableCell>{apartado.sucursalNombre}</TableCell>
-                  <TableCell>{new Date(apartado.fecha).toLocaleString()}</TableCell>
-                  <TableCell align="right">{money(apartado.total)}</TableCell>
+                  <TableCell sx={{ fontWeight: 600 }}>{apartado.clienteNombre || '-'}</TableCell>
+                  <TableCell>{apartado.usuarioNombre}</TableCell>
+                  <TableCell align="right">{money(apartado.anticipoTotal)}</TableCell>
                   <TableCell align="right">{money(apartado.saldoPendiente)}</TableCell>
+                  <TableCell align="center"><ChipVencimiento fechaVencimiento={apartado.fechaVencimiento} /></TableCell>
                   <TableCell align="center">
-                    <Chip size="small" label={apartado.estado} color={apartado.estado === 'ABIERTO' ? 'primary' : apartado.estado === 'LIQUIDADO' ? 'success' : 'default'} />
+                    <Chip size="small" label={apartado.estado} color={statusChipColor(apartado.estado)} />
                   </TableCell>
-                  <TableCell align="center">
-                    <Button size="small" startIcon={<PaymentsIcon />} disabled={apartado.estado !== 'ABIERTO'} onClick={() => { setPagoTarget(apartado); setPagoMonto(String(apartado.saldoPendiente)); }}>
-                      Pago
-                    </Button>
-                    <Button size="small" disabled={apartado.estado !== 'ABIERTO' || apartado.saldoPendiente > 0} onClick={() => handleLiquidar(apartado)}>
-                      Liquidar
-                    </Button>
-                    <Button size="small" color="error" disabled={apartado.estado !== 'ABIERTO'} onClick={() => { setCancelTarget(apartado); setCancelMotivo(''); setDevolverAnticipo(true); }}>
-                      Cancelar
-                    </Button>
+                  <TableCell align="center" onClick={(e) => e.stopPropagation()}>
+                    <Box sx={{ display: 'flex', gap: 0.5, justifyContent: 'center' }}>
+                      <Button size="small" startIcon={<ViewIcon />} onClick={() => abrirDetalle(apartado)}>
+                        Ver
+                      </Button>
+                      <Button size="small" startIcon={<PaymentsIcon />} disabled={apartado.estado !== 'ABIERTO'} onClick={() => { setPagoTarget(apartado); setPagoMonto(String(apartado.saldoPendiente)); }}>
+                        Pago
+                      </Button>
+                      <Button size="small" color="error" disabled={apartado.estado !== 'ABIERTO'} onClick={() => { setCancelTarget(apartado); setCancelMotivo(''); setDevolverAnticipo(true); }}>
+                        Cancelar
+                      </Button>
+                    </Box>
                   </TableCell>
                 </TableRow>
               ))}
@@ -339,10 +295,9 @@ export function ApartadosView() {
                   </TableCell>
                 </TableRow>
               )}
-            </TableBody>
-          </Table>
-        </TableContainer>
-        <TablePager
+        </TableBody>
+      </BusinessTable>
+      <TablePager
           page={filteredPager.page}
           pageSize={filteredPager.pageSize}
           totalPages={filteredPager.totalPages}
@@ -356,99 +311,112 @@ export function ApartadosView() {
           onPageSizeChange={filteredPager.setPageSize}
           rowLabel="apartados"
         />
-      </Paper>
 
-      <Dialog open={openForm} onClose={saving ? undefined : () => setOpenForm(false)} maxWidth="md" fullWidth>
-        <DialogTitle>Nuevo apartado</DialogTitle>
-        <DialogContent sx={dialogContentSx}>
-          <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', md: '1fr 1fr' } }}>
-            <TextField select label="Cliente registrado" value={clienteId} onChange={(event) => { setClienteId(event.target.value); setClienteRapido(''); }} fullWidth>
-              <MenuItem value="">Sin cliente registrado</MenuItem>
-              {clientes.map((cliente) => <MenuItem key={cliente.id} value={cliente.id}>{cliente.nombre}</MenuItem>)}
-            </TextField>
-            <TextField label="Cliente rápido" value={clienteRapido} onChange={(event) => { setClienteRapido(event.target.value); setClienteId(''); }} disabled={Boolean(clienteId)} />
-            <TextField label="Fecha vencimiento" type="date" value={fechaVencimiento || today()} onChange={(event) => setFechaVencimiento(event.target.value)} slotProps={{ inputLabel: { shrink: true } }} />
-            <TextField label="Anticipo" type="number" value={anticipo} onChange={(event) => setAnticipo(event.target.value)} />
-          </Box>
+      <Dialog open={Boolean(detailTarget)} onClose={() => setDetailTarget(null)} maxWidth="md" fullWidth>
+        <DialogTitle>{detailTarget?.clienteNombre || 'Detalle'}</DialogTitle>
+        <DialogContent>
+          {loadingDetail ? (
+            <Typography color="text.secondary">Cargando...</Typography>
+          ) : !detailTarget ? null : (
+            <>
+              <Box sx={{ display: 'flex', gap: 2, mb: 2, flexWrap: 'wrap' }}>
+                <Typography variant="body2">Folio: {detailTarget.id.slice(0, 8)}</Typography>
+                <Typography variant="body2">Estado: <Chip size="small" label={detailTarget.estado} color={statusChipColor(detailTarget.estado)} /></Typography>
+                <Typography variant="body2">Sucursal: {detailTarget.sucursalNombre}</Typography>
+                <Typography variant="body2">Usuario: {detailTarget.usuarioNombre}</Typography>
+                <Typography variant="body2">Fecha: {new Date(detailTarget.fecha).toLocaleDateString()}</Typography>
+                {detailTarget.fechaVencimiento && (
+                  <Typography variant="body2">Vence: {new Date(detailTarget.fechaVencimiento).toLocaleDateString()} <ChipVencimiento fechaVencimiento={detailTarget.fechaVencimiento} /></Typography>
+                )}
+              </Box>
+              <Box sx={{ display: 'flex', gap: 3, mb: 2 }}>
+                <Typography variant="body1" sx={{ fontWeight: 700 }}>Total: {money(detailTarget.total)}</Typography>
+                <Typography variant="body1" sx={{ fontWeight: 700, color: 'success.main' }}>Anticipos: {money(detailTarget.anticipoTotal)}</Typography>
+                <Typography variant="body1" sx={{ fontWeight: 700, color: detailTarget.saldoPendiente > 0 ? 'warning.main' : 'text.primary' }}>Saldo: {money(detailTarget.saldoPendiente)}</Typography>
+              </Box>
 
-          <Box sx={{ display: 'grid', gap: 1.5, gridTemplateColumns: { xs: '1fr', md: '1fr auto' }, alignItems: 'center' }}>
-            <Autocomplete
-              options={opciones}
-              value={productoSeleccionado}
-              inputValue={query}
-              onInputChange={(_, value) => setQuery(value)}
-              onChange={(_, value) => setProductoSeleccionado(value)}
-              getOptionLabel={(option) => `${option.descripcion} · ${option.marca} · Stock ${option.stock}`}
-              noOptionsText="Escribe al menos 2 letras para buscar productos"
-              renderInput={(params) => <TextField {...params} label="Buscar producto" />}
-            />
-            <Button variant="outlined" onClick={addProducto} disabled={!productoSeleccionado}>Agregar</Button>
-          </Box>
+              <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 1 }}>Productos</Typography>
+              <BusinessTable
+                headers={[
+                  { label: 'Producto' },
+                  { label: 'Marca' },
+                  { label: 'Cantidad', align: 'right' },
+                  { label: 'Precio pactado', align: 'right' },
+                  { label: 'Total', align: 'right' },
+                ]}
+                sx={{ mb: 2 }}
+              >
+                <TableBody>
+                  {detailProductos.length === 0 ? (
+                    <TableRow><TableCell colSpan={5} align="center" sx={{ py: 2, color: 'text.secondary' }}>Sin productos</TableCell></TableRow>
+                  ) : (
+                    detailProductos.map((p) => (
+                      <TableRow key={p.id}>
+                        <TableCell>{p.descripcion}</TableCell>
+                        <TableCell>{p.marca || '-'}</TableCell>
+                        <TableCell align="right">{p.cantidad}</TableCell>
+                        <TableCell align="right">{money(p.precioVentaPactado)}</TableCell>
+                        <TableCell align="right" sx={{ fontWeight: 600 }}>{money(p.total)}</TableCell>
+                      </TableRow>
+                    ))
+                  )}
+                </TableBody>
+              </BusinessTable>
 
-          <TableContainer component={Paper} elevation={0} sx={{ border: '1px solid', borderColor: 'divider' }}>
-            <Table size="small" sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
-              <TableHead>
-                <TableRow>
-                  <TableCell>Producto</TableCell>
-                  <TableCell align="right">Stock</TableCell>
-                  <TableCell align="right">Cantidad</TableCell>
-                  <TableCell align="right">Precio</TableCell>
-                  <TableCell align="right">Importe</TableCell>
-                  <TableCell align="center"></TableCell>
-                </TableRow>
-              </TableHead>
-              <TableBody>
-                {rows.map((row) => (
-                  <TableRow key={row.id}>
-                    <TableCell>
-                      <Typography variant="body2" sx={{ fontWeight: 700 }}>{row.descripcion}</Typography>
-                      <Typography variant="caption" color="text.secondary">{row.marca}</Typography>
-                    </TableCell>
-                    <TableCell align="right">{row.stock}</TableCell>
-                    <TableCell align="right">
-                      <TextField
-                        size="small"
-                        type="number"
-                        value={row.cantidad}
-                        onChange={(event) => setRows((prev) => prev.map((item) => item.id === row.id ? { ...item, cantidad: event.target.value } : item))}
-                        slotProps={{ htmlInput: { min: 1, max: row.stock, step: 1 } }}
-                        sx={{ width: 100 }}
-                      />
-                    </TableCell>
-                    <TableCell align="right">{money(row.precioVenta)}</TableCell>
-                    <TableCell align="right">{money(Number(row.cantidad || 0) * row.precioVenta)}</TableCell>
-                    <TableCell align="center">
-                      <Button size="small" color="error" startIcon={<DeleteIcon />} onClick={() => setRows((prev) => prev.filter((item) => item.id !== row.id))}>
-                        Quitar
-                      </Button>
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </TableContainer>
-          <Typography variant="h6" sx={{ fontWeight: 900 }}>Total: {money(total)} · Saldo: {money(saldo)}</Typography>
+              <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 1 }}>Pagos</Typography>
+              <BusinessTable
+                headers={[
+                  { label: 'Fecha' },
+                  { label: 'Monto', align: 'right' },
+                  { label: 'Método', align: 'center' },
+                ]}
+              >
+                <TableBody>
+                  {detailPagos.length === 0 ? (
+                    <TableRow><TableCell colSpan={3} align="center" sx={{ py: 2, color: 'text.secondary' }}>Sin pagos registrados</TableCell></TableRow>
+                  ) : (
+                    detailPagos.map((p) => (
+                      <TableRow key={p.id}>
+                        <TableCell>{new Date(p.fecha).toLocaleDateString()}</TableCell>
+                        <TableCell align="right" sx={{ fontWeight: 600 }}>{money(p.monto)}</TableCell>
+                        <TableCell align="center">{p.metodoPago}</TableCell>
+                      </TableRow>
+                    ))
+                  )}
+                </TableBody>
+              </BusinessTable>
+            </>
+          )}
         </DialogContent>
-        <DialogActions sx={dialogActionsSx}>
-          <Button onClick={() => setOpenForm(false)} disabled={saving}>Cancelar</Button>
-          <AsyncButton variant="contained" onClick={handleCrearApartado} disabled={saveDisabled} loading={saving} loadingText="Creando...">
-            Crear apartado
-          </AsyncButton>
+        <DialogActions>
+          {detailTarget?.estado === 'ABIERTO' && detailTarget.saldoPendiente > 0 && (
+            <Button onClick={() => { const t = detailTarget; setDetailTarget(null); setPagoTarget(t); setPagoMonto(String(t.saldoPendiente)); }} startIcon={<PaymentsIcon />}>
+              Registrar pago
+            </Button>
+          )}
+          {detailTarget?.estado === 'ABIERTO' && detailTarget.saldoPendiente <= 0 && (
+            <AsyncButton onClick={() => { if (detailTarget) handleLiquidar(detailTarget); }} loading={false}>
+              Liquidar
+            </AsyncButton>
+          )}
+          <Button onClick={() => setDetailTarget(null)} color="inherit">Cerrar</Button>
         </DialogActions>
       </Dialog>
 
       <Dialog open={Boolean(pagoTarget)} onClose={saving ? undefined : () => setPagoTarget(null)} maxWidth="xs" fullWidth>
         <DialogTitle>Registrar pago</DialogTitle>
-        <DialogContent sx={dialogContentSx}>
-          <TextField label="Monto" type="number" value={pagoMonto} onChange={(event) => setPagoMonto(event.target.value)} fullWidth />
-          <TextField select label="Método" value={pagoMetodo} onChange={(event) => setPagoMetodo(event.target.value)} fullWidth>
-            <MenuItem value="EFECTIVO">Efectivo</MenuItem>
-            <MenuItem value="TARJETA">Tarjeta</MenuItem>
-            <MenuItem value="TRANSFERENCIA">Transferencia</MenuItem>
-          </TextField>
+        <DialogContent>
+          <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2, mt: 1 }}>
+            <TextField label="Monto" type="number" value={pagoMonto} onChange={(event) => setPagoMonto(event.target.value)} fullWidth />
+            <TextField select label="Método" value={pagoMetodo} onChange={(event) => setPagoMetodo(event.target.value)} fullWidth>
+              <MenuItem value="EFECTIVO">Efectivo</MenuItem>
+              <MenuItem value="TARJETA">Tarjeta</MenuItem>
+              <MenuItem value="TRANSFERENCIA">Transferencia</MenuItem>
+            </TextField>
+          </Box>
         </DialogContent>
-        <DialogActions sx={dialogActionsSx}>
-          <Button onClick={() => setPagoTarget(null)} disabled={saving}>Cancelar</Button>
+        <DialogActions>
+          <Button onClick={() => setPagoTarget(null)} disabled={saving} color="inherit">Cancelar</Button>
           <AsyncButton variant="contained" onClick={handleRegistrarPago} disabled={saving || Number(pagoMonto || 0) <= 0} loading={saving} loadingText="Registrando...">
             Registrar pago
           </AsyncButton>
@@ -457,15 +425,15 @@ export function ApartadosView() {
 
       <Dialog open={Boolean(cancelTarget)} onClose={saving ? undefined : () => setCancelTarget(null)} maxWidth="xs" fullWidth>
         <DialogTitle>Cancelar apartado</DialogTitle>
-        <DialogContent sx={dialogContentSx}>
+        <DialogContent>
           <TextField label="Motivo" value={cancelMotivo} onChange={(event) => setCancelMotivo(event.target.value)} multiline minRows={3} fullWidth />
           <TextField select label="Anticipo" value={devolverAnticipo ? 'SI' : 'NO'} onChange={(event) => setDevolverAnticipo(event.target.value === 'SI')} fullWidth>
             <MenuItem value="SI">Devolver anticipo en caja</MenuItem>
             <MenuItem value="NO">No devolver anticipo ahora</MenuItem>
           </TextField>
         </DialogContent>
-        <DialogActions sx={dialogActionsSx}>
-          <Button onClick={() => setCancelTarget(null)} disabled={saving}>Cerrar</Button>
+        <DialogActions>
+          <Button onClick={() => setCancelTarget(null)} disabled={saving} color="inherit">Cancelar</Button>
           <AsyncButton color="error" variant="contained" onClick={handleCancelar} disabled={saving || cancelMotivo.trim().length < 5} loading={saving} loadingText="Cancelando...">
             Cancelar apartado
           </AsyncButton>

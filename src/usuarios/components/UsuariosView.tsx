@@ -14,11 +14,8 @@ import {
   MenuItem,
   Paper,
   Switch,
-  Table,
   TableBody,
   TableCell,
-  TableContainer,
-  TableHead,
   TableRow,
   TextField,
   Tooltip,
@@ -36,14 +33,17 @@ import { invoke } from '@tauri-apps/api/core';
 import { Usuario } from '../types';
 import { Role } from '../../auth/types';
 import { AsyncButton } from '../../shared/components/AsyncButton';
+import { OtpInput } from '../../shared/components/OtpInput';
+import { BusinessTable } from '../../shared/components/BusinessTable';
 import { ConfirmActionDialog } from '../../shared/components/ConfirmActionDialog';
 import { TableActions } from '../../shared/components/TableActions';
 import { TablePager } from '../../shared/components/TablePager';
 import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
+import { useDirty } from '../../shared/hooks/useDirty';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
-import { dialogActionsSx, dialogContentSx } from '../../shared/ui/patterns';
+
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 
@@ -87,6 +87,12 @@ export function UsuariosView() {
   const [activo, setActivo] = useState(true);
   const [password, setPassword] = useState('');
   const [search, setSearch] = useState('');
+  const [initialSnapshot, setInitialSnapshot] = useState<{ nombres: string; apellidoPaterno: string; apellidoMaterno: string; email: string; role: Role; sucursalId: string; activo: boolean } | null>(null);
+  const [emailVerificado, setEmailVerificado] = useState(false);
+  const [verificandoEmail, setVerificandoEmail] = useState(false);
+  const [openVerificarEmail, setOpenVerificarEmail] = useState(false);
+  const [codigoVerificacion, setCodigoVerificacion] = useState('');
+  const [enviandoCodigo, setEnviandoCodigo] = useState(false);
   const [saving, setSaving] = useState(false);
   const [deletingId, setDeletingId] = useState('');
   const [togglingId, setTogglingId] = useState('');
@@ -116,8 +122,10 @@ export function UsuariosView() {
       setEmail(usuario.email);
       setRole(usuario.role);
       setSucursalId(usuario.sucursalId);
-      setActivo(usuario.activo ?? true);
-      setPassword('');
+    setActivo(usuario.activo ?? true);
+    setEmailVerificado(usuario.emailVerificado ?? false);
+    setPassword('');
+      setInitialSnapshot({ nombres: nombreSeparado.nombres, apellidoPaterno: nombreSeparado.apellidoPaterno, apellidoMaterno: nombreSeparado.apellidoMaterno, email: usuario.email, role: usuario.role, sucursalId: usuario.sucursalId, activo: usuario.activo ?? true });
     } else {
       setEditMode(false);
       setCurrentId(crypto.randomUUID());
@@ -128,6 +136,7 @@ export function UsuariosView() {
       setRole('USUARIO');
       setActivo(true);
       setPassword('');
+      setInitialSnapshot(null);
       if (isAdmin && usuarioSesion?.sucursalId) {
         setSucursalId(usuarioSesion.sucursalId);
       } else {
@@ -141,6 +150,36 @@ export function UsuariosView() {
   const handleClose = () => {
     if (saving) return;
     setOpen(false);
+  };
+
+  const handleEnviarCodigo = async () => {
+    if (!email.trim()) return;
+    setEnviandoCodigo(true);
+    try {
+      await invoke('enviar_codigo_verificacion', { email: email.trim() });
+      showFeedback('Código enviado. Revisa el correo.', 'success');
+      setOpenVerificarEmail(true);
+    } catch (error) {
+      showFeedback(`Error al enviar código: ${error}`, 'error');
+    } finally {
+      setEnviandoCodigo(false);
+    }
+  };
+
+  const handleVerificarCodigo = async () => {
+    if (!codigoVerificacion.trim()) return;
+    setVerificandoEmail(true);
+    try {
+      await invoke('verificar_codigo', { email: email.trim(), codigo: codigoVerificacion.trim() });
+      setEmailVerificado(true);
+      setOpenVerificarEmail(false);
+      setCodigoVerificacion('');
+      showFeedback('Correo verificado exitosamente.', 'success');
+    } catch (error) {
+      showFeedback(`Código inválido: ${error}`, 'error');
+    } finally {
+      setVerificandoEmail(false);
+    }
   };
 
   const handleSave = async () => {
@@ -252,13 +291,15 @@ export function UsuariosView() {
   });
   const usuariosPager = useLocalPagination(filteredUsuarios);
 
+  const hasChanges = useDirty({ nombres, apellidoPaterno, apellidoMaterno, email, role, sucursalId, activo }, initialSnapshot);
   const saveDisabled =
     saving ||
     !nombres.trim() ||
     !apellidoPaterno.trim() ||
     !email.trim() ||
     (!editMode && !password.trim()) ||
-    !(isAdmin ? usuarioSesion?.sucursalId : sucursalId);
+    !(isAdmin ? usuarioSesion?.sucursalId : sucursalId) ||
+    (editMode && !hasChanges);
 
   useDialogHotkeys({
     open,
@@ -313,24 +354,33 @@ export function UsuariosView() {
         </Box>
       </Paper>
 
-      <Paper elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider', overflow: 'hidden' }}>
-        <TableContainer>
-          <Table sx={{ minWidth: 760, '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
-            <TableHead sx={{ bgcolor: 'background.default' }}>
-              <TableRow>
-                <TableCell sx={{ fontWeight: 600 }}>Nombre</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Email</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Rol</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Sucursal</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Estado</TableCell>
-                <TableCell align="center" sx={{ fontWeight: 600 }}>Acciones</TableCell>
-              </TableRow>
-            </TableHead>
-            <TableBody>
+      <BusinessTable
+        headers={[
+          { label: 'Nombre' },
+          { label: 'Email' },
+          { label: 'Rol' },
+          { label: 'Sucursal' },
+          { label: 'Estado' },
+          { label: 'Acciones', align: 'center' },
+        ]}
+        minWidth={760}
+      >
+        <TableBody>
               {usuariosPager.paginatedRows.map((usuario) => (
                 <TableRow key={usuario.id} hover sx={{ '&:last-child td, &:last-child th': { border: 0 } }}>
                   <TableCell>{usuario.nombre}</TableCell>
-                  <TableCell>{usuario.email}</TableCell>
+                  <TableCell>
+                    <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 1 }}>
+                      {usuario.email}
+                      <Chip
+                        label={usuario.emailVerificado ? 'Verificado' : 'Pendiente'}
+                        size="small"
+                        color={usuario.emailVerificado ? 'success' : 'warning'}
+                        variant="outlined"
+                        sx={{ height: 22, '& .MuiChip-label': { px: 0.75 } }}
+                      />
+                    </Box>
+                  </TableCell>
                   <TableCell>
                     <Chip
                       label={usuario.role}
@@ -404,10 +454,9 @@ export function UsuariosView() {
                   </TableCell>
                 </TableRow>
               )}
-            </TableBody>
-          </Table>
-        </TableContainer>
-        <TablePager
+        </TableBody>
+      </BusinessTable>
+      <TablePager
           page={usuariosPager.page}
           pageSize={usuariosPager.pageSize}
           totalPages={usuariosPager.totalPages}
@@ -421,19 +470,38 @@ export function UsuariosView() {
           onPageSizeChange={usuariosPager.setPageSize}
           rowLabel="usuarios"
         />
-      </Paper>
 
-      <Dialog open={open} onClose={saving ? undefined : handleClose} maxWidth="sm" fullWidth slotProps={{ paper: { sx: { borderRadius: 2 } } }}>
+      <Dialog open={open} onClose={saving ? undefined : handleClose} maxWidth="sm" fullWidth>
         <DialogTitle sx={{ fontWeight: 600, pb: 1 }}>
           {editMode ? 'Editar usuario' : 'Nuevo usuario'}
         </DialogTitle>
         <Divider />
-        <DialogContent sx={dialogContentSx}>
+        <DialogContent>
           <Box component="form" sx={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
             <TextField label="Nombres" value={nombres} onChange={(event) => setNombres(event.target.value)} fullWidth required />
             <TextField label="Apellido paterno" value={apellidoPaterno} onChange={(event) => setApellidoPaterno(event.target.value)} fullWidth required />
             <TextField label="Apellido materno" value={apellidoMaterno} onChange={(event) => setApellidoMaterno(event.target.value)} fullWidth />
             <TextField label="Email" type="email" value={email} onChange={(event) => setEmail(event.target.value)} fullWidth required />
+            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+              <Chip
+                label={emailVerificado ? 'Verificado' : 'Pendiente'}
+                size="small"
+                color={emailVerificado ? 'success' : 'warning'}
+                variant="outlined"
+              />
+              {!emailVerificado && (
+                <AsyncButton
+                  size="small"
+                  variant="outlined"
+                  onClick={handleEnviarCodigo}
+                  loading={enviandoCodigo}
+                  loadingText="Enviando..."
+                  disabled={!email.trim()}
+                >
+                  Verificar email
+                </AsyncButton>
+              )}
+            </Box>
             {!editMode && (
               <TextField label="Contrasena" type="password" value={password} onChange={(event) => setPassword(event.target.value)} fullWidth required />
             )}
@@ -464,7 +532,7 @@ export function UsuariosView() {
             />
           </Box>
         </DialogContent>
-        <DialogActions sx={{ ...dialogActionsSx, p: 3, pt: 1 }}>
+        <DialogActions sx={{ p: 3, pt: 1 }}>
           <Button onClick={handleClose} disabled={saving} sx={{ borderRadius: '8px' }}>
             Cancelar
           </Button>
@@ -479,6 +547,28 @@ export function UsuariosView() {
             sx={{ borderRadius: '8px', px: 3 }}
           >
             Guardar
+          </AsyncButton>
+        </DialogActions>
+      </Dialog>
+
+      <Dialog open={openVerificarEmail} onClose={() => setOpenVerificarEmail(false)} maxWidth="xs" fullWidth>
+        <DialogTitle sx={{ fontWeight: 600 }}>Verificar correo</DialogTitle>
+        <DialogContent sx={{ display: 'flex', flexDirection: 'column', gap: 2, pt: 2 }}>
+          <Typography variant="body2" color="text.secondary" sx={{ textAlign: 'center' }}>
+            Se envió un código de 6 dígitos a <strong>{email}</strong>. Ingrésalo aquí:
+          </Typography>
+          <OtpInput value={codigoVerificacion} onChange={setCodigoVerificacion} autoFocus />
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setOpenVerificarEmail(false)}>Cancelar</Button>
+          <AsyncButton
+            variant="contained"
+            onClick={handleVerificarCodigo}
+            disabled={codigoVerificacion.length !== 6}
+            loading={verificandoEmail}
+            loadingText="Verificando..."
+          >
+            Verificar
           </AsyncButton>
         </DialogActions>
       </Dialog>

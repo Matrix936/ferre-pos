@@ -337,11 +337,12 @@ pub fn build_invoice_payload(
     let concepts = {
         let mut stmt = tx.prepare(
             "
-            SELECT dv.producto_id, p.clave_producto, p.descripcion, p.unidad,
+            SELECT dv.producto_id, p.clave_producto, p.descripcion, COALESCE(u.nombre, ''),
                    p.sat_clave_prod_serv, p.sat_clave_unidad, dv.cantidad,
                    dv.precio_venta_pactado
             FROM detalle_ventas dv
             INNER JOIN productos p ON p.id = dv.producto_id
+            LEFT JOIN unidades u ON u.id = p.unidad_id
             WHERE dv.venta_id = ?1
             ORDER BY p.descripcion
             ",

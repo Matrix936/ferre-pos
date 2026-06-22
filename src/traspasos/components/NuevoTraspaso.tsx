@@ -5,15 +5,11 @@ import {
   Box,
   Button,
   Chip,
-  CircularProgress,
   MenuItem,
   Paper,
   Stack,
-  Table,
   TableBody,
   TableCell,
-  TableContainer,
-  TableHead,
   TableRow,
   TextField,
   Typography,
@@ -23,6 +19,7 @@ import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { ProductoInventario } from '../../inventario/types';
 import { AsyncButton } from '../../shared/components/AsyncButton';
+import { BusinessTable } from '../../shared/components/BusinessTable';
 import { TablePager } from '../../shared/components/TablePager';
 import { useDebouncedValue } from '../../shared/hooks/useDebouncedValue';
 import { useFeedback } from '../../shared/hooks/useFeedback';
@@ -33,6 +30,11 @@ interface TraspasoRow {
   productoId: string;
   descripcion: string;
   marca: string;
+  marcaId: string;
+  categoria: string;
+  categoriaId: string;
+  unidad: string;
+  unidadId: string;
   stockDisponible: number;
   cantidad: string;
 }
@@ -153,6 +155,11 @@ export function NuevoTraspasoView() {
         productoId: producto.id,
         descripcion: producto.descripcion,
         marca: producto.marca,
+        marcaId: producto.marcaId,
+        categoria: producto.categoria,
+        categoriaId: producto.categoriaId,
+        unidad: producto.unidad,
+        unidadId: producto.unidadId,
         stockDisponible: producto.stock,
         cantidad: '1',
       },
@@ -297,8 +304,8 @@ export function NuevoTraspasoView() {
 
       <Paper elevation={0} sx={{ p: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider', mb: 2 }}>
         <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', md: '1fr 1fr 2fr' } }}>
-          <TextField select label="Sucursal origen" value={origenId} onChange={(e) => setOrigenId(e.target.value)}>
-            {sucursales.map((sucursal) => (
+          <TextField select label="Sucursal origen" value={origenId} onChange={(e) => setOrigenId(e.target.value)} disabled={user?.role !== 'SUPERADMIN'}>
+            {sucursales.filter((s) => user?.role === 'SUPERADMIN' || s.id === user?.sucursalId).map((sucursal) => (
               <MenuItem key={sucursal.id} value={sucursal.id}>{sucursal.nombre}</MenuItem>
             ))}
           </TextField>
@@ -363,19 +370,16 @@ export function NuevoTraspasoView() {
         </Box>
       </Paper>
 
-      <Paper elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider', overflow: 'hidden' }}>
-        <TableContainer>
-          <Table sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
-            <TableHead sx={{ bgcolor: 'background.default' }}>
-              <TableRow>
-                <TableCell sx={{ fontWeight: 600 }}>Descripción</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Marca</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Stock disponible</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Cantidad a enviar</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Acciones</TableCell>
-              </TableRow>
-            </TableHead>
-            <TableBody>
+      <BusinessTable
+        headers={[
+          { label: 'Descripción' },
+          { label: 'Marca' },
+          { label: 'Stock disponible' },
+          { label: 'Cantidad a enviar' },
+          { label: 'Acciones' },
+        ]}
+      >
+        <TableBody>
               {detallePager.paginatedRows.map((row) => {
                 const cantidad = Number(row.cantidad || 0);
                 const invalidFormat = Boolean(row.cantidad) && !QUANTITY_PATTERN.test(row.cantidad.trim());
@@ -419,11 +423,10 @@ export function NuevoTraspasoView() {
                   </TableCell>
                 </TableRow>
               )}
-            </TableBody>
-          </Table>
-        </TableContainer>
-        <TablePager
-          page={detallePager.page}
+        </TableBody>
+      </BusinessTable>
+      <TablePager
+        page={detallePager.page}
           pageSize={detallePager.pageSize}
           totalPages={detallePager.totalPages}
           totalRows={detallePager.totalRows}
@@ -436,7 +439,6 @@ export function NuevoTraspasoView() {
           onPageSizeChange={detallePager.setPageSize}
           rowLabel="productos"
         />
-      </Paper>
 
       <Box sx={{ display: 'flex', justifyContent: 'flex-end', mt: 2 }}>
         <AsyncButton
@@ -465,31 +467,29 @@ export function NuevoTraspasoView() {
               La mercancía en tránsito no aparece en el inventario destino hasta confirmarse aquí.
             </Typography>
           </Box>
-          <Button
+          <AsyncButton
             variant="outlined"
             size="small"
             onClick={handleRefreshHistorial}
-            disabled={refreshingHistorial}
-            startIcon={refreshingHistorial ? <CircularProgress size={16} /> : undefined}
+            loading={refreshingHistorial}
+            loadingText="Actualizando..."
           >
-            {refreshingHistorial ? 'Actualizando...' : 'Actualizar'}
-          </Button>
+            Actualizar
+          </AsyncButton>
         </Stack>
 
-        <TableContainer>
-          <Table size="small" sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
-            <TableHead sx={{ bgcolor: 'background.default' }}>
-              <TableRow>
-                <TableCell sx={{ fontWeight: 600 }}>Folio</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Origen</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Destino</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Fecha salida</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Registró</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Estado</TableCell>
-                <TableCell sx={{ fontWeight: 600 }}>Acción</TableCell>
-              </TableRow>
-            </TableHead>
-            <TableBody>
+        <BusinessTable
+          headers={[
+            { label: 'Folio' },
+            { label: 'Origen' },
+            { label: 'Destino' },
+            { label: 'Fecha salida' },
+            { label: 'Registró' },
+            { label: 'Estado' },
+            { label: 'Acción' },
+          ]}
+        >
+          <TableBody>
               {historial.map((traspaso) => {
                 const canReceive = user?.role === 'SUPERADMIN' || user?.sucursalId === traspaso.sucursalDestinoId;
                 return (
@@ -503,15 +503,16 @@ export function NuevoTraspasoView() {
                       <Chip label="En tránsito" color="warning" size="small" />
                     </TableCell>
                     <TableCell>
-                      <Button
+                      <AsyncButton
                         variant="contained"
                         size="small"
                         onClick={() => handleRecibirTraspaso(traspaso)}
-                        disabled={!canReceive || receivingId === traspaso.id}
-                        startIcon={receivingId === traspaso.id ? <CircularProgress size={16} color="inherit" /> : undefined}
+                        disabled={!canReceive || Boolean(receivingId)}
+                        loading={receivingId === traspaso.id}
+                        loadingText="Recibiendo..."
                       >
-                        {receivingId === traspaso.id ? 'Recibiendo...' : 'Recibir'}
-                      </Button>
+                        Recibir
+                      </AsyncButton>
                     </TableCell>
                   </TableRow>
                 );
@@ -523,11 +524,10 @@ export function NuevoTraspasoView() {
                   </TableCell>
                 </TableRow>
               )}
-            </TableBody>
-          </Table>
-        </TableContainer>
-        <TablePager
-          page={pendientesPage}
+        </TableBody>
+      </BusinessTable>
+      <TablePager
+        page={pendientesPage}
           pageSize={pendientesPageSize}
           totalPages={pendientesTotalPages}
           totalRows={pendientesTotalRows}

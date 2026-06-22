@@ -18,7 +18,7 @@ export function FeedbackSnackbar({
 }: FeedbackSnackbarProps) {
   const theme = useTheme();
   const paletteColor = theme.palette[severity].main;
-  const duration = autoHideDuration ?? (severity === 'error' ? 6200 : severity === 'warning' ? 5200 : 3800);
+  const duration = autoHideDuration ?? (severity === 'error' ? 5000 : severity === 'warning' ? 4000 : 3500);
   const isDark = theme.palette.mode === 'dark';
 
   return (

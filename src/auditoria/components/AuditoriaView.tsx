@@ -8,11 +8,8 @@ import {
   Paper,
   Select,
   Stack,
-  Table,
   TableBody,
   TableCell,
-  TableContainer,
-  TableHead,
   TableRow,
   TextField,
   Typography,
@@ -20,7 +17,9 @@ import {
 import { useEffect, useMemo, useState } from 'react';
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
+import { BusinessTable } from '../../shared/components/BusinessTable';
 import { TablePager } from '../../shared/components/TablePager';
+import { SearchInput } from '../../shared/components/SearchInput';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 
 interface BitacoraItem {
@@ -155,7 +154,7 @@ export function AuditoriaView() {
               </Select>
             </FormControl>
           ) : (
-            <TextField size="small" label="Sucursal" value={sucursales.find((item) => item.id === user?.sucursalId)?.nombre ?? user?.sucursalId ?? ''} disabled />
+            <TextField label="Sucursal" value={sucursales.find((item) => item.id === user?.sucursalId)?.nombre ?? user?.sucursalId ?? ''} disabled />
           )}
           <FormControl size="small">
             <InputLabel>Usuario</InputLabel>
@@ -180,25 +179,24 @@ export function AuditoriaView() {
               {accionOptions.map((option) => <MenuItem key={option} value={option}>{option}</MenuItem>)}
             </Select>
           </FormControl>
-          <TextField size="small" type="date" label="Desde" slotProps={{ inputLabel: { shrink: true } }} value={fechaInicio} onChange={(event) => { setFechaInicio(event.target.value); resetPage(); }} />
-          <TextField size="small" type="date" label="Hasta" slotProps={{ inputLabel: { shrink: true } }} value={fechaFin} onChange={(event) => { setFechaFin(event.target.value); resetPage(); }} />
-          <TextField size="small" label="Buscar" value={busqueda} onChange={(event) => { setBusqueda(event.target.value); resetPage(); }} sx={{ gridColumn: { xs: 'auto', md: 'span 2' } }} />
+          <TextField type="date" label="Desde" slotProps={{ inputLabel: { shrink: true } }} value={fechaInicio} onChange={(event) => { setFechaInicio(event.target.value); resetPage(); }} />
+          <TextField type="date" label="Hasta" slotProps={{ inputLabel: { shrink: true } }} value={fechaFin} onChange={(event) => { setFechaFin(event.target.value); resetPage(); }} />
+          <SearchInput label="Buscar" value={busqueda} onChange={(event) => { setBusqueda(event.target.value); resetPage(); }} sx={{ gridColumn: { xs: 'auto', md: 'span 2' } }} />
         </Box>
 
-        <TableContainer sx={{ mt: 2 }}>
-          <Table size="small" sx={{ '& th, & td': { textAlign: 'center', verticalAlign: 'middle' } }}>
-            <TableHead>
-              <TableRow>
-                <TableCell>Fecha</TableCell>
-                <TableCell>Módulo</TableCell>
-                <TableCell>Acción</TableCell>
-                <TableCell>Descripción</TableCell>
-                <TableCell>Usuario</TableCell>
-                <TableCell>Sucursal</TableCell>
-                <TableCell>Referencia</TableCell>
-              </TableRow>
-            </TableHead>
-            <TableBody>
+        <BusinessTable
+          headers={[
+            { label: 'Fecha' },
+            { label: 'Módulo' },
+            { label: 'Acción' },
+            { label: 'Descripción' },
+            { label: 'Usuario' },
+            { label: 'Sucursal' },
+            { label: 'Referencia' },
+          ]}
+          sx={{ mt: 2 }}
+        >
+          <TableBody>
               {rows.length === 0 ? (
                 <TableRow>
                   <TableCell colSpan={7} align="center" sx={{ py: 5, color: 'text.secondary' }}>
@@ -223,9 +221,8 @@ export function AuditoriaView() {
                   </TableRow>
                 ))
               )}
-            </TableBody>
-          </Table>
-        </TableContainer>
+          </TableBody>
+        </BusinessTable>
 
         <TablePager
           page={page}
