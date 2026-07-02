@@ -2,7 +2,7 @@ use rusqlite::{params, OptionalExtension, Transaction};
 
 use crate::errors::AppError;
 use crate::ids::generate_uuid_like;
-use crate::validation::round_money;
+use crate::validation::round_quantity;
 
 #[derive(Debug)]
 struct TraceStock {
@@ -24,19 +24,19 @@ pub(crate) fn consume_for_sale(
         return Ok(());
     }
     validate_quantity(product_id, quantity)?;
-    let mut remaining = round_money(quantity);
+    let mut remaining = round_quantity(quantity);
     let traces = load_available_traces(tx, product_id, branch_id)?;
 
     for item in traces {
         if remaining <= 0.0 {
             break;
         }
-        let available = round_money(item.quantity.max(0.0));
+        let available = round_quantity(item.quantity.max(0.0));
         if available <= 0.0 {
             continue;
         }
         let consumed = trace_quantity(product_id, &item.trace_type, remaining, available)?;
-        let new_quantity = round_money((available - consumed).max(0.0));
+        let new_quantity = round_quantity((available - consumed).max(0.0));
 
         if item.trace_type == "LOTE" && new_quantity > 0.0 {
             update_remaining_lot(tx, &item, branch_id, user_id, new_quantity)?;
@@ -74,7 +74,7 @@ pub(crate) fn consume_for_sale(
                 ],
             )?;
         }
-        remaining = round_money((remaining - consumed).max(0.0));
+        remaining = round_quantity((remaining - consumed).max(0.0));
     }
 
     if remaining > 0.0 {
@@ -175,19 +175,19 @@ fn reserve_available_traces(
         return Ok(());
     }
     validate_quantity(product_id, quantity)?;
-    let mut remaining = round_money(quantity);
+    let mut remaining = round_quantity(quantity);
     let traces = load_available_traces(tx, product_id, branch_id)?;
 
     for item in traces {
         if remaining <= 0.0 {
             break;
         }
-        let available = round_money(item.quantity.max(0.0));
+        let available = round_quantity(item.quantity.max(0.0));
         if available <= 0.0 {
             continue;
         }
         let reserved = trace_quantity(product_id, &item.trace_type, remaining, available)?;
-        let origin_remainder = round_money((available - reserved).max(0.0));
+        let origin_remainder = round_quantity((available - reserved).max(0.0));
 
         if item.trace_type == "LOTE" && origin_remainder > 0.0 {
             update_remaining_lot(tx, &item, branch_id, user_id, origin_remainder)?;
@@ -228,7 +228,7 @@ fn reserve_available_traces(
                 )));
             }
         }
-        remaining = round_money((remaining - reserved).max(0.0));
+        remaining = round_quantity((remaining - reserved).max(0.0));
     }
 
     if remaining > 0.0 {
@@ -263,13 +263,13 @@ fn transition_layaway_traces(
         reserve_for_layaway(tx, product_id, branch_id, quantity, layaway_id, user_id)?;
         traces = load_reserved_traces(tx, product_id, branch_id, "APARTADO", layaway_id)?;
     }
-    let reserved_total = round_money(
+    let reserved_total = round_quantity(
         traces
             .iter()
             .map(|trace| trace.quantity.max(0.0))
             .sum::<f64>(),
     );
-    if (reserved_total - round_money(quantity)).abs() > 0.0001 {
+    if (reserved_total - round_quantity(quantity)).abs() > 0.0001 {
         return Err(AppError::Conflict(format!(
             "La trazabilidad reservada del producto {product_id} no coincide con el apartado."
         )));
@@ -323,13 +323,13 @@ pub(crate) fn receive_transfer(
     }
     validate_quantity(product_id, quantity)?;
     let traces = load_transfer_traces(tx, product_id, origin_branch_id, transfer_id)?;
-    let reserved_total = round_money(
+    let reserved_total = round_quantity(
         traces
             .iter()
             .map(|trace| trace.quantity.max(0.0))
             .sum::<f64>(),
     );
-    if (reserved_total - round_money(quantity)).abs() > 0.0001 {
+    if (reserved_total - round_quantity(quantity)).abs() > 0.0001 {
         return Err(AppError::Conflict(format!(
             "La trazabilidad reservada del producto {product_id} no coincide con la cantidad del traspaso."
         )));
@@ -390,18 +390,18 @@ pub(crate) fn discard_for_adjustment(
         ));
     }
 
-    let mut remaining = round_money(quantity);
+    let mut remaining = round_quantity(quantity);
     let traces = load_available_traces(tx, product_id, branch_id)?;
     for item in traces {
         if remaining <= 0.0 {
             break;
         }
-        let available = round_money(item.quantity.max(0.0));
+        let available = round_quantity(item.quantity.max(0.0));
         if available <= 0.0 {
             continue;
         }
         let discarded = trace_quantity(product_id, &item.trace_type, remaining, available)?;
-        let available_remainder = round_money((available - discarded).max(0.0));
+        let available_remainder = round_quantity((available - discarded).max(0.0));
 
         if item.trace_type == "LOTE" && available_remainder > 0.0 {
             update_remaining_lot(tx, &item, branch_id, user_id, available_remainder)?;
@@ -450,7 +450,7 @@ pub(crate) fn discard_for_adjustment(
                 )));
             }
         }
-        remaining = round_money((remaining - discarded).max(0.0));
+        remaining = round_quantity((remaining - discarded).max(0.0));
     }
 
     if remaining > 0.0 {
@@ -504,8 +504,8 @@ pub(crate) fn ensure_available_capacity(
         params![product_id, branch_id, excluded_trace_id],
         |row| row.get(0),
     )?;
-    let projected = round_money(enabled + quantity_to_enable);
-    if !stock.is_finite() || projected > round_money(stock) + 0.0001 {
+    let projected = round_quantity(enabled + quantity_to_enable);
+    if !stock.is_finite() || projected > round_quantity(stock) + 0.0001 {
         return Err(AppError::Conflict(format!(
             "La trazabilidad disponible del producto {product_id} superaría el stock real de la sucursal."
         )));
@@ -530,17 +530,17 @@ pub(crate) fn restore_from_sale(
     }
     validate_quantity(product_id, quantity)?;
     validate_final_state(final_state)?;
-    let mut remaining = round_money(quantity);
+    let mut remaining = round_quantity(quantity);
     let traces = load_sale_traces(tx, product_id, branch_id, sale_id)?;
 
     for item in traces {
         if remaining <= 0.0 {
             break;
         }
-        let current = round_money(item.quantity.max(0.0));
+        let current = round_quantity(item.quantity.max(0.0));
         if item.trace_type == "LOTE" && current > 0.0 {
             let restored = remaining.min(current);
-            let sold_remainder = round_money((current - restored).max(0.0));
+            let sold_remainder = round_quantity((current - restored).max(0.0));
             if sold_remainder > 0.0 {
                 tx.execute(
                     "
@@ -577,7 +577,7 @@ pub(crate) fn restore_from_sale(
                     final_reference_id,
                 )?;
             }
-            remaining = round_money((remaining - restored).max(0.0));
+            remaining = round_quantity((remaining - restored).max(0.0));
             continue;
         }
 
@@ -595,13 +595,13 @@ pub(crate) fn restore_from_sale(
             tx,
             &item.id,
             branch_id,
-            round_money(current + restored),
+            round_quantity(current + restored),
             user_id,
             final_state,
             final_reference_type,
             final_reference_id,
         )?;
-        remaining = round_money((remaining - restored).max(0.0));
+        remaining = round_quantity((remaining - restored).max(0.0));
     }
 
     if remaining > 0.0 {
@@ -1065,8 +1065,8 @@ mod tests {
         conn.execute(
             "
             INSERT INTO inventario_sucursal
-                (producto_id, sucursal_id, stock, eliminado)
-            VALUES ('PROD-1', 'SUC-1', ?1, 0)
+                (producto_id, sucursal_id, stock, eliminado, precio_distribuidor, precio_mayoreo, precio_medio_mayoreo)
+            VALUES ('PROD-1', 'SUC-1', ?1, 0, 0.0, 0.0, 0.0)
             ",
             [quantity],
         )

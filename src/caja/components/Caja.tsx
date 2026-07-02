@@ -17,6 +17,7 @@ import { AsyncButton } from '../../shared/components/AsyncButton';
 import { ConfirmActionDialog } from '../../shared/components/ConfirmActionDialog';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
 import { useFeedback } from '../../shared/hooks/useFeedback';
+import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 
 
 interface CajaSesion {
@@ -228,9 +229,12 @@ export function CajaView() {
 
   return (
     <Box sx={{ width: '100%', mt: 2 }}>
-      <Typography variant="h5" sx={{ fontWeight: 700, mb: 3 }}>
-        Caja
-      </Typography>
+      <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 2, mb: 3 }}>
+        <Typography variant="h5" sx={{ fontWeight: 700 }}>
+          Caja
+        </Typography>
+        <ModuleHelpButton moduleId="caja" />
+      </Box>
 
       {!cajaActual ? (
         <Paper elevation={0} sx={{ p: 3, borderRadius: 2, border: '1px solid', borderColor: 'divider' }}>

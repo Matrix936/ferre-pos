@@ -17,6 +17,7 @@ import { TablePager } from '../../shared/components/TablePager';
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { useFeedback } from '../../shared/hooks/useFeedback';
+import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 
 interface TurnoResumen {
   id: string;
@@ -113,12 +114,17 @@ export function TurnosView() {
   return (
     <Box sx={{ width: '100%', mt: 2 }}>
       <Box sx={{ mb: 3 }}>
-        <Typography variant="h5" sx={{ fontWeight: 800 }}>
-          Turnos
-        </Typography>
-        <Typography variant="body2" color="text.secondary">
-          Control de aperturas, cortes y diferencias de caja por sucursal.
-        </Typography>
+        <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: { xs: 'flex-start', md: 'center' }, gap: 2 }}>
+          <Box>
+            <Typography variant="h5" sx={{ fontWeight: 800 }}>
+              Turnos
+            </Typography>
+            <Typography variant="body2" color="text.secondary">
+              Control de aperturas, cortes y diferencias de caja por sucursal.
+            </Typography>
+          </Box>
+          <ModuleHelpButton moduleId="turnos" />
+        </Box>
       </Box>
 
       <Paper elevation={0} sx={{ p: 2, mb: 2, border: '1px solid', borderColor: 'divider', borderRadius: 2 }}>
@@ -193,8 +199,6 @@ export function TurnosView() {
       </Paper>
 
       <BusinessTable
-        stickyHeader
-        maxHeight={500}
         headers={[
           { label: 'Apertura' },
           { label: 'Cierre' },

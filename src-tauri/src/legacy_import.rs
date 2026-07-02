@@ -789,9 +789,14 @@ pub fn import_legacy_articles(
             "
             INSERT INTO inventario_sucursal (
                 producto_id, sucursal_id, stock, stock_minimo, costo_promedio,
-                precio_venta, sincronizado, updated_at, eliminado
+                precio_venta, precio_distribuidor, precio_mayoreo, precio_medio_mayoreo,
+                sincronizado, updated_at, eliminado
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, datetime('now'), 0)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6,
+                COALESCE((SELECT precio_distribuidor_con_iva FROM productos WHERE id = ?1), 0),
+                COALESCE((SELECT precio_mayoreo_con_iva FROM productos WHERE id = ?1), 0),
+                COALESCE((SELECT precio_medio_mayoreo_con_iva FROM productos WHERE id = ?1), 0),
+                0, datetime('now'), 0)
             ON CONFLICT(producto_id, sucursal_id) DO UPDATE SET
                 stock = excluded.stock,
                 stock_minimo = excluded.stock_minimo,

@@ -21,6 +21,7 @@ import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { SimpleBarChart, SimpleDonutChart } from '../../shared/components/LazySimpleCharts';
 import { BusinessTable } from '../../shared/components/BusinessTable';
 import { TablePager } from '../../shared/components/TablePager';
+import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 
 interface DashboardStats {
   totalVendido: number;
@@ -167,9 +168,12 @@ export function DashboardView() {
   if (!canViewDashboard) {
     return (
       <Box sx={{ width: '100%', mt: 2 }}>
-        <Typography variant="h5" sx={{ fontWeight: 700, mb: 1 }}>
-          Panel principal
-        </Typography>
+        <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 2, mb: 1 }}>
+          <Typography variant="h5" sx={{ fontWeight: 700 }}>
+            Panel principal
+          </Typography>
+          <ModuleHelpButton moduleId="dashboard" />
+        </Box>
         <Typography color="text.secondary">
           Bienvenido. Este panel analítico está disponible para administradores.
         </Typography>
@@ -179,17 +183,21 @@ export function DashboardView() {
 
   return (
     <Box sx={{ width: '100%', mt: 2 }}>
-      <Typography variant="h5" sx={{ fontWeight: 700, mb: 3 }}>
-        Dashboard Analítico
-      </Typography>
+      <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 2, mb: 3 }}>
+        <Typography variant="h5" sx={{ fontWeight: 700 }}>
+          Dashboard Analítico
+        </Typography>
+        <ModuleHelpButton moduleId="dashboard" />
+      </Box>
 
       {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
 
-      <Paper elevation={0} sx={{ p: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider', mb: 2 }}>
+      <Paper elevation={1} sx={{ p: 2, borderRadius: 2, mb: 2 }}>
         <Box sx={{ display: 'flex', gap: 2, flexWrap: 'wrap' }}>
           {isSuperAdmin ? (
             <TextField
               select
+              size="small"
               label="Sucursal"
               value={selectedSucursalId}
               onChange={(event) => setSelectedSucursalId(event.target.value)}
@@ -204,6 +212,7 @@ export function DashboardView() {
             </TextField>
           ) : (
             <TextField
+              size="small"
               label="Sucursal"
               value={sucursales.find((sucursal) => sucursal.id === user?.sucursalId)?.nombre ?? 'Mi sucursal'}
               sx={{ minWidth: 220 }}
@@ -211,6 +220,7 @@ export function DashboardView() {
             />
           )}
           <TextField
+            size="small"
             label="Fecha inicio"
             type="date"
             value={fechaInicio}
@@ -218,6 +228,7 @@ export function DashboardView() {
             slotProps={{ inputLabel: { shrink: true } }}
           />
           <TextField
+            size="small"
             label="Fecha fin"
             type="date"
             value={fechaFin}
@@ -228,7 +239,7 @@ export function DashboardView() {
       </Paper>
 
       {loading && (
-        <Paper elevation={0} sx={{ p: 1.5, borderRadius: 2, border: '1px solid', borderColor: 'divider', mb: 2, display: 'flex', alignItems: 'center', gap: 1.5 }}>
+        <Paper elevation={1} sx={{ p: 1.5, borderRadius: 2, mb: 2, display: 'flex', alignItems: 'center', gap: 1.5 }}>
           <CircularProgress size={18} />
           <Typography variant="body2" color="text.secondary">Actualizando métricas...</Typography>
         </Paper>
@@ -268,27 +279,31 @@ export function DashboardView() {
         />
       </Box>
 
-      <Paper elevation={0} sx={{ p: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider', mb: 2 }}>
+      <Paper elevation={1} sx={{ p: 2, borderRadius: 2, mb: 2 }}>
         <Typography variant="subtitle1" sx={{ fontWeight: 800, mb: 1 }}>
           Alertas gerenciales
         </Typography>
         <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1 }}>
           <Chip
+            size="small"
             label={`${numberText(inventario?.stockBajo ?? bajoStock.length)} productos en bajo stock`}
             color={(inventario?.stockBajo ?? bajoStock.length) > 0 ? 'warning' : 'success'}
             variant="outlined"
           />
           <Chip
+            size="small"
             label={`${numberText(inventario?.sinStock ?? 0)} productos sin stock`}
             color={(inventario?.sinStock ?? 0) > 0 ? 'error' : 'success'}
             variant="outlined"
           />
           <Chip
+            size="small"
             label={`${money(financiero?.cuentasPorCobrar ?? 0)} por cobrar`}
             color={(financiero?.cuentasPorCobrar ?? 0) > 0 ? 'warning' : 'success'}
             variant="outlined"
           />
           <Chip
+            size="small"
             label={`Margen ${stats.margenPorcentaje.toFixed(2)}%`}
             color={stats.margenPorcentaje < 15 && stats.totalVendido > 0 ? 'warning' : 'success'}
             variant="outlined"
@@ -301,9 +316,11 @@ export function DashboardView() {
           <Box sx={{ p: 2, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 2, flexWrap: 'wrap' }}>
             <Box>
               <Typography variant="subtitle1" sx={{ fontWeight: 800 }}>Productos bajo stock</Typography>
-              <Typography variant="body2" color="text.secondary">Alertas activas por inventario mínimo</Typography>
+              <Typography variant="body2" color="text.secondary">
+                Detecta faltantes y envíalos al flujo de reabasto para convertirlos en compra al recibir mercancía.
+              </Typography>
             </Box>
-            <Button size="small" variant="contained" startIcon={<ReabastecerIcon />} onClick={() => navigate('/compras')}>
+            <Button size="small" variant="contained" startIcon={<ReabastecerIcon />} onClick={() => navigate('/reabasto')}>
               Reabastecer
             </Button>
           </Box>
@@ -352,7 +369,7 @@ export function DashboardView() {
           />
         </Box>
 
-        <Paper elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider', overflow: 'hidden' }}>
+        <Paper elevation={1} sx={{ borderRadius: 2, overflow: 'hidden' }}>
           <Box sx={{ p: 2, borderBottom: '1px solid', borderColor: 'divider' }}>
             <Typography variant="subtitle1" sx={{ fontWeight: 800 }}>Top 5 más vendidos</Typography>
             <Typography variant="body2" color="text.secondary">Movimiento principal del periodo actual</Typography>
@@ -400,15 +417,14 @@ function ExecutiveCard({
   return (
     <Paper
       onClick={onClick}
+      elevation={1}
       sx={{
-        border: '1px solid',
-        borderColor: 'divider',
         borderRadius: 2,
         cursor: 'pointer',
-        transition: 'transform 160ms ease, border-color 160ms ease, background-color 160ms ease',
+        transition: 'box-shadow 160ms ease, background-color 160ms ease',
         '&:hover': {
-          transform: 'translateY(-1px)',
-          borderColor: 'primary.main',
+          elevation: 3,
+          boxShadow: (t) => t.shadows[3],
           bgcolor: 'action.hover',
         },
       }}

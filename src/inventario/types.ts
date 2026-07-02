@@ -37,9 +37,9 @@ export interface ProductoInventario {
   requiereTrazabilidad?: boolean;
   caducidad?: string | null;
   descripcionCatalogo?: string;
-  precioContratista?: number;
-  precioConstructor?: number;
-  precioEmpresa?: number;
+  unidadCompra?: string;
+  unidadVenta?: string;
+  factorConversion?: number;
   tieneCaducidad?: boolean;
   ultimaFechaIngreso?: string | null;
   fechaCaducidad?: string | null;
@@ -47,6 +47,10 @@ export interface ProductoInventario {
   pesoKg?: number;
   volumenCm3?: number;
   margenMercado?: string;
+  precioDistribuidor?: number;
+  precioMayoreo?: number;
+  precioMedioMayoreo?: number;
+  precioMinimoVenta?: number;
 }
 
 export interface ProductoPayload {
@@ -78,9 +82,9 @@ export interface ProductoPayload {
   requiereTrazabilidad?: boolean;
   caducidad?: string | null;
   descripcionCatalogo?: string;
-  precioContratista?: number;
-  precioConstructor?: number;
-  precioEmpresa?: number;
+  unidadCompra?: string;
+  unidadVenta?: string;
+  factorConversion?: number;
   esAltaRotacion?: boolean;
   pesoKg?: number;
   volumenCm3?: number;
@@ -104,12 +108,12 @@ export interface InventarioSucursalPayload {
   stockMinimo: number;
   costoPromedio: number;
   precioVenta: number;
-  precioContratista?: number;
-  precioConstructor?: number;
-  precioEmpresa?: number;
   tieneCaducidad?: boolean;
   ultimaFechaIngreso?: string | null;
   fechaCaducidad?: string | null;
+  precioDistribuidor?: number;
+  precioMayoreo?: number;
+  precioMedioMayoreo?: number;
 }
 
 export interface Proveedor {
@@ -156,11 +160,13 @@ export interface RegistrarCompraPayload {
   detalles: CompraDetallePayload[];
   proyectoId?: string;
   fechaVencimientoPersonalizada?: string;
+  ordenCompraId?: string;
 }
 
 export interface VentaDetallePayload {
   id: string;
   productoId: string;
+  descripcion?: string;
   cantidad: number;
   precioVentaPactado: number;
   tipoPrecioVendido?: string;
@@ -177,6 +183,9 @@ export interface RegistrarVentaPayload {
   clienteId?: string;
   efectivoRecibido?: number;
   cambioEntregado?: number;
+  diverseAuthorizedUserId?: string;
+  diverseAuthorizationSecret?: string;
+  diverseAuthorizationReason?: string;
   clienteRapidoNombre?: string;
   clienteRapidoTelefono?: string;
   clienteRapidoDomicilio?: string;

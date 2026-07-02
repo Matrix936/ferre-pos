@@ -29,6 +29,7 @@ import { useDirty } from '../../shared/hooks/useDirty';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
+import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 
@@ -154,15 +155,18 @@ export function SucursalesView() {
         <Typography variant="h5" sx={{ fontWeight: 700, color: 'text.primary' }}>
           Gestión de sucursales
         </Typography>
-        <Button 
-          variant="contained" 
-          startIcon={<AddIcon />} 
-          onClick={() => handleOpen()}
-          disableElevation
-          sx={{ borderRadius: '8px', px: 3 }}
-        >
-          Nueva sucursal
-        </Button>
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+          <ModuleHelpButton moduleId="sucursales" />
+          <Button 
+            variant="contained" 
+            startIcon={<AddIcon />} 
+            onClick={() => handleOpen()}
+            disableElevation
+            sx={{ borderRadius: '8px', px: 3 }}
+          >
+            Nueva sucursal
+          </Button>
+        </Box>
       </Box>
 
       <Paper elevation={0} sx={{ p: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider', mb: 2 }}>
@@ -200,6 +204,7 @@ export function SucursalesView() {
           { label: 'Acciones' },
         ]}
         minWidth={650}
+        resetScrollKey={`${search}-${sucursalesPager.page}-${sucursalesPager.pageSize}-${sucursalesPager.totalRows}`}
       >
         <TableBody>
               {sucursalesPager.paginatedRows.map((sucursal) => (

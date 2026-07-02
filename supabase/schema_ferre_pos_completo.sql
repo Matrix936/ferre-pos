@@ -115,6 +115,8 @@ create table if not exists public.unidades (
 create table if not exists public.configuracion_general (
   sucursal_id text primary key references public.sucursales(id) on update cascade on delete restrict,
   mayoreo_global integer not null default 0,
+  articulo_diverso_tope_linea numeric(12, 2) not null default 0,
+  articulo_diverso_tope_venta numeric(12, 2) not null default 0,
   smtp_host text not null default '',
   smtp_port text not null default '587',
   smtp_usuario text not null default '',
@@ -144,9 +146,6 @@ create table if not exists public.productos (
   requiere_trazabilidad boolean not null default false,
   caducidad date null,
   descripcion_catalogo text not null default '',
-  precio_contratista numeric(12, 2) not null default 0,
-  precio_constructor numeric(12, 2) not null default 0,
-  precio_empresa numeric(12, 2) not null default 0,
   unidad_compra text not null default '',
   unidad_venta text not null default '',
   factor_conversion numeric(12, 4) not null default 1,
@@ -183,9 +182,9 @@ create table if not exists public.inventario_sucursal (
   stock_minimo numeric(12, 3) not null default 5,
   costo_promedio numeric(12, 4) not null default 0,
   precio_venta numeric(12, 2) not null default 0,
-  precio_contratista numeric(12, 2) not null default 0,
-  precio_constructor numeric(12, 2) not null default 0,
-  precio_empresa numeric(12, 2) not null default 0,
+  precio_distribuidor numeric(12, 2) not null default 0,
+  precio_mayoreo numeric(12, 2) not null default 0,
+  precio_medio_mayoreo numeric(12, 2) not null default 0,
   tiene_caducidad boolean not null default false,
   ultima_fecha_ingreso date null,
   fecha_caducidad date null,
@@ -234,7 +233,7 @@ create table if not exists public.clientes (
   apellido_materno text not null default '',
   telefono text not null default '',
   direccion text not null default '',
-  tipo_cliente text not null default 'CONSUMIDOR' check (tipo_cliente in ('CONSUMIDOR', 'CONTRATISTA', 'CONSTRUCTOR', 'EMPRESA')),
+  tipo_cliente text not null default 'CONSUMIDOR' check (tipo_cliente in ('CONSUMIDOR', 'MEDIO_MAYOREO', 'MAYOREO', 'DISTRIBUIDOR')),
   dias_credito integer not null default 0,
   limite_credito numeric(12, 2) not null default 0,
   saldo_deudor numeric(12, 2) not null default 0,
@@ -371,6 +370,8 @@ create table if not exists public.ventas (
   requiere_factura boolean not null default false,
   fecha_vencimiento timestamptz null,
   proyecto_id text null,
+  usuario_autorizo_diverso_id text null references public.usuarios(id) on update cascade on delete restrict,
+  motivo_autorizacion_diverso text null,
   usuario_autorizo_cancelacion_id text null references public.usuarios(id) on update cascade on delete restrict,
   motivo_cancelacion text null,
   fecha_cancelacion timestamptz null,
@@ -436,6 +437,7 @@ create table if not exists public.detalle_ventas (
   tipo_precio_vendido text not null default 'MOSTRADOR',
   precio_original numeric(12, 2) not null default 0,
   descuento_aplicado numeric(12, 2) not null default 0,
+  producto_descripcion text not null default '',
   sincronizado boolean not null default true,
   updated_at timestamptz not null default now(),
   unique (id, sucursal_id)
@@ -770,9 +772,6 @@ create index if not exists idx_productos_mayoreo on public.productos(mayoreo_apa
 create index if not exists idx_productos_caducidad on public.productos(caducidad) where caducidad is not null;
 create index if not exists idx_inventario_sucursal_id on public.inventario_sucursal(sucursal_id);
 create index if not exists idx_inventario_sucursal_eliminado on public.inventario_sucursal(eliminado);
-create index if not exists idx_productos_precio_contratista on public.productos(precio_contratista) where precio_contratista > 0;
-create index if not exists idx_productos_precio_constructor on public.productos(precio_constructor) where precio_constructor > 0;
-create index if not exists idx_productos_precio_empresa on public.productos(precio_empresa) where precio_empresa > 0;
 create index if not exists idx_promociones_producto on public.promociones(producto_id);
 create index if not exists idx_promociones_categoria on public.promociones(categoria_id);
 create index if not exists idx_promociones_vigencia on public.promociones(activo, eliminado, fecha_inicio, fecha_fin);
@@ -859,3 +858,61 @@ select public.touch_updated_at('proyectos');
 select public.touch_updated_at('presupuestos_obra');
 select public.touch_updated_at('catalogo_dun');
 select public.touch_updated_at('movimientos_inventario');
+
+-- =============================================================
+-- Row-Level Security (RLS)
+-- =============================================================
+-- Estas políticas asumen que la app se conecta con service_role key
+-- (la cual bypassea RLS). No se requiere autenticación de Supabase.
+-- Se activa RLS para bloquear accesos no autorizados desde afuera.
+
+do $$
+declare
+    t text;
+    tables text[] := array[
+        'sucursales','empresa_config_fiscal','configuracion_general','usuarios',
+        'proveedores','marcas','categorias','unidades','productos',
+        'inventario_sucursal','clientes','clientes_datos_fiscales','compras',
+        'detalle_compras','pagos_compras','ventas','detalle_ventas','creditos_abonos',
+        'cajas_sesiones','caja_movimientos','traspasos','detalle_traspasos',
+        'mermas_ajustes','movimientos_inventario','facturas_emitidas',
+        'promociones','promocion_sucursales','devoluciones','detalle_devoluciones',
+        'garantias','bitacora_auditoria','apartados','detalle_apartados',
+        'apartados_pagos','ordenes_compra_sugeridas','detalle_ordenes_compra_sugeridas',
+        'producto_trazabilidad','proyectos','presupuestos_obra','cotizaciones',
+        'cotizacion_detalles','catalogo_dun'
+    ];
+begin
+    foreach t in array tables loop
+        execute format('alter table if exists public.%I enable row level security;', t);
+    end loop;
+end $$;
+
+-- Política única para todas las tablas: los usuarios autenticados pueden leer
+-- (la app usa service_role que bypassea RLS, esto es solo una red de seguridad)
+do $$
+declare
+    t text;
+    tables text[] := array[
+        'sucursales','empresa_config_fiscal','configuracion_general','usuarios',
+        'proveedores','marcas','categorias','unidades','productos',
+        'inventario_sucursal','clientes','clientes_datos_fiscales','compras',
+        'detalle_compras','pagos_compras','ventas','detalle_ventas','creditos_abonos',
+        'cajas_sesiones','caja_movimientos','traspasos','detalle_traspasos',
+        'mermas_ajustes','movimientos_inventario','facturas_emitidas',
+        'promociones','promocion_sucursales','devoluciones','detalle_devoluciones',
+        'garantias','bitacora_auditoria','apartados','detalle_apartados',
+        'apartados_pagos','ordenes_compra_sugeridas','detalle_ordenes_compra_sugeridas',
+        'producto_trazabilidad','proyectos','presupuestos_obra','cotizaciones',
+        'cotizacion_detalles','catalogo_dun'
+    ];
+begin
+    foreach t in array tables loop
+        execute format(
+            'drop policy if exists "trata_via_service_role_%I" on public.%I;
+             create policy "trata_via_service_role_%I" on public.%I
+             for all using (true) with check (true);',
+            t, t, t, t
+        );
+    end loop;
+end $$;

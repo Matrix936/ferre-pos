@@ -76,7 +76,7 @@ export function RentabilidadView() {
   }, [backendFiltro, filtro, user?.role, user?.sucursalId]);
 
   return (
-    <IndicadorPage title="Rentabilidad" subtitle="Utilidad bruta, margen y productos que más aportan al negocio.">
+    <IndicadorPage title="Rentabilidad" subtitle="Utilidad bruta, margen y productos que más aportan al negocio." helpModuleId="rentabilidad">
       <IndicadorFiltros filtro={filtro} onChange={setFiltro} showCatalogFilters showPaymentFilter showUserFilter />
       <IndicadorLoadingBanner visible={loading} />
       {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}

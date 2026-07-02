@@ -14,6 +14,7 @@ import {
 } from '@mui/material';
 import { Print as PrintIcon, Refresh as RefreshIcon, Save as SaveIcon } from '@mui/icons-material';
 import { AsyncButton } from '../../shared/components/AsyncButton';
+import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 import { configActionButtonSx, configIconBadgeSx, configPanelSx, configSectionHeaderSx } from '../components/configSectionStyles';
 import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useFeedback } from '../../shared/hooks/useFeedback';
@@ -171,16 +172,19 @@ export function PerifericosConfigView() {
             </Typography>
           </Box>
         </Box>
-        <AsyncButton
-          startIcon={<RefreshIcon />}
-          onClick={() => void load()}
-          disabled={saving}
-          loading={loading}
-          loadingText="Buscando..."
-          sx={configActionButtonSx}
-        >
-          Actualizar
-        </AsyncButton>
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+          <ModuleHelpButton moduleId="perifericos" />
+          <AsyncButton
+            startIcon={<RefreshIcon />}
+            onClick={() => void load()}
+            disabled={saving}
+            loading={loading}
+            loadingText="Buscando..."
+            sx={configActionButtonSx}
+          >
+            Actualizar
+          </AsyncButton>
+        </Box>
       </Box>
       <Divider sx={{ mb: 3 }} />
 

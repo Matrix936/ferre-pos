@@ -36,6 +36,7 @@ import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useConfirm } from '../../shared/context/ConfirmContext';
 import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
 import { BusinessTable } from '../../shared/components/BusinessTable';
+import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 
 
 interface ProductoCatalogoPage {
@@ -85,6 +86,9 @@ const emptyProduct = (): ProductoCatalogo => ({
   requiereTrazabilidad: false,
   caducidad: null,
   descripcionCatalogo: '',
+  unidadCompra: '',
+  unidadVenta: '',
+  factorConversion: 1,
 });
 
 export function ProductosView() {
@@ -299,9 +303,12 @@ export function ProductosView() {
     <Box sx={{ width: '100%', mt: 2 }}>
       <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 3, gap: 2, flexWrap: 'wrap' }}>
         <Typography variant="h5" sx={{ fontWeight: 700 }}>Productos</Typography>
-        <Button variant="contained" startIcon={<AddIcon />} onClick={() => handleOpen()} disableElevation>
-          Nuevo producto
-        </Button>
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+          <ModuleHelpButton moduleId="productos" />
+          <Button variant="contained" startIcon={<AddIcon />} onClick={() => handleOpen()} disableElevation>
+            Nuevo producto
+          </Button>
+        </Box>
       </Box>
 
       <Paper elevation={0} sx={{ p: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider', mb: 2 }}>
@@ -637,6 +644,26 @@ export function ProductosView() {
               required
               helperText="Ej. 27111700"
               slotProps={{ htmlInput: { maxLength: 8 } }}
+            />
+            <TextField
+              label="Unidad de compra"
+              value={producto.unidadCompra ?? ''}
+              onChange={(e) => update('unidadCompra', e.target.value)}
+              helperText="Ej. Metro, Tramo, Caja, Varilla de 12 m"
+            />
+            <TextField
+              label="Unidad de venta"
+              value={producto.unidadVenta ?? ''}
+              onChange={(e) => update('unidadVenta', e.target.value)}
+              helperText="Ej. Metro, Pieza, Kg"
+            />
+            <TextField
+              label="Factor de conversión"
+              type="number"
+              value={producto.factorConversion ?? 1}
+              onChange={(e) => update('factorConversion', Number(e.target.value || 1))}
+              helperText="1 venta = cuántas unidades base descuenta del stock"
+              slotProps={{ htmlInput: { min: 0.0001, step: '0.0001' } }}
             />
           </ProductoTabPanel>
 

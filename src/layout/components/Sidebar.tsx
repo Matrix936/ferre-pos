@@ -1,6 +1,7 @@
 import {
   alpha,
   Box,
+  Collapse,
   Divider,
   List,
   ListItem,
@@ -11,31 +12,7 @@ import {
   Tooltip,
   Typography,
 } from "@mui/material";
-import {
-  AccountBalanceWallet as CajaIcon,
-  Analytics as IndicadoresIcon,
-  Badge as ClientesIcon,
-  Bookmark as ApartadosIcon,
-  Class as CategoriasIcon,
-  Category as ProductosIcon,
-  Dashboard as DashboardIcon,
-  FactCheck as AuditoriaIcon,
-  Inventory as InventoryIcon,
-  Insights as IndicadorVentasIcon,
-  LocalOffer as PromocionesIcon,
-  LocalShipping as ProveedoresIcon,
-  People as PeopleIcon,
-  PointOfSale as SalesIcon,
-  ReceiptLong as HistorialVentasIcon,
-  ReportProblem as MermasIcon,  Sell as MarcasIcon,
-  ShoppingCart as ComprasIcon,
-  Warehouse as ReabastoIcon,
-  SquareFoot as UnidadesIcon,
-  Store as StoreIcon,
-  SyncAlt as TraspasosIcon,
-  TrendingUp as RentabilidadIcon,
-  WorkHistory as TurnosIcon,
-} from "@mui/icons-material";
+import { ChevronRight } from "@mui/icons-material";
 import { Theme } from "@mui/material/styles";
 import { ReactNode, useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -46,6 +23,7 @@ import { useAuth } from "../../auth/context/AuthContext";
 import { useConfig } from "../../config/context/ConfigContext";
 import logoDefecto from "../../images/logoDefecto.png";
 import { useSerialPolling } from "../../shared/hooks/useSerialPolling";
+import { IconifyIcon } from "../../shared/components/IconifyIcon";
 
 const spin = keyframes`
   from {
@@ -84,57 +62,51 @@ const navGroups: NavGroup[] = [
   {
     label: "Operación",
     items: [
-      { label: "Inicio", tooltip: "Inicio", to: "/", icon: <DashboardIcon /> },
-      { label: "Ventas", tooltip: "Punto de venta", to: "/ventas", icon: <SalesIcon /> },
-      { label: "Historial Ventas", tooltip: "Historial de ventas", to: "/ventas/historial", icon: <HistorialVentasIcon /> },
-      { label: "Caja", tooltip: "Caja y corte", to: "/caja", icon: <CajaIcon /> },
-      { label: "Turnos", tooltip: "Historial de turnos", to: "/turnos", icon: <TurnosIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
-    ],
-  },
-  {
-    label: "Inventario",
-    items: [
-      { label: "Productos", tooltip: "Catálogo maestro de productos", to: "/productos", icon: <ProductosIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
-      { label: "Inventario", tooltip: "Inventario por sucursal", to: "/inventario", icon: <InventoryIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
-      { label: "Compras", tooltip: "Compras y entradas", to: "/compras", icon: <ComprasIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
-      { label: "Traspasos", tooltip: "Traspasos entre sucursales", to: "/traspasos", icon: <TraspasosIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
-      { label: "Mermas y Ajustes", tooltip: "Mermas y ajustes de inventario", to: "/inventario/mermas", icon: <MermasIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
-      { label: "Consolidado", tooltip: "Inventario consolidado multi-sucursal", to: "/inventario/consolidado", icon: <InventoryIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
+      { label: "Inicio", tooltip: "Inicio", to: "/", icon: <IconifyIcon icon="solar:widget-3-line-duotone" /> },
+      { label: "Ventas", tooltip: "Punto de venta", to: "/ventas", icon: <IconifyIcon icon="solar:cart-5-line-duotone" /> },
+      { label: "Historial Ventas", tooltip: "Historial de ventas", to: "/ventas/historial", icon: <IconifyIcon icon="solar:history-2-line-duotone" /> },
+      { label: "Turnos", tooltip: "Historial de turnos", to: "/turnos", icon: <IconifyIcon icon="solar:calendar-mark-line-duotone" />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
     ],
   },
   {
     label: "Comercial",
     items: [
-      { label: "Clientes", tooltip: "Clientes y crédito", to: "/clientes", icon: <ClientesIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
-      { label: "Reabasto", tooltip: "Sugerencias y órdenes de compra", to: "/reabasto", icon: <ReabastoIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
-      { label: "Apartados", tooltip: "Apartados y anticipos", to: "/apartados", icon: <ApartadosIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
-      { label: "Promociones", tooltip: "Promociones y descuentos", to: "/promociones", icon: <PromocionesIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
+      { label: "Clientes", tooltip: "Clientes y crédito", to: "/clientes", icon: <IconifyIcon icon="solar:users-group-two-rounded-line-duotone" />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
+      { label: "Compras", tooltip: "Compras y entradas", to: "/compras", icon: <IconifyIcon icon="solar:cart-4-line-duotone" />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
+      { label: "Reabasto", tooltip: "Sugerencias y órdenes de compra", to: "/reabasto", icon: <IconifyIcon icon="solar:clipboard-list-line-duotone" />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
+      { label: "Apartados", tooltip: "Apartados y anticipos", to: "/apartados", icon: <IconifyIcon icon="solar:bookmark-square-line-duotone" />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
+      { label: "Promociones", tooltip: "Promociones y descuentos", to: "/promociones", icon: <IconifyIcon icon="solar:tag-line-duotone" />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
+    ],
+  },
+  {
+    label: "Inventario",
+    items: [
+      { label: "Productos", tooltip: "Catálogo maestro de productos", to: "/productos", icon: <IconifyIcon icon="solar:box-minimalistic-line-duotone" />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
+      { label: "Inventario", tooltip: "Inventario por sucursal", to: "/inventario", icon: <IconifyIcon icon="solar:box-line-duotone" />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
+      { label: "Traspasos", tooltip: "Traspasos entre sucursales", to: "/traspasos", icon: <IconifyIcon icon="solar:round-transfer-horizontal-line-duotone" />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
+      { label: "Mermas y Ajustes", tooltip: "Mermas y ajustes de inventario", to: "/inventario/mermas", icon: <IconifyIcon icon="solar:danger-triangle-line-duotone" />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
+      { label: "Consolidado", tooltip: "Inventario consolidado multi-sucursal", to: "/inventario/consolidado", icon: <IconifyIcon icon="solar:layers-line-duotone" />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
     ],
   },
   {
     label: "Indicadores",
     items: [
-      { label: "Rentabilidad", tooltip: "Rentabilidad por producto", to: "/indicadores/rentabilidad", icon: <RentabilidadIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
-      { label: "Ventas", tooltip: "Indicador de ventas", to: "/indicadores/ventas", icon: <IndicadorVentasIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
-      { label: "Inventario", tooltip: "Indicador de inventario", to: "/indicadores/inventario", icon: <InventoryIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
-      { label: "Financiero", tooltip: "Indicador financiero", to: "/indicadores/financiero", icon: <IndicadoresIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
-    ],
-  },
-  {
-    label: "Catálogos",
-    items: [
-      { label: "Proveedores", tooltip: "Catálogo de proveedores", to: "/proveedores", icon: <ProveedoresIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
-      { label: "Marcas", tooltip: "Catálogo de marcas", to: "/marcas", icon: <MarcasIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
-      { label: "Categorías", tooltip: "Catálogo de categorías", to: "/categorias", icon: <CategoriasIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
-      { label: "Unidades", tooltip: "Unidades de medida", to: "/unidades", icon: <UnidadesIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
+      { label: "Rentabilidad", tooltip: "Rentabilidad por producto", to: "/indicadores/rentabilidad", icon: <IconifyIcon icon="solar:graph-up-line-duotone" />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
+      { label: "Ventas", tooltip: "Indicador de ventas", to: "/indicadores/ventas", icon: <IconifyIcon icon="solar:chart-square-line-duotone" />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
+      { label: "Inventario", tooltip: "Indicador de inventario", to: "/indicadores/inventario", icon: <IconifyIcon icon="solar:archive-down-line-duotone" />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
+      { label: "Financiero", tooltip: "Indicador financiero", to: "/indicadores/financiero", icon: <IconifyIcon icon="solar:pie-chart-line-duotone" />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
     ],
   },
   {
     label: "Administración",
     items: [
-      { label: "Usuarios", tooltip: "Gestión de usuarios", to: "/usuarios", icon: <PeopleIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
-      { label: "Sucursales", tooltip: "Gestión de sucursales", to: "/sucursales", icon: <StoreIcon />, allowedRoles: ["SUPERADMIN"] },
-      { label: "Auditoría", tooltip: "Bitácora operativa", to: "/auditoria", icon: <AuditoriaIcon />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
+      { label: "Usuarios", tooltip: "Gestión de usuarios", to: "/usuarios", icon: <IconifyIcon icon="solar:shield-user-line-duotone" />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
+      { label: "Sucursales", tooltip: "Gestión de sucursales", to: "/sucursales", icon: <IconifyIcon icon="solar:buildings-2-line-duotone" />, allowedRoles: ["SUPERADMIN"] },
+      { label: "Auditoría", tooltip: "Bitácora operativa", to: "/auditoria", icon: <IconifyIcon icon="solar:clipboard-check-line-duotone" />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
+      { label: "Proveedores", tooltip: "Catálogo de proveedores", to: "/proveedores", icon: <IconifyIcon icon="solar:delivery-line-duotone" />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
+      { label: "Marcas", tooltip: "Catálogo de marcas", to: "/marcas", icon: <IconifyIcon icon="solar:crown-line-duotone" />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
+      { label: "Categorías", tooltip: "Catálogo de categorías", to: "/categorias", icon: <IconifyIcon icon="solar:widget-5-line-duotone" />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
+      { label: "Unidades", tooltip: "Unidades de medida", to: "/unidades", icon: <IconifyIcon icon="solar:ruler-angular-line-duotone" />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
     ],
   },
 ];
@@ -152,6 +124,28 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
       items: group.items.filter(canSeeNavItem),
     }))
     .filter((group) => group.items.length > 0);
+
+  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => {
+    try {
+      const saved = localStorage.getItem("sidebar-collapsed-groups");
+      return saved ? new Set(JSON.parse(saved)) : new Set();
+    } catch {
+      return new Set();
+    }
+  });
+
+  const toggleGroup = useCallback((label: string) => {
+    setCollapsedGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(label)) {
+        next.delete(label);
+      } else {
+        next.add(label);
+      }
+      localStorage.setItem("sidebar-collapsed-groups", JSON.stringify([...next]));
+      return next;
+    });
+  }, []);
 
   const fetchCajaActual = useCallback(async (signal: AbortSignal) => {
     if (!user?.id || !user?.sucursalId) {
@@ -235,6 +229,7 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
           <ListItemButton
             component={NavLink}
             to={item.to}
+            end
             onClick={onClose}
             sx={navItemSx}
           >
@@ -296,26 +291,29 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
           }),
         }}
       >
-        <Box
-          component="img"
-          src={displayLogo}
-          alt={systemName || "Ferre-POS"}
-          sx={{
-            width: "auto",
-            height: "auto",
-            maxWidth: isOpen ? 180 : 44,
-            maxHeight: 44,
-            objectFit: "contain",
-            opacity: isOpen ? 1 : 0.85,
-            animation: logoAnimationEnabled ? `${spin} 15s linear infinite` : "none",
-            transformStyle: "preserve-3d",
-            backfaceVisibility: "visible",
-            transition: (theme) => theme.transitions.create(["opacity", "transform"], {
-              duration: 260,
-              easing: theme.transitions.easing.easeInOut,
-            }),
-          }}
-        />
+        <NavLink to="/" end onClick={onClose} style={{ display: "flex", alignItems: "center", justifyContent: "center", textDecoration: "none" }}>
+          <Box
+            component="img"
+            src={displayLogo}
+            alt={systemName || "Ferre-POS"}
+            sx={{
+              width: "auto",
+              height: "auto",
+              maxWidth: isOpen ? 180 : 44,
+              maxHeight: 44,
+              objectFit: "contain",
+              opacity: isOpen ? 1 : 0.85,
+              animation: logoAnimationEnabled ? `${spin} 15s linear infinite` : "none",
+              transformStyle: "preserve-3d",
+              backfaceVisibility: "visible",
+              transition: (theme) => theme.transitions.create(["opacity", "transform"], {
+                duration: 260,
+                easing: theme.transitions.easing.easeInOut,
+              }),
+              cursor: "pointer",
+            }}
+          />
+        </NavLink>
       </Box>
 
       <Box
@@ -372,35 +370,53 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
             },
           }}
         >
-          {visibleNavGroups.map((group, groupIndex) => (
-            // CORREGIDO: Cambiamos component="li" por un Box neutral para evitar el nesting de <li>
-            <Box key={group.label} sx={{ mb: 1 }}> 
-              {groupIndex > 0 && <Divider sx={{ my: 1, mx: isOpen ? 1 : 1.5 }} />}
-              <Typography
-                variant="caption"
-                sx={{
-                  display: "block",
-                  height: isOpen ? 24 : 8,
-                  px: isOpen ? 1.5 : 0,
-                  mb: isOpen ? 0.25 : 0,
-                  opacity: isOpen ? 1 : 0,
-                  color: "text.disabled",
-                  fontWeight: 800,
-                  textTransform: "uppercase",
-                  overflow: "hidden",
-                  whiteSpace: "nowrap",
-                  transition: (theme) => theme.transitions.create(["height", "opacity", "margin", "padding"], {
-                    duration: 220,
-                    easing: theme.transitions.easing.easeInOut,
-                  }),
-                }}
-              >
-                {group.label}
-              </Typography>
-              {/* Aquí adentro tus items ya se renderizan como <li> válidos sin chocar */}
-              {group.items.map(renderNavItem)}
-            </Box>
-          ))}
+          {visibleNavGroups.map((group, groupIndex) => {
+            const isCollapsed = collapsedGroups.has(group.label);
+            return (
+              <Box key={group.label} sx={{ mb: 1 }}>
+                {groupIndex > 0 && <Divider sx={{ my: 1, mx: isOpen ? 1 : 1.5 }} />}
+                <Typography
+                  variant="caption"
+                  onClick={() => isOpen && toggleGroup(group.label)}
+                  sx={{
+                    cursor: isOpen ? "pointer" : "default",
+                    userSelect: "none",
+                    display: "block",
+                    height: isOpen ? 24 : 8,
+                    px: isOpen ? 1.5 : 0,
+                    mb: isOpen ? 0.25 : 0,
+                    opacity: isOpen ? 1 : 0,
+                    color: "text.disabled",
+                    fontWeight: 800,
+                    textTransform: "uppercase",
+                    overflow: "hidden",
+                    whiteSpace: "nowrap",
+                    transition: (theme) => theme.transitions.create(["height", "opacity", "margin", "padding"], {
+                      duration: 220,
+                      easing: theme.transitions.easing.easeInOut,
+                    }),
+                    "&:hover": isOpen ? { color: "text.primary" } : {},
+                  }}
+                >
+                  {group.label}
+                  {isOpen && (
+                    <ChevronRight
+                      sx={{
+                        ml: 0.5,
+                        fontSize: "0.85rem",
+                        verticalAlign: "middle",
+                        transition: (theme) => theme.transitions.create("transform", { duration: 200 }),
+                        transform: isCollapsed ? "rotate(0deg)" : "rotate(90deg)",
+                      }}
+                    />
+                  )}
+                </Typography>
+                <Collapse in={isOpen ? !isCollapsed : true} timeout={250} easing="cubic-bezier(0.4, 0, 0.2, 1)">
+                  {group.items.map(renderNavItem)}
+                </Collapse>
+              </Box>
+            );
+          })}
         </List>
       </Box>
 
@@ -410,6 +426,7 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
             <ListItemButton
               component={NavLink}
               to="/caja"
+              end
               onClick={onClose}
               sx={{
                 minHeight: 44,

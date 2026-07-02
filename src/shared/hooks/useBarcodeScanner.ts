@@ -46,7 +46,7 @@ export function useBarcodeScanner(
         return;
       }
 
-      if (event.key.length !== 1 || event.ctrlKey || event.altKey || event.metaKey) {
+      if (!event.key || event.key.length !== 1 || event.ctrlKey || event.altKey || event.metaKey) {
         return;
       }
 

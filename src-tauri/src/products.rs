@@ -51,12 +51,6 @@ pub struct ProductoConStock {
     pub(crate) caducidad: Option<String>,
     #[serde(default)]
     pub(crate) descripcion_catalogo: String,
-    #[serde(default)]
-    pub(crate) precio_contratista: f64,
-    #[serde(default)]
-    pub(crate) precio_constructor: f64,
-    #[serde(default)]
-    pub(crate) precio_empresa: f64,
     pub(crate) unidad_compra: String,
     pub(crate) unidad_venta: String,
     pub(crate) factor_conversion: f64,
@@ -70,6 +64,12 @@ pub struct ProductoConStock {
     pub(crate) precio_mayoreo_con_iva: f64,
     pub(crate) precio_publico_con_iva: f64,
     pub(crate) precio_medio_mayoreo_con_iva: f64,
+    #[serde(default)]
+    pub(crate) precio_distribuidor: f64,
+    #[serde(default)]
+    pub(crate) precio_mayoreo: f64,
+    #[serde(default)]
+    pub(crate) precio_medio_mayoreo: f64,
     pub(crate) precio_distribuidor_sin_iva: f64,
     pub(crate) precio_mayoreo_sin_iva: f64,
     pub(crate) precio_publico_sin_iva: f64,
@@ -107,36 +107,27 @@ pub(crate) fn precio_base_por_cantidad(product: &ProductoConStock, cantidad: f64
     let mostrador = round_money(product.precio_venta);
     let umbral = if product.mayoreo_apartir > 0.0 { product.mayoreo_apartir } else { mayoreo_global };
     if umbral > 0.0 && cantidad >= umbral {
-        let mejor_precio = [
-            (product.precio_medio_mayoreo_con_iva, "MEDIO_MAYOREO"),
-            (product.precio_mayoreo_con_iva, "MAYOREO"),
-            (product.precio_distribuidor_con_iva, "DISTRIBUIDOR"),
-        ]
-        .into_iter()
-        .map(|(precio, tipo)| (round_money(precio), tipo))
-        .filter(|(precio, _)| *precio > 0.0 && *precio < mostrador)
-        .min_by(|(a, _), (b, _)| a.total_cmp(b));
-        if let Some((precio, tipo)) = mejor_precio {
-            return (precio, tipo.to_string());
+        let precio_medio_mayoreo = round_money(product.precio_medio_mayoreo_con_iva);
+        if precio_medio_mayoreo > 0.0 && precio_medio_mayoreo < mostrador {
+            return (precio_medio_mayoreo, "MEDIO_MAYOREO".to_string());
         }
     }
     (mostrador, "MOSTRADOR".to_string())
 }
 
 pub(crate) fn precio_por_tipo_cliente(product: &ProductoConStock, tipo_cliente: &str) -> (f64, String) {
-    let precio = match tipo_cliente.trim().to_uppercase().as_str() {
-        "CONTRATISTA" if product.precio_contratista > 0.0 => {
-            (round_money(product.precio_contratista), "CONTRATISTA".to_string())
+    match tipo_cliente {
+        "MEDIO_MAYOREO" if product.precio_medio_mayoreo_con_iva > 0.0 => {
+            (round_money(product.precio_medio_mayoreo_con_iva), "MEDIO_MAYOREO".to_string())
         }
-        "CONSTRUCTOR" if product.precio_constructor > 0.0 => {
-            (round_money(product.precio_constructor), "CONSTRUCTOR".to_string())
+        "MAYOREO" if product.precio_mayoreo_con_iva > 0.0 => {
+            (round_money(product.precio_mayoreo_con_iva), "MAYOREO".to_string())
         }
-        "EMPRESA" if product.precio_empresa > 0.0 => {
-            (round_money(product.precio_empresa), "EMPRESA".to_string())
+        "DISTRIBUIDOR" if product.precio_distribuidor_con_iva > 0.0 => {
+            (round_money(product.precio_distribuidor_con_iva), "DISTRIBUIDOR".to_string())
         }
         _ => (round_money(product.precio_venta), "MOSTRADOR".to_string()),
-    };
-    precio
+    }
 }
 
 fn find_active_promotion(
@@ -147,6 +138,7 @@ fn find_active_promotion(
     sucursal_id: &str,
     precio_venta: f64,
     costo_unitario: f64,
+    precio_minimo_venta: f64,
 ) -> Result<Option<ActivePromotion>, AppError> {
     let mut stmt = conn.prepare(
         "
@@ -192,6 +184,9 @@ fn find_active_promotion(
         if price + 0.0001 < costo_unitario {
             continue;
         }
+        if precio_minimo_venta > 0.0 && price + 0.0001 < precio_minimo_venta {
+            continue;
+        }
         if price < best_price {
             best_price = price;
             best = Some(promo);
@@ -212,6 +207,7 @@ pub(crate) fn apply_active_promotion(
         &product.sucursal_id,
         product.precio_venta,
         product.costo_promedio,
+        product.precio_minimo_venta,
     )?
     else {
         return Ok(());
@@ -260,36 +256,36 @@ pub(crate) fn map_producto_con_stock(row: &Row<'_>) -> rusqlite::Result<Producto
         requiere_trazabilidad: row.get::<_, i64>(21)? == 1,
         caducidad: row.get(22)?,
         descripcion_catalogo: row.get(23)?,
-        precio_contratista: row.get(24)?,
-        precio_constructor: row.get(25)?,
-        precio_empresa: row.get(26)?,
-        unidad_compra: row.get(27)?,
-        unidad_venta: row.get(28)?,
-        factor_conversion: row.get(29)?,
-        margen_mercado: row.get(30)?,
-        caja_inner: row.get(31)?,
-        caja_master: row.get(32)?,
-        precio_base: row.get(33)?,
-        precio_minimo_venta: row.get(34)?,
-        es_alta_rotacion: row.get::<_, i64>(35)? == 1,
-        precio_distribuidor_con_iva: row.get(36)?,
-        precio_mayoreo_con_iva: row.get(37)?,
-        precio_publico_con_iva: row.get(38)?,
-        precio_medio_mayoreo_con_iva: row.get(39)?,
-        precio_distribuidor_sin_iva: row.get(40)?,
-        precio_mayoreo_sin_iva: row.get(41)?,
-        precio_publico_sin_iva: row.get(42)?,
-        precio_medio_mayoreo_sin_iva: row.get(43)?,
-        familia_codigo: row.get(44)?,
-        familia_descripcion: row.get(45)?,
-        peso_kg: row.get(46)?,
-        volumen_cm3: row.get(47)?,
-        marca_id: row.get(48)?,
-        categoria_id: row.get(49)?,
-        unidad_id: row.get(50)?,
-        tiene_caducidad: row.get::<_, i64>(51)? == 1,
-        ultima_fecha_ingreso: row.get(52)?,
-        fecha_caducidad: row.get(53)?,
+        unidad_compra: row.get(24)?,
+        unidad_venta: row.get(25)?,
+        factor_conversion: row.get(26)?,
+        margen_mercado: row.get(27)?,
+        caja_inner: row.get(28)?,
+        caja_master: row.get(29)?,
+        precio_base: row.get(30)?,
+        precio_minimo_venta: row.get(31)?,
+        es_alta_rotacion: row.get::<_, i64>(32)? == 1,
+        precio_distribuidor_con_iva: row.get(33)?,
+        precio_mayoreo_con_iva: row.get(34)?,
+        precio_publico_con_iva: row.get(35)?,
+        precio_medio_mayoreo_con_iva: row.get(36)?,
+        precio_distribuidor_sin_iva: row.get(37)?,
+        precio_mayoreo_sin_iva: row.get(38)?,
+        precio_publico_sin_iva: row.get(39)?,
+        precio_medio_mayoreo_sin_iva: row.get(40)?,
+        familia_codigo: row.get(41)?,
+        familia_descripcion: row.get(42)?,
+        peso_kg: row.get(43)?,
+        volumen_cm3: row.get(44)?,
+        marca_id: row.get(45)?,
+        categoria_id: row.get(46)?,
+        unidad_id: row.get(47)?,
+        tiene_caducidad: row.get::<_, i64>(48)? == 1,
+        ultima_fecha_ingreso: row.get(49)?,
+        fecha_caducidad: row.get(50)?,
+        precio_distribuidor: row.get(51)?,
+        precio_mayoreo: row.get(52)?,
+        precio_medio_mayoreo: row.get(53)?,
         precio_original: None,
         precio_descontado: None,
         nombre_promo: None,

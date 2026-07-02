@@ -30,6 +30,7 @@ import { useDirty } from '../../shared/hooks/useDirty';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
+import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 
 
 export function CategoriasView() {
@@ -115,9 +116,12 @@ export function CategoriasView() {
     <Box sx={{ width: '100%', mt: 2 }}>
       <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 3, gap: 2, flexWrap: 'wrap' }}>
         <Typography variant="h5" sx={{ fontWeight: 700 }}>Categorías</Typography>
-        <Button variant="contained" startIcon={<AddIcon />} onClick={() => handleOpen()} disableElevation>
-          Nueva categoría
-        </Button>
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+          <ModuleHelpButton moduleId="categorias" />
+          <Button variant="contained" startIcon={<AddIcon />} onClick={() => handleOpen()} disableElevation>
+            Nueva categoría
+          </Button>
+        </Box>
       </Box>
 
       <Paper elevation={0} sx={{ p: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider', mb: 2 }}>

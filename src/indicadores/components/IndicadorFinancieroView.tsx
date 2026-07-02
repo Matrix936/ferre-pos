@@ -65,7 +65,7 @@ export function IndicadorFinancieroView() {
   }, [backendFiltro, filtro, user?.role, user?.sucursalId]);
 
   return (
-    <IndicadorPage title="Indicador financiero" subtitle="Flujo por caja, métodos de pago, compras y cuentas por cobrar.">
+    <IndicadorPage title="Indicador financiero" subtitle="Flujo por caja, métodos de pago, compras y cuentas por cobrar." helpModuleId="indicador_financiero">
       <IndicadorFiltros filtro={filtro} onChange={setFiltro} showPaymentFilter showUserFilter />
       <IndicadorLoadingBanner visible={loading} />
       {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}

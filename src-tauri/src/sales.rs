@@ -14,7 +14,7 @@ use crate::products::{
 use crate::traceability::{consume_for_sale, restore_from_sale};
 use crate::validation::{
     cents_to_money, money_to_cents, normalize_money, normalize_plain_trim, normalize_title_trim,
-    round_money,
+    round_money, round_quantity,
 };
 use crate::verify_password_and_migrate;
 
@@ -23,6 +23,8 @@ use crate::verify_password_and_migrate;
 pub struct SaleLineInput {
     pub id: String,
     pub producto_id: String,
+    #[serde(default)]
+    pub descripcion: Option<String>,
     pub cantidad: f64,
     pub precio_venta_pactado: f64,
     #[serde(default)]
@@ -52,6 +54,12 @@ pub struct RegisterSaleInput {
     pub requiere_factura: bool,
     pub efectivo_recibido: Option<f64>,
     pub cambio_entregado: Option<f64>,
+    #[serde(default)]
+    pub diverse_authorized_user_id: Option<String>,
+    #[serde(default)]
+    pub diverse_authorization_secret: Option<String>,
+    #[serde(default)]
+    pub diverse_authorization_reason: Option<String>,
     pub detalles: Vec<SaleLineInput>,
     #[serde(default)]
     pub proyecto_id: Option<String>,
@@ -160,9 +168,31 @@ pub fn consolidate_sale_lines(details: &[SaleLineInput]) -> Result<Vec<SaleLineI
             ));
         }
 
+        if product_id == "VENTA-DIVERSA" {
+            consolidated.push(SaleLineInput {
+                id: detail.id.trim().to_string(),
+                producto_id: product_id,
+                descripcion: detail.descripcion.clone(),
+                cantidad: detail.cantidad,
+                precio_venta_pactado: detail.precio_venta_pactado,
+                tipo_precio_vendido: detail.tipo_precio_vendido.clone(),
+                precio_original: detail.precio_original,
+                descuento_aplicado: detail.descuento_aplicado,
+            });
+            continue;
+        }
+
         if let Some(index) = index_by_product.get(&product_id).copied() {
             let existing = &mut consolidated[index];
             existing.cantidad += detail.cantidad;
+            if existing
+                .descripcion
+                .as_ref()
+                .map(|value| value.trim().is_empty())
+                .unwrap_or(true)
+            {
+                existing.descripcion = detail.descripcion.clone();
+            }
             if !existing.cantidad.is_finite() {
                 return Err(AppError::Validation(
                     "La cantidad acumulada de un producto no es válida.".to_string(),
@@ -173,6 +203,7 @@ pub fn consolidate_sale_lines(details: &[SaleLineInput]) -> Result<Vec<SaleLineI
             consolidated.push(SaleLineInput {
                 id: detail.id.trim().to_string(),
                 producto_id: product_id,
+                descripcion: detail.descripcion.clone(),
                 cantidad: detail.cantidad,
                 precio_venta_pactado: detail.precio_venta_pactado,
                 tipo_precio_vendido: detail.tipo_precio_vendido.clone(),
@@ -262,14 +293,17 @@ pub fn register_sale(
         (0, None)
     };
 
-    let mayoreo_global: f64 = tx
+    let (mayoreo_global, articulo_diverso_tope_linea, articulo_diverso_tope_venta): (f64, f64, f64) = tx
         .query_row(
-            "SELECT COALESCE(mayoreo_global, 0) FROM configuracion_general WHERE sucursal_id = ?1",
+            "SELECT COALESCE(mayoreo_global, 0), COALESCE(articulo_diverso_tope_linea, 0), COALESCE(articulo_diverso_tope_venta, 0) FROM configuracion_general WHERE sucursal_id = ?1",
             [&sale.sucursal_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?
-        .unwrap_or(0.0) as f64;
+        .unwrap_or((0.0, 0.0, 0.0));
+
+    let mut articulo_diverso_max_linea_centavos = 0_i64;
+    let mut articulo_diverso_total_centavos = 0_i64;
 
     for line in &sale.detalles {
         let mut product: ProductoConStock = tx
@@ -300,9 +334,6 @@ pub fn register_sale(
                     COALESCE(p.requiere_trazabilidad, 0),
                     p.caducidad,
                     TRIM(COALESCE(p.descripcion_catalogo, '')),
-                    COALESCE(NULLIF(i.precio_contratista, 0), p.precio_contratista),
-                    COALESCE(NULLIF(i.precio_constructor, 0), p.precio_constructor),
-                    COALESCE(NULLIF(i.precio_empresa, 0), p.precio_empresa),
                     TRIM(COALESCE(p.unidad_compra, '')),
                     TRIM(COALESCE(p.unidad_venta, '')),
                     COALESCE(NULLIF(p.factor_conversion, 0), 1.0),
@@ -312,10 +343,10 @@ pub fn register_sale(
                     COALESCE(p.precio_base, 0),
                     COALESCE(p.precio_minimo_venta, 0),
                     COALESCE(p.es_alta_rotacion, 0),
-                    COALESCE(p.precio_distribuidor_con_iva, 0),
-                    COALESCE(p.precio_mayoreo_con_iva, 0),
+                    COALESCE(NULLIF(i.precio_distribuidor, 0), p.precio_distribuidor_con_iva),
+                    COALESCE(NULLIF(i.precio_mayoreo, 0), p.precio_mayoreo_con_iva),
                     COALESCE(p.precio_publico_con_iva, 0),
-                    COALESCE(p.precio_medio_mayoreo_con_iva, 0),
+                    COALESCE(NULLIF(i.precio_medio_mayoreo, 0), p.precio_medio_mayoreo_con_iva),
                     COALESCE(p.precio_distribuidor_sin_iva, 0),
                     COALESCE(p.precio_mayoreo_sin_iva, 0),
                     COALESCE(p.precio_publico_sin_iva, 0),
@@ -329,7 +360,10 @@ pub fn register_sale(
                     COALESCE(p.unidad_id, ''),
                     COALESCE(i.tiene_caducidad, 0),
                     i.ultima_fecha_ingreso,
-                    i.fecha_caducidad
+                    i.fecha_caducidad,
+                    COALESCE(i.precio_distribuidor, 0),
+                    COALESCE(i.precio_mayoreo, 0),
+                    COALESCE(i.precio_medio_mayoreo, 0)
                 FROM productos p
                 LEFT JOIN marcas m ON m.id = p.marca_id
                 LEFT JOIN categorias c ON c.id = p.categoria_id
@@ -358,18 +392,37 @@ pub fn register_sale(
         }
 
         let diverse_sale = product.clave_producto == "VENTA_DIVERSA";
+        let captured_description = line
+            .descripcion
+            .as_ref()
+            .map(|value| normalize_title_trim(value))
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| product.descripcion.clone());
         let (server_price, sold_price_type, original_price, applied_discount) = if diverse_sale {
-            if !is_admin_role(&user_role) {
-                return Err(AppError::Auth(
-                    "Solo ADMIN o SUPERADMIN pueden cobrar artículo diverso.".to_string(),
-                ));
-            }
             if line.precio_venta_pactado <= 0.0 {
                 return Err(AppError::Validation(
                     "El artículo diverso requiere un precio mayor a cero.".to_string(),
                 ));
             }
+            if captured_description.trim().is_empty()
+                || captured_description.eq_ignore_ascii_case("Artículo diverso")
+                || captured_description.eq_ignore_ascii_case("Articulo diverso")
+            {
+                return Err(AppError::Validation(
+                    "El artículo diverso requiere una descripción específica.".to_string(),
+                ));
+            }
             let price = round_money(line.precio_venta_pactado);
+            let line_total_cents = money_to_cents(line.cantidad * price);
+            articulo_diverso_total_centavos = articulo_diverso_total_centavos
+                .checked_add(line_total_cents)
+                .ok_or_else(|| {
+                    AppError::Validation(
+                        "El monto del artículo diverso excede el límite permitido.".to_string(),
+                    )
+                })?;
+            articulo_diverso_max_linea_centavos =
+                articulo_diverso_max_linea_centavos.max(line_total_cents);
             (price, "DIVERSO".to_string(), price, 0.0)
         } else {
             let (base_price, base_type) = match &cliente_tipo {
@@ -414,6 +467,7 @@ pub fn register_sale(
         calculated_lines.push(CalculatedSaleLine {
             id: line.id.clone(),
             product_id: line.producto_id.clone(),
+            description: captured_description,
             quantity: line.cantidad,
             factor_conversion: product.factor_conversion,
             server_price,
@@ -423,10 +477,21 @@ pub fn register_sale(
             applied_discount,
             allows_negative_stock: product.ventas_negativas,
             unidad_venta: product.unidad_venta.clone(),
+            is_virtual: diverse_sale,
         });
     }
 
     let total = cents_to_money(total_cents);
+    let requiere_autorizacion_diverso = !is_admin_role(&user_role)
+        && ((articulo_diverso_tope_linea > 0.0
+            && articulo_diverso_max_linea_centavos
+                > money_to_cents(articulo_diverso_tope_linea))
+            || (articulo_diverso_tope_venta > 0.0
+                && articulo_diverso_total_centavos
+                    > money_to_cents(articulo_diverso_tope_venta)));
+    if requiere_autorizacion_diverso {
+        validate_diverse_sale_authorization(&tx, &sale, &sale.sucursal_id)?;
+    }
     let (cash_received, change_given) = calculate_cash_payment(&sale, total)?;
     apply_credit_charge(&tx, &sale, &user_role, total)?;
     insert_sale_header(&tx, &sale, total, cash_received, change_given)?;
@@ -443,27 +508,29 @@ pub fn register_sale(
 
     for line in &calculated_lines {
         insert_sale_line(&tx, &sale.id, line)?;
-        decrease_inventory(&tx, &sale.sucursal_id, line)?;
-        consume_for_sale(
-            &tx,
-            &line.product_id,
-            &sale.sucursal_id,
-            stock_quantity(line.quantity, line.factor_conversion),
-            &sale.id,
-            &sale.usuario_id,
-        )?;
-        insertar_movimiento_inventario(
-            &tx,
-            &line.product_id,
-            &sale.sucursal_id,
-            "VENTA",
-            "VENTA",
-            &sale.id,
-            -stock_quantity(line.quantity, line.factor_conversion),
-            Some(line.unit_cost),
-            Some(&sale.usuario_id),
-            &sale.fecha,
-        )?;
+        if !line.is_virtual {
+            decrease_inventory(&tx, &sale.sucursal_id, line)?;
+            consume_for_sale(
+                &tx,
+                &line.product_id,
+                &sale.sucursal_id,
+                stock_quantity(line.quantity, line.factor_conversion),
+                &sale.id,
+                &sale.usuario_id,
+            )?;
+            insertar_movimiento_inventario(
+                &tx,
+                &line.product_id,
+                &sale.sucursal_id,
+                "VENTA",
+                "VENTA",
+                &sale.id,
+                -stock_quantity(line.quantity, line.factor_conversion),
+                Some(line.unit_cost),
+                Some(&sale.usuario_id),
+                &sale.fecha,
+            )?;
+        }
     }
 
     tx.commit()?;
@@ -644,9 +711,14 @@ pub fn cancel_sale(
             "
             INSERT INTO inventario_sucursal (
                 producto_id, sucursal_id, stock, stock_minimo, costo_promedio,
+                precio_distribuidor, precio_mayoreo, precio_medio_mayoreo,
                 eliminado, sincronizado, updated_at
             )
-            VALUES (?1, ?2, ?3, 0, ?4, 0, 0, datetime('now'))
+            VALUES (?1, ?2, ?3, 0, ?4,
+                COALESCE((SELECT precio_distribuidor_con_iva FROM productos WHERE id = ?1), 0),
+                COALESCE((SELECT precio_mayoreo_con_iva FROM productos WHERE id = ?1), 0),
+                COALESCE((SELECT precio_medio_mayoreo_con_iva FROM productos WHERE id = ?1), 0),
+                0, 0, datetime('now'))
             ON CONFLICT(producto_id, sucursal_id) DO UPDATE SET
                 stock = inventario_sucursal.stock + excluded.stock,
                 eliminado = 0,
@@ -807,16 +879,28 @@ fn load_cancellable_lines(
     let mut statement = tx.prepare(
         "
         SELECT dv.producto_id, dv.cantidad, dv.costo_unitario_pactado,
-               COALESCE(NULLIF(p.factor_conversion, 0), 1.0)
+               COALESCE(NULLIF(p.factor_conversion, 0), 1.0),
+               CASE WHEN TRIM(COALESCE(p.clave_producto, '')) = 'VENTA_DIVERSA' THEN 1 ELSE 0 END
         FROM detalle_ventas dv
         INNER JOIN productos p ON p.id = dv.producto_id
         WHERE dv.venta_id = ?1
         ",
     )?;
-    let rows = statement.query_map([sale_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?;
+    let rows = statement.query_map([sale_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, f64>(1)?,
+            row.get::<_, f64>(2)?,
+            row.get::<_, f64>(3)?,
+            row.get::<_, i64>(4)? == 1,
+        ))
+    })?;
     let mut result = Vec::new();
     for row in rows {
-        result.push(row?);
+        let (product_id, quantity, unit_cost, factor_conversion, is_virtual) = row?;
+        if !is_virtual {
+            result.push((product_id, quantity, unit_cost, factor_conversion));
+        }
     }
     Ok(result)
 }
@@ -834,6 +918,7 @@ fn ensure_branch_scope(actor: &SaleActor, branch_id: &str) -> Result<(), AppErro
 struct CalculatedSaleLine {
     id: String,
     product_id: String,
+    description: String,
     quantity: f64,
     factor_conversion: f64,
     server_price: f64,
@@ -843,14 +928,16 @@ struct CalculatedSaleLine {
     applied_discount: f64,
     allows_negative_stock: bool,
     unidad_venta: String,
+    is_virtual: bool,
 }
 
 fn stock_quantity(quantity: f64, factor_conversion: f64) -> f64 {
-    if factor_conversion > 0.0 && (factor_conversion - 1.0).abs() > 0.001 {
+    let result = if factor_conversion > 0.0 && (factor_conversion - 1.0).abs() > 0.001 {
         quantity * factor_conversion
     } else {
         quantity
-    }
+    };
+    round_quantity(result)
 }
 
 fn calculate_cash_payment(
@@ -880,6 +967,91 @@ fn calculate_cash_payment(
         }
     }
     Ok((Some(received), Some(change)))
+}
+
+fn validate_diverse_sale_authorization(
+    tx: &rusqlite::Transaction<'_>,
+    sale: &RegisterSaleInput,
+    branch_id: &str,
+) -> Result<(), AppError> {
+    let authorized_user_id = sale
+        .diverse_authorized_user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            AppError::Auth(
+                "La venta con artículo diverso excede el tope permitido y requiere autorizador."
+                    .to_string(),
+            )
+        })?;
+    let authorization_secret = sale
+        .diverse_authorization_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            AppError::Auth(
+                "Captura la contraseña o PIN del autorizador para aprobar el artículo diverso."
+                    .to_string(),
+            )
+        })?;
+    let authorization_reason = sale
+        .diverse_authorization_reason
+        .as_deref()
+        .map(normalize_plain_trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            AppError::Validation(
+                "Captura un motivo claro para autorizar el artículo diverso.".to_string(),
+            )
+        })?;
+    if authorization_reason.len() < 5 {
+        return Err(AppError::Validation(
+            "Captura un motivo claro para autorizar el artículo diverso.".to_string(),
+        ));
+    }
+
+    let (role, authorizer_branch_id, password_hash): (String, String, String) = tx
+        .query_row(
+            "
+            SELECT role, sucursal_id, password_hash
+            FROM usuarios
+            WHERE id = ?1
+              AND eliminado = 0
+              AND COALESCE(activo, 1) = 1
+            ",
+            [authorized_user_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|_| {
+            AppError::Auth("El usuario autorizador no existe o está bloqueado.".to_string())
+        })?;
+    if !is_admin_role(&role) {
+        return Err(AppError::Auth(
+            "Solo ADMIN o SUPERADMIN pueden autorizar artículos diversos fuera de tope."
+                .to_string(),
+        ));
+    }
+    if !matches!(role.to_ascii_uppercase().as_str(), "SUPERADMIN")
+        && authorizer_branch_id != branch_id
+    {
+        return Err(AppError::Auth(
+            "El ADMIN autorizador solo puede aprobar ventas de su propia sucursal.".to_string(),
+        ));
+    }
+    if !verify_password_and_migrate(
+        tx,
+        authorized_user_id,
+        authorization_secret,
+        &password_hash,
+    )? {
+        return Err(AppError::Auth(
+            "La contraseña o PIN del autorizador es inválido.".to_string(),
+        ));
+    }
+
+    Ok(())
 }
 
 fn apply_credit_charge(
@@ -963,10 +1135,12 @@ fn insert_sale_header(
         INSERT INTO ventas (
             id, usuario_id, sucursal_id, fecha, total, metodo_pago, efectivo_recibido,
             cambio_entregado, cliente_id, estado, cliente_rapido_nombre, cliente_rapido_telefono,
-            cliente_rapido_domicilio, requiere_factura, proyecto_id, sync_uuid, sincronizado, updated_at
+            cliente_rapido_domicilio, requiere_factura, proyecto_id,
+            usuario_autorizo_diverso_id, motivo_autorizacion_diverso,
+            sync_uuid, sincronizado, updated_at
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'COMPLETADA',
-            ?10, ?11, ?12, ?13, ?14, ?15, 0, datetime('now')
+            ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 0, datetime('now')
         )
         ",
         params![
@@ -993,6 +1167,14 @@ fn insert_sale_header(
                 .filter(|value| !value.is_empty()),
             if sale.requiere_factura { 1 } else { 0 },
             sale.proyecto_id.as_deref(),
+            sale.diverse_authorized_user_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty()),
+            sale.diverse_authorization_reason
+                .as_deref()
+                .map(normalize_plain_trim)
+                .filter(|value| !value.is_empty()),
             generate_uuid_like()
         ],
     )
@@ -1010,8 +1192,8 @@ fn insert_sale_line(
         INSERT INTO detalle_ventas (
             id, venta_id, producto_id, cantidad, precio_venta_pactado,
             costo_unitario_pactado, tipo_precio_vendido, precio_original,
-            descuento_aplicado, unidad_venta, sync_uuid, sincronizado, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, datetime('now'))
+            descuento_aplicado, producto_descripcion, unidad_venta, sync_uuid, sincronizado, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, datetime('now'))
         ",
         params![
             line.id,
@@ -1023,6 +1205,7 @@ fn insert_sale_line(
             line.sold_price_type,
             line.original_price,
             line.applied_discount,
+            line.description,
             line.unidad_venta,
             generate_uuid_like()
         ],
@@ -1356,10 +1539,14 @@ mod tests {
             requiere_factura: false,
             efectivo_recibido: Some(100.0),
             cambio_entregado: Some(10.0),
+            diverse_authorized_user_id: None,
+            diverse_authorization_secret: None,
+            diverse_authorization_reason: None,
             proyecto_id: None,
             detalles: vec![SaleLineInput {
                 id: "DET-1".to_string(),
                 producto_id: "PROD-1".to_string(),
+                descripcion: None,
                 cantidad: 1.0,
                 precio_venta_pactado: 90.0,
                 tipo_precio_vendido: None,
@@ -1389,6 +1576,7 @@ mod tests {
             SaleLineInput {
                 id: "DET-1".to_string(),
                 producto_id: " PROD-1 ".to_string(),
+                descripcion: None,
                 cantidad: 1.25,
                 precio_venta_pactado: 10.0,
                 tipo_precio_vendido: None,
@@ -1398,6 +1586,7 @@ mod tests {
             SaleLineInput {
                 id: "DET-2".to_string(),
                 producto_id: "PROD-1".to_string(),
+                descripcion: None,
                 cantidad: 2.75,
                 precio_venta_pactado: 10.0,
                 tipo_precio_vendido: None,
@@ -1414,11 +1603,44 @@ mod tests {
     }
 
     #[test]
+    fn diverse_lines_are_not_consolidated() -> Result<(), String> {
+        let details = vec![
+            SaleLineInput {
+                id: "DET-1".to_string(),
+                producto_id: "VENTA-DIVERSA".to_string(),
+                descripcion: Some("Corte de manguera".to_string()),
+                cantidad: 1.0,
+                precio_venta_pactado: 25.0,
+                tipo_precio_vendido: Some("DIVERSO".to_string()),
+                precio_original: Some(25.0),
+                descuento_aplicado: Some(0.0),
+            },
+            SaleLineInput {
+                id: "DET-2".to_string(),
+                producto_id: "VENTA-DIVERSA".to_string(),
+                descripcion: Some("Empaque especial".to_string()),
+                cantidad: 2.0,
+                precio_venta_pactado: 15.0,
+                tipo_precio_vendido: Some("DIVERSO".to_string()),
+                precio_original: Some(15.0),
+                descuento_aplicado: Some(0.0),
+            },
+        ];
+
+        let consolidated = consolidate_sale_lines(&details).map_err(|error| error.to_string())?;
+        assert_eq!(consolidated.len(), 2);
+        assert_eq!(consolidated[0].descripcion.as_deref(), Some("Corte de manguera"));
+        assert_eq!(consolidated[1].descripcion.as_deref(), Some("Empaque especial"));
+        Ok(())
+    }
+
+    #[test]
     fn invalid_accumulated_quantity_is_rejected() {
         let details = vec![
             SaleLineInput {
                 id: "DET-1".to_string(),
                 producto_id: "PROD-1".to_string(),
+                descripcion: None,
                 cantidad: f64::MAX,
                 precio_venta_pactado: 10.0,
                 tipo_precio_vendido: None,
@@ -1428,6 +1650,7 @@ mod tests {
             SaleLineInput {
                 id: "DET-2".to_string(),
                 producto_id: "PROD-1".to_string(),
+                descripcion: None,
                 cantidad: f64::MAX,
                 precio_venta_pactado: 10.0,
                 tipo_precio_vendido: None,

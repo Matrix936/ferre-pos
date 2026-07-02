@@ -64,7 +64,7 @@ export function IndicadorInventarioView() {
   }, [backendFiltro]);
 
   return (
-    <IndicadorPage title="Indicador de inventario" subtitle="Valor del inventario, riesgo de agotados y mercancía con exceso.">
+    <IndicadorPage title="Indicador de inventario" subtitle="Valor del inventario, riesgo de agotados y mercancía con exceso." helpModuleId="indicador_inventario">
       <IndicadorFiltros filtro={filtro} onChange={setFiltro} showDates={false} showCatalogFilters />
       <IndicadorLoadingBanner visible={loading} />
       {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}

@@ -23,6 +23,7 @@ import { TablePager } from '../../shared/components/TablePager';
 import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
+import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 
 interface ApartadoResumen {
   id: string;
@@ -239,6 +240,7 @@ export function ApartadosView() {
           <Typography variant="h5" sx={{ fontWeight: 800 }}>Apartados</Typography>
           <Typography variant="body2" color="text.secondary">Reserva mercancía, controla anticipos y liquida pedidos pendientes.</Typography>
         </Box>
+        <ModuleHelpButton moduleId="apartados" />
       </Box>
 
       <TextField
@@ -426,7 +428,7 @@ export function ApartadosView() {
       <Dialog open={Boolean(cancelTarget)} onClose={saving ? undefined : () => setCancelTarget(null)} maxWidth="xs" fullWidth>
         <DialogTitle>Cancelar apartado</DialogTitle>
         <DialogContent>
-          <TextField label="Motivo" value={cancelMotivo} onChange={(event) => setCancelMotivo(event.target.value)} multiline minRows={3} fullWidth />
+          <TextField label="Motivo" value={cancelMotivo} onChange={(event) => setCancelMotivo(event.target.value)} multiline minRows={3} fullWidth sx={{ mb: 2 }} />
           <TextField select label="Anticipo" value={devolverAnticipo ? 'SI' : 'NO'} onChange={(event) => setDevolverAnticipo(event.target.value === 'SI')} fullWidth>
             <MenuItem value="SI">Devolver anticipo en caja</MenuItem>
             <MenuItem value="NO">No devolver anticipo ahora</MenuItem>

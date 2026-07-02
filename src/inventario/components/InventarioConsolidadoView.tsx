@@ -12,12 +12,11 @@ import {
   Typography,
   Collapse,
   IconButton,
-  Table,
-  TableHead,
 } from '@mui/material';
 import { KeyboardArrowDown as ExpandIcon, KeyboardArrowUp as CollapseIcon } from '@mui/icons-material';
 import { BusinessTable } from '../../shared/components/BusinessTable';
 import { TablePager } from '../../shared/components/TablePager';
+import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useDebouncedValue } from '../../shared/hooks/useDebouncedValue';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
@@ -75,14 +74,13 @@ function ExpandableRow({ row }: { row: InventarioConsolidadoRow }) {
         <TableCell colSpan={7} sx={{ py: 0 }}>
           <Collapse in={open}>
             <Box sx={{ py: 1 }}>
-              <Table size="small">
-                <TableHead>
-                  <TableRow>
-                    <TableCell sx={{ fontWeight: 600 }}>Sucursal</TableCell>
-                    <TableCell sx={{ fontWeight: 600 }} align="right">Stock</TableCell>
-                    <TableCell sx={{ fontWeight: 600 }} align="right">Stock mínimo</TableCell>
-                  </TableRow>
-                </TableHead>
+              <BusinessTable
+                headers={[
+                  { label: 'Sucursal' },
+                  { label: 'Stock', align: 'right' },
+                  { label: 'Stock mínimo', align: 'right' },
+                ]}
+              >
                 <TableBody>
                   {row.sucursales.map((s) => (
                     <TableRow key={s.sucursalId}>
@@ -94,7 +92,7 @@ function ExpandableRow({ row }: { row: InventarioConsolidadoRow }) {
                     </TableRow>
                   ))}
                 </TableBody>
-              </Table>
+              </BusinessTable>
             </Box>
           </Collapse>
         </TableCell>
@@ -168,7 +166,10 @@ export function InventarioConsolidadoView() {
 
   return (
     <Box sx={{ width: '100%' }}>
-      <Typography variant="h5" sx={{ fontWeight: 700, mb: 2 }}>Inventario Consolidado</Typography>
+      <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 2, mb: 2 }}>
+        <Typography variant="h5" sx={{ fontWeight: 700 }}>Inventario Consolidado</Typography>
+        <ModuleHelpButton moduleId="inventario_consolidado" />
+      </Box>
 
       <Tabs value={tab} onChange={(_, v) => setTab(v)} sx={{ mb: 2 }}>
         <Tab label="Consolidado" />

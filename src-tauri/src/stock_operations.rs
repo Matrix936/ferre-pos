@@ -37,6 +37,8 @@ pub(crate) struct RegistrarCompraInput {
     pub(crate) proyecto_id: Option<String>,
     #[serde(default)]
     pub(crate) fecha_vencimiento_personalizada: Option<String>,
+    #[serde(default)]
+    pub(crate) orden_compra_id: Option<String>,
 }
 
 fn default_condicion_pago() -> String {
@@ -242,6 +244,25 @@ pub(crate) fn post_purchase(
     )
     .map_err(|error| map_write_error(error, "compra"))?;
 
+    if condicion == "CONTADO" {
+        tx.execute(
+            "
+            INSERT INTO pagos_compras (
+                id, compra_id, monto, fecha, metodo_pago, afecta_caja,
+                sync_uuid, sincronizado, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, 'CONTADO', 0, ?5, 0, datetime('now'))
+            ",
+            params![
+                generate_uuid_like(),
+                input.id.trim(),
+                total,
+                input.fecha.trim(),
+                generate_uuid_like(),
+            ],
+        )
+        .map_err(|error| map_write_error(error, "pago automatico de compra"))?;
+    }
+
     for detail in &details {
         let (product_supplier, factor_conversion): (Option<String>, f64) = tx
             .query_row(
@@ -314,12 +335,16 @@ pub(crate) fn post_purchase(
             "
             INSERT INTO inventario_sucursal (
                 producto_id, sucursal_id, stock, stock_minimo, costo_promedio, precio_venta,
+                precio_distribuidor, precio_mayoreo, precio_medio_mayoreo,
                 tiene_caducidad, ultima_fecha_ingreso, fecha_caducidad,
                 eliminado, sincronizado, updated_at
             )
             VALUES (
                 ?1, ?2, ?3, 5, ?4,
                 COALESCE((SELECT precio_venta FROM productos WHERE id = ?1), 0),
+                COALESCE((SELECT precio_distribuidor_con_iva FROM productos WHERE id = ?1), 0),
+                COALESCE((SELECT precio_mayoreo_con_iva FROM productos WHERE id = ?1), 0),
+                COALESCE((SELECT precio_medio_mayoreo_con_iva FROM productos WHERE id = ?1), 0),
                 ?5, ?6, ?7,
                 0, 0, datetime('now')
             )
@@ -481,8 +506,12 @@ pub(crate) fn validate_purchase_order_transition(
             (current.as_str(), target.as_str()),
             ("SUGERIDA", "CONFIRMADA")
                 | ("SUGERIDA", "CANCELADA")
+                | ("CONFIRMADA", "PARCIAL")
                 | ("CONFIRMADA", "RECIBIDA")
                 | ("CONFIRMADA", "CANCELADA")
+                | ("PARCIAL", "PARCIAL")
+                | ("PARCIAL", "RECIBIDA")
+                | ("PARCIAL", "CANCELADA")
         );
     if allowed {
         Ok(())
@@ -704,6 +733,8 @@ mod tests {
             condicion_pago: "CONTADO".to_string(),
             detalles: vec![purchase_line("DET-1", 10.0, 60.0)],
             proyecto_id: None,
+            fecha_vencimiento_personalizada: None,
+            orden_compra_id: None,
         }
     }
 

@@ -1,12 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
   Alert,
   Box,
   Button,
   Checkbox,
-  Chip,
   Dialog,
   DialogActions,
   DialogContent,
@@ -21,7 +19,7 @@ import {
   TextField,
   Typography,
 } from '@mui/material';
-import { BookmarkBorder as BookmarkBorderIcon, Delete as DeleteIcon, Print as PrintIcon } from '@mui/icons-material';
+import { Delete as DeleteIcon, Print as PrintIcon } from '@mui/icons-material';
 import { RoleGuard } from '../../auth/components/RoleGuard';
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
@@ -29,6 +27,7 @@ import { useConfig } from '../../config/context/ConfigContext';
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { BusinessTable } from '../../shared/components/BusinessTable';
 import { TablePager } from '../../shared/components/TablePager';
+import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
 import { useDebouncedValue } from '../../shared/hooks/useDebouncedValue';
 import { useFeedback } from '../../shared/hooks/useFeedback';
@@ -37,6 +36,7 @@ import { TicketPreview } from './TicketPreview';
 import { buildEscposLogoRaster } from '../utils/escposLogo';
 import { HistorialDevolucionesModal } from './HistorialDevolucionesModal';
 import { HistorialCotizacionesModal } from './HistorialCotizacionesModal';
+import { HistorialApartadosModal } from './HistorialApartadosModal';
 
 interface HistorialVenta {
   id: string;
@@ -103,73 +103,13 @@ const toCents = (value: number) => Math.round((Number.isFinite(value) ? value : 
 const fromCents = (value: number) => value / 100;
 const roundMoney = (value: number) => fromCents(toCents(value));
 
-interface ApartadoResumen {
-  id: string;
-  clienteNombre: string;
-  sucursalNombre: string;
-  usuarioNombre: string;
-  fecha: string;
-  fechaVencimiento: string | null;
-  total: number;
-  anticipoTotal: number;
-  saldoPendiente: number;
-  estado: string;
-}
-
-const statusChipColor = (estado: string): 'default' | 'success' | 'warning' | 'error' | 'info' => {
-  switch (estado) {
-    case 'ABIERTO': return 'warning';
-    case 'LIQUIDADO': return 'success';
-    case 'CANCELADO': return 'error';
-    default: return 'default';
-  }
-};
-
-const money = new Intl.NumberFormat('es-MX', { style: 'currency', currency: 'MXN' });
-const fmt = (v: number) => money.format(Number.isFinite(v) ? v : 0);
-
-function HistorialApartadosList() {
-  const [apartados, setApartados] = useState<ApartadoResumen[]>([]);
-  const [loading, setLoading] = useState(true);
-
-  useEffect(() => {
-    let active = true;
-    setLoading(true);
-    invoke<ApartadoResumen[]>('get_apartados')
-      .then((data) => { if (active) setApartados(data); })
-      .catch(() => {})
-      .finally(() => { if (active) setLoading(false); });
-    return () => { active = false; };
-  }, []);
-
-  if (loading) return <Typography color="text.secondary">Cargando...</Typography>;
-  if (apartados.length === 0) return <Typography color="text.secondary">No hay apartados registrados.</Typography>;
-
-  return (
-    <Box sx={{ maxHeight: 400, overflow: 'auto' }}>
-      {apartados.map((a) => (
-        <Paper key={a.id} sx={{ p: 1.5, mb: 1, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 1 }}>
-          <Box sx={{ flex: 1 }}>
-            <Typography variant="body2" sx={{ fontWeight: 600 }}>{a.clienteNombre || 'Mostrador'}</Typography>
-            <Typography variant="caption" color="text.secondary">
-              {new Date(a.fecha).toLocaleDateString()} — {fmt(a.total)}
-              {a.saldoPendiente > 0 ? ` — Saldo: ${fmt(a.saldoPendiente)}` : ''}
-            </Typography>
-          </Box>
-          <Chip label={a.estado} size="small" color={statusChipColor(a.estado)} />
-        </Paper>
-      ))}
-    </Box>
-  );
-}
-
 export function HistorialVentasView() {
   const { user } = useAuth();
   const { sucursales, usuarios } = useCatalogos();
   const { logo } = useConfig();
   const { showFeedback } = useFeedback();
-  const navigate = useNavigate();
   const isSuperAdmin = user?.role === 'SUPERADMIN';
+  const canFilterByUsuario = user?.role === 'SUPERADMIN' || user?.role === 'ADMIN';
   const [ventas, setVentas] = useState<HistorialVenta[]>([]);
   const [fechaInicio, setFechaInicio] = useState('');
   const [fechaFin, setFechaFin] = useState('');
@@ -202,12 +142,12 @@ export function HistorialVentasView() {
   const debouncedFolioSearch = useDebouncedValue(folioSearch, 250);
   const detalleRequestRef = useRef(0);
 
-  const fetchVentas = async (active = () => true) => {
+  const fetchVentas = useCallback(async (active: () => boolean = () => true) => {
     const filtro = {
       fechaInicio: fechaInicio ? `${fechaInicio}T00:00:00.000Z` : undefined,
       fechaFin: fechaFin ? `${fechaFin}T23:59:59.999Z` : undefined,
       sucursalId: isSuperAdmin ? sucursalId || undefined : user?.sucursalId,
-      usuarioId: usuarioId || undefined,
+      usuarioId: canFilterByUsuario ? usuarioId || undefined : user?.id,
       folio: debouncedFolioSearch.trim() || undefined,
     };
     const data = await invoke<HistorialVentasPage>('get_historial_ventas_page', { filtro, page, pageSize });
@@ -215,7 +155,7 @@ export function HistorialVentasView() {
       setVentas(data.rows);
       setTotalRows(data.total);
     }
-  };
+  }, [fechaInicio, fechaFin, sucursalId, usuarioId, page, pageSize, showFeedback, canFilterByUsuario, isSuperAdmin, user?.id, user?.sucursalId]);
 
   useEffect(() => {
     let active = true;
@@ -477,9 +417,12 @@ export function HistorialVentasView() {
 
   return (
     <Box sx={{ width: '100%', mt: 2 }}>
-      <Typography variant="h5" sx={{ fontWeight: 700, mb: 3 }}>
-        Historial de Ventas
-      </Typography>
+      <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 2, mb: 3 }}>
+        <Typography variant="h5" sx={{ fontWeight: 700 }}>
+          Historial de Ventas
+        </Typography>
+        <ModuleHelpButton moduleId="historial_ventas" />
+      </Box>
 
       <Paper elevation={0} sx={{ p: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider', mb: 2 }}>
         <Box sx={{ display: 'flex', gap: 2, flexWrap: 'wrap' }}>
@@ -500,24 +443,28 @@ export function HistorialVentasView() {
               ))}
             </TextField>
           )}
-          <TextField select label="Usuario" value={usuarioId} onChange={(e) => { setUsuarioId(e.target.value); resetPage(); }} sx={{ flex: '1 1 180px', minWidth: { xs: '100%', sm: 200, md: 180 } }}>
-            <MenuItem value="">Todos</MenuItem>
-            {usuarios.map((usuario) => (
-              <MenuItem key={usuario.id} value={usuario.id}>{usuario.nombre}</MenuItem>
-            ))}
-          </TextField>
+          {canFilterByUsuario && (
+            <TextField select label="Usuario" value={usuarioId} onChange={(e) => { setUsuarioId(e.target.value); resetPage(); }} sx={{ flex: '1 1 180px', minWidth: { xs: '100%', sm: 200, md: 180 } }}>
+              <MenuItem value="">Todos</MenuItem>
+              {usuarios.map((usuario) => (
+                <MenuItem key={usuario.id} value={usuario.id}>{usuario.nombre}</MenuItem>
+              ))}
+            </TextField>
+          )}
         </Box>
       </Paper>
 
       <Box sx={{ display: 'flex', justifyContent: 'flex-end', mb: 2, gap: 1 }}>
+        <Button
+          variant="outlined" onClick={() => setOpenApartados(true)}
+        >
+          Apartados
+        </Button>
         <Button variant="outlined" onClick={() => setOpenCotizaciones(true)}>
           Cotizaciones
         </Button>
-        <Button variant="outlined" startIcon={<BookmarkBorderIcon />} onClick={() => setOpenApartados(true)}>
-          Apartados
-        </Button>
-        <Button variant="outlined" onClick={() => setOpenHistorialDevoluciones(true)} disabled={isSuperAdmin ? !sucursalId : !user?.sucursalId}>
-          Historial de devoluciones
+        <Button variant="outlined" onClick={() => setOpenHistorialDevoluciones(true)}>
+          Devoluciones
         </Button>
       </Box>
 
@@ -651,6 +598,8 @@ export function HistorialVentasView() {
         </DialogActions>
       </Dialog>
 
+      <HistorialApartadosModal open={openApartados} onClose={() => setOpenApartados(false)} />
+
       <Dialog open={openCancelDialog} onClose={loadingCancel ? undefined : () => setOpenCancelDialog(false)} maxWidth="xs" fullWidth>
         <DialogTitle>Autorizar cancelación</DialogTitle>
         <DialogContent sx={{ gap: 2 }}>
@@ -757,7 +706,7 @@ export function HistorialVentasView() {
                           sx={{ width: 120 }}
                         />
                         <FormControlLabel
-                          control={<Checkbox checked={row.reintegrarStock} onChange={(e) => updateDevolucionRow(row.detalleVentaId, { reintegrarStock: e.target.checked })} />}
+                          control={<Checkbox checked={row.reintegrarStock} onChange={(e: ChangeEvent<HTMLInputElement>) => updateDevolucionRow(row.detalleVentaId, { reintegrarStock: e.target.checked })} />}
                           label="Reintegrar"
                           sx={{ '& .MuiTypography-root': { fontSize: '0.8rem' } }}
                         />
@@ -831,25 +780,13 @@ export function HistorialVentasView() {
       <HistorialDevolucionesModal
         open={openHistorialDevoluciones}
         onClose={() => setOpenHistorialDevoluciones(false)}
-        sucursalId={sucursalId}
+        sucursalId={isSuperAdmin ? sucursalId || undefined : user?.sucursalId}
       />
       <HistorialCotizacionesModal
         open={openCotizaciones}
         onClose={() => setOpenCotizaciones(false)}
-        sucursalId={sucursalId}
+        sucursalId={isSuperAdmin ? sucursalId || undefined : user?.sucursalId}
       />
-      <Dialog open={openApartados} onClose={() => setOpenApartados(false)} maxWidth="md" fullWidth>
-        <DialogTitle>Historial de apartados</DialogTitle>
-        <DialogContent>
-          <HistorialApartadosList />
-        </DialogContent>
-        <DialogActions>
-          <Button onClick={() => { setOpenApartados(false); navigate('/apartados'); }} color="primary">
-            Ir a gestión de apartados
-          </Button>
-          <Button onClick={() => setOpenApartados(false)} color="inherit">Cerrar</Button>
-        </DialogActions>
-      </Dialog>
     </Box>
   );
 }

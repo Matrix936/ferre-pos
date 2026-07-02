@@ -23,6 +23,7 @@ import {
   ShoppingCart as ConvertirIcon,
   Today as VencerIcon,
 } from '@mui/icons-material';
+import { useAuth } from '../../auth/context/AuthContext';
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { SearchInput } from '../../shared/components/SearchInput';
 import { BusinessTable } from '../../shared/components/BusinessTable';
@@ -31,6 +32,7 @@ import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { useConfig } from '../../config/context/ConfigContext';
+import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 import { buildEscposLogoRaster } from '../utils/escposLogo';
 
 interface CotizacionRow {
@@ -103,7 +105,7 @@ interface EmpresaConfigFiscal {
 interface HistorialCotizacionesModalProps {
   open: boolean;
   onClose: () => void;
-  sucursalId: string;
+  sucursalId?: string;
 }
 
 const estadosValidos = [
@@ -115,6 +117,7 @@ const estadosValidos = [
 ] as const;
 
 export function HistorialCotizacionesModal({ open, onClose, sucursalId }: HistorialCotizacionesModalProps) {
+  const { user } = useAuth();
   const { sucursales } = useCatalogos();
   const { logo } = useConfig();
   const { showFeedback } = useFeedback();
@@ -132,6 +135,7 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
   const [detailCot, setDetailCot] = useState<CotizacionFull | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [reprinting, setReprinting] = useState(false);
+  const isSuperAdmin = user?.role === 'SUPERADMIN';
 
   const cargar = useCallback(async (pg = page, ps = pageSize) => {
     setLoading(true);
@@ -444,7 +448,14 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
   return (
     <>
       <Dialog open={open} onClose={onClose} maxWidth="lg" fullWidth>
-        <DialogTitle>Historial de cotizaciones</DialogTitle>
+        <DialogTitle>
+          <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 2 }}>
+            <Typography variant="h6" sx={{ fontWeight: 700 }}>
+              Historial de cotizaciones
+            </Typography>
+            <ModuleHelpButton moduleId="historial_cotizaciones" />
+          </Box>
+        </DialogTitle>
         <DialogContent>
           <SearchInput
             fullWidth
@@ -458,21 +469,21 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
             headers={[
               { label: 'Folio' },
               { label: 'Cliente' },
+              ...(isSuperAdmin ? [{ label: 'Sucursal' }] : []),
               { label: 'Fecha' },
               { label: 'Total' },
               { label: 'Estado' },
               { label: 'Acciones', align: 'right' },
             ]}
-            maxHeight={400}
           >
             <TableBody>
               {loading ? (
                 <TableRow>
-                  <TableCell colSpan={6} align="center" sx={{ py: 4, color: 'text.secondary' }}>Cargando...</TableCell>
+                  <TableCell colSpan={isSuperAdmin ? 7 : 6} align="center" sx={{ py: 4, color: 'text.secondary' }}>Cargando...</TableCell>
                 </TableRow>
               ) : filtrados.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={6} align="center" sx={{ py: 4, color: 'text.secondary' }}>
+                  <TableCell colSpan={isSuperAdmin ? 7 : 6} align="center" sx={{ py: 4, color: 'text.secondary' }}>
                     {search ? 'Sin resultados.' : 'No hay cotizaciones registradas.'}
                   </TableCell>
                 </TableRow>
@@ -481,6 +492,7 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
                   <TableRow key={c.id} hover>
                     <TableCell sx={{ fontWeight: 600 }}>{c.folio || c.id.slice(0, 8)}</TableCell>
                     <TableCell>{c.clienteNombre}{c.nombreReferencia ? ` — ${c.nombreReferencia}` : ''}</TableCell>
+                    {isSuperAdmin && <TableCell>{c.sucursalNombre}</TableCell>}
                     <TableCell>{new Date(c.fecha).toLocaleDateString()}</TableCell>
                     <TableCell>${(c.totalCotizacion || 0).toFixed(2)}</TableCell>
                     <TableCell>{estadoChip(c.estado)}</TableCell>

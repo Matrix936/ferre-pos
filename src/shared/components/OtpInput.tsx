@@ -1,4 +1,4 @@
-import { useRef, useCallback } from 'react';
+import { useRef, useCallback, useEffect } from 'react';
 import { Box, TextField, type TextFieldProps } from '@mui/material';
 
 interface OtpInputProps {
@@ -12,13 +12,16 @@ interface OtpInputProps {
 
 export function OtpInput({ value, onChange, length = 6, autoFocus, disabled, size }: OtpInputProps) {
   const inputsRef = useRef<(HTMLInputElement | null)[]>([]);
+  const focusTimerRef = useRef<number | null>(null);
 
   const setRef = useCallback((el: HTMLInputElement | null, i: number) => {
     inputsRef.current[i] = el;
     if (i === 0 && autoFocus && el) {
-      setTimeout(() => el.focus(), 100);
+      focusTimerRef.current = window.setTimeout(() => el.focus(), 100);
     }
   }, [autoFocus]);
+
+  useEffect(() => () => { if (focusTimerRef.current !== null) window.clearTimeout(focusTimerRef.current); }, []);
 
   const handleChange = (i: number, char: string) => {
     const digit = char.replace(/\D/g, '');

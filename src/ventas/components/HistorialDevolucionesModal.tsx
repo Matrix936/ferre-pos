@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
+  Box,
   Dialog,
   DialogTitle,
   DialogContent,
@@ -10,14 +11,18 @@ import {
   TableBody,
   TableCell,
   TableRow,
+  Typography,
 } from '@mui/material';
+import { useAuth } from '../../auth/context/AuthContext';
 import { BusinessTable } from '../../shared/components/BusinessTable';
 import { TablePager } from '../../shared/components/TablePager';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { useFeedback } from '../../shared/hooks/useFeedback';
+import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 
 interface DevolucionItem {
   fecha: string;
+  sucursalNombre: string;
   producto: string;
   cliente: string;
   tipo: string;
@@ -31,7 +36,7 @@ interface DevolucionItem {
 interface HistorialDevolucionesModalProps {
   open: boolean;
   onClose: () => void;
-  sucursalId: string;
+  sucursalId?: string;
 }
 
 const fmtDate = (str: string) => {
@@ -42,22 +47,23 @@ const fmtDate = (str: string) => {
 const fmtMoney = (v: number) => `$${v.toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ',')}`;
 
 export function HistorialDevolucionesModal({ open, onClose, sucursalId }: HistorialDevolucionesModalProps) {
+  const { user } = useAuth();
   const [items, setItems] = useState<DevolucionItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [search, setSearch] = useState('');
   const { showFeedback } = useFeedback();
+  const isSuperAdmin = user?.role === 'SUPERADMIN';
 
   const fetchItems = () => {
-    if (!sucursalId) return;
     setLoading(true);
-    invoke<DevolucionItem[]>('listar_devoluciones_cambios', { sucursalId })
+    invoke<DevolucionItem[]>('listar_devoluciones_cambios', { sucursalId: sucursalId || null })
       .then((data) => setItems(data.filter((d) => d.tipo === 'DEVOLUCION')))
       .catch((error) => showFeedback(`Error: ${error}`, 'error'))
       .finally(() => setLoading(false));
   };
 
   useEffect(() => {
-    if (open && sucursalId) fetchItems();
+    if (open) fetchItems();
   }, [open, sucursalId]);
 
   const filtered = items.filter((item) => {
@@ -65,7 +71,8 @@ export function HistorialDevolucionesModal({ open, onClose, sucursalId }: Histor
     if (!q) return true;
     return (
       item.producto.toLowerCase().includes(q) ||
-      item.cliente.toLowerCase().includes(q)
+      item.cliente.toLowerCase().includes(q) ||
+      item.sucursalNombre.toLowerCase().includes(q)
     );
   });
 
@@ -73,7 +80,14 @@ export function HistorialDevolucionesModal({ open, onClose, sucursalId }: Histor
 
   return (
     <Dialog open={open} onClose={onClose} maxWidth="md" fullWidth>
-      <DialogTitle>Historial de devoluciones</DialogTitle>
+      <DialogTitle>
+        <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 2 }}>
+          <Typography variant="h6" sx={{ fontWeight: 700 }}>
+            Historial de devoluciones
+          </Typography>
+          <ModuleHelpButton moduleId="historial_devoluciones" />
+        </Box>
+      </DialogTitle>
       <DialogContent>
         <TextField
           fullWidth
@@ -86,22 +100,22 @@ export function HistorialDevolucionesModal({ open, onClose, sucursalId }: Histor
           headers={[
             { label: 'Fecha / Hora', align: 'center' },
             { label: 'Folio', align: 'center' },
+            ...(isSuperAdmin ? [{ label: 'Sucursal' }] : []),
             { label: 'Producto' },
             { label: 'Cliente' },
             { label: 'Cantidad', align: 'right' },
             { label: 'Monto devuelto', align: 'right' },
             { label: 'Motivo' },
           ]}
-          maxHeight={400}
         >
           <TableBody>
             {loading ? (
               <TableRow>
-                <TableCell colSpan={7} align="center" sx={{ py: 4, color: 'text.secondary' }}>Cargando...</TableCell>
+                <TableCell colSpan={isSuperAdmin ? 8 : 7} align="center" sx={{ py: 4, color: 'text.secondary' }}>Cargando...</TableCell>
               </TableRow>
             ) : filtered.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={7} align="center" sx={{ py: 4, color: 'text.secondary' }}>
+                <TableCell colSpan={isSuperAdmin ? 8 : 7} align="center" sx={{ py: 4, color: 'text.secondary' }}>
                   {search ? 'Sin resultados.' : 'No hay devoluciones registradas.'}
                 </TableCell>
               </TableRow>
@@ -110,6 +124,7 @@ export function HistorialDevolucionesModal({ open, onClose, sucursalId }: Histor
                 <TableRow key={item.referenciaId} hover>
                   <TableCell align="center">{fmtDate(item.fecha)}</TableCell>
                   <TableCell align="center">{item.ventaId.slice(0, 8).toUpperCase()}</TableCell>
+                  {isSuperAdmin && <TableCell>{item.sucursalNombre || '-'}</TableCell>}
                   <TableCell>{item.producto}</TableCell>
                   <TableCell>{item.cliente || '-'}</TableCell>
                   <TableCell align="right">{item.cantidad}</TableCell>

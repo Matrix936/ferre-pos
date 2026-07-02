@@ -20,6 +20,7 @@ import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { ProductoInventario } from '../../inventario/types';
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { BusinessTable } from '../../shared/components/BusinessTable';
+import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 import { TablePager } from '../../shared/components/TablePager';
 import { useDebouncedValue } from '../../shared/hooks/useDebouncedValue';
 import { useFeedback } from '../../shared/hooks/useFeedback';
@@ -298,9 +299,12 @@ export function NuevoTraspasoView() {
 
   return (
     <Box sx={{ width: '100%', mt: 2 }}>
-      <Typography variant="h5" sx={{ fontWeight: 700, mb: 3 }}>
-        Traspaso entre Sucursales
-      </Typography>
+      <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 2, mb: 3 }}>
+        <Typography variant="h5" sx={{ fontWeight: 700 }}>
+          Traspaso entre Sucursales
+        </Typography>
+        <ModuleHelpButton moduleId="traspasos" />
+      </Box>
 
       <Paper elevation={0} sx={{ p: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider', mb: 2 }}>
         <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', md: '1fr 1fr 2fr' } }}>

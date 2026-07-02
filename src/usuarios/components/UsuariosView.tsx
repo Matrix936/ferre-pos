@@ -43,6 +43,7 @@ import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
 import { useDirty } from '../../shared/hooks/useDirty';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
+import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
@@ -315,15 +316,18 @@ export function UsuariosView() {
         <Typography variant="h5" sx={{ fontWeight: 700, color: 'text.primary' }}>
           Gestion de usuarios
         </Typography>
-        <Button
-          variant="contained"
-          startIcon={<AddIcon />}
-          onClick={() => handleOpen()}
-          disableElevation
-          sx={{ borderRadius: '8px', px: 3 }}
-        >
-          Nuevo usuario
-        </Button>
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+          <ModuleHelpButton moduleId="usuarios" />
+          <Button
+            variant="contained"
+            startIcon={<AddIcon />}
+            onClick={() => handleOpen()}
+            disableElevation
+            sx={{ borderRadius: '8px', px: 3 }}
+          >
+            Nuevo usuario
+          </Button>
+        </Box>
       </Box>
 
       <Paper elevation={0} sx={{ p: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider', mb: 2 }}>
@@ -364,6 +368,7 @@ export function UsuariosView() {
           { label: 'Acciones', align: 'center' },
         ]}
         minWidth={760}
+        resetScrollKey={`${search}-${usuariosPager.page}-${usuariosPager.pageSize}-${usuariosPager.totalRows}`}
       >
         <TableBody>
               {usuariosPager.paginatedRows.map((usuario) => (

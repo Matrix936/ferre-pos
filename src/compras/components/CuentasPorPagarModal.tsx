@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { useNavigate } from 'react-router-dom';
 import {
   Box,
   Dialog,
@@ -39,6 +40,8 @@ interface CompraPendiente {
   totalPagado: number;
   saldoPendiente: number;
   diasVencido: number;
+  origen: string;
+  referenciaOrigen?: string | null;
 }
 
 const fmtDate = (str: string | null) =>
@@ -48,6 +51,7 @@ const fmtMoney = (v: number) =>
   `$${v.toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ',')}`;
 
 export function CuentasPorPagarModal({ open, onClose, sucursalId }: CuentasPorPagarModalProps) {
+  const navigate = useNavigate();
   const [compras, setCompras] = useState<CompraPendiente[]>([]);
   const [loading, setLoading] = useState(false);
   const [search, setSearch] = useState('');
@@ -60,7 +64,10 @@ export function CuentasPorPagarModal({ open, onClose, sucursalId }: CuentasPorPa
     const matchesSearch = !q || (
       c.proveedorNombre.toLowerCase().includes(q) ||
       c.condicionPago.toLowerCase().includes(q) ||
-      c.fecha.includes(q)
+      c.fecha.includes(q) ||
+      c.id.toLowerCase().includes(q) ||
+      c.origen.toLowerCase().includes(q) ||
+      (c.referenciaOrigen ?? '').toLowerCase().includes(q)
     );
     const matchesEstado =
       estadoFiltro === 'TODAS' ||
@@ -114,6 +121,13 @@ export function CuentasPorPagarModal({ open, onClose, sucursalId }: CuentasPorPa
     return <Chip size="small" color="warning" variant="outlined" label="Por vencer" />;
   };
 
+  const handleAbrirReabasto = (referenciaOrigen: string | null | undefined) => {
+    const referencia = referenciaOrigen?.trim();
+    if (!referencia) return;
+    onClose();
+    navigate(`/compras?ordenId=${encodeURIComponent(referencia)}`);
+  };
+
   return (
     <>
       <Dialog open={open} onClose={onClose} maxWidth="lg" fullWidth>
@@ -140,7 +154,7 @@ export function CuentasPorPagarModal({ open, onClose, sucursalId }: CuentasPorPa
           <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', md: '2fr 1fr' }, mb: 2 }}>
             <TextField
               fullWidth
-              label="Buscar por proveedor o condición"
+              label="Buscar por proveedor, folio u origen"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
@@ -163,6 +177,7 @@ export function CuentasPorPagarModal({ open, onClose, sucursalId }: CuentasPorPa
           <BusinessTable
             headers={[
               { label: 'Proveedor', align: 'left' },
+              { label: 'Origen', align: 'center' },
               { label: 'Fecha compra', align: 'center' },
               { label: 'Condición', align: 'center' },
               { label: 'Estado', align: 'center' },
@@ -177,13 +192,13 @@ export function CuentasPorPagarModal({ open, onClose, sucursalId }: CuentasPorPa
             <TableBody>
               {loading ? (
                 <TableRow>
-                  <TableCell colSpan={10} align="center" sx={{ py: 4, color: 'text.secondary' }}>
+                  <TableCell colSpan={11} align="center" sx={{ py: 4, color: 'text.secondary' }}>
                     Cargando...
                   </TableCell>
                 </TableRow>
               ) : filteredCompras.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={10} align="center" sx={{ py: 4, color: 'text.secondary' }}>
+                  <TableCell colSpan={11} align="center" sx={{ py: 4, color: 'text.secondary' }}>
                     {search ? 'No se encontraron resultados.' : 'No hay movimientos de compras para esta sucursal.'}
                   </TableCell>
                 </TableRow>
@@ -191,6 +206,33 @@ export function CuentasPorPagarModal({ open, onClose, sucursalId }: CuentasPorPa
                 pager.paginatedRows.map((compra) => (
                   <TableRow key={compra.id} hover>
                     <TableCell align="left">{compra.proveedorNombre}</TableCell>
+                    <TableCell align="center">
+                      <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 0.5 }}>
+                        <Chip
+                          size="small"
+                          variant="outlined"
+                          color={compra.origen === 'REABASTO' ? 'info' : 'default'}
+                          label={compra.origen === 'REABASTO' ? 'Reabasto' : 'Directa'}
+                        />
+                        {compra.referenciaOrigen ? (
+                          <Button
+                            size="small"
+                            variant="text"
+                            onClick={() => handleAbrirReabasto(compra.referenciaOrigen)}
+                            sx={{
+                              minWidth: 0,
+                              px: 0.5,
+                              py: 0,
+                              fontSize: '0.72rem',
+                              lineHeight: 1.2,
+                              textTransform: 'none',
+                            }}
+                          >
+                            {compra.referenciaOrigen}
+                          </Button>
+                        ) : null}
+                      </Box>
+                    </TableCell>
                     <TableCell align="center">{fmtDate(compra.fecha)}</TableCell>
                     <TableCell align="center">{compra.condicionPago}</TableCell>
                     <TableCell align="center">{estadoChip(compra)}</TableCell>
@@ -208,13 +250,22 @@ export function CuentasPorPagarModal({ open, onClose, sucursalId }: CuentasPorPa
                       </Typography>
                     </TableCell>
                     <TableCell align="center">
-                      <Button
-                        size="small"
-                        variant="outlined"
-                        onClick={() => setPagoModal(compra)}
-                      >
-                        Pagar
-                      </Button>
+                      {compra.saldoPendiente > 0 ? (
+                        <Button
+                          size="small"
+                          variant="outlined"
+                          onClick={() => setPagoModal(compra)}
+                        >
+                          Pagar
+                        </Button>
+                      ) : (
+                        <Chip
+                          size="small"
+                          variant="outlined"
+                          color="success"
+                          label="Sin saldo"
+                        />
+                      )}
                     </TableCell>
                   </TableRow>
                 ))

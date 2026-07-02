@@ -17,6 +17,7 @@ import { Save as SaveIcon } from '@mui/icons-material';
 import { User } from '../../auth/types';
 import { useAuth } from '../../auth/context/AuthContext';
 import { AsyncButton } from '../../shared/components/AsyncButton';
+import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 import { OtpInput } from '../../shared/components/OtpInput';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
 import { useFeedback } from '../../shared/hooks/useFeedback';
@@ -164,9 +165,12 @@ export function MiPerfilView() {
 
   return (
     <Box sx={{ width: '100%', mt: 2 }}>
-      <Typography variant="h5" sx={{ fontWeight: 700, mb: 3, color: 'text.primary' }}>
-        Mi perfil
-      </Typography>
+      <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 2, mb: 3 }}>
+        <Typography variant="h5" sx={{ fontWeight: 700, color: 'text.primary' }}>
+          Mi perfil
+        </Typography>
+        <ModuleHelpButton moduleId="perfil" />
+      </Box>
 
       <Paper elevation={0} sx={{ p: 4, borderRadius: 2, border: '1px solid', borderColor: 'divider' }}>
         <Typography variant="h6" sx={{ fontWeight: 600, mb: 1 }}>

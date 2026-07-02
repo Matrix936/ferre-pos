@@ -20,6 +20,7 @@ import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { BusinessTable } from '../../shared/components/BusinessTable';
 import { TablePager } from '../../shared/components/TablePager';
 import { SearchInput } from '../../shared/components/SearchInput';
+import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 
 interface BitacoraItem {
@@ -132,7 +133,10 @@ export function AuditoriaView() {
               Trazabilidad de acciones sensibles por usuario, sucursal y módulo.
             </Typography>
           </Box>
-          <Chip label={loading ? 'Cargando...' : `${totalRows} eventos`} color={loading ? 'default' : 'primary'} variant="outlined" />
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+            <ModuleHelpButton moduleId="auditoria" />
+            <Chip label={loading ? 'Cargando...' : `${totalRows} eventos`} color={loading ? 'default' : 'primary'} variant="outlined" />
+          </Box>
         </Stack>
 
         <Box

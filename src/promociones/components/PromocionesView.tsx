@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
-  Alert,
   Autocomplete,
   Box,
   Button,
@@ -38,6 +37,7 @@ import { useDirty } from '../../shared/hooks/useDirty';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
+import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 
 
 type TipoDescuento = 'PORCENTAJE' | 'MONTO_FIJO';
@@ -76,6 +76,7 @@ interface ProductoPromocionPrecio {
   precioVentaMin: number;
   precioVentaMax: number;
   sucursalesConPrecio: number;
+  precioMinimoVenta: number;
 }
 
 const toLocalInput = (value: string) => {
@@ -94,7 +95,7 @@ export function PromocionesView() {
   const [promociones, setPromociones] = useState<Promocion[]>([]);
   const [productos, setProductos] = useState<ProductoPromocionPrecio[]>([]);
   const [open, setOpen] = useState(false);
-  const [error, setError] = useState('');
+  const [, setError] = useState('');
   const [saving, setSaving] = useState(false);
   const [currentId, setCurrentId] = useState('');
   const [nombre, setNombre] = useState('');
@@ -206,12 +207,15 @@ export function PromocionesView() {
   useEffect(() => {
     let active = true;
     fetchData({ active: () => active }).catch((err) => {
-      if (active) setError(String(err));
+      if (active) {
+        setError(String(err));
+        showFeedback(String(err), 'error');
+      }
     });
     return () => {
       active = false;
     };
-  }, [user?.role, user?.sucursalId]);
+  }, [showFeedback, user?.role, user?.sucursalId]);
 
   const resetForm = () => {
     const defaultInicio = new Date();
@@ -274,11 +278,17 @@ export function PromocionesView() {
         tipoAlcance: promo.productoId ? 'PRODUCTO' : promo.categoriaId ? 'CATEGORIA' : promo.marca ? 'MARCA' : '',
         sucursalIds: isSuperAdmin ? promo.sucursalIds : user?.sucursalId ? [user.sucursalId] : [],
       });
-      fetchProductosPromociones(isSuperAdmin ? promo.sucursalIds : user?.sucursalId ? [user.sucursalId] : []).catch((err) => setError(String(err)));
+      fetchProductosPromociones(isSuperAdmin ? promo.sucursalIds : user?.sucursalId ? [user.sucursalId] : []).catch((err) => {
+        setError(String(err));
+        showFeedback(String(err), 'error');
+      });
     } else {
       resetForm();
       setInitialSnapshot(null);
-      fetchProductosPromociones(isSuperAdmin ? [] : user?.sucursalId ? [user.sucursalId] : []).catch((err) => setError(String(err)));
+      fetchProductosPromociones(isSuperAdmin ? [] : user?.sucursalId ? [user.sucursalId] : []).catch((err) => {
+        setError(String(err));
+        showFeedback(String(err), 'error');
+      });
     }
     setOpen(true);
   };
@@ -288,14 +298,20 @@ export function PromocionesView() {
     const next = allSelected ? [] : sucursalesDisponibles.map((sucursal) => sucursal.id);
     setSucursalesError('');
     setSucursalIds(next);
-    fetchProductosPromociones(next).catch((err) => setError(String(err)));
+    fetchProductosPromociones(next).catch((err) => {
+      setError(String(err));
+      showFeedback(String(err), 'error');
+    });
   };
 
   const toggleSucursal = (id: string) => {
     if (!isSuperAdmin) return;
     setSucursalIds((prev) => {
       const next = prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id];
-      fetchProductosPromociones(next).catch((err) => setError(String(err)));
+      fetchProductosPromociones(next).catch((err) => {
+        setError(String(err));
+        showFeedback(String(err), 'error');
+      });
       return next;
     });
   };
@@ -331,7 +347,12 @@ export function PromocionesView() {
         : numericValue;
       const precioFinal = productoSeleccionado.precioVenta - descuento;
       const costo = productoSeleccionado.precioCosto || 0;
-      if (costo > 0 && precioFinal < costo) {
+      const precioMinimo = productoSeleccionado.precioMinimoVenta || 0;
+      const piso = Math.max(costo, precioMinimo);
+      if (piso > 0 && precioFinal < piso) {
+        if (precioMinimo > 0 && precioMinimo >= costo) {
+          return 'Este descuento dejaría el producto por debajo del precio mínimo de venta configurado.';
+        }
         return '¡Cuidado! Este descuento supera tu margen de ganancia y venderás este producto perdiendo dinero.';
       }
     }
@@ -479,12 +500,13 @@ export function PromocionesView() {
             Administra descuentos por producto, categoría o marca con alcance por sucursal.
           </Typography>
         </Box>
-        <Button variant="contained" startIcon={<AddIcon />} onClick={() => handleOpen()} disableElevation sx={{ borderRadius: '10px' }}>
-          Nueva promoción
-        </Button>
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+          <ModuleHelpButton moduleId="promociones" />
+          <Button variant="contained" startIcon={<AddIcon />} onClick={() => handleOpen()} disableElevation sx={{ borderRadius: '10px' }}>
+            Nueva promoción
+          </Button>
+        </Box>
       </Box>
-
-      {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
 
       <BusinessTable
         headers={[
@@ -581,7 +603,7 @@ export function PromocionesView() {
 
       <Dialog open={open} onClose={saving ? undefined : () => setOpen(false)} maxWidth="md" fullWidth>
         <DialogTitle sx={{ pb: 1 }}>
-          {currentId ? 'Promoción' : 'Nueva promoción'}
+          {isEditingPromotion ? 'Editar promoción' : 'Nueva promoción'}
           <Typography variant="body2" color="text.secondary">
             Define descuento, alcance, vigencia y sucursales.
           </Typography>
@@ -675,7 +697,7 @@ export function PromocionesView() {
                         helperText={
                           alcanceError
                           || (productoSeleccionado
-                            ? `Venta: ${formatRange(productoSeleccionado.precioVentaMin, productoSeleccionado.precioVentaMax)} · Costo: ${formatRange(productoSeleccionado.precioCostoMin, productoSeleccionado.precioCostoMax)}`
+                            ? `Venta: ${formatRange(productoSeleccionado.precioVentaMin, productoSeleccionado.precioVentaMax)} · Costo: ${formatRange(productoSeleccionado.precioCostoMin, productoSeleccionado.precioCostoMax)} · Mínimo: ${productoSeleccionado.precioMinimoVenta > 0 ? `$${productoSeleccionado.precioMinimoVenta.toFixed(2)}` : 'No aplica'}`
                             : '')
                         }
                       />
@@ -770,9 +792,9 @@ export function PromocionesView() {
               Sucursales
             </Typography>
             {sucursalesError && (
-              <Alert severity="error" sx={{ mb: 1 }}>
+              <Typography variant="caption" color="error.main" sx={{ display: 'block', mb: 1 }}>
                 {sucursalesError}
-              </Alert>
+              </Typography>
             )}
             {isSuperAdmin && (
               <FormControlLabel

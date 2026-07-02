@@ -26,6 +26,7 @@ import {
 } from '@mui/icons-material';
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { ConfirmActionDialog } from '../../shared/components/ConfirmActionDialog';
+import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { configActionButtonSx, configIconBadgeSx, configPanelSx, configSectionHeaderSx } from '../components/configSectionStyles';
 
@@ -335,6 +336,7 @@ export function SincronizacionConfigView() {
             </Typography>
           </Box>
         </Box>
+        <ModuleHelpButton moduleId="sincronizacion" />
       </Box>
 
       <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', lg: '7fr 5fr' }, gap: 3 }}>

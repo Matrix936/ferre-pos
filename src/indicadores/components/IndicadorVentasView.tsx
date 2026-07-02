@@ -81,7 +81,7 @@ export function IndicadorVentasView() {
   }, [backendFiltro, filtro, user?.role, user?.sucursalId]);
 
   return (
-    <IndicadorPage title="Indicador de ventas" subtitle="Comportamiento de ventas por periodo, método de pago y productos.">
+    <IndicadorPage title="Indicador de ventas" subtitle="Comportamiento de ventas por periodo, método de pago y productos." helpModuleId="indicador_ventas">
       <IndicadorFiltros filtro={filtro} onChange={setFiltro} showCatalogFilters showPaymentFilter showUserFilter />
       <IndicadorLoadingBanner visible={loading} />
       {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}

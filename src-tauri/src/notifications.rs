@@ -505,7 +505,7 @@ mod tests {
             [],
         )?;
         conn.execute(
-            "INSERT INTO inventario_sucursal (producto_id, sucursal_id, stock, stock_minimo) VALUES ('P1', 'S1', 0, 5)",
+            "INSERT INTO inventario_sucursal (producto_id, sucursal_id, stock, stock_minimo, precio_distribuidor, precio_mayoreo, precio_medio_mayoreo) VALUES ('P1', 'S1', 0, 5, 0.0, 0.0, 0.0)",
             [],
         )?;
 

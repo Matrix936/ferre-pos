@@ -31,6 +31,7 @@ import { useDirty } from '../../shared/hooks/useDirty';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
+import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 
 
 interface ClienteDatosFiscales {
@@ -441,9 +442,12 @@ export function ClientesView() {
     <Box sx={{ width: '100%', mt: 2 }}>
       <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 3, gap: 2, flexWrap: 'wrap' }}>
         <Typography variant="h5" sx={{ fontWeight: 700 }}>Clientes y Crédito</Typography>
-        <Button variant="contained" startIcon={<AddIcon />} onClick={() => handleOpenCliente()} disableElevation>
-          Nuevo cliente
-        </Button>
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+          <ModuleHelpButton moduleId="clientes" />
+          <Button variant="contained" startIcon={<AddIcon />} onClick={() => handleOpenCliente()} disableElevation>
+            Nuevo cliente
+          </Button>
+        </Box>
       </Box>
 
       <Paper elevation={0} sx={{ p: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider', mb: 2 }}>
@@ -580,12 +584,13 @@ export function ClientesView() {
               select
               value={tipoCliente}
               onChange={(e) => setTipoCliente(e.target.value)}
-              helperText="Define precios especiales si están configurados en el producto."
+              helperText="Define qué precio se aplica al venderle en el POS."
             >
               <MenuItem value="CONSUMIDOR">Consumidor (mostrador)</MenuItem>
-              <MenuItem value="CONTRATISTA">Contratista</MenuItem>
-              <MenuItem value="CONSTRUCTOR">Constructor</MenuItem>
-              <MenuItem value="EMPRESA">Empresa</MenuItem>
+              <MenuItem value="MEDIO_MAYOREO">Medio Mayoreo</MenuItem>
+              <MenuItem value="MAYOREO">Mayoreo</MenuItem>
+              <MenuItem value="DISTRIBUIDOR">Distribuidor</MenuItem>
+
             </TextField>
             <TextField
               label="Días de crédito"

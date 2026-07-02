@@ -136,6 +136,10 @@ pub(crate) fn round_money(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
 }
 
+pub(crate) fn round_quantity(value: f64) -> f64 {
+    (value * 1000.0).round() / 1000.0
+}
+
 pub(crate) fn money_to_cents(value: f64) -> i64 {
     (value * 100.0).round() as i64
 }

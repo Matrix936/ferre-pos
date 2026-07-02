@@ -21,6 +21,7 @@ import { AsyncButton } from '../../shared/components/AsyncButton';
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { ConfirmActionDialog } from '../../shared/components/ConfirmActionDialog';
+import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 
 interface ImportarCatalogoResult {
@@ -103,12 +104,17 @@ export function ImportadorLegacyArticulosView() {
     <Box sx={{ width: '100%', mt: 3 }}>
       <Card elevation={0} sx={{ border: '1px solid', borderColor: 'divider', borderRadius: 2 }}>
         <CardContent sx={{ p: 3 }}>
-          <Typography variant="h6" sx={{ fontWeight: 800, mb: 0.5 }}>
-            Importador Catálogo Universal Truper
-          </Typography>
-          <Typography variant="body2" color="text.secondary" sx={{ mb: 2.5 }}>
-            Importa catalogo.csv, catalogoDun.csv e inventario.csv a las tablas universales. Se refleja automáticamente en productos, inventario, marcas, categorías y unidades del POS.
-          </Typography>
+          <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: { xs: 'flex-start', md: 'center' }, gap: 2, mb: 2.5 }}>
+            <Box>
+              <Typography variant="h6" sx={{ fontWeight: 800, mb: 0.5 }}>
+                Importador Catálogo Universal Truper
+              </Typography>
+              <Typography variant="body2" color="text.secondary">
+                Importa catalogo.csv, catalogoDun.csv e inventario.csv a las tablas universales. Se refleja automáticamente en productos, inventario, marcas, categorías y unidades del POS.
+              </Typography>
+            </Box>
+            <ModuleHelpButton moduleId="importador_legacy" />
+          </Box>
 
           <TextField
             select

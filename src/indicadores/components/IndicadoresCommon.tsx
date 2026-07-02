@@ -2,6 +2,7 @@ import { Box, CircularProgress, MenuItem, Paper, TextField, Typography } from '@
 import { ReactNode } from 'react';
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
+import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 
 export interface IndicadorFiltro {
   fechaInicio: string;
@@ -99,16 +100,29 @@ const periodosRapidos = [
   } },
 ];
 
-export function IndicadorPage({ title, subtitle, children }: { title: string; subtitle: string; children: ReactNode }) {
+export function IndicadorPage({
+  title,
+  subtitle,
+  children,
+  helpModuleId,
+}: {
+  title: string;
+  subtitle: string;
+  children: ReactNode;
+  helpModuleId?: string;
+}) {
   return (
     <Box sx={{ width: '100%', mt: 2 }}>
-      <Box sx={{ mb: 3 }}>
-        <Typography variant="h5" sx={{ fontWeight: 800 }}>
-          {title}
-        </Typography>
-        <Typography variant="body2" color="text.secondary">
-          {subtitle}
-        </Typography>
+      <Box sx={{ mb: 3, display: 'flex', justifyContent: 'space-between', alignItems: { xs: 'flex-start', md: 'center' }, gap: 2 }}>
+        <Box>
+          <Typography variant="h5" sx={{ fontWeight: 800 }}>
+            {title}
+          </Typography>
+          <Typography variant="body2" color="text.secondary">
+            {subtitle}
+          </Typography>
+        </Box>
+        {helpModuleId ? <ModuleHelpButton moduleId={helpModuleId} /> : null}
       </Box>
       {children}
     </Box>

@@ -1,9 +1,12 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { useSearchParams } from 'react-router-dom';
 import {
+  Alert,
   Autocomplete,
   Box,
   Button,
+  Chip,
   Checkbox,
   Dialog,
   DialogActions,
@@ -27,6 +30,7 @@ import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTrup
 import { PresentacionSelector, calcularCantidadBase, type Presentacion } from '../../shared/components/PresentacionSelector';
 import { CuentasPorPagarModal } from './CuentasPorPagarModal';
 import { BusinessTable } from '../../shared/components/BusinessTable';
+import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 import { TablePager } from '../../shared/components/TablePager';
 import { useDebouncedValue } from '../../shared/hooks/useDebouncedValue';
 import { useFeedback } from '../../shared/hooks/useFeedback';
@@ -75,10 +79,56 @@ interface EmpresaConfigFiscal {
   actualizadoAt: string;
 }
 
+interface OrdenCompraRecepcionOption {
+  id: string;
+  sucursalId: string;
+  sucursalNombre: string;
+  proveedorId: string;
+  proveedorNombre: string;
+  fecha: string;
+  estado: string;
+  totalItems: number;
+  totalEstimado: number;
+  comprasGeneradas: number;
+}
+
+interface OrdenCompraRecepcionDetalle {
+  productoId: string;
+  codigoProveedor: string;
+  descripcion: string;
+  marca: string;
+  marcaId: string;
+  categoria: string;
+  categoriaId: string;
+  unidad: string;
+  unidadId: string;
+  cantidadConfirmada: number;
+  cantidadRecibida: number;
+  cantidadPendiente: number;
+  precioCostoSugerido: number;
+  costoPromedioSugerido: number;
+  cajaInner: number;
+  cajaMaster: number;
+}
+
+interface OrdenCompraRecepcionPayload {
+  id: string;
+  sucursalId: string;
+  sucursalNombre: string;
+  proveedorId: string;
+  proveedorNombre: string;
+  fecha: string;
+  estado: string;
+  observaciones: string;
+  totalEstimado: number;
+  detalles: OrdenCompraRecepcionDetalle[];
+}
+
 export function NuevaCompra() {
   const { user } = useAuth();
   const { proveedores, sucursales } = useCatalogos();
   const { logo } = useConfig();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [productosBusqueda, setProductosBusqueda] = useState<ProductoInventario[]>([]);
   const [detalle, setDetalle] = useState<CompraRow[]>([]);
   const [search, setSearch] = useState('');
@@ -89,6 +139,10 @@ export function NuevaCompra() {
   const [fechaVencimientoPersonalizada, setFechaVencimientoPersonalizada] = useState('');
   const [openCuentasPorPagar, setOpenCuentasPorPagar] = useState(false);
   const [loadingAction, setLoadingAction] = useState<'compra' | 'cotizacion' | null>(null);
+  const [ordenesPendientes, setOrdenesPendientes] = useState<OrdenCompraRecepcionOption[]>([]);
+  const [loadingOrdenesPendientes, setLoadingOrdenesPendientes] = useState(false);
+  const [ordenReabastoCargada, setOrdenReabastoCargada] = useState<OrdenCompraRecepcionPayload | null>(null);
+  const [loadingOrdenReabasto, setLoadingOrdenReabasto] = useState(false);
   const loading = loadingAction !== null;
   const { showFeedback } = useFeedback();
   const { confirmAction } = useConfirm();
@@ -115,8 +169,35 @@ export function NuevaCompra() {
   }, [selectedSucursalId, sucursales, user?.sucursalId]);
 
   useEffect(() => {
+    if (!sucursalCompraId) {
+      setOrdenesPendientes([]);
+      return;
+    }
+    let active = true;
+    setLoadingOrdenesPendientes(true);
+    invoke<OrdenCompraRecepcionOption[]>('get_ordenes_compra_pendientes_recepcion', {
+      sucursalId: sucursalCompraId,
+    })
+      .then((data) => {
+        if (!active) return;
+        setOrdenesPendientes(data ?? []);
+      })
+      .catch((error) => {
+        if (!active) return;
+        console.error('Error cargando órdenes pendientes:', error);
+        setOrdenesPendientes([]);
+      })
+      .finally(() => {
+        if (active) setLoadingOrdenesPendientes(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [sucursalCompraId]);
+
+  useEffect(() => {
     const query = searchDebounced.trim();
-    if (!sucursalCompraId || query.length <= 2) {
+    if (!sucursalCompraId || ordenReabastoCargada || query.length <= 2) {
       setProductosBusqueda([]);
       return;
     }
@@ -132,7 +213,7 @@ export function NuevaCompra() {
     return () => {
       active = false;
     };
-  }, [searchDebounced, sucursalCompraId, proveedorId]);
+  }, [searchDebounced, sucursalCompraId, proveedorId, ordenReabastoCargada]);
 
   const total = useMemo(
     () =>
@@ -160,8 +241,94 @@ export function NuevaCompra() {
     caducidad: string;
     index: number;
   } | null>(null);
+  const skippedAutoLoadOrderIdRef = useRef<string | null>(null);
+
+  const loadOrdenReabasto = async (ordenId: string) => {
+    const cleanId = ordenId.trim();
+    if (!cleanId) return;
+    setLoadingOrdenReabasto(true);
+    try {
+      const payload = await invoke<OrdenCompraRecepcionPayload>('get_orden_compra_para_compra', {
+        ordenId: cleanId,
+      });
+      setOrdenReabastoCargada(payload);
+      setProveedorId(payload.proveedorId);
+      setProveedorBusqueda(payload.proveedorNombre);
+      if (payload.sucursalId) {
+        setSelectedSucursalId(payload.sucursalId);
+      }
+      setDetalle(
+        payload.detalles.map((row) => ({
+          productoId: row.productoId,
+          codigoProveedor: row.codigoProveedor,
+          descripcion: row.descripcion,
+          marca: row.marca,
+          marcaId: row.marcaId,
+          categoria: row.categoria,
+          categoriaId: row.categoriaId,
+          unidad: row.unidad,
+          unidadId: row.unidadId,
+          cantidad: row.cantidadPendiente.toFixed(3).replace(/\.000$/, ''),
+          precioCostoPactado: String(row.precioCostoSugerido || row.costoPromedioSugerido || 0),
+          caducidadChecked: false,
+          ultimaFechaIngreso: '',
+          fechaCaducidad: '',
+          cajaInner: row.cajaInner ?? 0,
+          cajaMaster: row.cajaMaster ?? 0,
+          presentacion: 'unidad',
+        })),
+      );
+      setSearch('');
+      setProductosBusqueda([]);
+      setSearchParams((current) => {
+        const next = new URLSearchParams(current);
+        next.set('ordenId', cleanId);
+        return next;
+      }, { replace: true });
+      showFeedback('Orden de reabasto cargada en compras. Ajusta cantidades y costos reales antes de recibir.');
+    } catch (error) {
+      const errorMessage = String(error);
+      if (
+        skippedAutoLoadOrderIdRef.current === cleanId &&
+        errorMessage.includes('La orden ya no tiene cantidades pendientes por recibir.')
+      ) {
+        setSearchParams((current) => {
+          const next = new URLSearchParams(current);
+          next.delete('ordenId');
+          return next;
+        }, { replace: true });
+        return;
+      }
+      showFeedback(`No se pudo cargar la orden: ${errorMessage}`, 'error');
+    } finally {
+      setLoadingOrdenReabasto(false);
+    }
+  };
+
+  const clearOrdenReabasto = () => {
+    const currentOrderId = ordenReabastoCargada?.id || searchParams.get('ordenId')?.trim() || '';
+    skippedAutoLoadOrderIdRef.current = currentOrderId || null;
+    setOrdenReabastoCargada(null);
+    setSearchParams((current) => {
+      const next = new URLSearchParams(current);
+      next.delete('ordenId');
+      return next;
+    }, { replace: true });
+  };
+
+  useEffect(() => {
+    const ordenId = searchParams.get('ordenId')?.trim() ?? '';
+    if (!ordenId) {
+      skippedAutoLoadOrderIdRef.current = null;
+      return;
+    }
+    if (skippedAutoLoadOrderIdRef.current === ordenId) return;
+    if (ordenReabastoCargada?.id === ordenId || loadingOrdenReabasto) return;
+    void loadOrdenReabasto(ordenId);
+  }, [loadingOrdenReabasto, ordenReabastoCargada?.id, searchParams]);
 
   const addProducto = (producto: ProductoInventario) => {
+    if (ordenReabastoCargada) return;
     const exists = detalle.some((row) => row.productoId === producto.id);
     if (exists) return;
     setDetalle((prev) => [
@@ -239,14 +406,18 @@ export function NuevaCompra() {
     setDetalle([]);
     setProveedorId('');
     setProveedorBusqueda('');
+    clearOrdenReabasto();
   };
 
   const buildCompraPayload = (): RegistrarCompraPayload => ({
-    id: crypto.randomUUID(),
+    id: ordenReabastoCargada
+      ? `COMPRA-OC-${ordenReabastoCargada.id}-${crypto.randomUUID().slice(0, 8).toUpperCase()}`
+      : crypto.randomUUID(),
     proveedorId,
     sucursalId: sucursalCompraId,
     fecha: new Date().toISOString(),
     condicionPago,
+    ordenCompraId: ordenReabastoCargada?.id,
     fechaVencimientoPersonalizada: fechaVencimientoPersonalizada || undefined,
     detalles: detalle.map((row) => ({
       id: crypto.randomUUID(),
@@ -317,9 +488,11 @@ export function NuevaCompra() {
       return;
     }
     const confirmed = await confirmAction({
-      title: 'Registrar compra',
-      message: `¿Confirmas registrar esta entrada con ${detalle.length} producto(s)? El stock se actualizará en la sucursal seleccionada.`,
-      confirmText: 'Registrar',
+      title: ordenReabastoCargada ? 'Registrar recepción' : 'Registrar compra',
+      message: ordenReabastoCargada
+        ? `¿Confirmas recibir ${detalle.length} producto(s) de la orden ${ordenReabastoCargada.id}? Se actualizará inventario y la orden pasará a parcial o recibida según lo capturado.`
+        : `¿Confirmas registrar esta entrada con ${detalle.length} producto(s)? El stock se actualizará en la sucursal seleccionada.`,
+      confirmText: ordenReabastoCargada ? 'Registrar recepción' : 'Registrar',
     });
     if (!confirmed) return;
     setLoadingAction('compra');
@@ -327,7 +500,11 @@ export function NuevaCompra() {
       const payload = buildCompraPayload();
       await invoke('registrar_compra', { compra: payload });
       clearForm();
-      showFeedback('Entrada registrada correctamente.');
+      showFeedback(
+        ordenReabastoCargada
+          ? 'Recepción registrada correctamente. La orden de reabasto quedó actualizada.'
+          : 'Entrada registrada correctamente.',
+      );
       setProductosBusqueda([]);
     } catch (error) {
       console.error('Error al registrar compra:', error);
@@ -340,6 +517,10 @@ export function NuevaCompra() {
   const handleGuardarCotizacion = async () => {
     if (loading) return;
     if (!proveedorId || !sucursalCompraId || detalle.length === 0) return;
+    if (ordenReabastoCargada) {
+      showFeedback('Las órdenes de reabasto no pueden guardarse como cotización. Registra la recepción o libera la orden cargada.', 'warning');
+      return;
+    }
     if (!detalleValido) {
       showFeedback('Revisa cantidades y costos. Cantidad máximo 3 decimales y costo máximo 2 decimales.', 'warning');
       return;
@@ -376,20 +557,18 @@ export function NuevaCompra() {
 
   return (
     <Box sx={{ width: '100%', mt: 2 }}>
-      <Typography variant="h5" sx={{ fontWeight: 700, mb: 3 }}>
-        Compras (Entradas de Almacén)
-      </Typography>
+      <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 2, mb: 3 }}>
+        <Typography variant="h5" sx={{ fontWeight: 700 }}>
+          Compras (Entradas de Almacén)
+        </Typography>
+        <ModuleHelpButton moduleId="compras" />
+      </Box>
 
       <Paper elevation={0} sx={{ p: 2.5, borderRadius: 2, border: '1px solid', borderColor: 'divider', mb: 2 }}>
         <Box sx={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 2, flexWrap: 'wrap', mb: 2 }}>
-          <Box>
-            <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
-              Datos de compra
-            </Typography>
-            <Typography variant="body2" color="text.secondary">
-              Define el proveedor, sucursal y condiciones antes de agregar productos.
-            </Typography>
-          </Box>
+          <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
+            Captura de entrada
+          </Typography>
           {loading && (
             <Typography variant="body2" color="text.secondary" sx={{ alignSelf: 'center' }}>
               {loadingAction === 'cotizacion' ? 'Guardando cotización...' : 'Guardando compra...'}
@@ -397,11 +576,107 @@ export function NuevaCompra() {
           )}
         </Box>
 
-        <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', md: '1fr 1fr 1fr 1fr' }, mb: 2, alignItems: 'start' }}>
+        <Box
+          sx={{
+            display: 'grid',
+            gap: 2,
+            gridTemplateColumns: ordenReabastoCargada
+              ? { xs: '1fr', lg: 'minmax(0, 1fr) 220px' }
+              : 'minmax(0, 1fr)',
+            mb: 2,
+            alignItems: 'start',
+          }}
+        >
+          <Autocomplete
+            options={ordenesPendientes}
+            value={ordenReabastoCargada ? ordenesPendientes.find((item) => item.id === ordenReabastoCargada.id) ?? null : null}
+            loading={loadingOrdenesPendientes}
+            onChange={(_, value) => {
+              if (!value) return;
+              void loadOrdenReabasto(value.id);
+            }}
+            getOptionLabel={(option) => `${option.id} · ${option.proveedorNombre} · ${option.estado}`}
+            isOptionEqualToValue={(option, value) => option.id === value.id}
+            filterOptions={(options, state) => {
+              const q = state.inputValue.trim().toLowerCase();
+              if (q.length < 2) return [];
+              return options.filter((item) =>
+                `${item.id} ${item.proveedorNombre} ${item.sucursalNombre}`.toLowerCase().includes(q),
+              );
+            }}
+            noOptionsText="Escribe al menos 2 letras para buscar órdenes pendientes"
+            renderInput={(params) => (
+              <TextField
+                {...params}
+                label="Cargar orden de reabasto pendiente"
+                placeholder="Busca por folio o proveedor"
+                fullWidth
+              />
+            )}
+            renderOption={(props, option) => (
+              <Box component="li" {...props} sx={{ display: 'flex', justifyContent: 'space-between', gap: 2, alignItems: 'center' }}>
+                <Box>
+                  <Typography variant="body2" sx={{ fontWeight: 700 }}>
+                    {option.id}
+                  </Typography>
+                  <Typography variant="caption" color="text.secondary">
+                    {option.proveedorNombre} · {option.sucursalNombre}
+                  </Typography>
+                </Box>
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                  <Chip size="small" label={option.estado} variant="outlined" />
+                  <Typography variant="caption" color="text.secondary">
+                    {option.totalItems} item(s)
+                  </Typography>
+                </Box>
+              </Box>
+            )}
+          />
+          {ordenReabastoCargada ? (
+            <Button
+              variant="outlined"
+              color="inherit"
+              onClick={clearForm}
+              disabled={loading}
+              fullWidth
+              sx={{ minHeight: 56 }}
+            >
+              Liberar orden
+            </Button>
+          ) : null}
+        </Box>
+
+        {ordenReabastoCargada ? (
+          <Alert severity="success" variant="outlined" sx={{ mb: 2, borderRadius: 2 }}>
+            <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1.25, alignItems: 'center' }}>
+              <Typography variant="body2" sx={{ fontWeight: 700 }}>
+                Recepción desde {ordenReabastoCargada.id}
+              </Typography>
+              <Chip size="small" label={`Proveedor: ${ordenReabastoCargada.proveedorNombre}`} variant="outlined" />
+              <Chip size="small" label={`Estado: ${ordenReabastoCargada.estado}`} variant="outlined" />
+              <Chip size="small" label={`Sucursal: ${ordenReabastoCargada.sucursalNombre}`} variant="outlined" />
+            </Box>
+          </Alert>
+        ) : null}
+
+        <Box
+          sx={{
+            display: 'grid',
+            gap: 2,
+            gridTemplateColumns: {
+              xs: '1fr',
+              sm: 'repeat(2, minmax(0, 1fr))',
+              xl: 'repeat(4, minmax(0, 1fr))',
+            },
+            mb: 2,
+            alignItems: 'start',
+          }}
+        >
           <Autocomplete
             options={proveedoresFiltrados}
             value={proveedorSeleccionado}
             inputValue={proveedorBusqueda}
+            disabled={Boolean(ordenReabastoCargada)}
             onInputChange={(_, value, reason) => {
               if (reason === 'reset') return;
               setProveedorBusqueda(value);
@@ -420,14 +695,20 @@ export function NuevaCompra() {
                 {...params}
                 label="Proveedor"
                 placeholder="Busca por nombre"
-                helperText="Escribe al menos 2 letras para buscar coincidencias"
                 fullWidth
                 required
               />
             )}
           />
           {isSuperAdmin ? (
-            <TextField select label="Sucursal" value={selectedSucursalId} onChange={(e) => setSelectedSucursalId(e.target.value)} fullWidth>
+            <TextField
+              select
+              label="Sucursal"
+              value={selectedSucursalId}
+              onChange={(e) => setSelectedSucursalId(e.target.value)}
+              fullWidth
+              disabled={Boolean(ordenReabastoCargada)}
+            >
               {sucursales.map((sucursal) => (
                 <MenuItem key={sucursal.id} value={sucursal.id}>
                   {sucursal.nombre}
@@ -435,9 +716,20 @@ export function NuevaCompra() {
               ))}
             </TextField>
           ) : (
-            <TextField label="Sucursal" value={sucursales.find((s) => s.id === sucursalCompraId)?.nombre || ''} disabled fullWidth />
+            <TextField
+              label="Sucursal"
+              value={sucursales.find((s) => s.id === sucursalCompraId)?.nombre || ''}
+              disabled
+              fullWidth
+            />
           )}
-          <TextField select label="Condición de pago" value={condicionPago} onChange={(e) => setCondicionPago(e.target.value)} fullWidth>
+          <TextField
+            select
+            label="Condición de pago"
+            value={condicionPago}
+            onChange={(e) => setCondicionPago(e.target.value)}
+            fullWidth
+          >
             <MenuItem value="CONTADO">Contado</MenuItem>
             <MenuItem value="CREDITO_15">Crédito 15 días</MenuItem>
             <MenuItem value="CREDITO_30">Crédito 30 días</MenuItem>
@@ -450,15 +742,26 @@ export function NuevaCompra() {
             type="date"
             value={fechaVencimientoPersonalizada}
             onChange={(e) => setFechaVencimientoPersonalizada(e.target.value)}
-            slotProps={{ inputLabel: { shrink: true } }}
+            slotProps={{
+              inputLabel: { shrink: true },
+            }}
             disabled={condicionPago !== 'CREDITO_PERSONALIZADO'}
             fullWidth
           />
         </Box>
 
-        <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', md: '2fr 1fr' }, alignItems: 'start', mb: 2 }}>
+        <Box
+          sx={{
+            display: 'grid',
+            gap: 2,
+            gridTemplateColumns: 'minmax(0, 1fr)',
+            alignItems: 'start',
+            mb: 2,
+          }}
+        >
           <Autocomplete
             options={productosBusqueda}
+            disabled={Boolean(ordenReabastoCargada)}
             value={null}
             getOptionLabel={(option) => option.descripcion}
             isOptionEqualToValue={(option, value) => option.id === value.id}
@@ -662,26 +965,28 @@ export function NuevaCompra() {
           <Button variant="outlined" onClick={() => setOpenCuentasPorPagar(true)} disabled={!sucursalCompraId || loading}>
             Cuentas
           </Button>
-          <AsyncButton
-            variant="outlined"
-            color="inherit"
-            startIcon={<DescriptionOutlinedIcon />}
-            onClick={handleGuardarCotizacion}
-            disabled={registrarDisabled}
-            loading={loadingAction === 'cotizacion'}
-            loadingText="Guardando cotización..."
-          >
-            Guardar cotización
-          </AsyncButton>
+          {false && (
+            <AsyncButton
+              variant="outlined"
+              color="inherit"
+              startIcon={<DescriptionOutlinedIcon />}
+              onClick={handleGuardarCotizacion}
+              disabled={registrarDisabled}
+              loading={loadingAction === 'cotizacion'}
+              loadingText="Guardando cotización..."
+            >
+              Guardar cotización
+            </AsyncButton>
+          )}
           <AsyncButton
             variant="contained"
             startIcon={<SaveIcon />}
             onClick={handleRegistrar}
             disabled={registrarDisabled}
             loading={loadingAction === 'compra'}
-            loadingText="Registrando compra..."
+            loadingText={ordenReabastoCargada ? 'Registrando recepción...' : 'Registrando compra...'}
           >
-            Registrar entrada
+            {ordenReabastoCargada ? 'Registrar recepción' : 'Registrar entrada'}
           </AsyncButton>
         </Box>
       </Box>
