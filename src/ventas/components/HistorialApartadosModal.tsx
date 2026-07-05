@@ -25,6 +25,7 @@ import { TablePager } from '../../shared/components/TablePager';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
+import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
 
 interface ApartadoResumen {
   id: string;
@@ -46,6 +47,8 @@ interface ApartadoDetalleProducto {
   id: string;
   apartadoId: string;
   productoId: string;
+  codigoProveedor: string;
+  productoCodigo: string;
   descripcion: string;
   marca: string;
   cantidad: number;
@@ -126,6 +129,7 @@ export function HistorialApartadosModal({ open, onClose }: HistorialApartadosMod
   }, [apartados, searchQuery]);
 
   const pager = useLocalPagination(filtrados);
+  const detailProductosPager = useLocalPagination(detailProductos);
 
   const fetchApartados = useCallback(async () => {
     setLoading(true);
@@ -157,6 +161,10 @@ export function HistorialApartadosModal({ open, onClose }: HistorialApartadosMod
   useEffect(() => {
     pager.resetPage();
   }, [searchQuery]);
+
+  useEffect(() => {
+    detailProductosPager.resetPage();
+  }, [detailTarget?.id]);
 
   const abrirDetalle = async (apartado: ApartadoResumen) => {
     setDetailTarget(apartado);
@@ -278,7 +286,7 @@ export function HistorialApartadosModal({ open, onClose }: HistorialApartadosMod
         </DialogActions>
       </Dialog>
 
-      <Dialog open={Boolean(detailTarget)} onClose={() => setDetailTarget(null)} maxWidth="md" fullWidth>
+      <Dialog open={Boolean(detailTarget)} onClose={() => setDetailTarget(null)} maxWidth="lg" fullWidth>
         <DialogTitle>{detailTarget?.clienteNombre || 'Detalle de apartado'}</DialogTitle>
         <DialogContent dividers>
           {loadingDetail ? (
@@ -318,6 +326,7 @@ export function HistorialApartadosModal({ open, onClose }: HistorialApartadosMod
               </Typography>
               <BusinessTable
                 headers={[
+                  { label: 'Código' },
                   { label: 'Producto' },
                   { label: 'Marca' },
                   { label: 'Cantidad', align: 'right' },
@@ -329,14 +338,29 @@ export function HistorialApartadosModal({ open, onClose }: HistorialApartadosMod
                 <TableBody>
                   {detailProductos.length === 0 ? (
                     <TableRow>
-                      <TableCell colSpan={5} align="center" sx={{ py: 2, color: 'text.secondary' }}>
+                      <TableCell colSpan={6} align="center" sx={{ py: 2, color: 'text.secondary' }}>
                         Sin productos
                       </TableCell>
                     </TableRow>
                   ) : (
-                    detailProductos.map((producto) => (
+                    detailProductosPager.paginatedRows.map((producto) => (
                       <TableRow key={producto.id}>
-                        <TableCell>{producto.descripcion}</TableCell>
+                        <TableCell>{producto.productoCodigo || producto.codigoProveedor || producto.productoId}</TableCell>
+                        <TableCell>
+                          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.25, minWidth: 0 }}>
+                            <AvatarProductoTruper
+                              codigo={producto.codigoProveedor || producto.productoId}
+                              descripcion={producto.descripcion}
+                              hoverZoom
+                              sx={{ width: 34, height: 34, flexShrink: 0 }}
+                            />
+                            <Box sx={{ minWidth: 0 }}>
+                              <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                                {producto.descripcion}
+                              </Typography>
+                            </Box>
+                          </Box>
+                        </TableCell>
                         <TableCell>{producto.marca || '-'}</TableCell>
                         <TableCell align="right">{producto.cantidad}</TableCell>
                         <TableCell align="right">{money(producto.precioVentaPactado)}</TableCell>
@@ -348,6 +372,20 @@ export function HistorialApartadosModal({ open, onClose }: HistorialApartadosMod
                   )}
                 </TableBody>
               </BusinessTable>
+              <TablePager
+                page={detailProductosPager.page}
+                pageSize={detailProductosPager.pageSize}
+                totalPages={detailProductosPager.totalPages}
+                totalRows={detailProductosPager.totalRows}
+                fromRow={detailProductosPager.fromRow}
+                toRow={detailProductosPager.toRow}
+                canPreviousPage={detailProductosPager.canPreviousPage}
+                canNextPage={detailProductosPager.canNextPage}
+                onPreviousPage={detailProductosPager.previousPage}
+                onNextPage={detailProductosPager.nextPage}
+                onPageSizeChange={detailProductosPager.setPageSize}
+                rowLabel="productos"
+              />
 
               <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 1 }}>
                 Pagos

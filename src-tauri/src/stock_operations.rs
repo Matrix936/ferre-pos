@@ -264,18 +264,18 @@ pub(crate) fn post_purchase(
     }
 
     for detail in &details {
-        let (product_supplier, factor_conversion): (Option<String>, f64) = tx
+        let product_supplier: Option<String> = tx
             .query_row(
                 "
-                SELECT proveedor_id, COALESCE(NULLIF(factor_conversion, 0), 1.0)
+                SELECT proveedor_id
                 FROM productos
                 WHERE id = ?1 AND eliminado = 0
                 ",
                 [&detail.producto_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| row.get(0),
             )
             .optional()?
-            .unwrap_or((None, 1.0));
+            .unwrap_or(None);
         let product_supplier = product_supplier.ok_or_else(|| {
             AppError::Validation(format!(
                 "El producto {} no existe o fue eliminado.",
@@ -290,11 +290,10 @@ pub(crate) fn post_purchase(
             )));
         }
 
-        let stock_qty = if factor_conversion > 0.0 && (factor_conversion - 1.0).abs() > 0.001 {
-            detail.cantidad * factor_conversion
-        } else {
-            detail.cantidad
-        };
+        // Compras, recepciones de reabasto y entradas de almacén siempre operan
+        // en la unidad base del inventario. Las conversiones comerciales se aplican
+        // únicamente al vender o reservar mercancía desde mostrador.
+        let stock_qty = detail.cantidad;
         let unit_cost = round_money(detail.precio_costo_pactado);
         let (current_stock, current_cost) =
             inventory_average_cost(tx, &detail.producto_id, &input.sucursal_id)?;

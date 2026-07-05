@@ -3,10 +3,12 @@ import { invoke } from "@tauri-apps/api/core";
 import { useAuth } from "../context/AuthContext";
 import { useConfig } from "../../config/context/ConfigContext";
 import { useFeedback } from "../../shared/hooks/useFeedback";
+import { useDebouncedValue } from "../../shared/hooks/useDebouncedValue";
 import { User } from "../types";
 import { InitialSetupDialog } from "./InitialSetupDialog";
 import { 
   Alert,
+  Autocomplete,
   Box, 
   Button, 
   Container, 
@@ -33,6 +35,13 @@ interface SucursalRemota {
   codigoPostal?: string;
 }
 
+interface LoginUsuarioOption {
+  id: string;
+  nombre: string;
+  sucursalId: string;
+  sucursalNombre: string;
+}
+
 const spin = keyframes`
   from { 
     transform: perspective(600px) rotateY(0deg); 
@@ -46,7 +55,31 @@ export function LoginForm() {
   const { login } = useAuth();
   const { logo, systemName, logoAnimationEnabled } = useConfig();
   const displayLogo = logo || logoDefecto;
-  const [email, setEmail] = useState("");
+  const [rememberedUser, setRememberedUser] = useState<LoginUsuarioOption | null>(() => {
+    try {
+      const raw = localStorage.getItem('ferre-pos:last-login-user');
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as {
+        id?: string;
+        nombre?: string;
+        sucursalId?: string;
+        sucursalNombre?: string;
+      };
+      if (!parsed?.id || !parsed?.nombre) return null;
+      return {
+        id: parsed.id,
+        nombre: parsed.nombre.trim(),
+        sucursalId: parsed.sucursalId?.trim() || '',
+        sucursalNombre: parsed.sucursalNombre?.trim() || '',
+      };
+    } catch {
+      return null;
+    }
+  });
+  const [selectedUser, setSelectedUser] = useState<LoginUsuarioOption | null>(rememberedUser);
+  const [userSearch, setUserSearch] = useState(rememberedUser?.nombre || "");
+  const [userOptions, setUserOptions] = useState<LoginUsuarioOption[]>(rememberedUser ? [rememberedUser] : []);
+  const [loadingUsers, setLoadingUsers] = useState(false);
   const [password, setPassword] = useState("");
   const [cargando, setCargando] = useState(false);
   const [setupRequired, setSetupRequired] = useState(false);
@@ -64,6 +97,13 @@ export function LoginForm() {
   const [connectStep, setConnectStep] = useState<"credentials" | "branch">("credentials");
   const [openRecuperar, setOpenRecuperar] = useState(false);
   const [smtpConfigurado, setSmtpConfigurado] = useState(false);
+  const [terminalSucursalId, setTerminalSucursalId] = useState(
+    localStorage.getItem("defaultSucursalId") || rememberedUser?.sucursalId || ""
+  );
+  const [terminalSucursalNombre, setTerminalSucursalNombre] = useState(
+    localStorage.getItem("defaultSucursalName") || rememberedUser?.sucursalNombre || ""
+  );
+  const debouncedUserSearch = useDebouncedValue(userSearch, 250);
 
   const checkInitialSetup = async () => {
     try {
@@ -84,16 +124,79 @@ export function LoginForm() {
     invoke<boolean>('verificar_smtp_configurado').then(setSmtpConfigurado).catch((error) => { console.error('Error verificando SMTP:', error); });
   }, []);
 
+  useEffect(() => {
+    const query = debouncedUserSearch.trim();
+    if (setupRequired || checkingSetup || query.length < 2) {
+      setLoadingUsers(false);
+      if (!query.length && selectedUser) {
+        setUserOptions([selectedUser]);
+      } else if (query.length < 2 && !selectedUser) {
+        setUserOptions([]);
+      }
+      return;
+    }
+
+    let active = true;
+    setLoadingUsers(true);
+    invoke<LoginUsuarioOption[]>("buscar_usuarios_login", {
+      query,
+      sucursalId: terminalSucursalId || undefined,
+    })
+      .then((rows) => {
+        if (!active) return;
+        const result = rows ?? [];
+        setUserOptions(selectedUser ? [selectedUser, ...result.filter((item) => item.id !== selectedUser.id)] : result);
+      })
+      .catch((error) => {
+        if (!active) return;
+        console.error("Error buscando usuarios para login:", error);
+        setUserOptions(selectedUser ? [selectedUser] : []);
+      })
+      .finally(() => {
+        if (active) setLoadingUsers(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [debouncedUserSearch, selectedUser, setupRequired, checkingSetup, terminalSucursalId]);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!selectedUser?.id) {
+      showFeedback('Selecciona un usuario válido para ingresar.', 'warning');
+      return;
+    }
     setCargando(true);
 
     try {
-      const usuario = await invoke<User>("iniciar_sesion", { 
-        email, 
-        clave: password 
+      const usuario = await invoke<User>("iniciar_sesion_por_usuario", { 
+        usuarioId: selectedUser.id,
+        clave: password,
+        terminalSucursalId: terminalSucursalId || undefined,
       });
-      
+
+      localStorage.setItem(
+        'ferre-pos:last-login-user',
+        JSON.stringify({
+          id: usuario.id,
+          nombre: usuario.nombre,
+          sucursalId: usuario.sucursalId,
+          sucursalNombre: selectedUser.sucursalNombre || '',
+        }),
+      );
+      setRememberedUser({
+        id: usuario.id,
+        nombre: usuario.nombre,
+        sucursalId: usuario.sucursalId,
+        sucursalNombre: selectedUser.sucursalNombre || '',
+      });
+      setSelectedUser({
+        id: usuario.id,
+        nombre: usuario.nombre,
+        sucursalId: usuario.sucursalId,
+        sucursalNombre: selectedUser.sucursalNombre || '',
+      });
       login(usuario);
     } catch (err) {
       showFeedback(err as string, 'error');
@@ -142,6 +245,10 @@ export function LoginForm() {
     }
 
     localStorage.setItem("defaultSucursalId", selectedSucursalId);
+    const sucursalSeleccionada = remoteSucursales.find((item) => item.id === selectedSucursalId);
+    localStorage.setItem("defaultSucursalName", sucursalSeleccionada?.nombre || "");
+    setTerminalSucursalId(selectedSucursalId);
+    setTerminalSucursalNombre(sucursalSeleccionada?.nombre || "");
     setConnectOpen(false);
     setSetupRequired(false);
     showFeedback('Empresa conectada exitosamente. Inicia sesión con un usuario de la base restaurada.', 'success');
@@ -192,25 +299,65 @@ export function LoginForm() {
             backfaceVisibility: 'visible'
             }} 
           />
-          <Typography component="h2" variant="body1" sx={{ color: 'text.secondary', mb: 4 }}>
+          <Typography component="h2" variant="body1" sx={{ color: 'text.secondary', mb: terminalSucursalId && !checkingSetup && !setupRequired ? 0.5 : 4 }}>
             Gestión de Inventario y Ventas
           </Typography>
+          {!checkingSetup && !setupRequired && terminalSucursalId && (
+            <Typography component="div" variant="body1" sx={{ color: 'text.secondary', mb: 4 }}>
+              Sucursal: <Box component="span" sx={{ fontWeight: 700 }}>{terminalSucursalNombre || terminalSucursalId}</Box>
+            </Typography>
+          )}
 
           <Box component="form" onSubmit={handleSubmit} sx={{ mt: 1, width: '100%' }}>
-            
-            <TextField
-              margin="normal"
-              required
-              fullWidth
-              id="email"
-              label="Correo electrónico"
-              name="email"
-              autoComplete="email"
-              autoFocus
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              disabled={cargando}
-              sx={{ mb: 2 }}
+            <Autocomplete
+              options={userOptions}
+              value={selectedUser}
+              inputValue={userSearch}
+              loading={loadingUsers}
+              onInputChange={(_, value, reason) => {
+                if (reason === "reset") return;
+                setUserSearch(value);
+                if (!value.trim()) {
+                  setSelectedUser(null);
+                }
+              }}
+              onChange={(_, value) => {
+                setSelectedUser(value);
+                setUserSearch(value?.nombre || "");
+              }}
+              getOptionLabel={(option) => option.nombre}
+              isOptionEqualToValue={(option, value) => option.id === value.id}
+              filterOptions={(options) => options}
+              noOptionsText={
+                debouncedUserSearch.trim().length < 2
+                  ? "Escribe al menos 2 letras para buscar usuario"
+                  : "Sin coincidencias"
+              }
+              disabled={cargando || checkingSetup || setupRequired}
+              renderOption={(props, option) => (
+                <Box component="li" {...props} sx={{ display: "flex", justifyContent: "space-between", gap: 2 }}>
+                  <Box>
+                    <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                      {option.nombre}
+                    </Typography>
+                    <Typography variant="caption" color="text.secondary">
+                      Sucursal: {option.sucursalNombre || option.sucursalId || 'Sin asignar'}
+                    </Typography>
+                  </Box>
+                </Box>
+              )}
+              renderInput={(params) => (
+                <TextField
+                  {...params}
+                  margin="normal"
+                  required
+                  fullWidth
+                  label="Usuario"
+                  placeholder="Busca por nombre o ID"
+                  autoFocus
+                  sx={{ mb: 2 }}
+                />
+              )}
             />
             <TextField
               margin="normal"
@@ -290,12 +437,16 @@ export function LoginForm() {
       <InitialSetupDialog
         open={setupOpen}
         onClose={() => setSetupOpen(false)}
-        onComplete={(createdEmail) => {
+        onComplete={(_createdEmail) => {
           setSetupOpen(false);
           setSetupRequired(false);
           setSetupSuccess(true);
           showFeedback('Configuración inicial creada. Inicia sesión con el usuario registrado.', 'success');
-          setEmail(createdEmail);
+          setTerminalSucursalId(localStorage.getItem("defaultSucursalId") || "");
+          setTerminalSucursalNombre(localStorage.getItem("defaultSucursalName") || "");
+          setUserSearch("");
+          setSelectedUser(null);
+          setUserOptions([]);
           setPassword("");
         }}
       />

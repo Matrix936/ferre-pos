@@ -19,6 +19,7 @@ import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { ProductoInventario } from '../../inventario/types';
 import { AsyncButton } from '../../shared/components/AsyncButton';
+import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
 import { BusinessTable } from '../../shared/components/BusinessTable';
 import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 import { TablePager } from '../../shared/components/TablePager';
@@ -29,6 +30,7 @@ import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 
 interface TraspasoRow {
   productoId: string;
+  codigoProveedor: string;
   descripcion: string;
   marca: string;
   marcaId: string;
@@ -67,6 +69,7 @@ const QUANTITY_PATTERN = /^\d+(\.\d{0,3})?$/;
 export function NuevoTraspasoView() {
   const { user } = useAuth();
   const { sucursales } = useCatalogos();
+  const [sucursalesDestino, setSucursalesDestino] = useState<typeof sucursales>([]);
   const [origenId, setOrigenId] = useState(user?.sucursalId ?? '');
   const [destinoId, setDestinoId] = useState('');
   const [search, setSearch] = useState('');
@@ -105,11 +108,26 @@ export function NuevoTraspasoView() {
   }, [pendientesPage, pendientesPageSize]);
 
   useEffect(() => {
-    if (!destinoId && sucursales.length > 0) {
-      const firstDifferent = sucursales.find((s) => s.id !== (user?.sucursalId ?? ''));
+    let active = true;
+    invoke<typeof sucursales>('get_sucursales_para_traspaso')
+      .then((data) => {
+        if (active) setSucursalesDestino(data);
+      })
+      .catch((error) => {
+        console.error('Error cargando sucursales destino:', error);
+        if (active) setSucursalesDestino([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!destinoId && sucursalesDestino.length > 0) {
+      const firstDifferent = sucursalesDestino.find((s) => s.id !== (user?.sucursalId ?? ''));
       setDestinoId(firstDifferent?.id ?? '');
     }
-  }, [destinoId, sucursales, user?.sucursalId]);
+  }, [destinoId, sucursalesDestino, user?.sucursalId]);
 
   useEffect(() => {
     const query = searchDebounced.trim();
@@ -154,6 +172,7 @@ export function NuevoTraspasoView() {
       ...prev,
       {
         productoId: producto.id,
+        codigoProveedor: producto.codigoProveedor || producto.id,
         descripcion: producto.descripcion,
         marca: producto.marca,
         marcaId: producto.marcaId,
@@ -321,7 +340,9 @@ export function NuevoTraspasoView() {
             error={Boolean(destinoId) && destinoId === origenId}
             helperText={destinoId === origenId ? 'Debe ser una sucursal distinta.' : ''}
           >
-            {sucursales.map((sucursal) => (
+            {sucursalesDestino
+              .filter((sucursal) => sucursal.id !== origenId)
+              .map((sucursal) => (
               <MenuItem key={sucursal.id} value={sucursal.id}>{sucursal.nombre}</MenuItem>
             ))}
           </TextField>
@@ -351,7 +372,13 @@ export function NuevoTraspasoView() {
               setProductosBusqueda([]);
             }}
             renderOption={(props, option) => (
-              <Box component="li" {...props}>
+              <Box component="li" {...props} sx={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+                <AvatarProductoTruper
+                  codigo={option.codigoProveedor || option.id}
+                  descripcion={option.descripcion}
+                  sx={{ width: 40, height: 40 }}
+                  hoverZoom
+                />
                 <Box sx={{ display: 'flex', justifyContent: 'space-between', width: '100%', gap: 2 }}>
                   <Box>
                     <Typography variant="body2" sx={{ fontWeight: 600 }}>
@@ -376,6 +403,7 @@ export function NuevoTraspasoView() {
 
       <BusinessTable
         headers={[
+          { label: '', width: 64, sx: { p: 1 } },
           { label: 'Descripción' },
           { label: 'Marca' },
           { label: 'Stock disponible' },
@@ -391,25 +419,50 @@ export function NuevoTraspasoView() {
                 const exceeds = cantidad > row.stockDisponible;
                 const hasError = invalidFormat || nonPositive || exceeds;
                 return (
-                  <TableRow key={row.productoId} hover>
+                  <TableRow
+                    key={row.productoId}
+                    hover
+                    sx={{
+                      '& > td': {
+                        verticalAlign: 'middle',
+                      },
+                    }}
+                  >
+                    <TableCell sx={{ p: 1 }}>
+                      <AvatarProductoTruper
+                        codigo={row.codigoProveedor || row.productoId}
+                        descripcion={row.descripcion}
+                        hoverZoom
+                      />
+                    </TableCell>
                     <TableCell>{row.descripcion}</TableCell>
                     <TableCell>{row.marca || '-'}</TableCell>
                     <TableCell>{row.stockDisponible}</TableCell>
-                    <TableCell sx={{ width: 220 }}>
+                    <TableCell sx={{ width: 168, py: 1.5 }}>
                       <TextField
                         type="number"
                         size="small"
                         value={row.cantidad}
                         onChange={(e) => updateCantidad(row.productoId, e.target.value)}
                         error={hasError}
+                        sx={{ width: 132 }}
                         helperText={
-                          invalidFormat || nonPositive
+                          hasError
+                            ? invalidFormat || nonPositive
                             ? 'Mayor a 0, máximo 3 decimales.'
                             : exceeds
                               ? 'Supera stock disponible'
-                              : ' '
+                              : undefined
+                            : undefined
                         }
-                        slotProps={{ htmlInput: { min: 0, step: '1', max: row.stockDisponible, inputMode: 'decimal' } }}
+                        slotProps={{
+                          htmlInput: {
+                            min: 0,
+                            step: '0.001',
+                            max: row.stockDisponible,
+                            inputMode: 'decimal',
+                          },
+                        }}
                       />
                     </TableCell>
                     <TableCell>
@@ -422,7 +475,7 @@ export function NuevoTraspasoView() {
               })}
               {detalle.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={5} align="center" sx={{ py: 4, color: 'text.secondary' }}>
+                  <TableCell colSpan={6} align="center" sx={{ py: 4, color: 'text.secondary' }}>
                     Agrega productos para preparar el traspaso.
                   </TableCell>
                 </TableRow>

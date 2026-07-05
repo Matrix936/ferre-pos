@@ -9,6 +9,7 @@ import { BusinessTable } from '../../shared/components/BusinessTable';
 import { TablePager } from '../../shared/components/TablePager';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { downloadCsv } from '../../shared/utils/csv';
+import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
 
 interface MetodoPagoResumen {
   metodoPago: string;
@@ -18,6 +19,7 @@ interface MetodoPagoResumen {
 
 interface ProductoMasVendido {
   productoId: string;
+  codigoProveedor: string;
   descripcion: string;
   marca: string;
   unidadesVendidas: number;
@@ -164,7 +166,16 @@ export function IndicadorVentasView() {
           <TableBody>
                 {productosPager.paginatedRows.map((item) => (
                   <TableRow key={item.productoId} hover>
-                    <TableCell>{item.descripcion}</TableCell>
+                    <TableCell>
+                      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.25, minWidth: 0 }}>
+                        <AvatarProductoTruper
+                          codigo={item.codigoProveedor || item.productoId}
+                          descripcion={item.descripcion}
+                          sx={{ width: 34, height: 34, flexShrink: 0 }}
+                        />
+                        <Box sx={{ minWidth: 0 }}>{item.descripcion}</Box>
+                      </Box>
+                    </TableCell>
                     <TableCell>{item.marca || '-'}</TableCell>
                     <TableCell>{item.unidadesVendidas}</TableCell>
                   </TableRow>

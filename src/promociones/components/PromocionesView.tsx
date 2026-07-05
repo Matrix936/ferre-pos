@@ -38,6 +38,7 @@ import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
+import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
 
 
 type TipoDescuento = 'PORCENTAJE' | 'MONTO_FIJO';
@@ -689,6 +690,29 @@ export function PromocionesView() {
                     isOptionEqualToValue={(option, value) => option.id === value.id}
                     filterOptions={(options) => options}
                     noOptionsText="Escribe al menos 2 letras para buscar productos"
+                    renderOption={(props, option) => (
+                      <Box component="li" {...props} sx={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+                        <AvatarProductoTruper
+                          codigo={option.codigoProveedor || option.id}
+                          descripcion={option.descripcion}
+                          sx={{ width: 40, height: 40 }}
+                          hoverZoom
+                        />
+                        <Box sx={{ display: 'flex', justifyContent: 'space-between', width: '100%', gap: 2, alignItems: 'center' }}>
+                          <Box sx={{ minWidth: 0 }}>
+                            <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                              {option.descripcion}
+                            </Typography>
+                            <Typography variant="caption" color="text.secondary" noWrap>
+                              {[option.marca, option.codigoProveedor || option.claveProducto || option.id].filter(Boolean).join(' · ')}
+                            </Typography>
+                          </Box>
+                          <Typography variant="body2" sx={{ fontWeight: 700, whiteSpace: 'nowrap' }}>
+                            ${option.precioVenta.toFixed(2)}
+                          </Typography>
+                        </Box>
+                      </Box>
+                    )}
                     renderInput={(params) => (
                       <TextField
                         {...params}

@@ -48,6 +48,9 @@ interface CompraRow {
   categoriaId: string;
   unidad: string;
   unidadId: string;
+  unidadBase?: string;
+  unidadVenta?: string;
+  factorConversion?: number;
   cantidad: string;
   precioCostoPactado: string;
   caducidadChecked: boolean;
@@ -60,6 +63,33 @@ interface CompraRow {
 
 const QUANTITY_PATTERN = /^\d+(\.\d{0,3})?$/;
 const MONEY_PATTERN = /^\d+(\.\d{0,2})?$/;
+
+const cleanUnitLabel = (value?: string, fallback = 'Unidad') => {
+  const normalized = (value || '').trim();
+  return normalized.length > 0 ? normalized : fallback;
+};
+
+const isDimensionalCompra = (row: Pick<CompraRow, 'unidadBase' | 'unidadVenta' | 'factorConversion'>) => {
+  const factor = Number(row.factorConversion || 1);
+  const unidadBase = cleanUnitLabel(row.unidadBase, '');
+  const unidadVenta = cleanUnitLabel(row.unidadVenta, '');
+  return factor > 1.0001 && unidadBase.length > 0 && unidadVenta.length > 0 && unidadBase.toLowerCase() !== unidadVenta.toLowerCase();
+};
+
+const resolveCompraUnits = (producto: Pick<ProductoInventario, 'unidad' | 'unidadCompra' | 'unidadVenta' | 'factorConversion'>) => {
+  const unidadInventario = cleanUnitLabel(producto.unidad, 'Unidad');
+  const unidadVenta = cleanUnitLabel(producto.unidadVenta, unidadInventario);
+  const unidadCompra = cleanUnitLabel(producto.unidadCompra, unidadInventario);
+  const factor = Number(producto.factorConversion || 1);
+  const isDimensional =
+    factor > 1.0001 && unidadCompra.length > 0 && unidadVenta.length > 0 && unidadCompra.toLowerCase() !== unidadVenta.toLowerCase();
+
+  return {
+    unidadBase: isDimensional ? unidadCompra : unidadInventario,
+    unidadVenta: isDimensional ? unidadVenta : unidadInventario,
+    factorConversion: isDimensional ? factor : 1,
+  };
+};
 
 interface PerifericosConfig {
   impresoraTickets: string;
@@ -268,6 +298,9 @@ export function NuevaCompra() {
           categoriaId: row.categoriaId,
           unidad: row.unidad,
           unidadId: row.unidadId,
+          unidadBase: row.unidad,
+          unidadVenta: row.unidad,
+          factorConversion: 1,
           cantidad: row.cantidadPendiente.toFixed(3).replace(/\.000$/, ''),
           precioCostoPactado: String(row.precioCostoSugerido || row.costoPromedioSugerido || 0),
           caducidadChecked: false,
@@ -331,6 +364,7 @@ export function NuevaCompra() {
     if (ordenReabastoCargada) return;
     const exists = detalle.some((row) => row.productoId === producto.id);
     if (exists) return;
+    const unidades = resolveCompraUnits(producto);
     setDetalle((prev) => [
       ...prev,
       {
@@ -343,6 +377,9 @@ export function NuevaCompra() {
         categoriaId: producto.categoriaId,
         unidad: producto.unidad,
         unidadId: producto.unidadId,
+        unidadBase: unidades.unidadBase,
+        unidadVenta: unidades.unidadVenta,
+        factorConversion: unidades.factorConversion,
         cantidad: '1',
         precioCostoPactado: String(producto.precioCosto ?? 0),
         caducidadChecked: false,
@@ -632,18 +669,24 @@ export function NuevaCompra() {
               </Box>
             )}
           />
-          {ordenReabastoCargada ? (
-            <Button
-              variant="outlined"
-              color="inherit"
-              onClick={clearForm}
-              disabled={loading}
-              fullWidth
-              sx={{ minHeight: 56 }}
-            >
-              Liberar orden
-            </Button>
-          ) : null}
+            {ordenReabastoCargada ? (
+              <Button
+                variant="outlined"
+                color="inherit"
+                onClick={clearForm}
+                disabled={loading}
+                fullWidth
+                sx={{
+                  minHeight: 40,
+                  height: 40,
+                  alignSelf: 'center',
+                  borderRadius: 2,
+                  fontWeight: 600,
+                }}
+              >
+                Liberar orden
+              </Button>
+            ) : null}
         </Box>
 
         {ordenReabastoCargada ? (
@@ -821,6 +864,10 @@ export function NuevaCompra() {
         </Box>
       </Paper>
 
+      <Alert severity="info" sx={{ mb: 2 }}>
+        En compras y recepciones captura siempre la cantidad en la unidad base del inventario. Las conversiones comerciales se usan al vender, no al ingresar mercancía.
+      </Alert>
+
       <BusinessTable
         headers={[
           { label: '', width: 64, sx: { p: 1 } },
@@ -837,6 +884,7 @@ export function NuevaCompra() {
               {detallePager.paginatedRows.map((row) => {
                 const baseCant = calcularCantidadBase(Number(row.cantidad || 0), row.presentacion, row.cajaInner, row.cajaMaster);
                 const subtotal = baseCant * Number(row.precioCostoPactado || 0);
+                const productoDimensional = isDimensionalCompra(row);
                 const cantidadInvalida =
                   Boolean(row.cantidad) &&
                   (!QUANTITY_PATTERN.test(row.cantidad.trim()) || Number(row.cantidad) <= 0);
@@ -855,23 +903,54 @@ export function NuevaCompra() {
                     <TableCell>{row.descripcion}</TableCell>
                     <TableCell>{row.marca || '-'}</TableCell>
                     <TableCell sx={{ width: 280 }}>
-                      <Box sx={{ display: 'flex', gap: 1, alignItems: 'center', flexWrap: 'nowrap' }}>
-                        <TextField
-                          type="number"
-                          value={row.cantidad}
-                          onChange={(e) => updateRow(row.productoId, 'cantidad', e.target.value)}
-                          error={cantidadInvalida}
-                          helperText={cantidadInvalida ? 'Mayor a 0, máximo 3 decimales.' : undefined}
-                          slotProps={{ htmlInput: { min: 0, step: '1', inputMode: 'decimal' } }}
-                          sx={{ width: 110 }}
-                        />
-                        <PresentacionSelector
-                          cajaInner={row.cajaInner}
-                          cajaMaster={row.cajaMaster}
-                          value={row.presentacion}
-                          onChange={(v) => updatePresentacion(row.productoId, v)}
-                          size="small"
-                        />
+                      <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.75 }}>
+                        <Box sx={{ display: 'flex', gap: 1, alignItems: 'center', flexWrap: 'nowrap' }}>
+                          <TextField
+                            type="number"
+                            value={row.cantidad}
+                            onChange={(e) => updateRow(row.productoId, 'cantidad', e.target.value)}
+                            error={cantidadInvalida}
+                            helperText={cantidadInvalida ? 'Mayor a 0, máximo 3 decimales.' : undefined}
+                            slotProps={{ htmlInput: { min: 0, step: '1', inputMode: 'decimal' } }}
+                            sx={{ width: 110 }}
+                          />
+                          <Chip
+                            label={cleanUnitLabel(row.unidadBase, row.unidad || 'Unidad')}
+                            size="small"
+                            variant="outlined"
+                            sx={{ height: 30 }}
+                          />
+                          <PresentacionSelector
+                            cajaInner={row.cajaInner}
+                            cajaMaster={row.cajaMaster}
+                            value={row.presentacion}
+                            onChange={(v) => updatePresentacion(row.productoId, v)}
+                            size="small"
+                          />
+                        </Box>
+                        {productoDimensional ? (
+                          <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 0.75 }}>
+                            <Chip
+                              size="small"
+                              variant="filled"
+                              color="primary"
+                              label={`Base: ${cleanUnitLabel(row.unidadBase)}`}
+                              sx={{ height: 24 }}
+                            />
+                            <Chip
+                              size="small"
+                              variant="outlined"
+                              label={`Comercial: ${cleanUnitLabel(row.unidadVenta)}`}
+                              sx={{ height: 24 }}
+                            />
+                            <Chip
+                              size="small"
+                              variant="outlined"
+                              label={`Factor: ${Number(row.factorConversion || 1).toFixed(3).replace(/\.000$/, '')}`}
+                              sx={{ height: 24 }}
+                            />
+                          </Box>
+                        ) : null}
                       </Box>
                     </TableCell>
                     <TableCell sx={{ width: 180 }}>

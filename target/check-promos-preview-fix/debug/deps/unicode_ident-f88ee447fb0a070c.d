@@ -1,0 +1,8 @@
+C:\Users\freea\Proyectos\ferre-pos\target/check-promos-preview-fix\debug\deps\unicode_ident-f88ee447fb0a070c.d: C:\Users\freea\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\unicode-ident-1.0.24\src\lib.rs C:\Users\freea\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\unicode-ident-1.0.24\src\tables.rs
+
+C:\Users\freea\Proyectos\ferre-pos\target/check-promos-preview-fix\debug\deps\libunicode_ident-f88ee447fb0a070c.rlib: C:\Users\freea\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\unicode-ident-1.0.24\src\lib.rs C:\Users\freea\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\unicode-ident-1.0.24\src\tables.rs
+
+C:\Users\freea\Proyectos\ferre-pos\target/check-promos-preview-fix\debug\deps\libunicode_ident-f88ee447fb0a070c.rmeta: C:\Users\freea\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\unicode-ident-1.0.24\src\lib.rs C:\Users\freea\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\unicode-ident-1.0.24\src\tables.rs
+
+C:\Users\freea\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\unicode-ident-1.0.24\src\lib.rs:
+C:\Users\freea\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\unicode-ident-1.0.24\src\tables.rs:

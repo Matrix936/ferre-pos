@@ -1,3 +1,10 @@
+export interface PromocionAplicadaPreview {
+  id: string;
+  nombre: string;
+  tipoDescuento: string;
+  valor: number;
+}
+
 export interface ProductoInventario {
   id: string;
   codigoBarras: string;
@@ -25,6 +32,8 @@ export interface ProductoInventario {
   promocionId?: string | null;
   promoTipoDescuento?: string | null;
   promoValor?: number | null;
+  promocionesActivas?: string[];
+  promocionesAplicadas?: PromocionAplicadaPreview[];
   precioMedioMayoreoConIva?: number;
   precioMayoreoConIva?: number;
   precioDistribuidorConIva?: number;

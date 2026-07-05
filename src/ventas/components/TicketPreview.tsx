@@ -19,12 +19,14 @@ interface TicketDetalle {
   marca: string;
   cantidad: number;
   precioVentaPactado: number;
+  descuentoAplicado?: number;
   cantidadDevuelta?: number;
 }
 
 interface TicketPreviewProps {
   venta: TicketVenta;
   detalles: TicketDetalle[];
+  descuento?: number;
   empresaNombre?: string;
   rfc?: string;
   regimenFiscal?: string;
@@ -64,6 +66,7 @@ function TicketRow({ left, right, bold = false }: { left: string; right: string;
 export function TicketPreview({
   venta,
   detalles,
+  descuento,
   empresaNombre = 'FERRETERIA',
   rfc = '',
   regimenFiscal = '',
@@ -76,7 +79,11 @@ export function TicketPreview({
   const subtotalCents = toCents(total / 1.16);
   const subtotal = fromCents(subtotalCents);
   const iva = fromCents(totalCents - subtotalCents);
-  const descuento = 0;
+  const descuentoCalculado = roundMoney(
+    typeof descuento === 'number'
+      ? descuento
+      : detalles.reduce((acc, item) => acc + ((item.descuentoAplicado ?? 0) * item.cantidad), 0),
+  );
   const isCredito = venta.metodoPago.toUpperCase() === 'CREDITO';
   const isEfectivo = venta.metodoPago.toUpperCase() === 'EFECTIVO';
   const efectivoRecibido = roundMoney(typeof venta.efectivoRecibido === 'number' ? venta.efectivoRecibido : total);
@@ -160,7 +167,9 @@ export function TicketPreview({
       {mostrarSubtotalIva && (
         <>
           <TicketRow left="Subtotal" right={money(subtotal)} />
-          <TicketRow left="Descuento" right={`-${money(descuento)}`} />
+          {descuentoCalculado > 0 && (
+            <TicketRow left="Descuento" right={`-${money(descuentoCalculado)}`} />
+          )}
           <TicketRow left="IVA 16%" right={money(iva)} />
         </>
       )}

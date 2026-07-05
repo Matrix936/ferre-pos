@@ -1,0 +1,2 @@
+cargo:rustc-link-search=native=C:\Users\freea\Proyectos\ferre-pos\target/check-promos-superpuestas\debug\build\webview2-com-sys-2cc1408e7719e99f\out\x64
+cargo:rustc-link-lib=advapi32

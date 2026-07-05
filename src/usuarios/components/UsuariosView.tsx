@@ -10,6 +10,7 @@ import {
   DialogTitle,
   Divider,
   FormControlLabel,
+  InputAdornment,
   IconButton,
   MenuItem,
   Paper,
@@ -23,11 +24,13 @@ import {
 } from '@mui/material';
 import {
   Add as AddIcon,
+  CheckCircleOutlined as CheckCircleOutlinedIcon,
   Delete as DeleteIcon,
   Edit as EditIcon,
   Lock as LockIcon,
   LockOpen as LockOpenIcon,
   Save as SaveIcon,
+  WarningAmberOutlined as WarningAmberOutlinedIcon,
 } from '@mui/icons-material';
 import { invoke } from '@tauri-apps/api/core';
 import { Usuario } from '../types';
@@ -377,19 +380,36 @@ export function UsuariosView() {
                   <TableCell>
                     <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 1 }}>
                       {usuario.email}
-                      <Chip
-                        label={usuario.emailVerificado ? 'Verificado' : 'Pendiente'}
-                        size="small"
-                        color={usuario.emailVerificado ? 'success' : 'warning'}
-                        variant="outlined"
-                        sx={{ height: 22, '& .MuiChip-label': { px: 0.75 } }}
-                      />
+                      <Tooltip title={usuario.emailVerificado ? 'Correo verificado' : 'Correo pendiente de verificación'} arrow>
+                        <Box
+                          sx={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            width: 26,
+                            height: 26,
+                            borderRadius: '50%',
+                            color: usuario.emailVerificado ? 'success.main' : 'warning.main',
+                            bgcolor: usuario.emailVerificado ? 'success.50' : 'warning.50',
+                            border: '1px solid',
+                            borderColor: usuario.emailVerificado ? 'success.light' : 'warning.light',
+                            cursor: 'help',
+                          }}
+                        >
+                          {usuario.emailVerificado ? (
+                            <CheckCircleOutlinedIcon sx={{ fontSize: 16 }} />
+                          ) : (
+                            <WarningAmberOutlinedIcon sx={{ fontSize: 16 }} />
+                          )}
+                        </Box>
+                      </Tooltip>
                     </Box>
                   </TableCell>
                   <TableCell>
                     <Chip
                       label={usuario.role}
                       color={usuario.role === 'SUPERADMIN' ? 'error' : usuario.role === 'ADMIN' ? 'warning' : 'primary'}
+                      variant="outlined"
                       size="small"
                       sx={{ borderRadius: '6px', fontWeight: 500 }}
                     />
@@ -486,27 +506,63 @@ export function UsuariosView() {
             <TextField label="Nombres" value={nombres} onChange={(event) => setNombres(event.target.value)} fullWidth required />
             <TextField label="Apellido paterno" value={apellidoPaterno} onChange={(event) => setApellidoPaterno(event.target.value)} fullWidth required />
             <TextField label="Apellido materno" value={apellidoMaterno} onChange={(event) => setApellidoMaterno(event.target.value)} fullWidth />
-            <TextField label="Email" type="email" value={email} onChange={(event) => setEmail(event.target.value)} fullWidth required />
-            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-              <Chip
-                label={emailVerificado ? 'Verificado' : 'Pendiente'}
-                size="small"
-                color={emailVerificado ? 'success' : 'warning'}
-                variant="outlined"
-              />
-              {!emailVerificado && (
-                <AsyncButton
-                  size="small"
-                  variant="outlined"
-                  onClick={handleEnviarCodigo}
-                  loading={enviandoCodigo}
-                  loadingText="Enviando..."
-                  disabled={!email.trim()}
-                >
-                  Verificar email
-                </AsyncButton>
-              )}
-            </Box>
+            <TextField
+              label="Email"
+              type="email"
+              value={email}
+              onChange={(event) => setEmail(event.target.value)}
+              fullWidth
+              required
+              slotProps={{
+                input: {
+                  endAdornment: (
+                    <InputAdornment position="end">
+                      <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
+                        <Tooltip
+                          title={emailVerificado ? 'Correo verificado' : 'Correo pendiente de verificación'}
+                          arrow
+                        >
+                          <Box
+                            sx={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              width: 30,
+                              height: 30,
+                              borderRadius: '50%',
+                              color: emailVerificado ? 'success.main' : 'warning.main',
+                              bgcolor: emailVerificado ? 'success.50' : 'warning.50',
+                              border: '1px solid',
+                              borderColor: emailVerificado ? 'success.light' : 'warning.light',
+                              cursor: 'help',
+                            }}
+                          >
+                            {emailVerificado ? (
+                              <CheckCircleOutlinedIcon sx={{ fontSize: 18 }} />
+                            ) : (
+                              <WarningAmberOutlinedIcon sx={{ fontSize: 18 }} />
+                            )}
+                          </Box>
+                        </Tooltip>
+                        {!emailVerificado && (
+                          <AsyncButton
+                            size="small"
+                            variant="text"
+                            onClick={handleEnviarCodigo}
+                            loading={enviandoCodigo}
+                            loadingText="Enviando..."
+                            disabled={!email.trim()}
+                            sx={{ minWidth: 0, px: 0.75 }}
+                          >
+                            Verificar
+                          </AsyncButton>
+                        )}
+                      </Box>
+                    </InputAdornment>
+                  ),
+                },
+              }}
+            />
             {!editMode && (
               <TextField label="Contrasena" type="password" value={password} onChange={(event) => setPassword(event.target.value)} fullWidth required />
             )}

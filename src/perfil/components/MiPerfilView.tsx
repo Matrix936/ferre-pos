@@ -3,17 +3,22 @@ import { invoke } from '@tauri-apps/api/core';
 import {
   Box,
   Button,
-  Chip,
   Dialog,
   DialogActions,
   DialogContent,
   DialogTitle,
   Divider,
+  InputAdornment,
   Paper,
   TextField,
+  Tooltip,
   Typography,
 } from '@mui/material';
-import { Save as SaveIcon } from '@mui/icons-material';
+import {
+  CheckCircleOutlined as CheckCircleOutlinedIcon,
+  Save as SaveIcon,
+  WarningAmberOutlined as WarningAmberOutlinedIcon,
+} from '@mui/icons-material';
 import { User } from '../../auth/types';
 import { useAuth } from '../../auth/context/AuthContext';
 import { AsyncButton } from '../../shared/components/AsyncButton';
@@ -207,29 +212,57 @@ export function MiPerfilView() {
             value={email}
             onChange={(event) => setEmail(event.target.value)}
             required
-              fullWidth
-            />
-          </Box>
-
-          <Box sx={{ mt: 2, display: 'flex', alignItems: 'center', gap: 1 }}>
-            <Chip
-              label={user?.emailVerificado ? 'Verificado' : 'Pendiente'}
-              size="small"
-              color={user?.emailVerificado ? 'success' : 'warning'}
-              variant="outlined"
-            />
-            {!user?.emailVerificado && (
-              <AsyncButton
-                size="small"
-                variant="outlined"
-                onClick={handleEnviarCodigo}
-                loading={enviandoCodigo}
-                loadingText="Enviando..."
-                disabled={!email.trim()}
-              >
-                Verificar email
-              </AsyncButton>
-            )}
+            fullWidth
+            slotProps={{
+              input: {
+                endAdornment: (
+                  <InputAdornment position="end">
+                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
+                      <Tooltip
+                        title={user?.emailVerificado ? 'Correo verificado' : 'Correo pendiente de verificación'}
+                        arrow
+                      >
+                        <Box
+                          sx={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            width: 30,
+                            height: 30,
+                            borderRadius: '50%',
+                            color: user?.emailVerificado ? 'success.main' : 'warning.main',
+                            bgcolor: user?.emailVerificado ? 'success.50' : 'warning.50',
+                            border: '1px solid',
+                            borderColor: user?.emailVerificado ? 'success.light' : 'warning.light',
+                            cursor: 'help',
+                          }}
+                        >
+                          {user?.emailVerificado ? (
+                            <CheckCircleOutlinedIcon sx={{ fontSize: 18 }} />
+                          ) : (
+                            <WarningAmberOutlinedIcon sx={{ fontSize: 18 }} />
+                          )}
+                        </Box>
+                      </Tooltip>
+                      {!user?.emailVerificado && (
+                        <AsyncButton
+                          size="small"
+                          variant="text"
+                          onClick={handleEnviarCodigo}
+                          loading={enviandoCodigo}
+                          loadingText="Enviando..."
+                          disabled={!email.trim()}
+                          sx={{ minWidth: 0, px: 0.75 }}
+                        >
+                          Verificar
+                        </AsyncButton>
+                      )}
+                    </Box>
+                  </InputAdornment>
+                ),
+              },
+            }}
+          />
           </Box>
 
         <Divider sx={{ my: 4 }} />

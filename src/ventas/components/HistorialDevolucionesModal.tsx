@@ -14,6 +14,7 @@ import {
   Typography,
 } from '@mui/material';
 import { useAuth } from '../../auth/context/AuthContext';
+import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
 import { BusinessTable } from '../../shared/components/BusinessTable';
 import { TablePager } from '../../shared/components/TablePager';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
@@ -23,6 +24,7 @@ import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 interface DevolucionItem {
   fecha: string;
   sucursalNombre: string;
+  codigoProveedor: string;
   producto: string;
   cliente: string;
   tipo: string;
@@ -125,7 +127,20 @@ export function HistorialDevolucionesModal({ open, onClose, sucursalId }: Histor
                   <TableCell align="center">{fmtDate(item.fecha)}</TableCell>
                   <TableCell align="center">{item.ventaId.slice(0, 8).toUpperCase()}</TableCell>
                   {isSuperAdmin && <TableCell>{item.sucursalNombre || '-'}</TableCell>}
-                  <TableCell>{item.producto}</TableCell>
+                  <TableCell>
+                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.25, minWidth: 0 }}>
+                      <AvatarProductoTruper
+                        codigo={item.codigoProveedor || item.producto}
+                        descripcion={item.producto}
+                        sx={{ width: 34, height: 34, flexShrink: 0 }}
+                      />
+                      <Box sx={{ minWidth: 0 }}>
+                        <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                          {item.producto}
+                        </Typography>
+                      </Box>
+                    </Box>
+                  </TableCell>
                   <TableCell>{item.cliente || '-'}</TableCell>
                   <TableCell align="right">{item.cantidad}</TableCell>
                   <TableCell align="right">{fmtMoney(item.montoDevuelto)}</TableCell>

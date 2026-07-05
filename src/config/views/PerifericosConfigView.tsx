@@ -19,9 +19,19 @@ import { configActionButtonSx, configIconBadgeSx, configPanelSx, configSectionHe
 import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 
+const LABEL_SIZE_PRESETS = [
+  { key: '50x30', label: '50 x 30 mm', width: 50, height: 30 },
+  { key: '60x40', label: '60 x 40 mm', width: 60, height: 40 },
+  { key: '80x50', label: '80 x 50 mm', width: 80, height: 50 },
+] as const;
+
 interface PerifericosConfig {
   impresoraTickets: string;
   impresoraEtiquetas: string;
+  etiquetaModo: string;
+  etiquetaAnchoMm: number;
+  etiquetaAltoMm: number;
+  etiquetaGapMm: number;
   ticketPaperWidth: number;
   ticketDensity: number;
   ticketLogoWidthDots: number;
@@ -32,6 +42,10 @@ interface PerifericosConfig {
 const emptyConfig: PerifericosConfig = {
   impresoraTickets: '',
   impresoraEtiquetas: '',
+  etiquetaModo: 'TEXTO',
+  etiquetaAnchoMm: 50,
+  etiquetaAltoMm: 30,
+  etiquetaGapMm: 2,
   ticketPaperWidth: 42,
   ticketDensity: 2,
   ticketLogoWidthDots: 384,
@@ -48,6 +62,12 @@ export function PerifericosConfigView() {
   const [saving, setSaving] = useState(false);
   const [testingTicket, setTestingTicket] = useState(false);
   const [testingLabel, setTestingLabel] = useState(false);
+  const currentLabelSize =
+    LABEL_SIZE_PRESETS.find(
+      (preset) =>
+        preset.width === config.etiquetaAnchoMm &&
+        preset.height === config.etiquetaAltoMm,
+    )?.key ?? LABEL_SIZE_PRESETS[0].key;
 
   const load = async () => {
     setLoading(true);
@@ -84,6 +104,10 @@ export function PerifericosConfigView() {
         config: {
           impresoraTickets: config.impresoraTickets,
           impresoraEtiquetas: config.impresoraEtiquetas,
+          etiquetaModo: config.etiquetaModo,
+          etiquetaAnchoMm: config.etiquetaAnchoMm,
+          etiquetaAltoMm: config.etiquetaAltoMm,
+          etiquetaGapMm: config.etiquetaGapMm,
           ticketPaperWidth: config.ticketPaperWidth,
           ticketDensity: config.ticketDensity,
           ticketLogoWidthDots: config.ticketLogoWidthDots,
@@ -168,7 +192,7 @@ export function PerifericosConfigView() {
               Periféricos e impresión silenciosa
             </Typography>
             <Typography variant="body2" color="text.secondary">
-              Define las impresoras que usará el POS sin abrir diálogos de Windows.
+              Define las impresoras y perfiles de esta computadora sin abrir diálogos de Windows.
             </Typography>
           </Box>
         </Box>
@@ -226,6 +250,69 @@ export function PerifericosConfigView() {
             </MenuItem>
           ))}
         </TextField>
+      </Box>
+
+      <Divider sx={{ my: 3 }} />
+
+      <Typography variant="subtitle2" sx={{ fontWeight: 800, mb: 1 }}>
+        Perfil de etiqueta
+      </Typography>
+      <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: 'repeat(3, 1fr)' }, gap: 2 }}>
+        <TextField
+          select
+          label="Modo de etiqueta"
+          value={config.etiquetaModo}
+          onChange={(event) => setConfig((prev) => ({ ...prev, etiquetaModo: event.target.value }))}
+          disabled={loading}
+          helperText="TSPL para etiquetadoras; Texto como respaldo genérico."
+        >
+          <MenuItem value="TSPL">TSPL térmica</MenuItem>
+          <MenuItem value="TEXTO">Texto simple</MenuItem>
+        </TextField>
+        <TextField
+          select
+          label="Tamaño de etiqueta"
+          value={currentLabelSize}
+          onChange={(event) => {
+            const preset = LABEL_SIZE_PRESETS.find((item) => item.key === event.target.value);
+            if (!preset) return;
+            setConfig((prev) => ({
+              ...prev,
+              etiquetaAnchoMm: preset.width,
+              etiquetaAltoMm: preset.height,
+            }));
+          }}
+          disabled={loading}
+          helperText="Usa medidas comerciales para evitar recortes."
+        >
+          {LABEL_SIZE_PRESETS.map((preset) => (
+            <MenuItem key={preset.key} value={preset.key}>
+              {preset.label}
+            </MenuItem>
+          ))}
+        </TextField>
+        <TextField
+          select
+          label="Separación GAP"
+          value={String(config.etiquetaGapMm)}
+          onChange={(event) =>
+            setConfig((prev) => ({ ...prev, etiquetaGapMm: Number(event.target.value || 2) }))
+          }
+          disabled={loading}
+          helperText="Separación entre etiquetas."
+        >
+          <MenuItem value="0">0 mm</MenuItem>
+          <MenuItem value="2">2 mm</MenuItem>
+          <MenuItem value="3">3 mm</MenuItem>
+          <MenuItem value="4">4 mm</MenuItem>
+          <MenuItem value="5">5 mm</MenuItem>
+        </TextField>
+      </Box>
+
+      <Box sx={{ mt: 1.25 }}>
+        <Typography variant="caption" color="text.secondary">
+          Este perfil de impresión se guarda por equipo para evitar mezclar configuraciones entre terminales.
+        </Typography>
       </Box>
 
       <Divider sx={{ my: 3 }} />

@@ -62,6 +62,7 @@ interface HistorialVentaDetalle {
   marca: string;
   cantidad: number;
   precioVentaPactado: number;
+  descuentoAplicado?: number;
   cantidadDevuelta?: number;
 }
 
@@ -155,7 +156,7 @@ export function HistorialVentasView() {
       setVentas(data.rows);
       setTotalRows(data.total);
     }
-  }, [fechaInicio, fechaFin, sucursalId, usuarioId, page, pageSize, showFeedback, canFilterByUsuario, isSuperAdmin, user?.id, user?.sucursalId]);
+  }, [fechaInicio, fechaFin, sucursalId, usuarioId, page, pageSize, showFeedback, canFilterByUsuario, isSuperAdmin, user?.id, user?.sucursalId, debouncedFolioSearch]);
 
   useEffect(() => {
     let active = true;
@@ -250,7 +251,7 @@ export function HistorialVentasView() {
             importe: roundMoney(item.cantidad * item.precioVentaPactado),
           })),
           subtotal: roundMoney(selectedVenta.total / 1.16),
-          descuento: 0,
+          descuento: descuentoDetalleTotal,
           total: roundMoney(selectedVenta.total),
           recibido: selectedVenta.metodoPago === 'EFECTIVO' ? roundMoney(selectedVenta.efectivoRecibido ?? selectedVenta.total) : undefined,
           cambio: selectedVenta.metodoPago === 'EFECTIVO' ? roundMoney(selectedVenta.cambioEntregado ?? 0) : undefined,
@@ -301,6 +302,10 @@ export function HistorialVentasView() {
   const totalPages = Math.max(1, Math.ceil(totalRows / pageSize));
   const fromRow = totalRows === 0 ? 0 : page * pageSize + 1;
   const toRow = Math.min((page + 1) * pageSize, totalRows);
+  const descuentoDetalleTotal = useMemo(
+    () => roundMoney(detalle.reduce((acc, item) => acc + ((item.descuentoAplicado ?? 0) * item.cantidad), 0)),
+    [detalle],
+  );
   const setPageSize = (value: number) => {
     setPageSizeState(value);
     setPage(0);
@@ -472,7 +477,7 @@ export function HistorialVentasView() {
         headers={[
           { label: 'Folio' },
           { label: 'Fecha' },
-          { label: 'Sucursal' },
+          ...(isSuperAdmin ? [{ label: 'Sucursal' }] : []),
           { label: 'Usuario' },
           { label: 'Método' },
           { label: 'Estado' },
@@ -485,7 +490,7 @@ export function HistorialVentasView() {
                 <TableRow key={venta.id} hover>
                   <TableCell>{venta.id.slice(0, 8)}</TableCell>
                   <TableCell>{new Date(venta.fecha).toLocaleString()}</TableCell>
-                  <TableCell>{venta.sucursalNombre}</TableCell>
+                  {isSuperAdmin && <TableCell>{venta.sucursalNombre}</TableCell>}
                   <TableCell>{venta.usuarioNombre}</TableCell>
                   <TableCell>{venta.metodoPago}</TableCell>
                   <TableCell>{venta.estado}</TableCell>
@@ -497,7 +502,7 @@ export function HistorialVentasView() {
               ))}
               {ventas.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={8} align="center" sx={{ py: 4, color: 'text.secondary' }}>
+                  <TableCell colSpan={isSuperAdmin ? 8 : 7} align="center" sx={{ py: 4, color: 'text.secondary' }}>
                     No hay ventas para los filtros seleccionados.
                   </TableCell>
                 </TableRow>
@@ -533,6 +538,7 @@ export function HistorialVentasView() {
               <TicketPreview
                 venta={selectedVenta}
                 detalles={detalle}
+                descuento={descuentoDetalleTotal}
                 empresaNombre={empresaConfig?.razonSocial}
                 rfc={empresaConfig?.rfc}
                 regimenFiscal={empresaConfig?.regimenFiscal}

@@ -24,6 +24,7 @@ import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
+import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
 
 interface ApartadoResumen {
   id: string;
@@ -45,6 +46,8 @@ interface ApartadoDetalleProducto {
   id: string;
   apartadoId: string;
   productoId: string;
+  codigoProveedor: string;
+  productoCodigo: string;
   descripcion: string;
   marca: string;
   cantidad: number;
@@ -123,6 +126,7 @@ export function ApartadosView() {
     );
   }, [apartados, searchQuery]);
   const filteredPager = useLocalPagination(filtrados);
+  const detailProductosPager = useLocalPagination(detailProductos);
 
   const fetchData = useCallback(async (shouldUpdate: () => boolean = () => true) => {
     if (shouldUpdate()) setLoading(true);
@@ -142,6 +146,10 @@ export function ApartadosView() {
     fetchData(() => active);
     return () => { active = false; };
   }, [fetchData]);
+
+  useEffect(() => {
+    detailProductosPager.resetPage();
+  }, [detailTarget?.id]);
 
   const abrirDetalle = async (apartado: ApartadoResumen) => {
     setDetailTarget(apartado);
@@ -235,7 +243,7 @@ export function ApartadosView() {
 
   return (
     <Box sx={{ width: '100%', mt: 2 }}>
-      <Box sx={{ display: 'flex', justifyContent: 'space-between', gap: 2, mb: 2, flexWrap: 'wrap' }}>
+      <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 2, mb: 2, flexWrap: 'wrap' }}>
         <Box>
           <Typography variant="h5" sx={{ fontWeight: 800 }}>Apartados</Typography>
           <Typography variant="body2" color="text.secondary">Reserva mercancía, controla anticipos y liquida pedidos pendientes.</Typography>
@@ -314,7 +322,7 @@ export function ApartadosView() {
           rowLabel="apartados"
         />
 
-      <Dialog open={Boolean(detailTarget)} onClose={() => setDetailTarget(null)} maxWidth="md" fullWidth>
+      <Dialog open={Boolean(detailTarget)} onClose={() => setDetailTarget(null)} maxWidth="lg" fullWidth>
         <DialogTitle>{detailTarget?.clienteNombre || 'Detalle'}</DialogTitle>
         <DialogContent>
           {loadingDetail ? (
@@ -340,6 +348,7 @@ export function ApartadosView() {
               <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 1 }}>Productos</Typography>
               <BusinessTable
                 headers={[
+                  { label: 'Código' },
                   { label: 'Producto' },
                   { label: 'Marca' },
                   { label: 'Cantidad', align: 'right' },
@@ -350,11 +359,26 @@ export function ApartadosView() {
               >
                 <TableBody>
                   {detailProductos.length === 0 ? (
-                    <TableRow><TableCell colSpan={5} align="center" sx={{ py: 2, color: 'text.secondary' }}>Sin productos</TableCell></TableRow>
+                    <TableRow><TableCell colSpan={6} align="center" sx={{ py: 2, color: 'text.secondary' }}>Sin productos</TableCell></TableRow>
                   ) : (
-                    detailProductos.map((p) => (
+                    detailProductosPager.paginatedRows.map((p) => (
                       <TableRow key={p.id}>
-                        <TableCell>{p.descripcion}</TableCell>
+                        <TableCell>{p.productoCodigo || p.codigoProveedor || p.productoId}</TableCell>
+                        <TableCell>
+                          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.25, minWidth: 0 }}>
+                            <AvatarProductoTruper
+                              codigo={p.codigoProveedor || p.productoId}
+                              descripcion={p.descripcion}
+                              hoverZoom
+                              sx={{ width: 34, height: 34, flexShrink: 0 }}
+                            />
+                            <Box sx={{ minWidth: 0 }}>
+                              <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                                {p.descripcion}
+                              </Typography>
+                            </Box>
+                          </Box>
+                        </TableCell>
                         <TableCell>{p.marca || '-'}</TableCell>
                         <TableCell align="right">{p.cantidad}</TableCell>
                         <TableCell align="right">{money(p.precioVentaPactado)}</TableCell>
@@ -364,6 +388,20 @@ export function ApartadosView() {
                   )}
                 </TableBody>
               </BusinessTable>
+              <TablePager
+                page={detailProductosPager.page}
+                pageSize={detailProductosPager.pageSize}
+                totalPages={detailProductosPager.totalPages}
+                totalRows={detailProductosPager.totalRows}
+                fromRow={detailProductosPager.fromRow}
+                toRow={detailProductosPager.toRow}
+                canPreviousPage={detailProductosPager.canPreviousPage}
+                canNextPage={detailProductosPager.canNextPage}
+                onPreviousPage={detailProductosPager.previousPage}
+                onNextPage={detailProductosPager.nextPage}
+                onPageSizeChange={detailProductosPager.setPageSize}
+                rowLabel="productos"
+              />
 
               <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 1 }}>Pagos</Typography>
               <BusinessTable

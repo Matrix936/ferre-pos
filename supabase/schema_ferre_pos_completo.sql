@@ -47,12 +47,16 @@ create table if not exists public.empresa_config_fiscal (
   updated_at timestamptz not null default now()
 );
 
--- Configuracion de perifericos por terminal/POS. Puede respaldarse en nube,
--- pero cada computadora puede requerir impresoras distintas.
+-- Configuracion de perifericos por terminal/POS. Se recomienda tratarla como
+-- configuracion local por equipo aunque exista esta tabla en esquema maestro.
 create table if not exists public.perifericos_config (
   id integer primary key check (id = 1),
   impresora_tickets text not null default '',
   impresora_etiquetas text not null default '',
+  etiqueta_modo text not null default 'TEXTO' check (etiqueta_modo in ('TSPL', 'TEXTO')),
+  etiqueta_ancho_mm integer not null default 50 check (etiqueta_ancho_mm between 20 and 120),
+  etiqueta_alto_mm integer not null default 30 check (etiqueta_alto_mm between 20 and 120),
+  etiqueta_gap_mm integer not null default 2 check (etiqueta_gap_mm between 0 and 10),
   ticket_paper_width integer not null default 42 check (ticket_paper_width in (32, 42, 48)),
   ticket_density integer not null default 2 check (ticket_density between 0 and 3),
   ticket_logo_width_dots integer not null default 384 check (ticket_logo_width_dots between 160 and 576),
@@ -115,8 +119,10 @@ create table if not exists public.unidades (
 create table if not exists public.configuracion_general (
   sucursal_id text primary key references public.sucursales(id) on update cascade on delete restrict,
   mayoreo_global integer not null default 0,
+  stock_minimo_default numeric(12, 3) not null default 5,
   articulo_diverso_tope_linea numeric(12, 2) not null default 0,
   articulo_diverso_tope_venta numeric(12, 2) not null default 0,
+  promociones_acumulables boolean not null default false,
   smtp_host text not null default '',
   smtp_port text not null default '587',
   smtp_usuario text not null default '',

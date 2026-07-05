@@ -1,8 +1,17 @@
-use rusqlite::{params, Connection, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 
 use crate::errors::AppError;
 use crate::validation::round_money;
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct PromocionAplicadaPreview {
+    pub(crate) id: String,
+    pub(crate) nombre: String,
+    pub(crate) tipo_descuento: String,
+    pub(crate) valor: f64,
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -39,6 +48,10 @@ pub struct ProductoConStock {
     pub(crate) promo_tipo_descuento: Option<String>,
     #[serde(default)]
     pub(crate) promo_valor: Option<f64>,
+    #[serde(default)]
+    pub(crate) promociones_activas: Vec<String>,
+    #[serde(default)]
+    pub(crate) promociones_aplicadas: Vec<PromocionAplicadaPreview>,
     #[serde(default)]
     pub(crate) mayoreo_apartir: f64,
     #[serde(default)]
@@ -86,7 +99,7 @@ pub struct ProductoConStock {
     pub(crate) fecha_caducidad: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ActivePromotion {
     id: String,
     nombre: String,
@@ -130,16 +143,16 @@ pub(crate) fn precio_por_tipo_cliente(product: &ProductoConStock, tipo_cliente: 
     }
 }
 
-fn find_active_promotion(
+fn find_active_promotions(
     conn: &Connection,
     producto_id: &str,
     categoria_id: &str,
     marca_id: &str,
     sucursal_id: &str,
-    precio_venta: f64,
-    costo_unitario: f64,
-    precio_minimo_venta: f64,
-) -> Result<Option<ActivePromotion>, AppError> {
+    _precio_venta: f64,
+    _costo_unitario: f64,
+    _precio_minimo_venta: f64,
+) -> Result<Vec<ActivePromotion>, AppError> {
     let mut stmt = conn.prepare(
         "
         SELECT pr.id, pr.nombre, pr.tipo_descuento, pr.valor
@@ -151,7 +164,7 @@ fn find_active_promotion(
           AND pr.eliminado = 0
           AND datetime('now') >= datetime(pr.fecha_inicio)
           AND datetime('now') <= datetime(pr.fecha_fin)
-          AND (
+              AND (
             pr.producto_id = ?2
             OR (
               pr.producto_id IS NULL
@@ -161,9 +174,16 @@ fn find_active_promotion(
               pr.producto_id IS NULL
               AND pr.categoria_id IS NULL
               AND COALESCE(NULLIF(pr.marca, ''), '') = ?4
-            )
+              )
           )
-        ORDER BY pr.updated_at DESC
+        ORDER BY
+          CASE
+            WHEN pr.producto_id = ?2 THEN 0
+            WHEN COALESCE(NULLIF(pr.categoria_id, ''), '') = ?3 THEN 1
+            WHEN COALESCE(NULLIF(pr.marca, ''), '') = ?4 THEN 2
+            ELSE 3
+          END,
+          pr.updated_at DESC
         ",
     )?;
 
@@ -176,30 +196,33 @@ fn find_active_promotion(
         })
     })?;
 
-    let mut best: Option<ActivePromotion> = None;
-    let mut best_price = f64::MAX;
+    let mut promos = Vec::new();
     for item in rows {
-        let promo = item?;
-        let price = discounted_price(precio_venta, &promo.tipo_descuento, promo.valor);
-        if price + 0.0001 < costo_unitario {
-            continue;
-        }
-        if precio_minimo_venta > 0.0 && price + 0.0001 < precio_minimo_venta {
-            continue;
-        }
-        if price < best_price {
-            best_price = price;
-            best = Some(promo);
-        }
+        promos.push(item?);
     }
-    Ok(best)
+    Ok(promos)
+}
+
+fn promociones_acumulables_para_sucursal(
+    conn: &Connection,
+    sucursal_id: &str,
+) -> Result<bool, AppError> {
+    let enabled = conn
+        .query_row(
+            "SELECT COALESCE(promociones_acumulables, 0) FROM configuracion_general WHERE sucursal_id = ?1",
+            [sucursal_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    Ok(enabled == 1)
 }
 
 pub(crate) fn apply_active_promotion(
     conn: &Connection,
     product: &mut ProductoConStock,
 ) -> Result<(), AppError> {
-    let Some(promo) = find_active_promotion(
+    let promociones = find_active_promotions(
         conn,
         &product.id,
         &product.categoria_id,
@@ -208,24 +231,110 @@ pub(crate) fn apply_active_promotion(
         product.precio_venta,
         product.costo_promedio,
         product.precio_minimo_venta,
-    )?
-    else {
+    )?;
+    if promociones.is_empty() {
         return Ok(());
-    };
+    }
 
     let original = round_money(product.precio_venta);
-    let discounted = discounted_price(original, &promo.tipo_descuento, promo.valor);
-    if discounted < original
-        && discounted + 0.0001 >= product.costo_promedio
-        && (product.precio_minimo_venta <= 0.0 || discounted + 0.0001 >= product.precio_minimo_venta)
-    {
+    let promociones_acumulables =
+        promociones_acumulables_para_sucursal(conn, &product.sucursal_id)?;
+    let mut valid_promos: Vec<(ActivePromotion, f64)> = Vec::new();
+
+    for promo in promociones {
+        let discounted = discounted_price(original, &promo.tipo_descuento, promo.valor);
+        if discounted >= original {
+            continue;
+        }
+        if discounted + 0.0001 < product.costo_promedio {
+            continue;
+        }
+        if product.precio_minimo_venta > 0.0 && discounted + 0.0001 < product.precio_minimo_venta {
+            continue;
+        }
+        valid_promos.push((promo, discounted));
+    }
+
+    if valid_promos.is_empty() {
+        return Ok(());
+    }
+
+    if promociones_acumulables {
+        let mut current_price = original;
+        let mut applied_promos: Vec<ActivePromotion> = Vec::new();
+
+        for (promo, _) in valid_promos {
+            let discounted = discounted_price(current_price, &promo.tipo_descuento, promo.valor);
+            if discounted >= current_price {
+                continue;
+            }
+            if discounted + 0.0001 < product.costo_promedio {
+                continue;
+            }
+            if product.precio_minimo_venta > 0.0 && discounted + 0.0001 < product.precio_minimo_venta {
+                continue;
+            }
+            current_price = discounted;
+            applied_promos.push(promo);
+        }
+
+        if applied_promos.is_empty() {
+            return Ok(());
+        }
+
+        product.promociones_activas = applied_promos
+            .iter()
+            .map(|promo| promo.nombre.clone())
+            .collect();
+        product.promociones_aplicadas = applied_promos
+            .iter()
+            .map(|promo| PromocionAplicadaPreview {
+                id: promo.id.clone(),
+                nombre: promo.nombre.clone(),
+                tipo_descuento: promo.tipo_descuento.clone(),
+                valor: promo.valor,
+            })
+            .collect();
         product.precio_original = Some(original);
-        product.precio_descontado = Some(discounted);
-        product.nombre_promo = Some(promo.nombre);
-        product.promocion_id = Some(promo.id);
-        product.promo_tipo_descuento = Some(promo.tipo_descuento);
+        product.precio_descontado = Some(current_price);
+        product.nombre_promo = applied_promos.first().map(|promo| promo.nombre.clone());
+        product.promocion_id = applied_promos.first().map(|promo| promo.id.clone());
+        product.promo_tipo_descuento = applied_promos
+            .first()
+            .map(|promo| promo.tipo_descuento.clone());
+        product.promo_valor = applied_promos.first().map(|promo| promo.valor);
+        product.precio_venta = current_price;
+        return Ok(());
+    }
+
+    let mut best_index = 0usize;
+    let mut best_price = valid_promos[0].1;
+    for (index, (_, discounted)) in valid_promos.iter().enumerate().skip(1) {
+        if *discounted + 0.0001 < best_price {
+            best_price = *discounted;
+            best_index = index;
+        }
+    }
+
+    let (promo, discounted) = &valid_promos[best_index];
+    if *discounted < original
+        && *discounted + 0.0001 >= product.costo_promedio
+        && (product.precio_minimo_venta <= 0.0 || *discounted + 0.0001 >= product.precio_minimo_venta)
+    {
+        product.promociones_activas = vec![promo.nombre.clone()];
+        product.promociones_aplicadas = vec![PromocionAplicadaPreview {
+            id: promo.id.clone(),
+            nombre: promo.nombre.clone(),
+            tipo_descuento: promo.tipo_descuento.clone(),
+            valor: promo.valor,
+        }];
+        product.precio_original = Some(original);
+        product.precio_descontado = Some(*discounted);
+        product.nombre_promo = Some(promo.nombre.clone());
+        product.promocion_id = Some(promo.id.clone());
+        product.promo_tipo_descuento = Some(promo.tipo_descuento.clone());
         product.promo_valor = Some(promo.valor);
-        product.precio_venta = discounted;
+        product.precio_venta = *discounted;
     }
     Ok(())
 }
@@ -292,6 +401,8 @@ pub(crate) fn map_producto_con_stock(row: &Row<'_>) -> rusqlite::Result<Producto
         promocion_id: None,
         promo_tipo_descuento: None,
         promo_valor: None,
+        promociones_activas: Vec::new(),
+        promociones_aplicadas: Vec::new(),
     })
 }
 

@@ -90,6 +90,8 @@ interface VentaRow {
   promocionId?: string | null;
   promoTipoDescuento?: string | null;
   promoValor?: number | null;
+  promocionesActivas?: string[];
+  promocionesAplicadas?: { id: string; nombre: string; tipoDescuento: string; valor: number }[];
   costoPromedio?: number;
   precioMostrador?: number;
   precioMedioMayoreoConIva?: number;
@@ -108,7 +110,13 @@ interface VentaRow {
   cajaInner: number;
   cajaMaster: number;
   presentacion: Presentacion;
+  unidadCompra?: string;
+  unidadVenta?: string;
+  factorConversion?: number;
+  modoCaptura?: ModoCapturaDimensional;
 }
+
+type ModoCapturaDimensional = 'venta' | 'base';
 
 interface TicketEnEspera {
   id: number;
@@ -230,6 +238,16 @@ const precioConPromo = (precio: number, tipo?: string | null, valor?: number | n
   if (tipo === 'MONTO_FIJO') return fromCents(toCents(Math.max(0, precio - valor)));
   return precio;
 };
+const precioConPromosAplicadas = (
+  precioBase: number,
+  promociones?: Array<{ tipoDescuento: string; valor: number }>,
+) => {
+  if (!promociones?.length) return precioBase;
+  return promociones.reduce(
+    (actual, promo) => precioConPromo(actual, promo.tipoDescuento, promo.valor),
+    precioBase,
+  );
+};
 const normalizeTipoCliente = (tipo?: string | null) => tipo?.trim().toUpperCase() || 'CONSUMIDOR';
 const normalizeTipoPrecio = (tipo?: string | null): CotizacionTipoPrecio => {
   const norm = tipo?.trim().toUpperCase() || '';
@@ -240,6 +258,100 @@ const formatCantidadCompacta = (cantidad: number) => {
   if (!Number.isFinite(cantidad)) return '0';
   if (Number.isInteger(cantidad)) return cantidad.toString();
   return cantidad.toFixed(3).replace(/\.0+$/, '').replace(/(\.\d*?)0+$/, '');
+};
+const cleanUnitLabel = (value?: string | null, fallback = 'unidad') => {
+  const normalized = value?.trim();
+  return normalized && normalized.length > 0 ? normalized : fallback;
+};
+const getFactorConversion = (factor?: number | null) => {
+  const parsed = Number(factor || 0);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+};
+const isDimensionalProduct = (item: Pick<VentaRow, 'unidadCompra' | 'unidadVenta' | 'factorConversion'>) => {
+  const factor = getFactorConversion(item.factorConversion);
+  const unidadCompra = cleanUnitLabel(item.unidadCompra, '');
+  const unidadVenta = cleanUnitLabel(item.unidadVenta, '');
+  return factor > 1.0001 && unidadCompra.length > 0 && unidadVenta.length > 0 && unidadCompra.toLowerCase() !== unidadVenta.toLowerCase();
+};
+const resolveVentaUnits = (
+  producto: Pick<ProductoInventario, 'unidad' | 'unidadCompra' | 'unidadVenta' | 'factorConversion'>,
+) => {
+  const unidadInventario = cleanUnitLabel(producto.unidad, 'Pieza');
+  const unidadVenta = cleanUnitLabel(producto.unidadVenta, unidadInventario);
+  const unidadCompra = cleanUnitLabel(producto.unidadCompra, unidadInventario);
+  const factor = getFactorConversion(producto.factorConversion);
+  const isDimensional =
+    factor > 1.0001 && unidadCompra.length > 0 && unidadVenta.length > 0 && unidadCompra.toLowerCase() !== unidadVenta.toLowerCase();
+
+  return {
+    unidad: isDimensional ? unidadVenta : unidadInventario,
+    unidadCompra: isDimensional ? unidadCompra : unidadInventario,
+    unidadVenta: isDimensional ? unidadVenta : unidadInventario,
+    factorConversion: isDimensional ? factor : 1,
+  };
+};
+const canCaptureBaseUnit = (
+  item: Pick<VentaRow, 'aGranel' | 'unidadCompra' | 'unidadVenta' | 'factorConversion'>,
+) => Boolean(item.aGranel) && isDimensionalProduct(item as Pick<VentaRow, 'unidadCompra' | 'unidadVenta' | 'factorConversion'>);
+const getRowMode = (row: VentaRow): ModoCapturaDimensional =>
+  canCaptureBaseUnit(row) && row.modoCaptura === 'base' ? 'base' : 'venta';
+const getDisplayUnit = (row: VentaRow) =>
+  getRowMode(row) === 'base'
+    ? cleanUnitLabel(row.unidadCompra, row.unidad || 'unidad')
+    : cleanUnitLabel(row.unidadVenta, row.unidad || 'unidad');
+const toInternalSaleQuantity = (capturedQuantity: number, factorConversion?: number, mode: ModoCapturaDimensional = 'venta') => {
+  if (!Number.isFinite(capturedQuantity) || capturedQuantity <= 0) return 0;
+  const factor = getFactorConversion(factorConversion);
+  if (mode === 'base') {
+    return Number((capturedQuantity / factor).toFixed(3));
+  }
+  return Number(capturedQuantity.toFixed(3));
+};
+const toDisplayedSaleQuantity = (internalQuantity: number, factorConversion?: number, mode: ModoCapturaDimensional = 'venta') => {
+  if (!Number.isFinite(internalQuantity) || internalQuantity <= 0) return 0;
+  const factor = getFactorConversion(factorConversion);
+  if (mode === 'base') {
+    return Number((internalQuantity * factor).toFixed(3));
+  }
+  return Number(internalQuantity.toFixed(3));
+};
+const getRowDisplayedQuantity = (row: VentaRow) =>
+  toDisplayedSaleQuantity(Number(row.cantidad || 0), row.factorConversion, getRowMode(row));
+const getRowQuantityFieldValue = (row: VentaRow) => {
+  if (!isDimensionalProduct(row)) return row.cantidad;
+  const quantity = getRowDisplayedQuantity(row);
+  if (!Number.isFinite(quantity) || quantity <= 0) return row.cantidad;
+  return formatCantidadCompacta(quantity);
+};
+const getRowStockBaseQuantity = (row: VentaRow) => {
+  const cantidadComercial = calcularCantidadBase(
+    Number(row.cantidad || 0),
+    row.presentacion,
+    row.cajaInner,
+    row.cajaMaster,
+  );
+  return Number((cantidadComercial * getFactorConversion(row.factorConversion)).toFixed(3));
+};
+const getModoVentaLabel = (row: VentaRow, mode: ModoCapturaDimensional) => {
+  const unidad = mode === 'base'
+    ? cleanUnitLabel(row.unidadCompra, row.unidad || 'unidad')
+    : cleanUnitLabel(row.unidadVenta, row.unidad || 'unidad');
+  return `Por ${unidad.toLowerCase()}`;
+};
+const getDimensionalSummary = (
+  item: Pick<VentaRow, 'unidadCompra' | 'unidadVenta' | 'factorConversion'>,
+  quantityInternal: number,
+) => {
+  const unidadVenta = cleanUnitLabel(item.unidadVenta, 'unidad');
+  const unidadCompra = cleanUnitLabel(item.unidadCompra, unidadVenta);
+  const factor = getFactorConversion(item.factorConversion);
+  const quantityBase = Number((quantityInternal * factor).toFixed(3));
+  return {
+    unidadVenta,
+    unidadCompra,
+    factor,
+    quantityBase,
+  };
 };
 
 const formatTipoPrecioLabel = (tipo?: string | null) => {
@@ -290,6 +402,11 @@ const getMotivosPrecio = (row: VentaRow) => {
   if (row.nombrePromo) {
     chips.push({ label: row.nombrePromo, color: 'success' });
   }
+  const promosAdicionales = (row.promocionesActivas ?? [])
+    .filter((nombre) => nombre && nombre !== row.nombrePromo);
+  promosAdicionales.forEach((nombre) => {
+    chips.push({ label: nombre, color: 'success' });
+  });
   if (tipoBase !== 'MOSTRADOR') {
     const suffix = row.origenPrecioBase === 'CANTIDAD' && tipoBase === 'MAYOREO' ? ' por cantidad' : '';
     chips.push({
@@ -305,11 +422,17 @@ const aplicarPromoPreview = (
   tipoBase: string,
   origenPrecioBase: VentaRow['origenPrecioBase'],
 ) => {
-  const precioPromo = precioConPromo(precioBase, row.promoTipoDescuento, row.promoValor);
+  const promocionesAplicadas =
+    row.promocionesAplicadas?.length
+      ? row.promocionesAplicadas
+      : (row.promocionId && row.nombrePromo && row.promoTipoDescuento && typeof row.promoValor === 'number'
+          ? [{ id: row.promocionId, nombre: row.nombrePromo, tipoDescuento: row.promoTipoDescuento, valor: row.promoValor }]
+          : []);
+  const precioPromo = precioConPromosAplicadas(precioBase, promocionesAplicadas);
   const costo = Number(row.costoPromedio || 0);
   const precioMinimo = Number(row.precioMinimoVenta || 0);
   const promoValida =
-    Boolean(row.promocionId && row.nombrePromo)
+    promocionesAplicadas.length > 0
     && precioPromo < precioBase
     && precioPromo + 0.0001 >= costo
     && (precioMinimo <= 0 || precioPromo + 0.0001 >= precioMinimo);
@@ -378,8 +501,9 @@ const ventaRowFromProducto = (
   cantidad: number,
   tipoCliente?: string | null,
   mayoreoGlobal = 0,
-  overrides?: Partial<Pick<VentaRow, 'lineId' | 'presentacion'>>,
+  overrides?: Partial<Pick<VentaRow, 'lineId' | 'presentacion' | 'modoCaptura'>>,
 ): VentaRow => {
+  const unidades = resolveVentaUnits(producto);
   const baseRow: VentaRow = {
     lineId: overrides?.lineId ?? crypto.randomUUID(),
     productoId: producto.id,
@@ -389,7 +513,7 @@ const ventaRowFromProducto = (
     marcaId: producto.marcaId,
     categoria: producto.categoria,
     categoriaId: producto.categoriaId,
-    unidad: producto.unidad || 'Pieza',
+    unidad: unidades.unidad,
     unidadId: producto.unidadId,
     cantidad: String(cantidad),
     precioVenta: String(producto.precioVenta ?? 0),
@@ -399,6 +523,8 @@ const ventaRowFromProducto = (
     promocionId: producto.promocionId ?? null,
     promoTipoDescuento: producto.promoTipoDescuento ?? null,
     promoValor: producto.promoValor ?? null,
+    promocionesActivas: producto.promocionesActivas ?? [],
+    promocionesAplicadas: producto.promocionesAplicadas ?? [],
     costoPromedio: producto.costoPromedio ?? 0,
     precioMostrador: producto.precioOriginal ?? producto.precioVenta ?? 0,
     precioMedioMayoreoConIva: producto.precioMedioMayoreoConIva ?? 0,
@@ -417,6 +543,10 @@ const ventaRowFromProducto = (
     cajaInner: producto.cajaInner ?? 0,
     cajaMaster: producto.cajaMaster ?? 0,
     presentacion: overrides?.presentacion ?? 'unidad',
+    unidadCompra: unidades.unidadCompra,
+    unidadVenta: unidades.unidadVenta,
+    factorConversion: unidades.factorConversion,
+    modoCaptura: overrides?.modoCaptura ?? 'venta',
   };
    const resolved = resolvePrecioVentaRow(baseRow, cantidad, tipoCliente, mayoreoGlobal);
   return {
@@ -577,6 +707,7 @@ export function NuevaVenta() {
   const [caducidadWarningProducto, setCaducidadWarningProducto] = useState<ProductoInventario | null>(null);
   const [cantidadGranel, setCantidadGranel] = useState('');
   const [importeGranel, setImporteGranel] = useState('');
+  const [modoCapturaGranel, setModoCapturaGranel] = useState<ModoCapturaDimensional>('venta');
   const [mayoreoGlobal, setMayoreoGlobal] = useState(0);
   const [ventaConfig, setVentaConfig] = useState<VentaConfigGeneral>({
     mayoreoGlobal: 0,
@@ -657,6 +788,8 @@ export function NuevaVenta() {
               promocionId: null,
               promoTipoDescuento: null,
               promoValor: null,
+              promocionesActivas: [],
+              promocionesAplicadas: [],
               costoPromedio: producto.costoPromedio ?? 0,
               precioMostrador: Number(det.precioOriginal || det.precioUnitario || 0),
               precioMedioMayoreoConIva: producto.precioMedioMayoreoConIva ?? 0,
@@ -675,6 +808,10 @@ export function NuevaVenta() {
               cajaInner: producto.cajaInner ?? 0,
               cajaMaster: producto.cajaMaster ?? 0,
               presentacion: 'unidad',
+              unidadCompra: producto.unidadCompra || producto.unidad || 'Pieza',
+              unidadVenta: producto.unidadVenta || producto.unidad || 'Pieza',
+              factorConversion: producto.factorConversion ?? 1,
+              modoCaptura: 'venta',
             });
           } else {
             const baseRow = ventaRowFromProducto(producto, det.cantidad, tipoClienteActivo, mayoreoGlobal, {
@@ -1053,7 +1190,11 @@ export function NuevaVenta() {
     showFeedback(message, severity);
   };
 
-  const commitProducto = (producto: ProductoInventario, cantidadAgregada: number) => {
+  const commitProducto = (
+    producto: ProductoInventario,
+    cantidadAgregada: number,
+    options?: Partial<Pick<VentaRow, 'modoCaptura'>>,
+  ) => {
     setCarrito((prev) => {
       const idx = prev.findIndex((item) => item.productoId === producto.id);
       if (idx >= 0) {
@@ -1070,14 +1211,20 @@ export function NuevaVenta() {
             cantidad,
             tipoClienteActivo,
             mayoreoGlobal,
-            { lineId: item.lineId, presentacion: item.presentacion },
+            {
+              lineId: item.lineId,
+              presentacion: item.presentacion,
+              modoCaptura: options?.modoCaptura ?? item.modoCaptura,
+            },
           );
         });
       }
       setSelectedRowIndex(prev.length);
       return [
         ...prev,
-        ventaRowFromProducto(producto, cantidadAgregada, tipoClienteActivo, mayoreoGlobal),
+        ventaRowFromProducto(producto, cantidadAgregada, tipoClienteActivo, mayoreoGlobal, {
+          modoCaptura: options?.modoCaptura ?? 'venta',
+        }),
       ];
     });
   };
@@ -1086,18 +1233,24 @@ export function NuevaVenta() {
     setProductoGranel(null);
     setCantidadGranel('');
     setImporteGranel('');
+    setModoCapturaGranel('venta');
     focusSearch();
   };
 
   const handleCantidadGranelChange = (value: string) => {
     setCantidadGranel(value);
-    const cantidad = Number(value);
+    const cantidadCapturada = Number(value);
     const precio = Number(productoGranel?.precioVenta || 0);
-    if (!value || !Number.isFinite(cantidad) || cantidad <= 0 || precio <= 0) {
+    if (!value || !Number.isFinite(cantidadCapturada) || cantidadCapturada <= 0 || precio <= 0) {
       setImporteGranel('');
       return;
     }
-    setImporteGranel((cantidad * precio).toFixed(2));
+    const cantidadInterna = toInternalSaleQuantity(cantidadCapturada, productoGranel?.factorConversion, modoCapturaGranel);
+    if (!Number.isFinite(cantidadInterna) || cantidadInterna <= 0) {
+      setImporteGranel('');
+      return;
+    }
+    setImporteGranel((cantidadInterna * precio).toFixed(2));
   };
 
   const handleImporteGranelChange = (value: string) => {
@@ -1108,17 +1261,32 @@ export function NuevaVenta() {
       setCantidadGranel('');
       return;
     }
-    setCantidadGranel((importe / precio).toFixed(3));
+    const cantidadInterna = Number((importe / precio).toFixed(3));
+    const cantidadCapturada = toDisplayedSaleQuantity(cantidadInterna, productoGranel?.factorConversion, modoCapturaGranel);
+    setCantidadGranel(cantidadCapturada > 0 ? cantidadCapturada.toFixed(3) : '');
+  };
+
+  const handleModoCapturaGranelChange = (nextMode: ModoCapturaDimensional) => {
+    if (!productoGranel) return;
+    const cantidadActual = Number(cantidadGranel || 0);
+    const cantidadInterna = toInternalSaleQuantity(cantidadActual, productoGranel.factorConversion, modoCapturaGranel);
+    setModoCapturaGranel(nextMode);
+    if (Number.isFinite(cantidadInterna) && cantidadInterna > 0) {
+      const cantidadRecapturada = toDisplayedSaleQuantity(cantidadInterna, productoGranel.factorConversion, nextMode);
+      setCantidadGranel(cantidadRecapturada > 0 ? cantidadRecapturada.toFixed(3) : '');
+      setImporteGranel((cantidadInterna * Number(productoGranel.precioVenta || 0)).toFixed(2));
+    }
   };
 
   const handleConfirmarGranel = () => {
     if (!productoGranel) return;
-    const cantidad = Number(cantidadGranel);
-    if (!Number.isFinite(cantidad) || cantidad <= 0) {
+    const cantidadCapturada = Number(cantidadGranel);
+    const cantidadInterna = toInternalSaleQuantity(cantidadCapturada, productoGranel.factorConversion, modoCapturaGranel);
+    if (!Number.isFinite(cantidadInterna) || cantidadInterna <= 0) {
       showToast('Captura una cantidad o importe válido.', 'warning');
       return;
     }
-    commitProducto(productoGranel, Number(cantidad.toFixed(3)));
+    commitProducto(productoGranel, cantidadInterna, { modoCaptura: modoCapturaGranel });
     closeCapturaGranel();
   };
 
@@ -1135,6 +1303,7 @@ export function NuevaVenta() {
       setProductoGranel(producto);
       setCantidadGranel('');
       setImporteGranel('');
+      setModoCapturaGranel('venta');
       return;
     }
     commitProducto(producto, 1);
@@ -1162,6 +1331,7 @@ export function NuevaVenta() {
         return ventaRowFromProducto(producto, Number(row.cantidad || 0), tipoClienteActivo, mayoreoGlobal, {
           lineId: row.lineId,
           presentacion: row.presentacion,
+          modoCaptura: row.modoCaptura,
         });
       }),
     );
@@ -1369,13 +1539,19 @@ export function NuevaVenta() {
     setCarrito((prev) =>
       prev.map((row) => {
         if (row.lineId !== lineId) return row;
-        const normalizedValue = normalizeQuantityInput(value, Boolean(row.aGranel));
+        const allowDecimal = Boolean(row.aGranel);
+        const normalizedValue = normalizeQuantityInput(value, allowDecimal);
+        const cantidadCapturada = Number(normalizedValue || 0);
+        const cantidadInterna = isDimensionalProduct(row)
+          ? toInternalSaleQuantity(cantidadCapturada, row.factorConversion, getRowMode(row))
+          : cantidadCapturada;
         const updated = { ...row, [field]: normalizedValue };
-        const cantidad = Number(normalizedValue || 0);
+        const cantidad = Number(cantidadInterna || 0);
         if (!Number.isFinite(cantidad) || cantidad <= 0) return updated;
         const resolved = resolvePrecioVentaRow(updated, cantidad, tipoClienteActivo, mayoreoGlobal);
         return {
           ...updated,
+          cantidad: String(cantidad),
           precioVenta: String(resolved.precioVenta),
           precioOriginal: resolved.precioOriginal,
           tipoPrecioVendido: resolved.tipoPrecioVendido,
@@ -1383,6 +1559,14 @@ export function NuevaVenta() {
         };
       }),
     );
+  };
+
+  const updateModoCaptura = (lineId: string, modoCaptura: ModoCapturaDimensional) => {
+    setCarrito((prev) => prev.map((row) => (
+      row.lineId === lineId
+        ? { ...row, modoCaptura: modoCaptura === 'base' && canCaptureBaseUnit(row) ? 'base' : 'venta' }
+        : row
+    )));
   };
 
   const removeRow = (lineId: string) => {
@@ -1454,6 +1638,10 @@ export function NuevaVenta() {
             cajaInner: 0,
             cajaMaster: 0,
             presentacion: 'unidad' as Presentacion,
+            unidadCompra: producto.unidadCompra || producto.unidad || 'Pieza',
+            unidadVenta: producto.unidadVenta || producto.unidad || 'Pieza',
+            factorConversion: producto.factorConversion ?? 1,
+            modoCaptura: 'venta',
           },
         ];
       });
@@ -1749,7 +1937,7 @@ export function NuevaVenta() {
           detalles: carrito.map((row) => ({
             id: crypto.randomUUID(),
             productoId: row.productoId,
-            cantidad: Number(row.cantidad || 0),
+            cantidad: calcularCantidadBase(Number(row.cantidad || 0), row.presentacion, row.cajaInner, row.cajaMaster),
           })),
         },
       });
@@ -2185,6 +2373,19 @@ export function NuevaVenta() {
                           size="small"
                           sx={{ height: 20, borderRadius: '6px', fontWeight: 700 }}
                         />
+                        {(option.promocionesActivas ?? [])
+                          .filter((nombre) => nombre && nombre !== option.nombrePromo)
+                          .slice(0, 2)
+                          .map((nombre) => (
+                            <Chip
+                              key={`${option.id}-${nombre}`}
+                              label={nombre}
+                              color="success"
+                              variant="outlined"
+                              size="small"
+                              sx={{ height: 20, borderRadius: '6px', fontWeight: 700 }}
+                            />
+                          ))}
                         <Box component="span" sx={{ color: 'text.secondary', textDecoration: 'line-through', fontWeight: 500 }}>
                           ${option.precioOriginal.toFixed(2)}
                         </Box>
@@ -2303,53 +2504,108 @@ export function NuevaVenta() {
                     )}
                   </TableCell>
                   <TableCell sx={{ width: 380 }}>
-                    <Box
-                      sx={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        gap: 0.6,
-                        flexWrap: 'nowrap',
-                      }}
-                    >
-                      <TextField
-                        type="number"
-                        value={row.cantidad}
-                        onChange={(e) => updateRow(row.lineId, 'cantidad', e.target.value)}
-                        error={Boolean(row.cantidad) && !isValidQuantity(row.cantidad, Boolean(row.aGranel))}
-                        helperText={
-                          selectedRowIndex === index && Boolean(row.cantidad) && !isValidQuantity(row.cantidad, Boolean(row.aGranel))
-                            ? 'Cantidad inválida'
-                            : undefined
-                        }
+                    <Stack spacing={0.75} sx={{ alignItems: 'center' }}>
+                      <Box
                         sx={{
-                          width: 86,
-                          '& .MuiFormHelperText-root': {
-                            position: 'absolute',
-                            mt: 5,
-                            mx: 0,
-                            whiteSpace: 'nowrap',
-                          },
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          gap: 0.6,
+                          flexWrap: 'nowrap',
                         }}
-                        slotProps={{ htmlInput: { min: 0, step: row.aGranel ? '0.001' : '1', inputMode: row.aGranel ? 'decimal' : 'numeric' } }}
-                      />
-                      <Chip
-                        label={row.unidad || 'Pieza'}
-                        size="small"
-                        variant="outlined"
-                        sx={{
-                          height: 30,
-                          '& .MuiChip-label': { px: 1, overflow: 'hidden', textOverflow: 'ellipsis' },
-                        }}
-                      />
-                      <PresentacionSelector
-                        cajaInner={row.cajaInner}
-                        cajaMaster={row.cajaMaster}
-                        value={row.presentacion}
-                        onChange={(v) => updatePresentacion(row.lineId, v)}
-                        size="small"
-                      />
-                    </Box>
+                      >
+                        <TextField
+                          type="number"
+                          value={getRowQuantityFieldValue(row)}
+                          onChange={(e) => updateRow(row.lineId, 'cantidad', e.target.value)}
+                          error={Boolean(row.cantidad) && !isValidQuantity(row.cantidad, Boolean(row.aGranel))}
+                          helperText={
+                            selectedRowIndex === index && Boolean(row.cantidad) && !isValidQuantity(row.cantidad, Boolean(row.aGranel))
+                              ? 'Cantidad inválida'
+                              : undefined
+                          }
+                          sx={{
+                            width: 92,
+                            '& .MuiFormHelperText-root': {
+                              position: 'absolute',
+                              mt: 5,
+                              mx: 0,
+                              whiteSpace: 'nowrap',
+                            },
+                          }}
+                          slotProps={{
+                            htmlInput: {
+                              min: 0,
+                              step: row.aGranel ? '0.001' : '1',
+                              inputMode: row.aGranel ? 'decimal' : 'numeric',
+                            },
+                          }}
+                        />
+                        <Chip
+                          label={getDisplayUnit(row)}
+                          size="small"
+                          variant="outlined"
+                          sx={{
+                            height: 30,
+                            maxWidth: 118,
+                            '& .MuiChip-label': { px: 1, overflow: 'hidden', textOverflow: 'ellipsis' },
+                          }}
+                        />
+                        <PresentacionSelector
+                          cajaInner={row.cajaInner}
+                          cajaMaster={row.cajaMaster}
+                          value={row.presentacion}
+                          onChange={(v) => updatePresentacion(row.lineId, v)}
+                          size="small"
+                        />
+                      </Box>
+
+                      {isDimensionalProduct(row) ? (
+                        <Stack
+                          spacing={0.6}
+                          sx={{
+                            alignItems: 'center',
+                            px: 1,
+                            py: 0.8,
+                            borderRadius: 1.5,
+                            bgcolor: alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.12 : 0.06),
+                            border: '1px solid',
+                            borderColor: alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.24 : 0.12),
+                          }}
+                        >
+                          {canCaptureBaseUnit(row) ? (
+                            <ToggleButtonGroup
+                              size="small"
+                              exclusive
+                              value={getRowMode(row)}
+                              onChange={(_event, value: ModoCapturaDimensional | null) => {
+                                if (value) updateModoCaptura(row.lineId, value);
+                              }}
+                              sx={{
+                                '& .MuiToggleButton-root': {
+                                  px: 1.1,
+                                  py: 0.35,
+                                  fontSize: '0.72rem',
+                                  textTransform: 'none',
+                                },
+                              }}
+                            >
+                              <ToggleButton value="venta">{getModoVentaLabel(row, 'venta')}</ToggleButton>
+                              <ToggleButton value="base">{getModoVentaLabel(row, 'base')}</ToggleButton>
+                            </ToggleButtonGroup>
+                          ) : null}
+                          <Typography variant="caption" color="text.secondary" sx={{ lineHeight: 1.2 }}>
+                            Equivalencia: 1 {getDimensionalSummary(row, Number(row.cantidad || 0)).unidadVenta.toLowerCase()} ={' '}
+                            {formatCantidadCompacta(getDimensionalSummary(row, Number(row.cantidad || 0)).factor)}{' '}
+                            {getDimensionalSummary(row, Number(row.cantidad || 0)).unidadCompra.toLowerCase()}
+                          </Typography>
+                          <Typography variant="caption" sx={{ color: 'text.primary', fontWeight: 600, lineHeight: 1.2 }}>
+                            Descuenta {formatCantidadCompacta(getRowStockBaseQuantity(row))}{' '}
+                            {cleanUnitLabel(row.unidadCompra, row.unidad || 'unidad')} de stock base
+                          </Typography>
+                        </Stack>
+                      ) : null}
+                    </Stack>
                   </TableCell>
                   <TableCell sx={{ width: 180 }}>
                     {getDescuentoUnitario(row) > 0 ? (
@@ -2728,12 +2984,71 @@ export function NuevaVenta() {
             </Typography>
             <Typography variant="body2" color="text.secondary">
               {formatMoney(Number(productoGranel?.precioVenta || 0))} por{' '}
-              {productoGranel?.unidad || 'unidad'}
+              {cleanUnitLabel(productoGranel?.unidadVenta || productoGranel?.unidad, 'unidad')}
             </Typography>
           </Box>
 
+          {productoGranel && isDimensionalProduct({
+            unidadCompra: productoGranel.unidadCompra,
+            unidadVenta: productoGranel.unidadVenta || productoGranel.unidad,
+            factorConversion: productoGranel.factorConversion,
+          } as Pick<VentaRow, 'unidadCompra' | 'unidadVenta' | 'factorConversion'>) ? (
+            <Stack spacing={1}>
+              <ToggleButtonGroup
+                exclusive
+                size="small"
+                value={modoCapturaGranel}
+                onChange={(_event, value: ModoCapturaDimensional | null) => {
+                  if (!value) return;
+                  if (value === 'base' && !canCaptureBaseUnit({
+                    aGranel: productoGranel.aGranel,
+                    unidadCompra: productoGranel.unidadCompra,
+                    unidadVenta: productoGranel.unidadVenta || productoGranel.unidad,
+                    factorConversion: productoGranel.factorConversion,
+                  } as Pick<VentaRow, 'aGranel' | 'unidadCompra' | 'unidadVenta' | 'factorConversion'>)) {
+                    return;
+                  }
+                  handleModoCapturaGranelChange(value);
+                }}
+              >
+                <ToggleButton value="venta">
+                  {`Vender por ${cleanUnitLabel(productoGranel.unidadVenta || productoGranel.unidad, 'unidad').toLowerCase()}`}
+                </ToggleButton>
+                {canCaptureBaseUnit({
+                  aGranel: productoGranel.aGranel,
+                  unidadCompra: productoGranel.unidadCompra,
+                  unidadVenta: productoGranel.unidadVenta || productoGranel.unidad,
+                  factorConversion: productoGranel.factorConversion,
+                } as Pick<VentaRow, 'aGranel' | 'unidadCompra' | 'unidadVenta' | 'factorConversion'>) ? (
+                  <ToggleButton value="base">
+                    {`Vender por ${cleanUnitLabel(productoGranel.unidadCompra, productoGranel.unidad || 'unidad').toLowerCase()}`}
+                  </ToggleButton>
+                ) : null}
+              </ToggleButtonGroup>
+              <Typography variant="caption" color="text.secondary">
+                Equivalencia: 1 {getDimensionalSummary({
+                  unidadCompra: productoGranel.unidadCompra,
+                  unidadVenta: productoGranel.unidadVenta || productoGranel.unidad,
+                  factorConversion: productoGranel.factorConversion,
+                }, 1).unidadVenta.toLowerCase()} ={' '}
+                {formatCantidadCompacta(getDimensionalSummary({
+                  unidadCompra: productoGranel.unidadCompra,
+                  unidadVenta: productoGranel.unidadVenta || productoGranel.unidad,
+                  factorConversion: productoGranel.factorConversion,
+                }, 1).factor)}{' '}
+                {getDimensionalSummary({
+                  unidadCompra: productoGranel.unidadCompra,
+                  unidadVenta: productoGranel.unidadVenta || productoGranel.unidad,
+                  factorConversion: productoGranel.factorConversion,
+                }, 1).unidadCompra.toLowerCase()} de stock base
+              </Typography>
+            </Stack>
+          ) : null}
+
           <TextField
-            label={`Venta por Cantidad / Peso (${productoGranel?.unidad || 'unidad'})`}
+            label={`Venta por Cantidad / Peso (${modoCapturaGranel === 'base'
+              ? cleanUnitLabel(productoGranel?.unidadCompra, productoGranel?.unidad || 'unidad')
+              : cleanUnitLabel(productoGranel?.unidadVenta || productoGranel?.unidad, 'unidad')})`}
             type="number"
             value={cantidadGranel}
             onChange={(event) => handleCantidadGranelChange(event.target.value)}
@@ -2749,6 +3064,20 @@ export function NuevaVenta() {
               },
             }}
           />
+
+          {productoGranel && cantidadGranel && Number(cantidadGranel) > 0 ? (
+            <Alert severity="info" sx={{ py: 0.5 }}>
+              Descontar&aacute; {formatCantidadCompacta(
+                Number(
+                  (
+                    toInternalSaleQuantity(Number(cantidadGranel || 0), productoGranel.factorConversion, modoCapturaGranel)
+                    * getFactorConversion(productoGranel.factorConversion)
+                  ).toFixed(3),
+                ),
+              )}{' '}
+              {cleanUnitLabel(productoGranel.unidadCompra, productoGranel.unidad || 'unidad')} del inventario base.
+            </Alert>
+          ) : null}
 
           <TextField
             label="Venta por Importe / Dinero"
@@ -3147,7 +3476,15 @@ export function NuevaVenta() {
               value={apartarAnticipo}
               onChange={(e) => setApartarAnticipo(e.target.value)}
               slotProps={{ htmlInput: { min: 0, step: '0.01' } }}
-              helperText={`Total del carrito: ${formatMoney(carrito.reduce((s, r) => s + Number(r.cantidad || 0) * Number(r.precioVenta || 0), 0))}`}
+              helperText={`Total del carrito: ${formatMoney(
+                carrito.reduce(
+                  (s, r) =>
+                    s +
+                    calcularCantidadBase(Number(r.cantidad || 0), r.presentacion, r.cajaInner, r.cajaMaster) *
+                      Number(r.precioVenta || 0),
+                  0,
+                ),
+              )}`}
               fullWidth
             />
             <TextField

@@ -102,6 +102,7 @@ export function ProductosView() {
   const [marcaBusqueda, setMarcaBusqueda] = useState('');
   const [categoriaBusqueda, setCategoriaBusqueda] = useState('');
   const [unidadBusqueda, setUnidadBusqueda] = useState('');
+  const [unidadVentaBusqueda, setUnidadVentaBusqueda] = useState('');
   const [initialSnapshot, setInitialSnapshot] = useState<ProductoCatalogo | null>(null);
   const [warning, setWarning] = useState('');
   const [saving, setSaving] = useState(false);
@@ -171,6 +172,14 @@ export function ProductosView() {
     () => unidades.find((unidad) => unidad.id === producto.unidadId) ?? null,
     [producto.unidadId, unidades],
   );
+  const unidadVentaSeleccionada = useMemo(() => {
+    const nombreVenta = (producto.unidadVenta || '').trim();
+    if (!nombreVenta) return null;
+    if (nombreVenta.toLowerCase() === (producto.unidad || '').trim().toLowerCase() && Number(producto.factorConversion || 1) === 1) {
+      return null;
+    }
+    return unidades.find((unidad) => unidad.nombre.toLowerCase() === nombreVenta.toLowerCase()) ?? null;
+  }, [producto.factorConversion, producto.unidad, producto.unidadVenta, unidades]);
   const proveedoresFiltrados = useMemo(
     () => filterByText(proveedores, proveedorBusqueda, (option) => option.nombre),
     [proveedorBusqueda, proveedores],
@@ -187,8 +196,16 @@ export function ProductosView() {
     () => filterByText(unidades, unidadBusqueda, (option) => `${option.nombre} ${option.claveSat ?? ''}`),
     [unidadBusqueda, unidades],
   );
+  const unidadesVentaFiltradas = useMemo(
+    () => filterByText(unidades, unidadVentaBusqueda, (option) => `${option.nombre} ${option.claveSat ?? ''}`),
+    [unidadVentaBusqueda, unidades],
+  );
 
   const satClaveUnidadDerivada = unidadSeleccionada?.claveSat ?? '';
+  const usaUnidadVentaAlterna = Boolean(
+    unidadVentaSeleccionada && unidadSeleccionada && unidadVentaSeleccionada.id !== unidadSeleccionada.id,
+  );
+  const unidadBaseNombre = unidadSeleccionada?.nombre ?? producto.unidad.trim();
 
   const handleOpen = (item?: ProductoCatalogo) => {
     setWarning('');
@@ -200,6 +217,7 @@ export function ProductosView() {
     setMarcaBusqueda(item?.marca ?? '');
     setCategoriaBusqueda(item?.categoria ?? '');
     setUnidadBusqueda(item?.unidad ?? '');
+    setUnidadVentaBusqueda(item?.unidadVenta && item.unidadVenta !== item.unidad ? item.unidadVenta : '');
     setInitialSnapshot(item ? { ...item } : null);
     setProductoTab(0);
     setOpen(true);
@@ -213,6 +231,11 @@ export function ProductosView() {
     if (saving) return;
     if (!producto.proveedorId.trim()) {
       setWarning('Selecciona un proveedor válido.');
+      return;
+    }
+    if (usaUnidadVentaAlterna && Number(producto.factorConversion || 0) <= 0) {
+      setProductoTab(0);
+      setWarning('Captura un factor de conversión mayor a cero para la unidad de venta.');
       return;
     }
     const preciosMayoreo = [producto.precioMedioMayoreoConIva, producto.precioMayoreoConIva, producto.precioDistribuidorConIva]
@@ -231,6 +254,11 @@ export function ProductosView() {
     if (!confirmed) return;
     setSaving(true);
     try {
+      const unidadBase = unidadSeleccionada?.nombre?.trim() || producto.unidad.trim();
+      const unidadVenta = unidadVentaSeleccionada?.nombre?.trim() || unidadBase;
+      const factorConversion = usaUnidadVentaAlterna
+        ? Number(producto.factorConversion || 1)
+        : 1;
       const payload = {
         ...producto,
         codigoBarras: producto.codigoBarras.trim(),
@@ -242,8 +270,11 @@ export function ProductosView() {
         marcaId: producto.marcaId.trim(),
         categoria: producto.categoria.trim(),
         categoriaId: producto.categoriaId.trim(),
-        unidad: producto.unidad.trim(),
+        unidad: unidadBase,
         unidadId: producto.unidadId.trim(),
+        unidadCompra: unidadBase,
+        unidadVenta,
+        factorConversion,
         satClaveProdServ: producto.satClaveProdServ.trim().toUpperCase(),
         satClaveUnidad: (satClaveUnidadDerivada || 'H87').trim().toUpperCase(),
         precioMedioMayoreoConIva: Number(producto.precioMedioMayoreoConIva || 0),
@@ -622,6 +653,16 @@ export function ProductosView() {
                 update('unidadId', value?.id ?? '');
                 update('satClaveUnidad', value?.claveSat ?? '');
                 setUnidadBusqueda(value?.nombre ?? '');
+                if (!value) {
+                  update('unidadVenta', '');
+                  update('factorConversion', 1);
+                  return;
+                }
+                if ((producto.unidadVenta || '').trim().toLowerCase() === value.nombre.trim().toLowerCase()) {
+                  update('unidadVenta', '');
+                  update('factorConversion', 1);
+                  setUnidadVentaBusqueda('');
+                }
               }}
               getOptionLabel={(option) => option.nombre}
               isOptionEqualToValue={(option, value) => option.id === value.id}
@@ -630,12 +671,58 @@ export function ProductosView() {
               renderInput={(params) => (
                 <TextField
                   {...params}
-                  label="Unidad"
+                  label="Unidad base de inventario"
                   placeholder="Busca por nombre o clave SAT"
-                  helperText="Escribe al menos 2 letras para buscar coincidencias"
+                  helperText="Esta es la unidad real en la que descuenta el inventario."
                   fullWidth
                 />
               )}
+            />
+            <Autocomplete
+              options={unidadesVentaFiltradas}
+              value={unidadVentaSeleccionada}
+              inputValue={unidadVentaBusqueda}
+              onInputChange={(_, value, reason) => {
+                if (reason === 'reset') return;
+                setUnidadVentaBusqueda(value);
+                if (!value.trim()) {
+                  update('unidadVenta', '');
+                  update('factorConversion', 1);
+                }
+              }}
+              onChange={(_, value) => {
+                update('unidadVenta', value?.nombre ?? '');
+                setUnidadVentaBusqueda(value?.nombre ?? '');
+                if (!value || value.id === producto.unidadId) {
+                  update('factorConversion', 1);
+                }
+              }}
+              getOptionLabel={(option) => option.nombre}
+              isOptionEqualToValue={(option, value) => option.id === value.id}
+              filterOptions={(options) => options}
+              noOptionsText="Escribe al menos 2 letras para buscar unidades"
+              renderInput={(params) => (
+                <TextField
+                  {...params}
+                  label="Unidad de venta (opcional)"
+                  placeholder="Si vendes en una presentación distinta"
+                  helperText="Si la dejas vacía, el sistema usará la misma unidad base."
+                  fullWidth
+                />
+              )}
+            />
+            <TextField
+              label="Factor de conversión"
+              type="number"
+              value={producto.factorConversion ?? 1}
+              onChange={(e) => update('factorConversion', Number(e.target.value || 1))}
+              disabled={!usaUnidadVentaAlterna}
+              helperText={
+                usaUnidadVentaAlterna
+                  ? `1 ${unidadVentaSeleccionada?.nombre ?? 'unidad de venta'} = cuántas ${unidadBaseNombre || 'unidades base'} descuenta del stock`
+                  : 'Se mantiene en 1 cuando vendes en la misma unidad base.'
+              }
+              slotProps={{ htmlInput: { min: 0.0001, step: '0.0001' } }}
             />
             <TextField
               label="Clave Producto/Servicio SAT"
@@ -645,26 +732,9 @@ export function ProductosView() {
               helperText="Ej. 27111700"
               slotProps={{ htmlInput: { maxLength: 8 } }}
             />
-            <TextField
-              label="Unidad de compra"
-              value={producto.unidadCompra ?? ''}
-              onChange={(e) => update('unidadCompra', e.target.value)}
-              helperText="Ej. Metro, Tramo, Caja, Varilla de 12 m"
-            />
-            <TextField
-              label="Unidad de venta"
-              value={producto.unidadVenta ?? ''}
-              onChange={(e) => update('unidadVenta', e.target.value)}
-              helperText="Ej. Metro, Pieza, Kg"
-            />
-            <TextField
-              label="Factor de conversión"
-              type="number"
-              value={producto.factorConversion ?? 1}
-              onChange={(e) => update('factorConversion', Number(e.target.value || 1))}
-              helperText="1 venta = cuántas unidades base descuenta del stock"
-              slotProps={{ htmlInput: { min: 0.0001, step: '0.0001' } }}
-            />
+            <Alert severity="info" sx={{ gridColumn: { xs: 'auto', md: '1 / -1' } }}>
+              La unidad base controla el inventario real. La unidad de venta solo se usa cuando el producto se comercializa en otra presentación, por ejemplo: base = metro, venta = tramo, factor = 6.
+            </Alert>
           </ProductoTabPanel>
 
           <ProductoTabPanel value={productoTab} index={1}>

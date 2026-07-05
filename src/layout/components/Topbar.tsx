@@ -24,7 +24,9 @@ import {
   Brightness7 as Brightness7Icon,
   DoneAll as DoneAllIcon,
   FiberManualRecord as FiberManualRecordIcon,
-  Notifications as NotificationsIcon
+  Notifications as NotificationsIcon,
+  Wifi as WifiIcon,
+  WifiOff as WifiOffIcon
 } from '@mui/icons-material';
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useAuth } from '../../auth/context/AuthContext';
@@ -99,6 +101,7 @@ export function Topbar({ onToggleSidebar }: TopbarProps) {
   const notificationsMountedRef = useRef(true);
   const navigate = useNavigate();
   const isSuperAdmin = String(user?.role ?? '').trim().toUpperCase() === 'SUPERADMIN';
+  const [isOnline, setIsOnline] = useState(true);
 
   useEffect(() => {
     const intervalId = window.setInterval(() => {
@@ -139,7 +142,18 @@ export function Topbar({ onToggleSidebar }: TopbarProps) {
     };
   }, []);
 
+  const loadConexionInternet = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const online = await invoke<boolean>('verificar_conexion_internet');
+      if (signal?.aborted) return;
+      setIsOnline(online);
+    } catch {
+      if (!signal?.aborted) setIsOnline(false);
+    }
+  }, []);
+
   useSerialPolling(loadNotificaciones, 15000);
+  useSerialPolling(loadConexionInternet, 10000);
 
   const sucursalNombre = useMemo(() => {
     const sucursal = sucursales.find((item) => item.id === user?.sucursalId);
@@ -412,6 +426,12 @@ export function Topbar({ onToggleSidebar }: TopbarProps) {
           <Tooltip title={theme.palette.mode === 'dark' ? 'Cambiar a modo claro' : 'Cambiar a modo oscuro'}>
             <IconButton onClick={colorMode.toggleColorMode} color="inherit">
               {theme.palette.mode === 'dark' ? <Brightness7Icon /> : <Brightness4Icon />}
+            </IconButton>
+          </Tooltip>
+
+          <Tooltip title={isOnline ? 'Conectado a internet' : 'Sin conexión a internet'}>
+            <IconButton color="inherit" sx={{ cursor: 'default' }}>
+              {isOnline ? <WifiIcon sx={{ color: 'success.main' }} /> : <WifiOffIcon color="error" />}
             </IconButton>
           </Tooltip>
 

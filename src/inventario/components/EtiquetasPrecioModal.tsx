@@ -37,12 +37,6 @@ interface LabelOptions {
   mostrarPrecio: boolean;
 }
 
-interface PerifericosConfig {
-  impresoraTickets: string;
-  impresoraEtiquetas: string;
-  updatedAt: string;
-}
-
 const labelFont = "'Arial Narrow', Arial, sans-serif";
 const defaultOptions: LabelOptions = {
   mostrarNegocio: true,
@@ -176,37 +170,28 @@ export function EtiquetasPrecioModal({ open, productos, onClose }: EtiquetasPrec
     setOptions((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
-  const buildSilentLabelText = (producto: ProductoInventario) => {
-    const codigo = producto.codigoBarras || producto.codigoProveedor || producto.claveProducto || producto.id;
-    const lines = [
-      options.mostrarNegocio ? negocio : '',
-      options.mostrarDescripcion ? producto.descripcion : '',
-      options.mostrarCodigoBarras ? `CODIGO: ${codigo}` : '',
-      options.mostrarClave ? `CLAVE: ${producto.claveProducto || producto.codigoProveedor || codigo}` : '',
-      options.mostrarPrecio ? `PRECIO: ${formatMoney(producto.precioVenta)}` : '',
-    ].filter(Boolean);
-    return `${lines.join('\n')}\n\n`;
-  };
-
   const handlePrint = async () => {
     if (productos.length === 0) return;
     setPrinting(true);
     setPrintError('');
-    const copies = Math.max(1, Math.min(500, Math.floor(cantidad || 1)));
-    let printerName = '';
     try {
-      const config = await invoke<PerifericosConfig>('get_perifericos_config');
-      printerName = config.impresoraEtiquetas?.trim() ?? '';
-      if (!printerName) {
-        throw new Error('No hay impresora de etiquetas configurada.');
-      }
-      const contenido = productos
-        .flatMap((producto) => Array.from({ length: copies }, () => buildSilentLabelText(producto)))
-        .join('');
-      await invoke('imprimir_silencioso', { input: { printerName, contenido } });
+      await invoke('imprimir_etiquetas', {
+        payload: {
+          negocio,
+          cantidadPorProducto: Math.max(1, Math.min(500, Math.floor(cantidad || 1))),
+          options,
+          productos: productos.map((producto) => ({
+            descripcion: producto.descripcion,
+            codigoBarras: producto.codigoBarras || '',
+            codigoProveedor: producto.codigoProveedor || '',
+            claveProducto: producto.claveProducto || producto.id,
+            precioVenta: producto.precioVenta,
+          })),
+        },
+      });
       onClose();
     } catch (error) {
-      setPrintError(`La impresora ${printerName || 'Etiquetas'} no está conectada o no se encuentra disponible. ${String(error)}`);
+      setPrintError(String(error));
     } finally {
       setPrinting(false);
     }
@@ -261,7 +246,7 @@ export function EtiquetasPrecioModal({ open, productos, onClose }: EtiquetasPrec
           </Box>
         )}
       </DialogContent>
-        <DialogActions sx={{ p: 3, pt: 1 }}>
+      <DialogActions sx={{ p: 3, pt: 1 }}>
         <Button onClick={onClose} disabled={printing}>Cancelar</Button>
         <AsyncButton
           variant="contained"

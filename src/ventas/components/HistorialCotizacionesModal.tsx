@@ -34,6 +34,8 @@ import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { useConfig } from '../../config/context/ConfigContext';
 import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 import { buildEscposLogoRaster } from '../utils/escposLogo';
+import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
+import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 
 interface CotizacionRow {
   id: string;
@@ -65,6 +67,7 @@ interface CotizacionDetalleRow {
   id: string;
   cotizacionId: string;
   productoId: string;
+  codigoProveedor: string;
   productoDescripcion: string;
   cantidad: number;
   precioUnitario: number;
@@ -136,6 +139,11 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [reprinting, setReprinting] = useState(false);
   const isSuperAdmin = user?.role === 'SUPERADMIN';
+  const detailProductosPager = useLocalPagination(detailCot?.detalles ?? []);
+
+  useEffect(() => {
+    detailProductosPager.resetPage();
+  }, [detailCot?.id]);
 
   const cargar = useCallback(async (pg = page, ps = pageSize) => {
     setLoading(true);
@@ -174,6 +182,8 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
   const filtrados = cotizaciones.filter((c) => {
     const s = search.toLowerCase();
     return c.clienteNombre.toLowerCase().includes(s)
+      || c.nombreReferencia.toLowerCase().includes(s)
+      || c.telefonoReferencia.toLowerCase().includes(s)
       || (c.folio && c.folio.toLowerCase().includes(s))
       || c.id.slice(0, 8).toLowerCase().includes(s);
   });
@@ -519,7 +529,7 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
         </DialogActions>
       </Dialog>
 
-      <Dialog open={openDetail} onClose={() => setOpenDetail(false)} fullWidth maxWidth="md">
+      <Dialog open={openDetail} onClose={() => setOpenDetail(false)} fullWidth maxWidth="lg">
         <DialogTitle>{detailCot ? `Cotización — ${detailCot.clienteNombre}` : 'Cargando...'}</DialogTitle>
         <DialogContent>
           {loadingDetail ? (
@@ -555,10 +565,29 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
                 sx={{ mb: 3 }}
               >
                 <TableBody>
-                  {detailCot.detalles.map((d) => (
+                  {detailProductosPager.paginatedRows.map((d) => (
                     <TableRow key={d.id}>
-                      <TableCell>{d.productoCodigo || '-'}</TableCell>
-                      <TableCell>{d.productoDescripcion || d.productoId}</TableCell>
+                      <TableCell>{d.codigoProveedor || d.productoCodigo || d.productoId}</TableCell>
+                      <TableCell>
+                        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.25, minWidth: 0 }}>
+                          <AvatarProductoTruper
+                            codigo={d.codigoProveedor || d.productoCodigo || d.productoId}
+                            descripcion={d.productoDescripcion || d.productoId}
+                            hoverZoom
+                            sx={{ width: 34, height: 34, flexShrink: 0 }}
+                          />
+                          <Box sx={{ minWidth: 0 }}>
+                            <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                              {d.productoDescripcion || d.productoId}
+                            </Typography>
+                            {!!d.productoMarca && (
+                              <Typography variant="caption" color="text.secondary">
+                                {d.productoMarca}
+                              </Typography>
+                            )}
+                          </Box>
+                        </Box>
+                      </TableCell>
                       <TableCell>{d.tipoPrecio}</TableCell>
                       <TableCell align="right">{fmt(d.cantidad)}</TableCell>
                       <TableCell align="right">${fmt(d.precioUnitario)}</TableCell>
@@ -571,6 +600,20 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
                   </TableRow>
                 </TableBody>
               </BusinessTable>
+              <TablePager
+                page={detailProductosPager.page}
+                pageSize={detailProductosPager.pageSize}
+                totalPages={detailProductosPager.totalPages}
+                totalRows={detailProductosPager.totalRows}
+                fromRow={detailProductosPager.fromRow}
+                toRow={detailProductosPager.toRow}
+                canPreviousPage={detailProductosPager.canPreviousPage}
+                canNextPage={detailProductosPager.canNextPage}
+                onPreviousPage={detailProductosPager.previousPage}
+                onNextPage={detailProductosPager.nextPage}
+                onPageSizeChange={detailProductosPager.setPageSize}
+                rowLabel="productos"
+              />
 
               <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap', mt: 2 }}>
                 {accionesEstado(detailCot.estado).map((accion) => {

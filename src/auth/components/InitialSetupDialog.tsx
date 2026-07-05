@@ -123,6 +123,8 @@ export function InitialSetupDialog({ open, onClose, onComplete }: InitialSetupDi
         usuario,
         password,
       });
+      localStorage.setItem("defaultSucursalId", sucursalPreview.id);
+      localStorage.setItem("defaultSucursalName", sucursalPreview.nombre);
       setSystemName(empresaNombre.trim());
       setLogo(empresaLogo);
       onComplete(usuario.email);

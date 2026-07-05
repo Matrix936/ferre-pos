@@ -28,7 +28,6 @@ import {
   DeleteOutlined as DeleteOutlineIcon,
   Edit as EditIcon,
   LocalOffer as LocalOfferIcon,
-  Print as PrintIcon,
   Save as SaveIcon,
 } from '@mui/icons-material';
 import { useAuth } from '../../auth/context/AuthContext';
@@ -364,14 +363,6 @@ export function InventarioView() {
         <Typography variant="h5" sx={{ fontWeight: 700 }}>Inventario por sucursal</Typography>
         <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap', alignItems: 'center' }}>
           <ModuleHelpButton moduleId="inventario_sucursal" />
-          <Button
-            variant="outlined"
-            startIcon={<PrintIcon />}
-            onClick={() => setProductosEtiqueta(inventario)}
-            disabled={inventario.length === 0}
-          >
-            Imprimir etiquetas
-          </Button>
           <Button variant="contained" startIcon={<AddIcon />} onClick={openNew} disableElevation>
             Agregar producto a sucursal
           </Button>

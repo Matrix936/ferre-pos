@@ -10,6 +10,7 @@ import {
 } from '@mui/material';
 import { BuildCircle as AjusteIcon } from '@mui/icons-material';
 import { AsyncButton } from '../../shared/components/AsyncButton';
+import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
 import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
@@ -148,7 +149,12 @@ export function MermasAjustesView() {
       <Paper elevation={0} sx={{ p: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider', mb: 2 }}>
         <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', md: '1fr 2fr' } }}>
           {isSuperAdmin ? (
-            <TextField select label="Sucursal" value={selectedSucursalId} onChange={(e) => setSelectedSucursalId(e.target.value)}>
+            <TextField select label="Sucursal" value={selectedSucursalId} onChange={(e) => {
+              setSelectedSucursalId(e.target.value);
+              setProductoSeleccionado(null);
+              setProductos([]);
+              setSearch('');
+            }}>
               {sucursales.map((sucursal) => (
                 <MenuItem key={sucursal.id} value={sucursal.id}>{sucursal.nombre}</MenuItem>
               ))}
@@ -184,7 +190,13 @@ export function MermasAjustesView() {
               setProductos([]);
             }}
             renderOption={(props, option) => (
-              <Box component="li" {...props}>
+              <Box component="li" {...props} sx={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+                <AvatarProductoTruper
+                  codigo={option.codigoProveedor || option.id}
+                  descripcion={option.descripcion}
+                  sx={{ width: 40, height: 40 }}
+                  hoverZoom
+                />
                 <Box sx={{ display: 'flex', justifyContent: 'space-between', width: '100%', gap: 2 }}>
                   <Box>
                     <Typography variant="body2" sx={{ fontWeight: 600 }}>
@@ -195,7 +207,7 @@ export function MermasAjustesView() {
                     </Typography>
                   </Box>
                   <Typography variant="body2" sx={{ fontWeight: 700 }}>
-                    Stock: {option.stock}
+                    Stock: {option.stock} {option.unidad || ''}
                   </Typography>
                 </Box>
               </Box>
@@ -212,54 +224,115 @@ export function MermasAjustesView() {
         </Box>
       </Paper>
 
-      <Paper elevation={0} sx={{ p: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider' }}>
-        <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', md: '1fr 1fr' } }}>
-          <TextField label="Producto" value={productoSeleccionado?.descripcion || ''} disabled fullWidth />
-          <TextField
-            label="Stock actual"
-            value={productoSeleccionado ? productoSeleccionado.stock : ''}
-            disabled
-            fullWidth
-          />
-
-          <TextField select label="Tipo de movimiento" value={tipoMovimiento} onChange={(e) => setTipoMovimiento(e.target.value as TipoMovimiento)}>
-            <MenuItem value="MERMA">Merma</MenuItem>
-            <MenuItem value="AJUSTE_SALIDA">Ajuste de salida</MenuItem>
-            <MenuItem value="AJUSTE_ENTRADA">Ajuste de entrada</MenuItem>
-          </TextField>
-
-          <TextField
-            label="Cantidad"
-            type="number"
-            value={cantidad}
-            onChange={(e) => setCantidad(e.target.value)}
-            error={Boolean(cantidad) && !cantidadValida}
-            helperText={
-              Boolean(cantidad) && !cantidadValida
-                ? 'Mayor a 0, máximo 3 decimales y no debe superar stock en salidas.'
-                : tipoMovimiento === 'AJUSTE_ENTRADA'
-                  ? 'Entrada por conteo físico o corrección autorizada.'
-                  : 'Salida de inventario por pérdida, daño o corrección.'
-            }
-            fullWidth
-            slotProps={{ htmlInput: { min: 0, step: '1', inputMode: 'decimal' } }}
-          />
-
-          <TextField
-            select
-            label="Motivo"
-            value={motivo}
-            onChange={(e) => setMotivo(e.target.value)}
-            fullWidth
-            sx={{ gridColumn: { md: '1 / span 2' } }}
+      <Paper elevation={0} sx={{ p: 2.25, borderRadius: 2, border: '1px solid', borderColor: 'divider' }}>
+        <Box
+          sx={{
+            display: 'grid',
+            gap: 2,
+            gridTemplateColumns: { xs: '1fr', md: 'minmax(220px, 260px) minmax(0, 1fr)' },
+            alignItems: 'start',
+          }}
+        >
+          <Box
+            sx={{
+              border: '1px solid',
+              borderColor: 'divider',
+              borderRadius: 2,
+              p: 2,
+              minHeight: 184,
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 1.5,
+              bgcolor: 'background.default',
+              gridColumn: { xs: '1 / -1', md: '1' },
+            }}
           >
-            {motivosSugeridos.map((item) => (
-              <MenuItem key={item} value={item}>{item}</MenuItem>
-            ))}
-          </TextField>
+            <AvatarProductoTruper
+              codigo={productoSeleccionado?.codigoProveedor || productoSeleccionado?.id || ''}
+              descripcion={productoSeleccionado?.descripcion || 'Producto'}
+              sx={{ width: 92, height: 92 }}
+              hoverZoom
+            />
+            <Box sx={{ textAlign: 'center' }}>
+              <Typography variant="body2" sx={{ fontWeight: 700 }}>
+                {productoSeleccionado?.descripcion || 'Sin producto seleccionado'}
+              </Typography>
+              <Typography variant="caption" color="text.secondary">
+                {productoSeleccionado
+                  ? `${productoSeleccionado.marca || 'Sin marca'}${productoSeleccionado.unidad ? ` · ${productoSeleccionado.unidad}` : ''}`
+                  : 'Selecciona un producto para ajustar inventario'}
+              </Typography>
+            </Box>
+          </Box>
+
+          <Box
+            sx={{
+              display: 'grid',
+              gap: 2,
+              gridTemplateColumns: { xs: '1fr', md: '1fr 1fr' },
+              alignItems: 'start',
+              '& .MuiTextField-root': {
+                minWidth: 0,
+              },
+            }}
+          >
+            <TextField
+              label="Stock actual"
+              value={
+                productoSeleccionado
+                  ? `${productoSeleccionado.stock} ${productoSeleccionado.unidad || ''}`.trim()
+                  : ''
+              }
+              disabled
+              fullWidth
+            />
+
+            <TextField
+              select
+              label="Tipo de movimiento"
+              value={tipoMovimiento}
+              onChange={(e) => setTipoMovimiento(e.target.value as TipoMovimiento)}
+              fullWidth
+            >
+              <MenuItem value="MERMA">Merma</MenuItem>
+              <MenuItem value="AJUSTE_SALIDA">Ajuste de salida</MenuItem>
+              <MenuItem value="AJUSTE_ENTRADA">Ajuste de entrada</MenuItem>
+            </TextField>
+
+            <TextField
+              label="Cantidad"
+              type="number"
+              value={cantidad}
+              onChange={(e) => setCantidad(e.target.value)}
+              error={Boolean(cantidad) && !cantidadValida}
+              helperText={
+                Boolean(cantidad) && !cantidadValida
+                  ? 'Mayor a 0, máximo 3 decimales y no debe superar stock en salidas.'
+                  : tipoMovimiento === 'AJUSTE_ENTRADA'
+                    ? 'Entrada por conteo físico o corrección autorizada.'
+                    : 'Salida de inventario por pérdida, daño o corrección.'
+              }
+              fullWidth
+              slotProps={{ htmlInput: { min: 0, step: '0.001', inputMode: 'decimal' } }}
+            />
+
+            <TextField
+              select
+              label="Motivo"
+              value={motivo}
+              onChange={(e) => setMotivo(e.target.value)}
+              fullWidth
+            >
+              {motivosSugeridos.map((item) => (
+                <MenuItem key={item} value={item}>{item}</MenuItem>
+              ))}
+            </TextField>
+          </Box>
         </Box>
 
-        <Box sx={{ display: 'flex', justifyContent: 'flex-end', mt: 2 }}>
+        <Box sx={{ display: 'flex', justifyContent: 'flex-end', mt: 2.5 }}>
           <AsyncButton
             variant="contained"
             startIcon={<AjusteIcon />}
@@ -267,6 +340,7 @@ export function MermasAjustesView() {
             disabled={!productoSeleccionado?.id || !cantidadValida || !motivo.trim()}
             loading={loading}
             loadingText="Registrando..."
+            sx={{ minWidth: 220 }}
           >
             Registrar Ajuste
           </AsyncButton>
