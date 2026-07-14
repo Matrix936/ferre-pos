@@ -16,7 +16,7 @@ import { ChevronRight } from "@mui/icons-material";
 import { Theme } from "@mui/material/styles";
 import { ReactNode, useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { NavLink } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { Role } from "../../auth/types";
 import { RoleGuard } from "../../auth/components/RoleGuard";
 import { useAuth } from "../../auth/context/AuthContext";
@@ -74,7 +74,7 @@ const navGroups: NavGroup[] = [
       { label: "Clientes", tooltip: "Clientes y crédito", to: "/clientes", icon: <IconifyIcon icon="solar:users-group-two-rounded-line-duotone" />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
       { label: "Compras", tooltip: "Compras y entradas", to: "/compras", icon: <IconifyIcon icon="solar:cart-4-line-duotone" />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
       { label: "Reabasto", tooltip: "Sugerencias y órdenes de compra", to: "/reabasto", icon: <IconifyIcon icon="solar:clipboard-list-line-duotone" />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
-      { label: "Apartados", tooltip: "Apartados y anticipos", to: "/apartados", icon: <IconifyIcon icon="solar:bookmark-square-line-duotone" />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
+
       { label: "Promociones", tooltip: "Promociones y descuentos", to: "/promociones", icon: <IconifyIcon icon="solar:tag-line-duotone" />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
     ],
   },
@@ -114,6 +114,8 @@ const navGroups: NavGroup[] = [
 export function Sidebar({ isOpen, onClose }: SidebarProps) {
   const { user } = useAuth();
   const { systemName, logo, logoAnimationEnabled } = useConfig();
+  const navigate = useNavigate();
+  const location = useLocation();
   const [isCajaAbierta, setIsCajaAbierta] = useState(false);
   const displayLogo = logo || logoDefecto;
   const currentRole = String(user?.role ?? "").trim().toUpperCase() as Role;
@@ -199,7 +201,7 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
         easing: theme.transitions.easing.easeInOut,
       }),
     },
-    "&.active": {
+    "&.Mui-selected": {
       bgcolor: (theme: Theme) => alpha(theme.palette.primary.main, theme.palette.mode === "dark" ? 0.22 : 0.1),
       color: "primary.main",
       "&::before": {
@@ -211,7 +213,7 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
         bgcolor: (theme: Theme) => alpha(theme.palette.primary.main, theme.palette.mode === "dark" ? 0.28 : 0.16),
       },
     },
-    "&:not(.active)": {
+    "&:not(.Mui-selected)": {
       color: "text.secondary",
       "& .MuiListItemIcon-root": { color: "text.secondary" },
       "&:hover": {
@@ -222,15 +224,28 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
     },
   };
 
+  const isItemActive = useCallback(
+    (to: string) => location.pathname === to,
+    [location.pathname],
+  );
+
+  const handleNavigate = useCallback(
+    (to: string) => {
+      if (location.pathname !== to) {
+        navigate(to);
+      }
+      onClose();
+    },
+    [location.pathname, navigate, onClose],
+  );
+
   const renderNavItem = (item: NavItem) => {
     const content = (
       <ListItem disablePadding key={item.to}>
         <Tooltip title={!isOpen ? item.tooltip || item.label : ""} placement="right" arrow>
           <ListItemButton
-            component={NavLink}
-            to={item.to}
-            end
-            onClick={onClose}
+            selected={isItemActive(item.to)}
+            onClick={() => handleNavigate(item.to)}
             sx={navItemSx}
           >
             <ListItemIcon>{item.icon}</ListItemIcon>
@@ -291,7 +306,22 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
           }),
         }}
       >
-        <NavLink to="/" end onClick={onClose} style={{ display: "flex", alignItems: "center", justifyContent: "center", textDecoration: "none" }}>
+        <Box
+          component="button"
+          type="button"
+          onClick={() => handleNavigate("/")}
+          sx={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            textDecoration: "none",
+            background: "transparent",
+            border: 0,
+            p: 0,
+            m: 0,
+            cursor: "pointer",
+          }}
+        >
           <Box
             component="img"
             src={displayLogo}
@@ -313,7 +343,7 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
               cursor: "pointer",
             }}
           />
-        </NavLink>
+        </Box>
       </Box>
 
       <Box
@@ -424,10 +454,8 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
         <Tooltip title={!isOpen ? (isCajaAbierta ? "Caja abierta - Ir a caja" : "Caja cerrada - Abrir caja") : ""} placement="right" arrow>
           <ListItem disablePadding>
             <ListItemButton
-              component={NavLink}
-              to="/caja"
-              end
-              onClick={onClose}
+              selected={isItemActive("/caja")}
+              onClick={() => handleNavigate("/caja")}
               sx={{
                 minHeight: 44,
                 borderRadius: "10px",
@@ -437,13 +465,13 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
                 justifyContent: isOpen ? "flex-start" : "center",
                 px: isOpen ? 1.5 : 1,
                 overflow: "hidden",
-                transition: (theme) => theme.transitions.create(["padding", "background-color", "border-color"], {
+                transition: (theme: Theme) => theme.transitions.create(["padding", "background-color", "border-color"], {
                   duration: 240,
                   easing: theme.transitions.easing.easeInOut,
                 }),
                 "&:hover": {
                   borderColor: isCajaAbierta ? "success.main" : "error.main",
-                  bgcolor: (theme) => alpha(isCajaAbierta ? theme.palette.success.main : theme.palette.error.main, 0.08),
+                  bgcolor: (theme: Theme) => alpha(isCajaAbierta ? theme.palette.success.main : theme.palette.error.main, 0.08),
                 },
               }}
             >

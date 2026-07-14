@@ -12,7 +12,9 @@ import {
   TextField,
   Typography,
 } from '@mui/material';
-import { BusinessTable } from '../../shared/components/BusinessTable';
+import { PaymentsOutlined } from '@mui/icons-material';
+import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
+import { EmptyState } from '../../shared/components/EmptyState';
 import { TablePager } from '../../shared/components/TablePager';
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
@@ -42,8 +44,10 @@ interface TurnosPage {
   total: number;
 }
 
-const formatMoney = (value: number | null | undefined) =>
-  value == null ? '-' : `$${Number(value).toFixed(2)}`;
+import { formatMoney } from '../../utils/money';
+
+const formatMoneyDisplay = (value: number | null | undefined) =>
+  value == null ? '-' : formatMoney(value);
 
 const formatDate = (value: string | null | undefined) => {
   if (!value) return '-';
@@ -199,6 +203,9 @@ export function TurnosView() {
       </Paper>
 
       <BusinessTable
+        showRowNumber
+        rowNumberPage={page}
+        rowNumberPageSize={pageSize}
         headers={[
           { label: 'Apertura' },
           { label: 'Cierre' },
@@ -211,13 +218,14 @@ export function TurnosView() {
           { label: 'Egresos', align: 'right' },
           { label: 'Esperado', align: 'right' },
           { label: 'Contado', align: 'right' },
-          { label: 'Diferencia', align: 'right' },
+          { label: 'Diferencia', align: 'center' },
         ]}
         minWidth={1080}
       >
         <TableBody>
-              {rows.map((turno) => (
+              {rows.map((turno, index) => (
                 <TableRow key={turno.id} hover>
+                  <RowNumberCell index={index} />
                   <TableCell>{formatDate(turno.fechaApertura)}</TableCell>
                   <TableCell>{formatDate(turno.fechaCierre)}</TableCell>
                   <TableCell>{turno.usuarioNombre}</TableCell>
@@ -231,14 +239,14 @@ export function TurnosView() {
                       sx={{ borderRadius: '6px', fontWeight: 700 }}
                     />
                   </TableCell>
-                  <TableCell align="right">{formatMoney(turno.montoInicial)}</TableCell>
-                  <TableCell align="right">{formatMoney(turno.ventasEfectivo)}</TableCell>
-                  <TableCell align="right">{formatMoney(turno.ingresos)}</TableCell>
-                  <TableCell align="right">{formatMoney(turno.egresos)}</TableCell>
-                  <TableCell align="right" sx={{ fontWeight: 700 }}>{formatMoney(turno.montoEsperado)}</TableCell>
-                  <TableCell align="right">{formatMoney(turno.montoFinalReal)}</TableCell>
+                  <TableCell align="right">{formatMoneyDisplay(turno.montoInicial)}</TableCell>
+                  <TableCell align="right">{formatMoneyDisplay(turno.ventasEfectivo)}</TableCell>
+                  <TableCell align="right">{formatMoneyDisplay(turno.ingresos)}</TableCell>
+                  <TableCell align="right">{formatMoneyDisplay(turno.egresos)}</TableCell>
+                  <TableCell align="right" sx={{ fontWeight: 700 }}>{formatMoneyDisplay(turno.montoEsperado)}</TableCell>
+                  <TableCell align="right">{formatMoneyDisplay(turno.montoFinalReal)}</TableCell>
                   <TableCell
-                    align="right"
+                    align="center"
                     sx={{
                       fontWeight: 800,
                       color:
@@ -249,20 +257,39 @@ export function TurnosView() {
                             : 'warning.main',
                     }}
                   >
-                    {turno.diferencia == null ? '-' : `${turno.diferencia >= 0 ? '+' : ''}${formatMoney(turno.diferencia)}`}
+                    {turno.diferencia == null ? (
+                      '-'
+                    ) : turno.diferencia === 0 ? (
+                      'Diferencia: $0.00'
+                    ) : turno.diferencia < 0 ? (
+                      `Faltante: ${formatMoneyDisplay(turno.diferencia)}`
+                    ) : (
+                      <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+                        <span>{`Sobrante: ${turno.diferencia >= 0 ? '+' : ''}${formatMoneyDisplay(turno.diferencia)}`}</span>
+                        {turno.montoEsperado < 0 && (
+                          <Typography
+                            variant="caption"
+                            color="text.secondary"
+                            sx={{ lineHeight: 1.2, whiteSpace: 'normal', textAlign: 'center', maxWidth: 'max-content', mt: 0.25 }}
+                          >
+                            La caja esperaba un déficit; el conteo confirma que no hay faltante.
+                          </Typography>
+                        )}
+                      </Box>
+                    )}
                   </TableCell>
                 </TableRow>
               ))}
               {!loading && rows.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={12} align="center" sx={{ py: 4, color: 'text.secondary' }}>
-                    No hay turnos para los filtros seleccionados.
+                  <TableCell colSpan={13} align="center">
+                    <EmptyState icon={<PaymentsOutlined />} title="No hay turnos para los filtros seleccionados." />
                   </TableCell>
                 </TableRow>
               )}
               {loading && (
                 <TableRow>
-                  <TableCell colSpan={12} align="center" sx={{ py: 4 }}>
+                  <TableCell colSpan={13} align="center" sx={{ py: 4 }}>
                     <CircularProgress size={24} />
                   </TableCell>
                 </TableRow>
@@ -285,7 +312,7 @@ export function TurnosView() {
             setPage(0);
           }}
           rowLabel="turnos"
-          summary={`Mostrando ${fromRow}-${toRow} de ${totalRows} turnos · Abiertos en página: ${resumen.abiertos} · Diferencia visible: ${formatMoney(resumen.diferencia)}`}
+          summary={`Mostrando ${fromRow}-${toRow} de ${totalRows} turnos · Abiertos en página: ${resumen.abiertos} · Diferencia visible: ${formatMoneyDisplay(resumen.diferencia)}`}
         />
     </Box>
   );

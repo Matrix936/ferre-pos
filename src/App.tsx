@@ -1,5 +1,5 @@
 import { lazy, Suspense } from "react";
-import { BrowserRouter, Routes, Route, Navigate, useLocation } from "react-router-dom";
+import { HashRouter, Routes, Route, Navigate, useLocation } from "react-router-dom";
 import { Box, CircularProgress, Typography } from "@mui/material";
 import { AuthProvider, useAuth } from "./auth/context/AuthContext";
 import { CatalogosProvider } from "./catalogos/context/CatalogosContext";
@@ -18,7 +18,7 @@ const HistorialVentasView = lazy(() => import("./ventas/components/HistorialVent
 const CajaView = lazy(() => import("./caja/components/Caja").then((module) => ({ default: module.CajaView })));
 const TurnosView = lazy(() => import("./caja/components/TurnosView").then((module) => ({ default: module.TurnosView })));
 const ClientesView = lazy(() => import("./clientes/components/Clientes").then((module) => ({ default: module.ClientesView })));
-const ApartadosView = lazy(() => import("./apartados/components/ApartadosView").then((module) => ({ default: module.ApartadosView })));
+
 const ReabastoView = lazy(() => import("./reabasto/components/ReabastoView").then((module) => ({ default: module.ReabastoView })));
 const AuditoriaView = lazy(() => import("./auditoria/components/AuditoriaView").then((module) => ({ default: module.AuditoriaView })));
 const NuevoTraspasoView = lazy(() => import("./traspasos/components/NuevoTraspaso").then((module) => ({ default: module.NuevoTraspasoView })));
@@ -52,150 +52,156 @@ function RouteFallback() {
 
 // Componente interno para manejar la lógica de rutas
 function Root() {
-  const { isAuthenticated } = useAuth();
+  const { isAuthenticated, isLoading } = useAuth();
   const location = useLocation();
+
+  if (isLoading) {
+    return (
+      <Box sx={{ minHeight: "100vh", display: "grid", placeItems: "center", bgcolor: "background.default" }}>
+        <RouteFallback />
+      </Box>
+    );
+  }
 
   if (!isAuthenticated) {
     return <LoginForm />;
   }
 
   return (
-    <DashboardLayout>
-      <AppErrorBoundary resetKey={location.pathname}>
-        <Suspense fallback={<RouteFallback />}>
-          <Routes>
-          <Route path="/" element={<DashboardView />} />
-          <Route path="/mi-perfil" element={<MiPerfilView />} />
-          <Route path="/ventas" element={<NuevaVenta />} />
-          <Route path="/ventas/historial" element={<HistorialVentasView />} />
-          <Route path="/caja" element={<CajaView />} />
-          <Route path="/turnos" element={
-            <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
-              <TurnosView />
-            </RoleGuard>
-          } />
-          <Route path="/clientes" element={
-            <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
-              <ClientesView />
-            </RoleGuard>
-          } />
-          <Route path="/apartados" element={
-            <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
-              <ApartadosView />
-            </RoleGuard>
-          } />
-          <Route path="/reabasto" element={
-            <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
-              <ReabastoView />
-            </RoleGuard>
-          } />
-          <Route path="/traspasos" element={
-            <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
-              <NuevoTraspasoView />
-            </RoleGuard>
-          } />
-          <Route path="/inventario" element={
-            <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
-              <InventarioView />
-            </RoleGuard>
-          } />
-          <Route path="/productos" element={
-            <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
-              <ProductosView />
-            </RoleGuard>
-          } />
-          <Route path="/promociones" element={
-            <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
-              <PromocionesView />
-            </RoleGuard>
-          } />
-          <Route path="/indicadores/rentabilidad" element={
-            <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
-              <RentabilidadView />
-            </RoleGuard>
-          } />
-          <Route path="/indicadores/ventas" element={
-            <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
-              <IndicadorVentasView />
-            </RoleGuard>
-          } />
-          <Route path="/indicadores/inventario" element={
-            <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
-              <IndicadorInventarioView />
-            </RoleGuard>
-          } />
-          <Route path="/indicadores/financiero" element={
-            <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
-              <IndicadorFinancieroView />
-            </RoleGuard>
-          } />
-          <Route path="/proyectos" element={<Navigate to="/" replace />} />
-          <Route path="/inventario/consolidado" element={
-            <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
-              <InventarioConsolidadoView />
-            </RoleGuard>
-          } />
-          <Route path="/inventario/mermas" element={
-            <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
-              <MermasAjustesView />
-            </RoleGuard>
-          } />
-          <Route path="/proveedores" element={
-            <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
-              <ProveedoresView />
-            </RoleGuard>
-          } />
-          <Route path="/marcas" element={
-            <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
-              <MarcasView />
-            </RoleGuard>
-          } />
-          <Route path="/categorias" element={
-            <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
-              <CategoriasView />
-            </RoleGuard>
-          } />
-          <Route path="/unidades" element={
-            <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
-              <UnidadesView />
-            </RoleGuard>
-          } />
-          <Route path="/compras" element={
-            <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
-              <NuevaCompra />
-            </RoleGuard>
-          } />
-          <Route path="/sucursales" element={
-            <RoleGuard allowedRoles={["SUPERADMIN"]}>
-              <SucursalesView />
-            </RoleGuard>
-          } />
-          <Route path="/usuarios" element={
-            <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
-              <UsuariosView />
-            </RoleGuard>
-          } />
-          <Route path="/auditoria" element={
-            <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
-              <AuditoriaView />
-            </RoleGuard>
-          } />
-          <Route path="/configuracion" element={
-            <RoleGuard allowedRoles={["SUPERADMIN"]}>
-              <ConfiguracionView />
-            </RoleGuard>
-          } />
-          <Route path="*" element={<Navigate to="/" replace />} />
-          </Routes>
-        </Suspense>
-      </AppErrorBoundary>
-    </DashboardLayout>
+    <AppErrorBoundary resetKey={location.pathname}>
+      <DashboardLayout>
+        <AppErrorBoundary resetKey={location.pathname}>
+          <Suspense fallback={<RouteFallback />}>
+            <Routes>
+            <Route path="/" element={<DashboardView />} />
+            <Route path="/mi-perfil" element={<MiPerfilView />} />
+            <Route path="/ventas" element={<NuevaVenta />} />
+            <Route path="/ventas/historial" element={<HistorialVentasView />} />
+            <Route path="/caja" element={<CajaView />} />
+            <Route path="/turnos" element={
+              <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
+                <TurnosView />
+              </RoleGuard>
+            } />
+            <Route path="/clientes" element={
+              <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
+                <ClientesView />
+              </RoleGuard>
+            } />
+
+            <Route path="/reabasto" element={
+              <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
+                <ReabastoView />
+              </RoleGuard>
+            } />
+            <Route path="/traspasos" element={
+              <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
+                <NuevoTraspasoView />
+              </RoleGuard>
+            } />
+            <Route path="/inventario" element={
+              <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
+                <InventarioView />
+              </RoleGuard>
+            } />
+            <Route path="/productos" element={
+              <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
+                <ProductosView />
+              </RoleGuard>
+            } />
+            <Route path="/promociones" element={
+              <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
+                <PromocionesView />
+              </RoleGuard>
+            } />
+            <Route path="/indicadores/rentabilidad" element={
+              <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
+                <RentabilidadView />
+              </RoleGuard>
+            } />
+            <Route path="/indicadores/ventas" element={
+              <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
+                <IndicadorVentasView />
+              </RoleGuard>
+            } />
+            <Route path="/indicadores/inventario" element={
+              <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
+                <IndicadorInventarioView />
+              </RoleGuard>
+            } />
+            <Route path="/indicadores/financiero" element={
+              <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
+                <IndicadorFinancieroView />
+              </RoleGuard>
+            } />
+            <Route path="/proyectos" element={<Navigate to="/" replace />} />
+            <Route path="/inventario/consolidado" element={
+              <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
+                <InventarioConsolidadoView />
+              </RoleGuard>
+            } />
+            <Route path="/inventario/mermas" element={
+              <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
+                <MermasAjustesView />
+              </RoleGuard>
+            } />
+            <Route path="/proveedores" element={
+              <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
+                <ProveedoresView />
+              </RoleGuard>
+            } />
+            <Route path="/marcas" element={
+              <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
+                <MarcasView />
+              </RoleGuard>
+            } />
+            <Route path="/categorias" element={
+              <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
+                <CategoriasView />
+              </RoleGuard>
+            } />
+            <Route path="/unidades" element={
+              <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
+                <UnidadesView />
+              </RoleGuard>
+            } />
+            <Route path="/compras" element={
+              <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
+                <NuevaCompra />
+              </RoleGuard>
+            } />
+            <Route path="/sucursales" element={
+              <RoleGuard allowedRoles={["SUPERADMIN"]}>
+                <SucursalesView />
+              </RoleGuard>
+            } />
+            <Route path="/usuarios" element={
+              <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
+                <UsuariosView />
+              </RoleGuard>
+            } />
+            <Route path="/auditoria" element={
+              <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
+                <AuditoriaView />
+              </RoleGuard>
+            } />
+            <Route path="/configuracion" element={
+              <RoleGuard allowedRoles={["SUPERADMIN"]}>
+                <ConfiguracionView />
+              </RoleGuard>
+            } />
+            <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
+          </Suspense>
+        </AppErrorBoundary>
+      </DashboardLayout>
+    </AppErrorBoundary>
   );
 }
 
 export default function App() {
   return (
-    <BrowserRouter>
+    <HashRouter>
       <ConfigProvider>
         <AuthProvider>
           <FeedbackProvider>
@@ -207,6 +213,6 @@ export default function App() {
           </FeedbackProvider>
         </AuthProvider>
       </ConfigProvider>
-    </BrowserRouter>
+    </HashRouter>
   );
 }

@@ -1,0 +1,7 @@
+C:\Users\freea\Proyectos\ferre-pos\target/check-dbcrypto-stable\debug\deps\dtoa_short-e1ee3862bea0792b.d: C:\Users\freea\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\dtoa-short-0.3.5\src\lib.rs
+
+C:\Users\freea\Proyectos\ferre-pos\target/check-dbcrypto-stable\debug\deps\libdtoa_short-e1ee3862bea0792b.rlib: C:\Users\freea\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\dtoa-short-0.3.5\src\lib.rs
+
+C:\Users\freea\Proyectos\ferre-pos\target/check-dbcrypto-stable\debug\deps\libdtoa_short-e1ee3862bea0792b.rmeta: C:\Users\freea\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\dtoa-short-0.3.5\src\lib.rs
+
+C:\Users\freea\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\dtoa-short-0.3.5\src\lib.rs:

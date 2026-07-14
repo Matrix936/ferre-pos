@@ -5,7 +5,7 @@ import DownloadIcon from '@mui/icons-material/Download';
 import { useAuth } from '../../auth/context/AuthContext';
 import { IndicadorFiltro, IndicadorFiltros, IndicadorLoadingBanner, IndicadorPage, MetricCard, MetricGrid, emptyIndicadorFiltro, money, numberText, toBackendFiltro } from './IndicadoresCommon';
 import { SimpleDonutChart } from '../../shared/components/LazySimpleCharts';
-import { BusinessTable } from '../../shared/components/BusinessTable';
+import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
 import { TablePager } from '../../shared/components/TablePager';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { downloadCsv } from '../../shared/utils/csv';
@@ -113,6 +113,7 @@ export function IndicadorInventarioView() {
         </Button>
       </Box>
       <BusinessTable
+        showRowNumber rowNumberPage={pager.page} rowNumberPageSize={pager.pageSize}
         headers={[
           { label: 'Producto' },
           { label: 'Marca' },
@@ -122,8 +123,9 @@ export function IndicadorInventarioView() {
         ]}
       >
         <TableBody>
-              {pager.paginatedRows.map((item) => (
+              {pager.paginatedRows.map((item, index) => (
                 <TableRow key={`${item.productoId}-${item.sucursalNombre}`} hover>
+                  <RowNumberCell index={index} />
                   <TableCell>
                     <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.25, minWidth: 0 }}>
                       <AvatarProductoTruper

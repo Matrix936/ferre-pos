@@ -23,14 +23,17 @@ import {
   Add as AddIcon,
   Delete as DeleteIcon,
   Edit as EditIcon,
+  AssignmentOutlined,
   Save as SaveIcon,
 } from '@mui/icons-material';
 import { AsyncButton } from '../../shared/components/AsyncButton';
-import { BusinessTable } from '../../shared/components/BusinessTable';
+import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
+import { EmptyState } from '../../shared/components/EmptyState';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
 import { useDirty } from '../../shared/hooks/useDirty';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useConfirm } from '../../shared/context/ConfirmContext';
+import { formatMoney, parseMoneyInput } from '../../utils/money';
 
 interface PresupuestoObra {
   id: string;
@@ -66,7 +69,7 @@ const categorias = [
   { value: 'OTROS', label: 'Otros' },
 ];
 
-const fmt = (v: number) => `$${v.toFixed(2)}`;
+const fmt = (v: number) => formatMoney(v);
 
 interface Props {
   open: boolean;
@@ -145,7 +148,7 @@ export function ProyectoRentabilidadView({ open, onClose, proyectoId, proyectoNo
         proyectoId,
         concepto: concepto.trim(),
         categoria: categoria || 'MATERIALES',
-        montoPresupuestado: parseFloat(montoPresupuestado) || 0,
+        montoPresupuestado: parseMoneyInput(montoPresupuestado),
       };
       if (editPartidaMode) {
         await invoke('update_presupuesto_obra', { id: currentPartidaId, input: { ...input, id: currentPartidaId } });
@@ -268,6 +271,7 @@ export function ProyectoRentabilidadView({ open, onClose, proyectoId, proyectoNo
             </Box>
 
             <BusinessTable
+              showRowNumber
               headers={[
                 { label: 'Concepto' },
                 { label: 'Categoría' },
@@ -281,11 +285,12 @@ export function ProyectoRentabilidadView({ open, onClose, proyectoId, proyectoNo
               <TableBody>
                   {partidas.length === 0 ? (
                     <TableRow>
-                      <TableCell colSpan={6} align="center">Sin partidas registradas</TableCell>
+                      <TableCell colSpan={7} align="center"><EmptyState icon={<AssignmentOutlined />} title="Sin partidas registradas" /></TableCell>
                     </TableRow>
                   ) : (
-                    partidas.map((p) => (
+                    partidas.map((p, index) => (
                       <TableRow key={p.id} hover>
+                        <RowNumberCell index={index} />
                         <TableCell>{p.concepto}</TableCell>
                         <TableCell>
                           <Chip label={categorias.find((c) => c.value === p.categoria)?.label ?? p.categoria} size="small" variant="outlined" />
@@ -311,6 +316,7 @@ export function ProyectoRentabilidadView({ open, onClose, proyectoId, proyectoNo
 
             <Typography variant="subtitle1" sx={{ fontWeight: 600, mb: 1 }}>Resumen por categoría</Typography>
             <BusinessTable
+              showRowNumber
               headers={[
                 { label: 'Categoría' },
                 { label: 'Presupuestado', align: 'right' },
@@ -319,8 +325,9 @@ export function ProyectoRentabilidadView({ open, onClose, proyectoId, proyectoNo
               ]}
             >
               <TableBody>
-                  {Array.from(partidasPorCategoria.entries()).map(([cat, vals]) => (
+                  {Array.from(partidasPorCategoria.entries()).map(([cat, vals], index) => (
                     <TableRow key={cat}>
+                      <RowNumberCell index={index} />
                       <TableCell>
                         <Chip label={categorias.find((c) => c.value === cat)?.label ?? cat} size="small" variant="outlined" />
                       </TableCell>

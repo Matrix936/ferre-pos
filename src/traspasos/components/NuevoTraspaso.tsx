@@ -14,13 +14,14 @@ import {
   TextField,
   Typography,
 } from '@mui/material';
-import { Delete as DeleteIcon, LocalShipping as TraspasoIcon } from '@mui/icons-material';
+import { Delete as DeleteIcon, LocalShipping as TraspasoIcon, SwapHorizOutlined } from '@mui/icons-material';
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { ProductoInventario } from '../../inventario/types';
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
-import { BusinessTable } from '../../shared/components/BusinessTable';
+import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
+import { EmptyState } from '../../shared/components/EmptyState';
 import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 import { TablePager } from '../../shared/components/TablePager';
 import { useDebouncedValue } from '../../shared/hooks/useDebouncedValue';
@@ -371,8 +372,10 @@ export function NuevoTraspasoView() {
               setSearch('');
               setProductosBusqueda([]);
             }}
-            renderOption={(props, option) => (
-              <Box component="li" {...props} sx={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+            renderOption={(props, option) => {
+              const { key, ...boxProps } = props;
+              return (
+                <Box component="li" key={key} {...boxProps} sx={{ display: 'flex', alignItems: 'center', gap: 2 }}>
                 <AvatarProductoTruper
                   codigo={option.codigoProveedor || option.id}
                   descripcion={option.descripcion}
@@ -393,8 +396,9 @@ export function NuevoTraspasoView() {
                   </Typography>
                 </Box>
               </Box>
-            )}
-            renderInput={(params) => (
+            );
+          }}
+          renderInput={(params) => (
               <TextField {...params} label="Buscar producto por descripción, código o clave" fullWidth />
             )}
           />
@@ -402,6 +406,9 @@ export function NuevoTraspasoView() {
       </Paper>
 
       <BusinessTable
+        showRowNumber
+        rowNumberPage={detallePager.page}
+        rowNumberPageSize={detallePager.pageSize}
         headers={[
           { label: '', width: 64, sx: { p: 1 } },
           { label: 'Descripción' },
@@ -412,7 +419,7 @@ export function NuevoTraspasoView() {
         ]}
       >
         <TableBody>
-              {detallePager.paginatedRows.map((row) => {
+              {detallePager.paginatedRows.map((row, index) => {
                 const cantidad = Number(row.cantidad || 0);
                 const invalidFormat = Boolean(row.cantidad) && !QUANTITY_PATTERN.test(row.cantidad.trim());
                 const nonPositive = Boolean(row.cantidad) && cantidad <= 0;
@@ -428,6 +435,7 @@ export function NuevoTraspasoView() {
                       },
                     }}
                   >
+                    <RowNumberCell index={index} />
                     <TableCell sx={{ p: 1 }}>
                       <AvatarProductoTruper
                         codigo={row.codigoProveedor || row.productoId}
@@ -475,8 +483,8 @@ export function NuevoTraspasoView() {
               })}
               {detalle.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={6} align="center" sx={{ py: 4, color: 'text.secondary' }}>
-                    Agrega productos para preparar el traspaso.
+                  <TableCell colSpan={7} align="center">
+                    <EmptyState icon={<SwapHorizOutlined />} title="Agrega productos para preparar el traspaso." />
                   </TableCell>
                 </TableRow>
               )}
@@ -536,6 +544,9 @@ export function NuevoTraspasoView() {
         </Stack>
 
         <BusinessTable
+          showRowNumber
+          rowNumberPage={pendientesPage}
+          rowNumberPageSize={pendientesPageSize}
           headers={[
             { label: 'Folio' },
             { label: 'Origen' },
@@ -547,10 +558,11 @@ export function NuevoTraspasoView() {
           ]}
         >
           <TableBody>
-              {historial.map((traspaso) => {
+              {historial.map((traspaso, index) => {
                 const canReceive = user?.role === 'SUPERADMIN' || user?.sucursalId === traspaso.sucursalDestinoId;
                 return (
                   <TableRow key={traspaso.id} hover>
+                    <RowNumberCell index={index} />
                     <TableCell>{traspaso.id.slice(0, 8)}</TableCell>
                     <TableCell>{traspaso.sucursalOrigenNombre}</TableCell>
                     <TableCell>{traspaso.sucursalDestinoNombre}</TableCell>
@@ -576,8 +588,8 @@ export function NuevoTraspasoView() {
               })}
               {historial.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={7} align="center" sx={{ py: 3, color: 'text.secondary' }}>
-                    No hay traspasos pendientes.
+                  <TableCell colSpan={8} align="center">
+                    <EmptyState icon={<SwapHorizOutlined />} title="No hay traspasos pendientes." />
                   </TableCell>
                 </TableRow>
               )}

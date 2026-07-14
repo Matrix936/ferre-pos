@@ -3,6 +3,7 @@ export interface PromocionAplicadaPreview {
   nombre: string;
   tipoDescuento: string;
   valor: number;
+  permitePerdida?: boolean;
 }
 
 export interface ProductoInventario {
@@ -60,6 +61,7 @@ export interface ProductoInventario {
   precioMayoreo?: number;
   precioMedioMayoreo?: number;
   precioMinimoVenta?: number;
+  permitePerdida?: boolean;
 }
 
 export interface ProductoPayload {
@@ -79,9 +81,16 @@ export interface ProductoPayload {
   precioVenta: number;
   satClaveProdServ: string;
   satClaveUnidad: string;
+  precioBase?: number;
+  precioMinimoVenta?: number;
+  precioPublicoConIva?: number;
   precioMedioMayoreoConIva?: number;
   precioMayoreoConIva?: number;
   precioDistribuidorConIva?: number;
+  precioPublicoSinIva?: number;
+  precioMedioMayoreoSinIva?: number;
+  precioMayoreoSinIva?: number;
+  precioDistribuidorSinIva?: number;
   mayoreoApartir?: number;
   cajaInner?: number;
   cajaMaster?: number;
@@ -98,6 +107,8 @@ export interface ProductoPayload {
   pesoKg?: number;
   volumenCm3?: number;
   margenMercado?: string;
+  familiaCodigo?: string;
+  familiaDescripcion?: string;
 }
 export type ProductoCatalogo = ProductoPayload;
 
@@ -155,6 +166,7 @@ export interface CompraDetallePayload {
   productoId: string;
   cantidad: number;
   precioCostoPactado: number;
+  subtotalPactado?: number;
   tieneCaducidad?: boolean;
   ultimaFechaIngreso?: string | null;
   fechaCaducidad?: string | null;
@@ -181,6 +193,7 @@ export interface VentaDetallePayload {
   tipoPrecioVendido?: string;
   precioOriginal?: number;
   descuentoAplicado?: number;
+  origenPrecioBase?: string;
 }
 
 export interface RegistrarVentaPayload {

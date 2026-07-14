@@ -14,6 +14,7 @@ import {
   Divider,
   FormControlLabel,
   LinearProgress,
+  MenuItem,
   Paper,
   Tab,
   Tabs,
@@ -23,10 +24,11 @@ import {
   TextField,
   Typography,
 } from '@mui/material';
-import { Add as AddIcon, Edit as EditIcon, Save as SaveIcon } from '@mui/icons-material';
+import { Add as AddIcon, Edit as EditIcon, Inventory2Outlined, Save as SaveIcon } from '@mui/icons-material';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { ProductoCatalogo } from '../../inventario/types';
 import { AsyncButton } from '../../shared/components/AsyncButton';
+import { EmptyState } from '../../shared/components/EmptyState';
 import { TablePager } from '../../shared/components/TablePager';
 import { TableActions } from '../../shared/components/TableActions';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
@@ -35,7 +37,7 @@ import { useDebouncedValue } from '../../shared/hooks/useDebouncedValue';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useConfirm } from '../../shared/context/ConfirmContext';
 import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
-import { BusinessTable } from '../../shared/components/BusinessTable';
+import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
 import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 
 
@@ -57,6 +59,12 @@ const filterByText = <T,>(items: T[], inputValue: string, getText: (item: T) => 
     .slice(0, 20);
 };
 
+const stripIncludedIva = (value: number) => {
+  const numeric = Number(value || 0);
+  if (!Number.isFinite(numeric) || numeric <= 0) return 0;
+  return Number((numeric / 1.16).toFixed(2));
+};
+
 const emptyProduct = (): ProductoCatalogo => ({
   id: crypto.randomUUID(),
   codigoBarras: '',
@@ -72,11 +80,18 @@ const emptyProduct = (): ProductoCatalogo => ({
   unidadId: '',
   precioCosto: 0,
   precioVenta: 0,
+  precioBase: 0,
+  precioMinimoVenta: 0,
+  precioPublicoConIva: 0,
   satClaveProdServ: '',
   satClaveUnidad: '',
   precioMedioMayoreoConIva: 0,
   precioMayoreoConIva: 0,
   precioDistribuidorConIva: 0,
+  precioPublicoSinIva: 0,
+  precioMedioMayoreoSinIva: 0,
+  precioMayoreoSinIva: 0,
+  precioDistribuidorSinIva: 0,
   mayoreoApartir: 0,
   cajaInner: 0,
   cajaMaster: 0,
@@ -89,12 +104,19 @@ const emptyProduct = (): ProductoCatalogo => ({
   unidadCompra: '',
   unidadVenta: '',
   factorConversion: 1,
+  margenMercado: '0',
+  esAltaRotacion: false,
+  pesoKg: 0,
+  volumenCm3: 0,
+  familiaCodigo: '',
+  familiaDescripcion: '',
 });
 
 export function ProductosView() {
   const { proveedores, marcas, categorias, unidades } = useCatalogos();
   const [productos, setProductos] = useState<ProductoCatalogo[]>([]);
   const [search, setSearch] = useState('');
+  const [catalogStatus, setCatalogStatus] = useState<'TODOS' | 'ACTIVOS' | 'FUERA'>('TODOS');
   const [open, setOpen] = useState(false);
   const [editMode, setEditMode] = useState(false);
   const [producto, setProducto] = useState<ProductoCatalogo>(emptyProduct);
@@ -120,6 +142,7 @@ export function ProductosView() {
     try {
       const data = await invoke<ProductoCatalogoPage>('get_productos_catalogo_page', {
         query: debouncedSearch.trim(),
+        catalogStatus,
         page,
         pageSize,
       });
@@ -133,7 +156,7 @@ export function ProductosView() {
 
   useEffect(() => {
     setPage(0);
-  }, [debouncedSearch]);
+  }, [debouncedSearch, catalogStatus]);
 
   useEffect(() => {
     let active = true;
@@ -146,7 +169,7 @@ export function ProductosView() {
     return () => {
       active = false;
     };
-  }, [debouncedSearch, page, pageSize]);
+  }, [debouncedSearch, catalogStatus, page, pageSize]);
 
   const totalPages = Math.max(1, Math.ceil(totalRows / pageSize));
   const fromRow = totalRows === 0 ? 0 : page * pageSize + 1;
@@ -246,6 +269,11 @@ export function ProductosView() {
       setWarning('Captura al menos un Precio mayoreo. "Mayoreo a partir de" solo define la cantidad mínima, no el precio especial.');
       return;
     }
+    if (Number(producto.precioVenta || 0) <= 0) {
+      setProductoTab(1);
+      setWarning('Captura un Precio público (con IVA) mayor a cero para dejar listo el catálogo maestro.');
+      return;
+    }
     const confirmed = await confirmAction({
       title: editMode ? 'Actualizar producto' : 'Crear producto',
       message: `¿Confirmas ${editMode ? 'actualizar' : 'crear'} el producto "${producto.descripcion.trim()}"?`,
@@ -259,6 +287,12 @@ export function ProductosView() {
       const factorConversion = usaUnidadVentaAlterna
         ? Number(producto.factorConversion || 1)
         : 1;
+      const precioCosto = Number(producto.precioCosto || 0);
+      const precioVenta = Number(producto.precioVenta || 0);
+      const precioPublicoConIva = Number(producto.precioPublicoConIva || precioVenta || 0);
+      const precioMedioMayoreoConIva = Number(producto.precioMedioMayoreoConIva || 0);
+      const precioMayoreoConIva = Number(producto.precioMayoreoConIva || 0);
+      const precioDistribuidorConIva = Number(producto.precioDistribuidorConIva || 0);
       const payload = {
         ...producto,
         codigoBarras: producto.codigoBarras.trim(),
@@ -277,9 +311,19 @@ export function ProductosView() {
         factorConversion,
         satClaveProdServ: producto.satClaveProdServ.trim().toUpperCase(),
         satClaveUnidad: (satClaveUnidadDerivada || 'H87').trim().toUpperCase(),
-        precioMedioMayoreoConIva: Number(producto.precioMedioMayoreoConIva || 0),
-        precioMayoreoConIva: Number(producto.precioMayoreoConIva || 0),
-        precioDistribuidorConIva: Number(producto.precioDistribuidorConIva || 0),
+        precioCosto,
+        costoPromedio: precioCosto > 0 ? precioCosto : 0,
+        precioVenta,
+        precioBase: Number(producto.precioBase || precioPublicoConIva || precioVenta || 0),
+        precioMinimoVenta: Number(producto.precioMinimoVenta || 0),
+        precioPublicoConIva,
+        precioMedioMayoreoConIva,
+        precioMayoreoConIva,
+        precioDistribuidorConIva,
+        precioPublicoSinIva: stripIncludedIva(precioPublicoConIva),
+        precioMedioMayoreoSinIva: stripIncludedIva(precioMedioMayoreoConIva),
+        precioMayoreoSinIva: stripIncludedIva(precioMayoreoConIva),
+        precioDistribuidorSinIva: stripIncludedIva(precioDistribuidorConIva),
         mayoreoApartir: Number(producto.mayoreoApartir || 0),
         cajaInner: Number(producto.cajaInner || 0),
         cajaMaster: Number(producto.cajaMaster || 0),
@@ -289,8 +333,12 @@ export function ProductosView() {
         requiereTrazabilidad: Boolean(producto.requiereTrazabilidad),
         caducidad: producto.caducidad || null,
         descripcionCatalogo: producto.descripcionCatalogo?.trim() ?? '',
-        precioCosto: 0,
-        precioVenta: 0,
+        margenMercado: String(producto.margenMercado ?? '0').trim(),
+        esAltaRotacion: Boolean(producto.esAltaRotacion),
+        pesoKg: Number(producto.pesoKg || 0),
+        volumenCm3: Number(producto.volumenCm3 || 0),
+        familiaCodigo: producto.familiaCodigo?.trim() ?? '',
+        familiaDescripcion: producto.familiaDescripcion?.trim() ?? '',
       };
       if (editMode) {
         await invoke('update_producto_catalogo', { productoId: producto.id, producto: payload });
@@ -316,6 +364,7 @@ export function ProductosView() {
     !producto.categoriaId.trim() ||
     !producto.unidadId.trim() ||
     !producto.satClaveProdServ.trim() ||
+    Number(producto.precioVenta || 0) <= 0 ||
     (editMode && !hasChanges);
 
   const closeProductoDialog = () => {
@@ -359,6 +408,19 @@ export function ProductosView() {
               fullWidth
             />
           </Box>
+          <Box sx={{ width: { xs: '100%', sm: 220 } }}>
+            <TextField
+              select
+              label="Estado de catálogo"
+              value={catalogStatus}
+              onChange={(event) => setCatalogStatus(event.target.value as 'TODOS' | 'ACTIVOS' | 'FUERA')}
+              fullWidth
+            >
+              <MenuItem value="TODOS">Todos</MenuItem>
+              <MenuItem value="ACTIVOS">En catálogo</MenuItem>
+              <MenuItem value="FUERA">Fuera de catálogo</MenuItem>
+            </TextField>
+          </Box>
           <Box
             sx={{
               display: 'flex',
@@ -387,6 +449,7 @@ export function ProductosView() {
                   item.aGranel ? 'Granel' : '',
                   item.requiereTrazabilidad ? 'Trazable' : '',
                   item.ventasNegativas ? 'Venta sin existencia' : '',
+                  item.noEnCatalogo ? 'Fuera de catálogo' : '',
                 ].filter(Boolean).join(', ') || '-',
                 satProducto: item.satClaveProdServ,
                 satUnidad: item.satClaveUnidad,
@@ -407,6 +470,9 @@ export function ProductosView() {
 
       {loadingRows && <LinearProgress />}
       <BusinessTable
+        showRowNumber
+        rowNumberPage={page}
+        rowNumberPageSize={pageSize}
         headers={[
           { label: 'Foto' },
           { label: 'Código proveedor' },
@@ -425,7 +491,7 @@ export function ProductosView() {
         minWidth={900}
       >
         <TableBody>
-              {productos.map((item) => (
+              {productos.map((item, index) => (
                 <TableRow
                   key={item.id}
                   hover
@@ -436,6 +502,7 @@ export function ProductosView() {
                     },
                   }}
                 >
+                  <RowNumberCell index={index} />
                   <TableCell align="center" sx={{ p: 1 }}>
                     <AvatarProductoTruper codigo={item.codigoProveedor} descripcion={item.descripcion} hoverZoom />
                   </TableCell>
@@ -479,10 +546,14 @@ export function ProductosView() {
                       {item.ventasNegativas && (
                         <Chip size="small" variant="outlined" color="warning" label="Sin existencia" sx={{ height: 22, borderRadius: 1 }} />
                       )}
+                      {item.noEnCatalogo && (
+                        <Chip size="small" variant="outlined" color="default" label="Fuera de catálogo" sx={{ height: 22, borderRadius: 1 }} />
+                      )}
                       {Number(item.mayoreoApartir || 0) <= 0 &&
                         !item.aGranel &&
                         !item.requiereTrazabilidad &&
-                        !item.ventasNegativas && (
+                        !item.ventasNegativas &&
+                        !item.noEnCatalogo && (
                           <Typography variant="body2" color="text.secondary" sx={{ width: '100%', textAlign: 'center' }}>-</Typography>
                         )}
                     </Box>
@@ -502,8 +573,8 @@ export function ProductosView() {
               ))}
               {!loadingRows && productos.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={13} align="center" sx={{ py: 4, color: 'text.secondary' }}>
-                    No hay productos registrados.
+                  <TableCell colSpan={14} align="center">
+                    <EmptyState icon={<Inventory2Outlined />} title="No hay productos registrados." />
                   </TableCell>
                 </TableRow>
               )}
@@ -537,6 +608,7 @@ export function ProductosView() {
             sx={{ minHeight: 42, borderBottom: '1px solid', borderColor: 'divider' }}
           >
             <Tab label="Datos generales" sx={{ minHeight: 42, textTransform: 'none', fontWeight: 700 }} />
+            <Tab label="Precios y ficha" sx={{ minHeight: 42, textTransform: 'none', fontWeight: 700 }} />
             <Tab label="Comercial" sx={{ minHeight: 42, textTransform: 'none', fontWeight: 700 }} />
           </Tabs>
 
@@ -601,6 +673,7 @@ export function ProductosView() {
                   placeholder="Busca por nombre"
                   helperText="Escribe al menos 2 letras para buscar coincidencias"
                   fullWidth
+                  required
                 />
               )}
             />
@@ -632,6 +705,7 @@ export function ProductosView() {
                   placeholder="Busca por nombre"
                   helperText="Escribe al menos 2 letras para buscar coincidencias"
                   fullWidth
+                  required
                 />
               )}
             />
@@ -675,6 +749,7 @@ export function ProductosView() {
                   placeholder="Busca por nombre o clave SAT"
                   helperText="Esta es la unidad real en la que descuenta el inventario."
                   fullWidth
+                  required
                 />
               )}
             />
@@ -738,6 +813,30 @@ export function ProductosView() {
           </ProductoTabPanel>
 
           <ProductoTabPanel value={productoTab} index={1}>
+            <TextField
+              label="Costo base (sin IVA)"
+              type="number"
+              value={producto.precioCosto ?? 0}
+              onChange={(e) => update('precioCosto', Number(e.target.value || 0))}
+              slotProps={{ htmlInput: { min: 0, step: '0.01' } }}
+            />
+            <TextField
+              label="Precio público (con IVA)"
+              type="number"
+              value={producto.precioVenta ?? 0}
+              onChange={(e) => update('precioVenta', Number(e.target.value || 0))}
+              required
+              helperText="Este será el precio general que heredarán las sucursales por defecto."
+              slotProps={{ htmlInput: { min: 0, step: '0.01' } }}
+            />
+            <TextField
+              label="Precio mínimo de venta"
+              type="number"
+              value={producto.precioMinimoVenta ?? 0}
+              onChange={(e) => update('precioMinimoVenta', Number(e.target.value || 0))}
+              helperText="Candado comercial mínimo para descuentos y promociones."
+              slotProps={{ htmlInput: { min: 0, step: '0.01' } }}
+            />
             <Alert severity="info" sx={{ gridColumn: { xs: 'auto', md: '1 / -1' } }}>
               Captura la cantidad mínima y al menos un precio de mayoreo. El Punto de Venta aplicará el primer precio de mayoreo menor al precio de venta de la sucursal.
             </Alert>
@@ -750,42 +849,67 @@ export function ProductosView() {
               slotProps={{ htmlInput: { min: 0, step: '1' } }}
             />
             <TextField
-              label="Piezas por caja interna"
-              type="number"
-              value={producto.cajaInner ?? 0}
-              onChange={(e) => update('cajaInner', Number(e.target.value || 0))}
-              helperText="Dato de importación (caja)"
-              slotProps={{ htmlInput: { min: 0, step: '1', readOnly: false } }}
-            />
-            <TextField
-              label="Piezas por caja master"
-              type="number"
-              value={producto.cajaMaster ?? 0}
-              onChange={(e) => update('cajaMaster', Number(e.target.value || 0))}
-              helperText="Dato de importación (master)"
-              slotProps={{ htmlInput: { min: 0, step: '1', readOnly: false } }}
-            />
-            <TextField
-              label="Precio Medio Mayoreo"
+              label="Precio Medio Mayoreo (con IVA)"
               type="number"
               value={producto.precioMedioMayoreoConIva ?? 0}
               onChange={(e) => update('precioMedioMayoreoConIva', Number(e.target.value || 0))}
               slotProps={{ htmlInput: { min: 0, step: '0.01' } }}
             />
             <TextField
-              label="Precio Mayoreo"
+              label="Precio Mayoreo (con IVA)"
               type="number"
               value={producto.precioMayoreoConIva ?? 0}
               onChange={(e) => update('precioMayoreoConIva', Number(e.target.value || 0))}
               slotProps={{ htmlInput: { min: 0, step: '0.01' } }}
             />
             <TextField
-              label="Precio Distribuidor"
+              label="Precio Distribuidor (con IVA)"
               type="number"
               value={producto.precioDistribuidorConIva ?? 0}
               onChange={(e) => update('precioDistribuidorConIva', Number(e.target.value || 0))}
               slotProps={{ htmlInput: { min: 0, step: '0.01' } }}
             />
+            <TextField
+              label="Margen de mercado (%)"
+              type="number"
+              value={producto.margenMercado ?? '0'}
+              onChange={(e) => update('margenMercado', e.target.value)}
+              slotProps={{ htmlInput: { min: 0, step: '0.01' } }}
+            />
+            <TextField
+              label="Peso (kg)"
+              type="number"
+              value={producto.pesoKg ?? 0}
+              onChange={(e) => update('pesoKg', Number(e.target.value || 0))}
+              slotProps={{ htmlInput: { min: 0, step: '0.001' } }}
+            />
+            <TextField
+              label="Volumen (cm³)"
+              type="number"
+              value={producto.volumenCm3 ?? 0}
+              onChange={(e) => update('volumenCm3', Number(e.target.value || 0))}
+              slotProps={{ htmlInput: { min: 0, step: '0.01' } }}
+            />
+            <TextField
+              label="Familia / línea"
+              value={producto.familiaCodigo ?? ''}
+              onChange={(e) => update('familiaCodigo', e.target.value)}
+              helperText="Código opcional para agrupar líneas o familias."
+            />
+            <TextField
+              label="Descripción de familia"
+              value={producto.familiaDescripcion ?? ''}
+              onChange={(e) => update('familiaDescripcion', e.target.value)}
+            />
+            <Box sx={{ gridColumn: { xs: 'auto', md: '1 / -1' } }}>
+              <FormControlLabel
+                control={<Checkbox checked={Boolean(producto.esAltaRotacion)} onChange={(e) => update('esAltaRotacion', e.target.checked)} />}
+                label="Producto de alta rotación"
+              />
+            </Box>
+          </ProductoTabPanel>
+
+          <ProductoTabPanel value={productoTab} index={2}>
             <Box sx={{ gridColumn: { xs: 'auto', md: '1 / -1' }, display: 'flex', gap: 1, flexWrap: 'wrap' }}>
               <FormControlLabel
                 control={<Checkbox checked={Boolean(producto.aGranel)} onChange={(e) => update('aGranel', e.target.checked)} />}
@@ -804,6 +928,33 @@ export function ProductosView() {
                 label="Ocultar de catálogo público"
               />
             </Box>
+            <TextField
+              label="Piezas por caja interna"
+              type="number"
+              value={producto.cajaInner ?? 0}
+              onChange={(e) => update('cajaInner', Number(e.target.value || 0))}
+              helperText="Dato logístico opcional."
+              slotProps={{ htmlInput: { min: 0, step: '1' } }}
+            />
+            <TextField
+              label="Piezas por caja master"
+              type="number"
+              value={producto.cajaMaster ?? 0}
+              onChange={(e) => update('cajaMaster', Number(e.target.value || 0))}
+              helperText="Dato logístico opcional."
+              slotProps={{ htmlInput: { min: 0, step: '1' } }}
+            />
+            <TextField
+              label="Descripción comercial extendida"
+              value={producto.descripcionCatalogo ?? ''}
+              onChange={(e) => update('descripcionCatalogo', e.target.value)}
+              multiline
+              minRows={3}
+              sx={{ gridColumn: { xs: 'auto', md: '1 / -1' } }}
+            />
+            <Alert severity="info" sx={{ gridColumn: { xs: 'auto', md: '1 / -1' } }}>
+              Estos datos son globales del producto. Cuando llegue por primera vez a una sucursal, Compras podrá sembrar defaults desde este catálogo maestro y la sucursal ajustará solo lo local.
+            </Alert>
           </ProductoTabPanel>
 
 

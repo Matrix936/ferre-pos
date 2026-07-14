@@ -1,10 +1,12 @@
 -- Ferre-POS - Esquema oficial completo Supabase/PostgreSQL
 -- Uso recomendado: proyectos nuevos o bases reseteadas antes de conectar sucursales.
 -- No ejecuta DROP/TRUNCATE. Si ya existen tablas con tipos distintos, revisa antes de aplicar.
+-- El sistema conserva columnas numeric para lectura operativa y compatibilidad,
+-- pero la fuente canónica para sincronización monetaria es *_centavos (bigint).
 
 create extension if not exists pgcrypto;
 
-create or replace function public.set_updated_at()
+create or replace function public.force_server_updated_at()
 returns trigger as $$
 begin
   new.updated_at = now();
@@ -15,10 +17,10 @@ $$ language plpgsql;
 create or replace function public.touch_updated_at(table_name text)
 returns void as $$
 begin
-  execute format('drop trigger if exists trg_%I_updated_at on public.%I', table_name, table_name);
+  execute format('drop trigger if exists trg_%I_server_updated_at on public.%I', table_name, table_name);
   execute format(
-    'create trigger trg_%I_updated_at before update on public.%I
-     for each row execute function public.set_updated_at()',
+    'create trigger trg_%I_server_updated_at before insert or update on public.%I
+     for each row execute function public.force_server_updated_at()',
     table_name,
     table_name
   );
@@ -42,7 +44,6 @@ create table if not exists public.empresa_config_fiscal (
   razon_social text not null default '',
   regimen_fiscal varchar(3) not null default '',
   registro_patronal text null,
-  actualizado_at timestamptz not null default now(),
   sincronizado boolean not null default true,
   updated_at timestamptz not null default now()
 );
@@ -123,6 +124,7 @@ create table if not exists public.configuracion_general (
   articulo_diverso_tope_linea numeric(12, 2) not null default 0,
   articulo_diverso_tope_venta numeric(12, 2) not null default 0,
   promociones_acumulables boolean not null default false,
+  permitir_precio_manual_todos boolean not null default true,
   smtp_host text not null default '',
   smtp_port text not null default '587',
   smtp_usuario text not null default '',
@@ -141,8 +143,11 @@ create table if not exists public.productos (
   clave_producto text not null default '',
   descripcion text not null,
   precio_costo numeric(12, 2) not null default 0,
+  precio_costo_centavos bigint not null default 0,
   costo_promedio numeric(12, 4) not null default 0,
+  costo_promedio_centavos bigint not null default 0,
   precio_venta numeric(12, 2) not null default 0,
+  precio_venta_centavos bigint not null default 0,
   sat_clave_prod_serv varchar(8) not null default '',
   sat_clave_unidad varchar(3) not null default '',
   mayoreo_apartir numeric(12, 3) not null default 0,
@@ -159,16 +164,26 @@ create table if not exists public.productos (
   caja_inner numeric(12, 2) not null default 0,
   caja_master numeric(12, 2) not null default 0,
   precio_base numeric(12, 2) not null default 0,
+  precio_base_centavos bigint not null default 0,
   precio_minimo_venta numeric(12, 2) not null default 0,
+  precio_minimo_venta_centavos bigint not null default 0,
   es_alta_rotacion boolean not null default false,
   precio_distribuidor_con_iva numeric(12, 2) not null default 0,
+  precio_distribuidor_con_iva_centavos bigint not null default 0,
   precio_mayoreo_con_iva numeric(12, 2) not null default 0,
+  precio_mayoreo_con_iva_centavos bigint not null default 0,
   precio_publico_con_iva numeric(12, 2) not null default 0,
+  precio_publico_con_iva_centavos bigint not null default 0,
   precio_medio_mayoreo_con_iva numeric(12, 2) not null default 0,
+  precio_medio_mayoreo_con_iva_centavos bigint not null default 0,
   precio_distribuidor_sin_iva numeric(12, 2) not null default 0,
+  precio_distribuidor_sin_iva_centavos bigint not null default 0,
   precio_mayoreo_sin_iva numeric(12, 2) not null default 0,
+  precio_mayoreo_sin_iva_centavos bigint not null default 0,
   precio_publico_sin_iva numeric(12, 2) not null default 0,
+  precio_publico_sin_iva_centavos bigint not null default 0,
   precio_medio_mayoreo_sin_iva numeric(12, 2) not null default 0,
+  precio_medio_mayoreo_sin_iva_centavos bigint not null default 0,
   familia_codigo text not null default '',
   familia_descripcion text not null default '',
   peso_kg numeric(12, 3) not null default 0,
@@ -187,10 +202,15 @@ create table if not exists public.inventario_sucursal (
   stock numeric(12, 3) not null default 0,
   stock_minimo numeric(12, 3) not null default 5,
   costo_promedio numeric(12, 4) not null default 0,
+  costo_promedio_centavos bigint not null default 0,
   precio_venta numeric(12, 2) not null default 0,
+  precio_venta_centavos bigint not null default 0,
   precio_distribuidor numeric(12, 2) not null default 0,
+  precio_distribuidor_centavos bigint not null default 0,
   precio_mayoreo numeric(12, 2) not null default 0,
+  precio_mayoreo_centavos bigint not null default 0,
   precio_medio_mayoreo numeric(12, 2) not null default 0,
+  precio_medio_mayoreo_centavos bigint not null default 0,
   tiene_caducidad boolean not null default false,
   ultima_fecha_ingreso date null,
   fecha_caducidad date null,
@@ -211,6 +231,7 @@ create table if not exists public.promociones (
   producto_id text null references public.productos(id) on update cascade on delete restrict,
   categoria_id text null,
   marca text null,
+  permite_perdida boolean not null default false,
   eliminado boolean not null default false,
   sincronizado boolean not null default true,
   updated_at timestamptz not null default now(),
@@ -229,6 +250,16 @@ create table if not exists public.promocion_sucursales (
   sincronizado boolean not null default true,
   updated_at timestamptz not null default now(),
   primary key (promocion_id, sucursal_id)
+);
+
+create table if not exists public.promociones_perdida_permitida (
+  promocion_id text not null references public.promociones(id) on update cascade on delete cascade,
+  producto_id text not null references public.productos(id) on update cascade on delete cascade,
+  sucursal_id text not null references public.sucursales(id) on update cascade on delete cascade,
+  eliminado boolean not null default false,
+  sincronizado boolean not null default true,
+  updated_at timestamptz not null default now(),
+  primary key (promocion_id, producto_id, sucursal_id)
 );
 
 create table if not exists public.clientes (
@@ -265,6 +296,7 @@ create table if not exists public.compras (
   sucursal_id text not null references public.sucursales(id) on update cascade on delete restrict,
   fecha timestamptz not null,
   total numeric(12, 2) not null default 0,
+  total_centavos bigint not null default 0,
   condicion_pago text not null default 'CONTADO',
   fecha_vencimiento timestamptz null,
   estado_pago text not null default 'PENDIENTE',
@@ -283,6 +315,7 @@ create table if not exists public.detalle_compras (
   producto_id text not null references public.productos(id) on update cascade on delete restrict,
   cantidad numeric(12, 3) not null default 0,
   precio_costo_pactado numeric(12, 2) not null default 0,
+  precio_costo_pactado_centavos bigint not null default 0,
   costo_promedio_resultante numeric(12, 4) null,
   sincronizado boolean not null default true,
   updated_at timestamptz not null default now(),
@@ -352,6 +385,8 @@ create table if not exists public.cotizacion_detalles (
   descuento_total numeric(12, 2) not null default 0,
   promocion_id text not null default '',
   promocion_nombre text not null default '',
+  promocion_tipo_descuento text not null default '',
+  promocion_valor text not null default '0',
   sincronizado boolean not null default true,
   updated_at timestamptz not null default now(),
   unique (id, cotizacion_id)
@@ -366,9 +401,12 @@ create table if not exists public.ventas (
   sucursal_id text not null references public.sucursales(id) on update cascade on delete restrict,
   fecha timestamptz not null,
   total numeric(12, 2) not null default 0,
-  metodo_pago text not null check (metodo_pago in ('EFECTIVO', 'TARJETA', 'TRANSFERENCIA', 'CREDITO')),
+  total_centavos bigint not null default 0,
+  metodo_pago text not null check (metodo_pago in ('EFECTIVO', 'TARJETA', 'TRANSFERENCIA', 'CREDITO', 'APARTADO')),
   efectivo_recibido numeric(12, 2) null,
+  efectivo_recibido_centavos bigint null,
   cambio_entregado numeric(12, 2) null,
+  cambio_entregado_centavos bigint null,
   cliente_id text null references public.clientes(id) on update cascade on delete restrict,
   cliente_rapido_nombre text null,
   cliente_rapido_telefono text null,
@@ -382,6 +420,7 @@ create table if not exists public.ventas (
   motivo_cancelacion text null,
   fecha_cancelacion timestamptz null,
   estado text not null default 'COMPLETADA' check (estado in ('COMPLETADA', 'CANCELADA')),
+  tipo_origen text not null default 'VENTA' check (tipo_origen in ('VENTA', 'APARTADO')),
   sincronizado boolean not null default true,
   updated_at timestamptz not null default now(),
   unique (id, sucursal_id)
@@ -439,11 +478,16 @@ create table if not exists public.detalle_ventas (
   producto_id text not null references public.productos(id) on update cascade on delete restrict,
   cantidad numeric(12, 3) not null default 0,
   precio_venta_pactado numeric(12, 2) not null default 0,
+  precio_venta_pactado_centavos bigint not null default 0,
   costo_unitario_pactado numeric(12, 4) not null default 0,
+  costo_unitario_pactado_centavos bigint not null default 0,
   tipo_precio_vendido text not null default 'MOSTRADOR',
   precio_original numeric(12, 2) not null default 0,
+  precio_original_centavos bigint not null default 0,
   descuento_aplicado numeric(12, 2) not null default 0,
+  descuento_aplicado_centavos bigint not null default 0,
   producto_descripcion text not null default '',
+  unidad_venta text not null default '',
   sincronizado boolean not null default true,
   updated_at timestamptz not null default now(),
   unique (id, sucursal_id)
@@ -469,9 +513,12 @@ create table if not exists public.cajas_sesiones (
   sucursal_id text not null references public.sucursales(id) on update cascade on delete restrict,
   fecha_apertura timestamptz not null,
   monto_inicial numeric(12, 2) not null default 0,
+  monto_inicial_centavos bigint not null default 0,
   fecha_cierre timestamptz null,
   monto_final_real numeric(12, 2) null,
+  monto_final_real_centavos bigint null,
   monto_esperado numeric(12, 2) not null default 0,
+  monto_esperado_centavos bigint not null default 0,
   estado text not null check (estado in ('ABIERTA', 'CERRADA')),
   sincronizado boolean not null default true,
   updated_at timestamptz not null default now(),
@@ -486,6 +533,7 @@ create table if not exists public.caja_movimientos (
   sucursal_id text not null references public.sucursales(id) on update cascade on delete restrict,
   tipo text not null check (tipo in ('INGRESO', 'EGRESO')),
   monto numeric(12, 2) not null default 0,
+  monto_centavos bigint not null default 0,
   motivo text not null default '',
   afecta_efectivo boolean not null default true,
   sincronizado boolean not null default true,
@@ -655,15 +703,23 @@ create table if not exists public.producto_trazabilidad (
 create table if not exists public.apartados (
   uuid uuid primary key default gen_random_uuid(),
   id text not null,
+  folio text not null default '',
   cliente_id text null references public.clientes(id) on update cascade on delete restrict,
   cliente_nombre_rapido text not null default '',
+  nombre_referencia text not null default '',
+  telefono_referencia text not null default '',
+  observaciones text not null default '',
+  tipo_precio text not null default 'MOSTRADOR',
   sucursal_id text not null references public.sucursales(id) on update cascade on delete restrict,
   usuario_id text not null references public.usuarios(id) on update cascade on delete restrict,
   fecha timestamptz not null,
   fecha_vencimiento timestamptz null,
   total numeric(12, 2) not null default 0,
+  total_centavos bigint not null default 0,
   anticipo_total numeric(12, 2) not null default 0,
+  anticipo_total_centavos bigint not null default 0,
   saldo_pendiente numeric(12, 2) not null default 0,
+  saldo_pendiente_centavos bigint not null default 0,
   estado text not null default 'ABIERTO' check (estado in ('ABIERTO', 'LIQUIDADO', 'CANCELADO')),
   motivo_cancelacion text null,
   fecha_cancelacion timestamptz null,
@@ -681,7 +737,9 @@ create table if not exists public.detalle_apartados (
   sucursal_id text not null references public.sucursales(id) on update cascade on delete restrict,
   cantidad numeric(12, 3) not null default 0,
   precio_venta_pactado numeric(12, 2) not null default 0,
+  precio_venta_pactado_centavos bigint not null default 0,
   costo_unitario_pactado numeric(12, 4) not null default 0,
+  costo_unitario_pactado_centavos bigint not null default 0,
   eliminado boolean not null default false,
   sincronizado boolean not null default true,
   updated_at timestamptz not null default now(),
@@ -696,6 +754,7 @@ create table if not exists public.apartados_pagos (
   usuario_id text not null references public.usuarios(id) on update cascade on delete restrict,
   fecha timestamptz not null,
   monto numeric(12, 2) not null default 0,
+  monto_centavos bigint not null default 0,
   metodo_pago text not null check (metodo_pago in ('EFECTIVO', 'TARJETA', 'TRANSFERENCIA')),
   caja_movimiento_id text null,
   eliminado boolean not null default false,
@@ -731,6 +790,7 @@ create table if not exists public.detalle_ordenes_compra_sugeridas (
   precio_costo_sugerido numeric(14, 2) not null default 0,
   costo_promedio_sugerido numeric(14, 2) not null default 0,
   ventas_30_dias numeric(14, 3) not null default 0,
+  origen text not null default 'SISTEMA',
   eliminado boolean not null default false,
   sincronizado boolean not null default true,
   updated_at timestamptz not null default now(),
@@ -782,6 +842,7 @@ create index if not exists idx_promociones_producto on public.promociones(produc
 create index if not exists idx_promociones_categoria on public.promociones(categoria_id);
 create index if not exists idx_promociones_vigencia on public.promociones(activo, eliminado, fecha_inicio, fecha_fin);
 create index if not exists idx_promocion_sucursales_sucursal on public.promocion_sucursales(sucursal_id, eliminado);
+create index if not exists idx_promociones_perdida_permitida_lookup on public.promociones_perdida_permitida(promocion_id, producto_id, sucursal_id);
 create index if not exists idx_clientes_eliminado on public.clientes(eliminado);
 create index if not exists idx_clientes_nombre on public.clientes(nombre);
 create index if not exists idx_clientes_updated_at on public.clientes(updated_at);
@@ -836,6 +897,7 @@ select public.touch_updated_at('productos');
 select public.touch_updated_at('inventario_sucursal');
 select public.touch_updated_at('promociones');
 select public.touch_updated_at('promocion_sucursales');
+select public.touch_updated_at('promociones_perdida_permitida');
 select public.touch_updated_at('clientes');
 select public.touch_updated_at('clientes_datos_fiscales');
 select public.touch_updated_at('compras');

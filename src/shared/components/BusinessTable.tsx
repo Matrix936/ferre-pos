@@ -9,7 +9,7 @@ import {
   type SxProps,
   type Theme,
 } from '@mui/material';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useLocation } from 'react-router-dom';
 
 export interface BusinessTableHeader {
@@ -29,6 +29,26 @@ interface BusinessTableProps {
   stickyHeader?: boolean;
   maxHeight?: number | string;
   resetScrollKey?: string | number;
+  showRowNumber?: boolean;
+  rowNumberPage?: number;
+  rowNumberPageSize?: number;
+}
+
+interface RowNumberCtxValue {
+  page: number;
+  pageSize: number;
+}
+
+const RowNumberCtx = createContext<RowNumberCtxValue | null>(null);
+
+export function RowNumberCell({ index }: { index: number }) {
+  const ctx = useContext(RowNumberCtx);
+  if (!ctx) return null;
+  return (
+    <TableCell align="center" sx={{ width: 60, color: 'text.secondary' }}>
+      {ctx.page * ctx.pageSize + index + 1}
+    </TableCell>
+  );
 }
 
 export function BusinessTable({
@@ -41,11 +61,18 @@ export function BusinessTable({
   stickyHeader,
   maxHeight,
   resetScrollKey,
+  showRowNumber,
+  rowNumberPage = 0,
+  rowNumberPageSize = 25,
 }: BusinessTableProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [showLeftHint, setShowLeftHint] = useState(false);
   const [showRightHint, setShowRightHint] = useState(false);
   const location = useLocation();
+
+  const allHeaders = showRowNumber
+    ? [{ label: '#', width: 60, align: 'center' as const }, ...headers]
+    : headers;
 
   const densityStyles =
     density === 'compact'
@@ -105,7 +132,7 @@ export function BusinessTable({
       node.removeEventListener('wheel', handleWheel);
       resizeObserver.disconnect();
     };
-  }, [headers.length, children, minWidth, size, stickyHeader, maxHeight]);
+  }, [allHeaders.length, children, minWidth, size, stickyHeader, maxHeight]);
 
   useEffect(() => {
     const node = containerRef.current;
@@ -122,7 +149,7 @@ export function BusinessTable({
     return () => window.cancelAnimationFrame(rafId);
   }, [location.pathname, resetScrollKey]);
 
-  return (
+  const table = (
     <Box
       sx={{
         position: 'relative',
@@ -197,7 +224,7 @@ export function BusinessTable({
         >
           <TableHead>
             <TableRow>
-              {headers.map((h, i) => (
+              {allHeaders.map((h, i) => (
                 <TableCell
                   key={i}
                   align={h.align ?? 'center'}
@@ -213,4 +240,14 @@ export function BusinessTable({
       </TableContainer>
     </Box>
   );
+
+  if (showRowNumber) {
+    return (
+      <RowNumberCtx.Provider value={{ page: rowNumberPage, pageSize: rowNumberPageSize }}>
+        {table}
+      </RowNumberCtx.Provider>
+    );
+  }
+
+  return table;
 }

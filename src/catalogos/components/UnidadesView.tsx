@@ -17,12 +17,13 @@ import {
   TextField,
   Typography,
 } from '@mui/material';
-import { Add as AddIcon, Delete as DeleteIcon, Edit as EditIcon, Save as SaveIcon } from '@mui/icons-material';
+import { Add as AddIcon, Delete as DeleteIcon, Edit as EditIcon, Save as SaveIcon, StraightenOutlined } from '@mui/icons-material';
 import { useCatalogos } from '../context/CatalogosContext';
 import { UnidadMedida } from '../../inventario/types';
 import { AsyncButton } from '../../shared/components/AsyncButton';
-import { BusinessTable } from '../../shared/components/BusinessTable';
+import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
 import { ConfirmActionDialog } from '../../shared/components/ConfirmActionDialog';
+import { EmptyState } from '../../shared/components/EmptyState';
 import { TablePager } from '../../shared/components/TablePager';
 import { TableActions } from '../../shared/components/TableActions';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
@@ -150,10 +151,14 @@ export function UnidadesView() {
           { label: 'Clave SAT' },
           { label: 'Acciones' },
         ]}
+        showRowNumber
+        rowNumberPage={unidadesPager.page}
+        rowNumberPageSize={unidadesPager.pageSize}
       >
         <TableBody>
-              {unidadesPager.paginatedRows.map((unidad) => (
+              {unidadesPager.paginatedRows.map((unidad, index) => (
                 <TableRow key={unidad.id} hover>
+                  <RowNumberCell index={index} />
                   <TableCell>{unidad.nombre}</TableCell>
                   <TableCell>{unidad.claveSat || '-'}</TableCell>
                   <TableCell>
@@ -168,8 +173,8 @@ export function UnidadesView() {
               ))}
               {filtered.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={3} align="center" sx={{ py: 4, color: 'text.secondary' }}>
-                    No hay unidades registradas.
+                  <TableCell colSpan={4} align="center">
+                    <EmptyState icon={<StraightenOutlined />} title="No hay unidades registradas." />
                   </TableCell>
                 </TableRow>
               )}

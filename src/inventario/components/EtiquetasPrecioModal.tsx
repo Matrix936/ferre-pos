@@ -46,7 +46,9 @@ const defaultOptions: LabelOptions = {
   mostrarPrecio: true,
 };
 
-const formatMoney = (value: number) => `$${(Number.isFinite(value) ? value : 0).toFixed(2)}`;
+import { formatMoney } from '../../utils/money';
+
+const formatMoneyDisplay = (value: number) => formatMoney(value);
 
 function BarcodeSvg({ value }: { value: string }) {
   const bars = useMemo(() => {
@@ -146,7 +148,7 @@ function EtiquetaPreview({
         {options.mostrarPrecio && (
           <Box sx={{ flex: options.mostrarCodigoBarras || options.mostrarClave ? 1 : 1.7, textAlign: 'right' }}>
             <Typography sx={{ fontFamily: labelFont, fontSize: 30, fontWeight: 900, lineHeight: 1 }}>
-              {formatMoney(producto.precioVenta)}
+              {formatMoneyDisplay(producto.precioVenta)}
             </Typography>
           </Box>
         )}

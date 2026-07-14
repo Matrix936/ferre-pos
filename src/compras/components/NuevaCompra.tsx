@@ -8,19 +8,22 @@ import {
   Button,
   Chip,
   Checkbox,
+  Divider,
   Dialog,
   DialogActions,
   DialogContent,
   DialogTitle,
+  IconButton,
   MenuItem,
   Paper,
   TableBody,
   TableCell,
   TableRow,
   TextField,
+  Tooltip,
   Typography,
 } from '@mui/material';
-import { Delete as DeleteIcon, DescriptionOutlined as DescriptionOutlinedIcon, Save as SaveIcon } from '@mui/icons-material';
+import { AddShoppingCartOutlined, Delete as DeleteIcon, DescriptionOutlined as DescriptionOutlinedIcon, HelpOutlineOutlined as HelpOutlineIcon, InfoOutlined as InfoOutlinedIcon, Save as SaveIcon, UploadFile as UploadFileIcon } from '@mui/icons-material';
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { useConfig } from '../../config/context/ConfigContext';
@@ -29,7 +32,8 @@ import { AsyncButton } from '../../shared/components/AsyncButton';
 import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
 import { PresentacionSelector, calcularCantidadBase, type Presentacion } from '../../shared/components/PresentacionSelector';
 import { CuentasPorPagarModal } from './CuentasPorPagarModal';
-import { BusinessTable } from '../../shared/components/BusinessTable';
+import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
+import { EmptyState } from '../../shared/components/EmptyState';
 import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 import { TablePager } from '../../shared/components/TablePager';
 import { useDebouncedValue } from '../../shared/hooks/useDebouncedValue';
@@ -37,10 +41,12 @@ import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { buildEscposLogoRaster } from '../../ventas/utils/escposLogo';
+import { formatMoney, parseMoneyInput } from '../../utils/money';
 
 interface CompraRow {
   productoId: string;
   codigoProveedor?: string;
+  codigoBarras?: string;
   descripcion: string;
   marca: string;
   marcaId: string;
@@ -53,6 +59,7 @@ interface CompraRow {
   factorConversion?: number;
   cantidad: string;
   precioCostoPactado: string;
+  subtotalCsv?: number;
   caducidadChecked: boolean;
   ultimaFechaIngreso: string;
   fechaCaducidad: string;
@@ -89,6 +96,11 @@ const resolveCompraUnits = (producto: Pick<ProductoInventario, 'unidad' | 'unida
     unidadVenta: isDimensional ? unidadVenta : unidadInventario,
     factorConversion: isDimensional ? factor : 1,
   };
+};
+
+const formatQuantityInput = (value: number) => {
+  if (!Number.isFinite(value)) return '0';
+  return value.toFixed(3).replace(/\.?0+$/, '');
 };
 
 interface PerifericosConfig {
@@ -154,6 +166,42 @@ interface OrdenCompraRecepcionPayload {
   detalles: OrdenCompraRecepcionDetalle[];
 }
 
+interface ArchivoPedidoSeleccionado {
+  filePath: string;
+  fileName: string;
+}
+
+interface CsvCompraTruperPreview {
+  pedidoNumero: string;
+  fecha: string;
+  ordenNumero: string;
+  productoId: string | null;
+  codigoProveedor: string;
+  descripcionCsv: string;
+  descripcionBd: string | null;
+  marca: string | null;
+  marcaId: string | null;
+  categoria: string | null;
+  categoriaId: string | null;
+  unidad: string | null;
+  unidadId: string | null;
+  unidadCompra: string | null;
+  unidadVenta: string | null;
+  factorConversion: number | null;
+  cajaInner: number | null;
+  cajaMaster: number | null;
+  cantidad: number;
+  precioUnitario: number;
+  subtotal: number;
+  encontrado: boolean;
+}
+
+interface TruperXmlImportResult {
+  items: CsvCompraTruperPreview[];
+  subtotalSinIva: number;
+  totalConIva: number;
+}
+
 export function NuevaCompra() {
   const { user } = useAuth();
   const { proveedores, sucursales } = useCatalogos();
@@ -173,6 +221,15 @@ export function NuevaCompra() {
   const [loadingOrdenesPendientes, setLoadingOrdenesPendientes] = useState(false);
   const [ordenReabastoCargada, setOrdenReabastoCargada] = useState<OrdenCompraRecepcionPayload | null>(null);
   const [loadingOrdenReabasto, setLoadingOrdenReabasto] = useState(false);
+  const [csvTruperPreview, setCsvTruperPreview] = useState<CsvCompraTruperPreview[]>([]);
+  const [csvTruperFileName, setCsvTruperFileName] = useState('');
+  const [csvTruperSubtotalSinIva, setCsvTruperSubtotalSinIva] = useState(0);
+  const [csvTruperTotalConIva, setCsvTruperTotalConIva] = useState(0);
+  const [detalleSearch, setDetalleSearch] = useState('');
+  const [openCsvTruperPreview, setOpenCsvTruperPreview] = useState(false);
+  const [loadingCsvTruper, setLoadingCsvTruper] = useState(false);
+  const [productoInfo, setProductoInfo] = useState<ProductoInventario | null>(null);
+  const [loadingInfo, setLoadingInfo] = useState(false);
   const loading = loadingAction !== null;
   const { showFeedback } = useFeedback();
   const { confirmAction } = useConfirm();
@@ -250,11 +307,24 @@ export function NuevaCompra() {
       detalle.reduce((acc, row) => {
         const cantidad = calcularCantidadBase(Number(row.cantidad || 0), row.presentacion, row.cajaInner, row.cajaMaster);
         const costo = Number(row.precioCostoPactado || 0);
-        return acc + cantidad * costo;
+        return acc + (row.subtotalCsv ?? (cantidad * costo));
       }, 0),
     [detalle],
   );
-  const detallePager = useLocalPagination(detalle);
+  const filteredDetalle = useMemo(() => {
+    const q = detalleSearch.trim().toLowerCase();
+    if (q.length < 2) return detalle;
+    return detalle.filter(
+      (row) =>
+        row.descripcion.toLowerCase().includes(q) ||
+        (row.codigoProveedor ?? '').toLowerCase().includes(q) ||
+        (row.codigoBarras ?? '').toLowerCase().includes(q) ||
+        row.marca.toLowerCase().includes(q) ||
+        row.categoria.toLowerCase().includes(q),
+    );
+  }, [detalle, detalleSearch]);
+  const detallePager = useLocalPagination(filteredDetalle);
+  const csvTruperPager = useLocalPagination(csvTruperPreview);
   const detalleValido = detalle.every((row) => {
     const cantidad = row.cantidad.trim();
     const costo = row.precioCostoPactado.trim();
@@ -272,6 +342,11 @@ export function NuevaCompra() {
     index: number;
   } | null>(null);
   const skippedAutoLoadOrderIdRef = useRef<string | null>(null);
+  const csvTruperEncontrados = useMemo(
+    () => csvTruperPreview.filter((row) => row.encontrado && row.productoId).length,
+    [csvTruperPreview],
+  );
+  const csvTruperNoEncontrados = csvTruperPreview.length - csvTruperEncontrados;
 
   const loadOrdenReabasto = async (ordenId: string) => {
     const cleanId = ordenId.trim();
@@ -360,6 +435,176 @@ export function NuevaCompra() {
     void loadOrdenReabasto(ordenId);
   }, [loadingOrdenReabasto, ordenReabastoCargada?.id, searchParams]);
 
+  const handleImportarCsvTruper = async () => {
+    if (loadingCsvTruper || loading || ordenReabastoCargada) return;
+    setLoadingCsvTruper(true);
+    try {
+      const selected = await invoke<ArchivoPedidoSeleccionado | null>('seleccionar_archivo_pedido_truper');
+      if (!selected) return;
+      const isXml = selected.fileName.toLowerCase().endsWith('.xml');
+      if (isXml) {
+        const result = await invoke<TruperXmlImportResult>('parse_xml_compra_truper', {
+          path: selected.filePath,
+        });
+        if (!result.items.length) {
+          showFeedback('El archivo no contiene renglones útiles para importar.', 'warning');
+          return;
+        }
+        setCsvTruperFileName(selected.fileName);
+        setCsvTruperPreview(result.items);
+        setCsvTruperSubtotalSinIva(result.subtotalSinIva);
+        setCsvTruperTotalConIva(result.totalConIva);
+        csvTruperPager.resetPage();
+        setOpenCsvTruperPreview(true);
+      } else {
+        const preview = await invoke<CsvCompraTruperPreview[]>('parse_csv_compra_truper', {
+          path: selected.filePath,
+        });
+        if (!preview.length) {
+          showFeedback('El archivo no contiene renglones útiles para importar.', 'warning');
+          return;
+        }
+        setCsvTruperFileName(selected.fileName);
+        setCsvTruperPreview(preview);
+        const sub = preview.reduce((s, r) => s + r.subtotal, 0);
+        setCsvTruperSubtotalSinIva(sub);
+        setCsvTruperTotalConIva(sub);
+        csvTruperPager.resetPage();
+        setOpenCsvTruperPreview(true);
+      }
+    } catch (error) {
+      showFeedback(`No se pudo analizar el pedido Truper: ${error}`, 'error');
+    } finally {
+      setLoadingCsvTruper(false);
+    }
+  };
+
+  const closeCsvTruperPreview = () => {
+    if (loadingCsvTruper) return;
+    setOpenCsvTruperPreview(false);
+    setCsvTruperPreview([]);
+    setCsvTruperFileName('');
+  };
+
+  const buildCompraRowFromCsv = (row: CsvCompraTruperPreview): CompraRow | null => {
+    if (!row.productoId) return null;
+    const unidadInventario = cleanUnitLabel(row.unidad ?? undefined, 'Unidad');
+    const unidadVenta = cleanUnitLabel(row.unidadVenta ?? undefined, unidadInventario);
+    const unidadCompra = cleanUnitLabel(row.unidadCompra ?? undefined, unidadInventario);
+    const factor = Number(row.factorConversion || 1);
+    const isDimensional =
+      factor > 1.0001 &&
+      unidadCompra.length > 0 &&
+      unidadVenta.length > 0 &&
+      unidadCompra.toLowerCase() !== unidadVenta.toLowerCase();
+
+    return {
+      productoId: row.productoId,
+      codigoProveedor: row.codigoProveedor,
+      descripcion: row.descripcionBd || row.descripcionCsv,
+      marca: row.marca || '',
+      marcaId: row.marcaId || '',
+      categoria: row.categoria || '',
+      categoriaId: row.categoriaId || '',
+      unidad: unidadInventario,
+      unidadId: row.unidadId || '',
+      unidadBase: isDimensional ? unidadCompra : unidadInventario,
+      unidadVenta: isDimensional ? unidadVenta : unidadInventario,
+      factorConversion: isDimensional ? factor : 1,
+      cantidad: formatQuantityInput(row.cantidad),
+      precioCostoPactado: row.precioUnitario.toFixed(2),
+      subtotalCsv: row.subtotal,
+      caducidadChecked: false,
+      ultimaFechaIngreso: '',
+      fechaCaducidad: '',
+      cajaInner: Number(row.cajaInner ?? 0),
+      cajaMaster: Number(row.cajaMaster ?? 0),
+      presentacion: 'unidad',
+    };
+  };
+
+  const confirmarImportacionCsvTruper = async () => {
+    const matchedRows = csvTruperPreview.filter((row) => row.encontrado && row.productoId);
+    if (matchedRows.length === 0) {
+      showFeedback('No hay productos encontrados para importar a la compra.', 'warning');
+      return;
+    }
+
+    const confirmed = await confirmAction({
+      title: 'Importar pedido Truper',
+      message: `Se agregarán ${matchedRows.length} renglón(es) al detalle de compra.${csvTruperNoEncontrados > 0 ? ` ${csvTruperNoEncontrados} no coincidieron con tu catálogo y se omitirán.` : ''}`,
+      confirmText: 'Importar',
+    });
+    if (!confirmed) return;
+
+    setDetalle((prev) => {
+      const next = [...prev];
+      for (const previewRow of matchedRows) {
+        const compraRow = buildCompraRowFromCsv(previewRow);
+        if (!compraRow) continue;
+        const existingIndex = next.findIndex((item) => item.productoId === compraRow.productoId);
+        if (existingIndex >= 0) {
+          const current = next[existingIndex];
+          const currentBaseQty = calcularCantidadBase(
+            Number(current.cantidad || 0),
+            current.presentacion,
+            current.cajaInner,
+            current.cajaMaster,
+          );
+          next[existingIndex] = {
+            ...current,
+            cantidad: formatQuantityInput(currentBaseQty + previewRow.cantidad),
+            precioCostoPactado: compraRow.precioCostoPactado,
+            subtotalCsv:
+              (current.subtotalCsv ??
+                (
+                  calcularCantidadBase(
+                    Number(current.cantidad || 0),
+                    current.presentacion,
+                    current.cajaInner,
+                    current.cajaMaster,
+                  ) * Number(current.precioCostoPactado || 0)
+                )) + previewRow.subtotal,
+            presentacion: 'unidad',
+            unidad: compraRow.unidad,
+            unidadId: compraRow.unidadId,
+            unidadBase: compraRow.unidadBase,
+            unidadVenta: compraRow.unidadVenta,
+            factorConversion: compraRow.factorConversion,
+            cajaInner: compraRow.cajaInner,
+            cajaMaster: compraRow.cajaMaster,
+          };
+        } else {
+          next.push(compraRow);
+        }
+      }
+      return next;
+    });
+
+    setOpenCsvTruperPreview(false);
+    setCsvTruperPreview([]);
+    setCsvTruperFileName('');
+    setSearch('');
+    setProductosBusqueda([]);
+
+    if (csvTruperNoEncontrados > 0) {
+      showFeedback(
+        `Pedido Truper importado. ${matchedRows.length} renglón(es) agregados y ${csvTruperNoEncontrados} omitidos por no existir en catálogo.`,
+        'warning',
+      );
+    } else {
+      showFeedback(`Pedido Truper importado correctamente. ${matchedRows.length} renglón(es) agregados.`);
+    }
+
+    const truper = proveedores.find((p) =>
+      p.nombre.toLowerCase().includes('truper'),
+    );
+    if (truper) {
+      setProveedorId(truper.id);
+      setProveedorBusqueda(truper.nombre);
+    }
+  };
+
   const addProducto = (producto: ProductoInventario) => {
     if (ordenReabastoCargada) return;
     const exists = detalle.some((row) => row.productoId === producto.id);
@@ -370,6 +615,7 @@ export function NuevaCompra() {
       {
         productoId: producto.id,
         codigoProveedor: producto.codigoProveedor,
+        codigoBarras: producto.codigoBarras,
         descripcion: producto.descripcion,
         marca: producto.marca,
         marcaId: producto.marcaId,
@@ -382,6 +628,7 @@ export function NuevaCompra() {
         factorConversion: unidades.factorConversion,
         cantidad: '1',
         precioCostoPactado: String(producto.precioCosto ?? 0),
+        subtotalCsv: undefined,
         caducidadChecked: false,
         ultimaFechaIngreso: '',
         fechaCaducidad: '',
@@ -393,7 +640,13 @@ export function NuevaCompra() {
   };
 
   const updateRow = (productoId: string, field: 'cantidad' | 'precioCostoPactado', value: string) => {
-    setDetalle((prev) => prev.map((row) => (row.productoId === productoId ? { ...row, [field]: value } : row)));
+    setDetalle((prev) =>
+      prev.map((row) =>
+        row.productoId === productoId
+          ? { ...row, [field]: value, subtotalCsv: undefined }
+          : row,
+      ),
+    );
   };
 
   const updatePresentacion = (productoId: string, presentacion: Presentacion) => {
@@ -438,11 +691,42 @@ export function NuevaCompra() {
     setDetalle((prev) => prev.filter((row) => row.productoId !== productoId));
   };
 
+  const handleVerInfo = async (row: CompraRow) => {
+    if (!sucursalCompraId) {
+      showFeedback('Selecciona una sucursal para consultar el detalle del producto.', 'warning');
+      return;
+    }
+    setLoadingInfo(true);
+    try {
+      const query = row.codigoProveedor?.trim() || row.descripcion;
+      const resultados = await invoke<ProductoInventario[]>('buscar_productos_para_compra', {
+        sucursalId: sucursalCompraId,
+        query,
+      });
+      const producto =
+        resultados.find((item) => item.id === row.productoId) ??
+        resultados.find((item) => item.codigoProveedor === row.codigoProveedor) ??
+        null;
+      if (!producto) {
+        showFeedback('No se encontró el producto en el inventario de la sucursal seleccionada.', 'warning');
+        return;
+      }
+      setProductoInfo(producto);
+    } catch (error) {
+      console.error('Error cargando detalle del producto en compras:', error);
+      showFeedback(`No se pudo consultar el producto: ${error}`, 'error');
+    } finally {
+      setLoadingInfo(false);
+    }
+  };
+
   const clearForm = () => {
     setSearch('');
     setDetalle([]);
     setProveedorId('');
     setProveedorBusqueda('');
+    setCsvTruperSubtotalSinIva(0);
+    setCsvTruperTotalConIva(0);
     clearOrdenReabasto();
   };
 
@@ -456,11 +740,12 @@ export function NuevaCompra() {
     condicionPago,
     ordenCompraId: ordenReabastoCargada?.id,
     fechaVencimientoPersonalizada: fechaVencimientoPersonalizada || undefined,
-    detalles: detalle.map((row) => ({
+      detalles: detalle.map((row) => ({
       id: crypto.randomUUID(),
       productoId: row.productoId,
       cantidad: calcularCantidadBase(Number(row.cantidad || 0), row.presentacion, row.cajaInner, row.cajaMaster),
-      precioCostoPactado: Number(row.precioCostoPactado || 0),
+      precioCostoPactado: parseMoneyInput(row.precioCostoPactado),
+      subtotalPactado: row.subtotalCsv,
       tieneCaducidad: row.caducidadChecked,
       ultimaFechaIngreso: row.caducidadChecked ? row.ultimaFechaIngreso : undefined,
       fechaCaducidad: row.caducidadChecked ? row.fechaCaducidad : undefined,
@@ -490,27 +775,30 @@ export function NuevaCompra() {
         fecha: new Date(payload.fecha).toLocaleString(),
         cajero: user?.nombre ?? '',
         sucursal: sucursal?.nombre ?? payload.sucursalId,
+        direccion: sucursal?.direccion,
         logoBytes,
         empresaNombre: empresaConfig?.razonSocial,
         rfc: empresaConfig?.rfc,
         regimenFiscal: empresaConfig?.regimenFiscal,
         codigoPostal: sucursal?.codigoPostal,
+        telefono: sucursal?.telefono,
         metodoPago: payload.condicionPago ?? 'CONTADO',
         estado: 'COTIZACION',
         productos: detalle.map((row) => {
           const cantidad = calcularCantidadBase(Number(row.cantidad || 0), row.presentacion, row.cajaInner, row.cajaMaster);
           const precioUnitario = Number(row.precioCostoPactado || 0);
+          const subtotal = row.subtotalCsv ?? (cantidad * precioUnitario);
           return {
             descripcion: row.descripcion,
             marca: row.marca || undefined,
             cantidad,
             precioUnitario,
-            total: Number((cantidad * precioUnitario).toFixed(2)),
+            total: subtotal,
           };
         }),
-        subtotal: Number((total / 1.16).toFixed(2)),
+        subtotal: Math.round(total / 1.16),
         descuento: 0,
-        total: Number(total.toFixed(2)),
+        total,
         mensaje: 'Documento informativo. No afecta inventario.',
         mostrarSubtotalIva: config.mostrarSubtotalIva ?? true,
       },
@@ -618,8 +906,8 @@ export function NuevaCompra() {
             display: 'grid',
             gap: 2,
             gridTemplateColumns: ordenReabastoCargada
-              ? { xs: '1fr', lg: 'minmax(0, 1fr) 220px' }
-              : 'minmax(0, 1fr)',
+              ? { xs: '1fr', lg: 'minmax(0, 1fr) 220px 220px' }
+              : { xs: '1fr', lg: 'minmax(0, 1fr) 220px' },
             mb: 2,
             alignItems: 'start',
           }}
@@ -650,8 +938,10 @@ export function NuevaCompra() {
                 fullWidth
               />
             )}
-            renderOption={(props, option) => (
-              <Box component="li" {...props} sx={{ display: 'flex', justifyContent: 'space-between', gap: 2, alignItems: 'center' }}>
+            renderOption={(props, option) => {
+              const { key, ...boxProps } = props;
+              return (
+                <Box component="li" key={key} {...boxProps} sx={{ display: 'flex', justifyContent: 'space-between', gap: 2, alignItems: 'center' }}>
                 <Box>
                   <Typography variant="body2" sx={{ fontWeight: 700 }}>
                     {option.id}
@@ -667,8 +957,28 @@ export function NuevaCompra() {
                   </Typography>
                 </Box>
               </Box>
-            )}
+            );
+          }}
           />
+          <AsyncButton
+            variant="outlined"
+            color="inherit"
+            startIcon={<UploadFileIcon />}
+            onClick={handleImportarCsvTruper}
+            disabled={Boolean(ordenReabastoCargada)}
+            loading={loadingCsvTruper}
+            loadingText="Analizando archivo..."
+            fullWidth
+            sx={{
+              minHeight: 40,
+              height: 40,
+              alignSelf: 'center',
+              borderRadius: 2,
+              fontWeight: 600,
+            }}
+          >
+            Importar pedido Truper
+          </AsyncButton>
             {ordenReabastoCargada ? (
               <Button
                 variant="outlined"
@@ -829,14 +1139,16 @@ export function NuevaCompra() {
               setSearch('');
               setProductosBusqueda([]);
             }}
-            renderOption={(props, option) => (
-              <Box component="li" {...props} sx={{ display: 'flex', alignItems: 'center', gap: 2 }}>
-                <AvatarProductoTruper
-                  codigo={option.codigoProveedor || option.id}
-                  descripcion={option.descripcion}
-                  sx={{ width: 40, height: 40 }}
-                  hoverZoom
-                />
+            renderOption={(props, option) => {
+              const { key, ...boxProps } = props;
+              return (
+                <Box component="li" key={key} {...boxProps} sx={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+                  <AvatarProductoTruper
+                    codigo={option.codigoProveedor || option.id}
+                    descripcion={option.descripcion}
+                    sx={{ width: 40, height: 40 }}
+                    hoverZoom
+                  />
                 <Box sx={{ display: 'flex', justifyContent: 'space-between', width: '100%', gap: 2, alignItems: 'center' }}>
                   <Box>
                     <Typography variant="body2" sx={{ fontWeight: 600 }}>
@@ -847,13 +1159,13 @@ export function NuevaCompra() {
                     </Typography>
                   </Box>
                   <Typography variant="body2" sx={{ fontWeight: 700 }}>
-                    $
-                    {option.precioVenta.toFixed(2)}
+                    {formatMoney(option.precioVenta)}
                   </Typography>
                 </Box>
               </Box>
-            )}
-            renderInput={(params) => (
+            );
+          }}
+          renderInput={(params) => (
               <TextField
                 {...params}
                 label="Buscar producto por descripción, código o clave"
@@ -868,22 +1180,36 @@ export function NuevaCompra() {
         En compras y recepciones captura siempre la cantidad en la unidad base del inventario. Las conversiones comerciales se usan al vender, no al ingresar mercancía.
       </Alert>
 
+      <Box sx={{ display: 'flex', justifyContent: 'flex-end', mb: 1 }}>
+        <TextField
+          size="small"
+          placeholder="Buscar en detalle..."
+          value={detalleSearch}
+          onChange={(e) => setDetalleSearch(e.target.value)}
+          sx={{ minWidth: 260 }}
+        />
+      </Box>
+
       <BusinessTable
         headers={[
           { label: '', width: 64, sx: { p: 1 } },
           { label: 'Descripción' },
           { label: 'Marca' },
           { label: 'Cantidad' },
-          { label: 'Costo pactado' },
+          { label: 'Costo pactado (sin IVA)' },
           { label: 'Caducidad' },
           { label: 'Subtotal' },
           { label: 'Acciones' },
         ]}
+        showRowNumber
+        rowNumberPage={detallePager.page}
+        rowNumberPageSize={detallePager.pageSize}
       >
         <TableBody>
-              {detallePager.paginatedRows.map((row) => {
+              {detallePager.paginatedRows.map((row, index) => {
                 const baseCant = calcularCantidadBase(Number(row.cantidad || 0), row.presentacion, row.cajaInner, row.cajaMaster);
                 const subtotal = baseCant * Number(row.precioCostoPactado || 0);
+                const subtotalLinea = row.subtotalCsv ?? subtotal;
                 const productoDimensional = isDimensionalCompra(row);
                 const cantidadInvalida =
                   Boolean(row.cantidad) &&
@@ -893,6 +1219,7 @@ export function NuevaCompra() {
                   (!MONEY_PATTERN.test(row.precioCostoPactado.trim()) || Number(row.precioCostoPactado) <= 0);
                 return (
                   <TableRow key={row.productoId} hover>
+                    <RowNumberCell index={index} />
                     <TableCell sx={{ p: 1 }}>
                       <AvatarProductoTruper 
                         codigo={row.codigoProveedor || row.productoId} 
@@ -969,19 +1296,29 @@ export function NuevaCompra() {
                         onChange={() => toggleCaducidadCheck(row)}
                       />
                     </TableCell>
-                    <TableCell>${subtotal.toFixed(2)}</TableCell>
+                    <TableCell>{formatMoney(subtotalLinea)}</TableCell>
                     <TableCell>
-                      <Button color="error" size="small" startIcon={<DeleteIcon />} onClick={() => removeRow(row.productoId)}>
-                        Quitar
-                      </Button>
+                      <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 0.5, flexWrap: 'wrap' }}>
+                        <IconButton
+                          size="small"
+                          color="primary"
+                          aria-label={`Ver detalle de ${row.descripcion}`}
+                          onClick={() => void handleVerInfo(row)}
+                        >
+                          <InfoOutlinedIcon fontSize="small" />
+                        </IconButton>
+                        <Button color="error" size="small" startIcon={<DeleteIcon />} onClick={() => removeRow(row.productoId)}>
+                          Quitar
+                        </Button>
+                      </Box>
                     </TableCell>
                   </TableRow>
                 );
               })}
               {detalle.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={8} align="center" sx={{ py: 4, color: 'text.secondary' }}>
-                    Agrega productos para registrar la entrada.
+                  <TableCell colSpan={9} align="center">
+                    <EmptyState icon={<AddShoppingCartOutlined />} title="Agrega productos para registrar la entrada." />
                   </TableCell>
                 </TableRow>
               )}
@@ -1001,6 +1338,192 @@ export function NuevaCompra() {
           onPageSizeChange={detallePager.setPageSize}
           rowLabel="productos"
         />
+
+      <Dialog
+        open={openCsvTruperPreview}
+        onClose={loadingCsvTruper ? undefined : closeCsvTruperPreview}
+        maxWidth="lg"
+        fullWidth
+      >
+        <DialogTitle>Importar pedido Truper</DialogTitle>
+        <DialogContent>
+          <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1, alignItems: 'center', mb: 2 }}>
+            <Typography variant="body2" color="text.secondary">
+              Archivo:
+            </Typography>
+            <Chip size="small" label={csvTruperFileName || 'pedido.csv'} variant="outlined" />
+            <Chip size="small" label={`${csvTruperEncontrados} encontrado(s)`} color="success" variant="outlined" />
+            {csvTruperNoEncontrados > 0 ? (
+              <Chip size="small" label={`${csvTruperNoEncontrados} no encontrado(s)`} color="error" variant="outlined" />
+            ) : null}
+          </Box>
+          <Alert severity="info" sx={{ mb: 2 }}>
+            Revisa las coincidencias antes de importar. Solo se agregarán al detalle los productos encontrados en tu catálogo por código proveedor.
+          </Alert>
+          {csvTruperPreview.length > 0 && csvTruperTotalConIva > 0 && (
+            <Box sx={{ display: 'flex', justifyContent: 'flex-end', gap: 3, mb: 1 }}>
+              <Typography variant="body2" color="text.secondary">
+                Subtotal sin IVA:
+              </Typography>
+              <Typography variant="body2" sx={{ fontWeight: 700 }}>
+                {formatMoney(csvTruperSubtotalSinIva)}
+              </Typography>
+              <Typography variant="body2" color="text.secondary">
+                Total con IVA:
+              </Typography>
+              <Typography variant="body2" sx={{ fontWeight: 700 }}>
+                {formatMoney(csvTruperTotalConIva)}
+              </Typography>
+            </Box>
+          )}
+          <BusinessTable
+            headers={[
+              { label: 'Código', width: 120 },
+              { label: 'Descripción CSV', width: 220, align: 'left' },
+              { label: 'Descripción BD', width: 220, align: 'left' },
+              { label: 'Cantidad', width: 110 },
+              { label: 'P/U', width: 120 },
+              { label: 'Subtotal', width: 130 },
+              { label: 'Estado', width: 130 },
+            ]}
+            showRowNumber
+            rowNumberPage={csvTruperPager.page}
+            rowNumberPageSize={csvTruperPager.pageSize}
+            density="compact"
+            minWidth={980}
+          >
+            <TableBody>
+              {csvTruperPager.paginatedRows.map((row, index) => (
+                <TableRow key={`${row.codigoProveedor}-${row.pedidoNumero}-${row.ordenNumero}-${index}`} hover>
+                  <RowNumberCell index={index} />
+                  <TableCell>{row.codigoProveedor}</TableCell>
+                  <TableCell align="left">{row.descripcionCsv}</TableCell>
+                  <TableCell align="left">{row.descripcionBd || '-'}</TableCell>
+                  <TableCell>{formatQuantityInput(row.cantidad)}</TableCell>
+                  <TableCell>{formatMoney(row.precioUnitario)}</TableCell>
+                  <TableCell>{formatMoney(row.subtotal)}</TableCell>
+                  <TableCell>
+                    <Chip
+                      size="small"
+                      label={row.encontrado ? 'Encontrado' : 'No encontrado'}
+                      color={row.encontrado ? 'success' : 'error'}
+                      variant={row.encontrado ? 'filled' : 'outlined'}
+                    />
+                  </TableCell>
+                </TableRow>
+              ))}
+              {csvTruperPreview.length === 0 ? (
+                <TableRow>
+                  <TableCell colSpan={8} align="center">
+                    <EmptyState icon={<AddShoppingCartOutlined />} title="No hay renglones para importar." />
+                  </TableCell>
+                </TableRow>
+              ) : null}
+            </TableBody>
+          </BusinessTable>
+          <TablePager
+            page={csvTruperPager.page}
+            pageSize={csvTruperPager.pageSize}
+            totalPages={csvTruperPager.totalPages}
+            totalRows={csvTruperPager.totalRows}
+            fromRow={csvTruperPager.fromRow}
+            toRow={csvTruperPager.toRow}
+            canPreviousPage={csvTruperPager.canPreviousPage}
+            canNextPage={csvTruperPager.canNextPage}
+            onPreviousPage={csvTruperPager.previousPage}
+            onNextPage={csvTruperPager.nextPage}
+            onPageSizeChange={csvTruperPager.setPageSize}
+            rowLabel="renglones"
+          />
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={closeCsvTruperPreview} disabled={loadingCsvTruper} color="inherit">
+            Cancelar
+          </Button>
+          <AsyncButton
+            variant="contained"
+            startIcon={<UploadFileIcon />}
+            onClick={confirmarImportacionCsvTruper}
+            disabled={csvTruperEncontrados === 0 || loadingCsvTruper}
+            loading={loadingCsvTruper}
+            loadingText="Importando..."
+          >
+            Confirmar importación
+          </AsyncButton>
+        </DialogActions>
+      </Dialog>
+
+      <Dialog open={Boolean(productoInfo)} onClose={() => setProductoInfo(null)} maxWidth="sm" fullWidth>
+        <DialogTitle>Detalle del producto</DialogTitle>
+        <DialogContent>
+          {loadingInfo ? (
+            <Typography color="text.secondary">Cargando...</Typography>
+          ) : !productoInfo ? null : (
+            <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1.5 }}>
+              <Box sx={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '2px 12px', alignItems: 'baseline' }}>
+                <Typography variant="caption" color="text.secondary">Código:</Typography>
+                <Typography variant="body2">{productoInfo.codigoProveedor || productoInfo.claveProducto || '-'}</Typography>
+                <Typography variant="caption" color="text.secondary">Descripción:</Typography>
+                <Typography variant="body2" sx={{ fontWeight: 600 }}>{productoInfo.descripcion}</Typography>
+                <Typography variant="caption" color="text.secondary">Marca:</Typography>
+                <Typography variant="body2">{productoInfo.marca || '-'}</Typography>
+                <Typography variant="caption" color="text.secondary">Categoría:</Typography>
+                <Typography variant="body2">{productoInfo.categoria || '-'}</Typography>
+                <Typography variant="caption" color="text.secondary">Unidad:</Typography>
+                <Typography variant="body2">{productoInfo.unidad || '-'}</Typography>
+                <Typography variant="caption" color="text.secondary">Stock actual:</Typography>
+                <Typography variant="body2" sx={{ fontWeight: 700 }}>
+                  {productoInfo.stock ?? '-'} {productoInfo.unidad || ''}
+                </Typography>
+              </Box>
+
+              <Divider />
+              <Typography variant="subtitle2" sx={{ fontWeight: 700 }}>Costos y precios</Typography>
+              <Box sx={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '2px 12px', alignItems: 'baseline' }}>
+                <Typography variant="caption" color="text.secondary">Costo base:</Typography>
+                <Typography variant="body2">{formatMoney(productoInfo.precioCosto ?? 0)}</Typography>
+                <Typography variant="caption" color="text.secondary">Costo promedio:</Typography>
+                <Typography variant="body2">{formatMoney(productoInfo.costoPromedio ?? 0)}</Typography>
+                <Typography variant="caption" color="text.secondary">Precio venta:</Typography>
+                <Typography variant="body2" sx={{ fontWeight: 700 }}>{formatMoney(productoInfo.precioVenta ?? 0)}</Typography>
+              </Box>
+
+              {(productoInfo.pesoKg || productoInfo.volumenCm3 || productoInfo.esAltaRotacion) && (
+                <>
+                  <Divider />
+                  <Typography variant="subtitle2" sx={{ fontWeight: 700 }}>Ficha técnica</Typography>
+                  <Box sx={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '2px 12px', alignItems: 'baseline' }}>
+                    {productoInfo.pesoKg ? <Typography variant="caption" color="text.secondary">Peso:</Typography> : null}
+                    {productoInfo.pesoKg ? <Typography variant="body2">{productoInfo.pesoKg.toFixed(3)} kg</Typography> : null}
+                    {productoInfo.volumenCm3 ? <Typography variant="caption" color="text.secondary">Volumen:</Typography> : null}
+                    {productoInfo.volumenCm3 ? <Typography variant="body2">{productoInfo.volumenCm3.toFixed(2)} cm³</Typography> : null}
+                    {productoInfo.esAltaRotacion ? <Typography variant="caption" color="text.secondary">Alta rotación:</Typography> : null}
+                    {productoInfo.esAltaRotacion ? <Chip size="small" label="Sí" color="warning" variant="outlined" sx={{ height: 20 }} /> : null}
+                  </Box>
+                </>
+              )}
+
+              {(productoInfo.mayoreoApartir || productoInfo.aGranel || productoInfo.requiereTrazabilidad) && (
+                <>
+                  <Divider />
+                  <Typography variant="subtitle2" sx={{ fontWeight: 700 }}>Comercial</Typography>
+                  <Box sx={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '2px 12px', alignItems: 'baseline' }}>
+                    {productoInfo.mayoreoApartir ? <Typography variant="caption" color="text.secondary">Mayoreo desde:</Typography> : null}
+                    {productoInfo.mayoreoApartir ? <Typography variant="body2">{productoInfo.mayoreoApartir} pzas</Typography> : null}
+                    <Typography variant="caption" color="text.secondary">Granel:</Typography>
+                    <Typography variant="body2">{productoInfo.aGranel ? 'Sí' : 'No'}</Typography>
+                    <Typography variant="caption" color="text.secondary">Trazabilidad:</Typography>
+                    <Typography variant="body2">{productoInfo.requiereTrazabilidad ? 'Sí' : 'No'}</Typography>
+                  </Box>
+                </>
+              )}
+            </Box>
+          )}
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setProductoInfo(null)} color="inherit">Cerrar</Button>
+        </DialogActions>
+      </Dialog>
 
       <Dialog open={!!modalCaducidad} onClose={loading ? undefined : () => setModalCaducidad(null)} maxWidth="xs" fullWidth>
         <DialogTitle>
@@ -1037,10 +1560,18 @@ export function NuevaCompra() {
       </Dialog>
 
       <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mt: 2, gap: 2, flexWrap: 'wrap' }}>
-        <Typography variant="h6" sx={{ fontWeight: 700 }}>
-          Total: ${total.toFixed(2)}
-        </Typography>
-        <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+        <Box sx={{ display: 'flex', alignItems: 'baseline', gap: 1, flexWrap: 'wrap' }}>
+          <Typography variant="body2" color="text.secondary">Subtotal sin IVA:</Typography>
+          <Typography variant="h6" sx={{ fontWeight: 700, mr: 1 }}>{formatMoney(csvTruperSubtotalSinIva || total)}</Typography>
+          <Typography variant="body2" color="text.secondary">Total con IVA:</Typography>
+          <Typography variant="h6" sx={{ fontWeight: 700 }}>{formatMoney(csvTruperTotalConIva || total * 1.16)}</Typography>
+          {!csvTruperTotalConIva && (
+            <Tooltip title="Total estimado al 16% de IVA. El total real puede variar según la factura del proveedor.">
+              <HelpOutlineIcon fontSize="small" color="action" sx={{ cursor: 'help' }} />
+            </Tooltip>
+          )}
+        </Box>
+        <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap' }}>
           <Button variant="outlined" onClick={() => setOpenCuentasPorPagar(true)} disabled={!sucursalCompraId || loading}>
             Cuentas
           </Button>

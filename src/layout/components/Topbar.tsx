@@ -14,6 +14,7 @@ import {
   Button,
   useTheme
 } from '@mui/material';
+import { EmptyState } from '../../shared/components/EmptyState';
 import { invoke } from '@tauri-apps/api/core';
 import { 
   Logout, 
@@ -26,12 +27,13 @@ import {
   FiberManualRecord as FiberManualRecordIcon,
   Notifications as NotificationsIcon,
   Wifi as WifiIcon,
+  NotificationsNoneOutlined,
   WifiOff as WifiOffIcon
 } from '@mui/icons-material';
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { ColorModeContext } from '../../theme';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useSerialPolling } from '../../shared/hooks/useSerialPolling';
@@ -61,6 +63,26 @@ interface Notificacion {
   mensaje: string;
   leida: boolean;
   creadaAt: string;
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+const DB_LOCKED_ERRORS = ['database is locked', 'database_lock'];
+
+async function withRetryOnLock<T>(fn: () => Promise<T>, maxRetries = 3): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fn();
+    } catch (error) {
+      const message = String(error);
+      const isLocked = DB_LOCKED_ERRORS.some((keyword) => message.includes(keyword));
+      if (isLocked && attempt < maxRetries) {
+        await sleep(1000 * (attempt + 1));
+        continue;
+      }
+      throw error;
+    }
+  }
 }
 
 const formatCurrentDateTime = (date: Date) => {
@@ -100,6 +122,7 @@ export function Topbar({ onToggleSidebar }: TopbarProps) {
   const { showFeedback } = useFeedback();
   const notificationsMountedRef = useRef(true);
   const navigate = useNavigate();
+  const location = useLocation();
   const isSuperAdmin = String(user?.role ?? '').trim().toUpperCase() === 'SUPERADMIN';
   const [isOnline, setIsOnline] = useState(true);
 
@@ -113,7 +136,7 @@ export function Topbar({ onToggleSidebar }: TopbarProps) {
 
   const loadSyncStatus = useCallback(async (signal?: AbortSignal) => {
     try {
-      const status = await invoke<SyncStatus>('get_sync_status');
+      const status = await withRetryOnLock(() => invoke<SyncStatus>('get_sync_status'));
       if (signal?.aborted) return;
       setSyncStatus(status);
     } catch (error) {
@@ -125,7 +148,9 @@ export function Topbar({ onToggleSidebar }: TopbarProps) {
 
   const loadNotificaciones = useCallback(async (signal?: AbortSignal) => {
     try {
-      const data = await invoke<Notificacion[]>('get_notificaciones', { soloNoLeidas: false });
+      const data = await withRetryOnLock(() =>
+        invoke<Notificacion[]>('get_notificaciones', { soloNoLeidas: false }),
+      );
       if (!signal?.aborted && notificationsMountedRef.current) {
         setNotificaciones(data);
       }
@@ -213,6 +238,13 @@ export function Topbar({ onToggleSidebar }: TopbarProps) {
     setAnchorEl(null);
   };
 
+  const safeNavigate = useCallback((to: string) => {
+    handleCloseMenu();
+    if (location.pathname !== to) {
+      navigate(to);
+    }
+  }, [handleCloseMenu, location.pathname, navigate]);
+
   const handleOpenNotifications = (event: React.MouseEvent<HTMLElement>) => {
     setNotificationsAnchorEl(event.currentTarget);
     loadNotificaciones();
@@ -267,7 +299,7 @@ export function Topbar({ onToggleSidebar }: TopbarProps) {
           <IconButton onClick={onToggleSidebar} edge="start" aria-label="toggle sidebar">
             <MenuIcon />
           </IconButton>
-          <Tooltip title={`Sucursal activa: ${sucursalNombre}`}>
+          <Tooltip title={`Sucursal activa: ${sucursalNombre}`} enterDelay={200}>
             <Box
               sx={{
                 display: { xs: 'none', sm: 'flex' },
@@ -330,7 +362,7 @@ export function Topbar({ onToggleSidebar }: TopbarProps) {
               </Box>
             </Box>
           </Tooltip>
-          <Tooltip title={syncTooltip}>
+          <Tooltip title={syncTooltip} enterDelay={200}>
             <Box
               sx={{
                 display: { xs: 'none', md: 'flex' },
@@ -423,19 +455,19 @@ export function Topbar({ onToggleSidebar }: TopbarProps) {
             </Typography>
           </Box>
 
-          <Tooltip title={theme.palette.mode === 'dark' ? 'Cambiar a modo claro' : 'Cambiar a modo oscuro'}>
+          <Tooltip title={theme.palette.mode === 'dark' ? 'Cambiar a modo claro' : 'Cambiar a modo oscuro'} enterDelay={200}>
             <IconButton onClick={colorMode.toggleColorMode} color="inherit">
               {theme.palette.mode === 'dark' ? <Brightness7Icon /> : <Brightness4Icon />}
             </IconButton>
           </Tooltip>
 
-          <Tooltip title={isOnline ? 'Conectado a internet' : 'Sin conexión a internet'}>
+          <Tooltip title={isOnline ? 'Conectado a internet' : 'Sin conexión a internet'} enterDelay={200}>
             <IconButton color="inherit" sx={{ cursor: 'default' }}>
               {isOnline ? <WifiIcon sx={{ color: 'success.main' }} /> : <WifiOffIcon color="error" />}
             </IconButton>
           </Tooltip>
 
-          <Tooltip title="Centro de notificaciones">
+          <Tooltip title="Centro de notificaciones" enterDelay={200}>
             <IconButton onClick={handleOpenNotifications} color="inherit" aria-label="notificaciones">
               <Badge color="error" badgeContent={unreadNotifications} max={99}>
                 <NotificationsIcon />
@@ -443,7 +475,7 @@ export function Topbar({ onToggleSidebar }: TopbarProps) {
             </IconButton>
           </Tooltip>
 
-          <Tooltip title="Opciones de cuenta">
+          <Tooltip title="Opciones de cuenta" enterDelay={200}>
             <IconButton onClick={handleOpenMenu} sx={{ p: 0.5 }}>
               <Avatar 
                 sx={{ 
@@ -492,10 +524,8 @@ export function Topbar({ onToggleSidebar }: TopbarProps) {
             </Box>
             <Divider />
             {notificaciones.length === 0 ? (
-              <Box sx={{ px: 2, py: 3 }}>
-                <Typography variant="body2" color="text.secondary">
-                  Todo tranquilo por ahora.
-                </Typography>
+              <Box sx={{ px: 2, py: 2 }}>
+                <EmptyState icon={<NotificationsNoneOutlined />} title="Todo tranquilo por ahora." />
               </Box>
             ) : (
               notificaciones.slice(0, 8).map((notificacion) => (
@@ -563,11 +593,11 @@ export function Topbar({ onToggleSidebar }: TopbarProps) {
               />
             </Box>
             <Divider />
-            <MenuItem onClick={() => { handleCloseMenu(); navigate('/mi-perfil'); }} sx={{ gap: 1.5, py: 1.5 }}>
+            <MenuItem onClick={() => safeNavigate('/mi-perfil')} sx={{ gap: 1.5, py: 1.5 }}>
               <Person fontSize="small" color="action" /> Mi Perfil
             </MenuItem>
             {isSuperAdmin && (
-              <MenuItem onClick={() => { handleCloseMenu(); navigate('/configuracion'); }} sx={{ gap: 1.5, py: 1.5 }}>
+              <MenuItem onClick={() => safeNavigate('/configuracion')} sx={{ gap: 1.5, py: 1.5 }}>
                 <Settings fontSize="small" color="action" /> Configuración
               </MenuItem>
             )}

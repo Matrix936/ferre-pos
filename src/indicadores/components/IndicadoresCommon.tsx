@@ -3,6 +3,7 @@ import { ReactNode } from 'react';
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
+import { formatMoney } from '../../utils/money';
 
 export interface IndicadorFiltro {
   fechaInicio: string;
@@ -24,7 +25,7 @@ interface IndicadorFiltrosProps {
   showUserFilter?: boolean;
 }
 
-export const money = (value: number) => `$${Number(value || 0).toFixed(2)}`;
+export const money = (value: number) => formatMoney(value);
 export const numberText = (value: number) => Number(value || 0).toLocaleString('es-MX');
 export const percent = (value: number) => `${Number(value || 0).toFixed(2)}%`;
 

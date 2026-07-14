@@ -5,7 +5,7 @@ import DownloadIcon from '@mui/icons-material/Download';
 import { useAuth } from '../../auth/context/AuthContext';
 import { IndicadorFiltro, IndicadorFiltros, IndicadorLoadingBanner, IndicadorPage, MetricCard, MetricGrid, comparisonText, emptyIndicadorFiltro, money, numberText, previousPeriodFiltro, toBackendFiltro } from './IndicadoresCommon';
 import { SimpleBarChart, SimpleDonutChart } from '../../shared/components/LazySimpleCharts';
-import { BusinessTable } from '../../shared/components/BusinessTable';
+import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
 import { TablePager } from '../../shared/components/TablePager';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { downloadCsv } from '../../shared/utils/csv';
@@ -139,6 +139,7 @@ export function IndicadorVentasView() {
         <Paper elevation={0} sx={{ p: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider' }}>
           <Typography variant="subtitle2" sx={{ fontWeight: 800, mb: 1.5 }}>Métodos de pago</Typography>
           <BusinessTable
+            showRowNumber rowNumberPage={0} rowNumberPageSize={25}
             headers={[
               { label: 'Método' },
               { label: 'Total' },
@@ -146,8 +147,9 @@ export function IndicadorVentasView() {
             ]}
           >
             <TableBody>
-              {(data?.metodos ?? []).map((item) => (
+              {(data?.metodos ?? []).map((item, index) => (
                 <TableRow key={item.metodoPago}>
+                  <RowNumberCell index={index} />
                   <TableCell>{item.metodoPago}</TableCell>
                   <TableCell>{money(item.total)}</TableCell>
                   <TableCell>{item.transacciones}</TableCell>
@@ -157,6 +159,7 @@ export function IndicadorVentasView() {
           </BusinessTable>
         </Paper>
         <BusinessTable
+          showRowNumber rowNumberPage={productosPager.page} rowNumberPageSize={productosPager.pageSize}
           headers={[
             { label: 'Producto' },
             { label: 'Marca' },
@@ -164,8 +167,9 @@ export function IndicadorVentasView() {
           ]}
         >
           <TableBody>
-                {productosPager.paginatedRows.map((item) => (
+                {productosPager.paginatedRows.map((item, index) => (
                   <TableRow key={item.productoId} hover>
+                    <RowNumberCell index={index} />
                     <TableCell>
                       <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.25, minWidth: 0 }}>
                         <AvatarProductoTruper

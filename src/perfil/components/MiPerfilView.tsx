@@ -77,6 +77,10 @@ export function MiPerfilView() {
     setEmail(user.email);
   }, [user]);
 
+  const emailActualNormalizado = user?.email.trim().toLowerCase() ?? '';
+  const emailCapturadoNormalizado = email.trim().toLowerCase();
+  const emailPendienteDeGuardar = Boolean(user) && emailCapturadoNormalizado !== emailActualNormalizado;
+
   const requestSave = () => {
     if (nuevaPassword && nuevaPassword !== confirmarPassword) {
       showFeedback('La nueva contraseña y su confirmación no coinciden.', 'warning');
@@ -132,6 +136,10 @@ export function MiPerfilView() {
 
   const handleEnviarCodigo = async () => {
     if (!email.trim()) return;
+    if (emailPendienteDeGuardar) {
+      showFeedback('Primero guarda el nuevo correo para poder verificarlo.', 'info');
+      return;
+    }
     setEnviandoCodigo(true);
     try {
       await invoke('enviar_codigo_verificacion', { email: email.trim() });
@@ -146,6 +154,10 @@ export function MiPerfilView() {
 
   const handleVerificarCodigo = async () => {
     if (!codigoVerificacion.trim()) return;
+    if (emailPendienteDeGuardar) {
+      showFeedback('Primero guarda el nuevo correo para poder verificarlo.', 'info');
+      return;
+    }
     setVerificandoEmail(true);
     try {
       await invoke('verificar_codigo', { email: email.trim(), codigo: codigoVerificacion.trim() });
@@ -251,7 +263,7 @@ export function MiPerfilView() {
                           onClick={handleEnviarCodigo}
                           loading={enviandoCodigo}
                           loadingText="Enviando..."
-                          disabled={!email.trim()}
+                          disabled={!email.trim() || emailPendienteDeGuardar}
                           sx={{ minWidth: 0, px: 0.75 }}
                         >
                           Verificar
@@ -262,6 +274,7 @@ export function MiPerfilView() {
                 ),
               },
             }}
+            helperText={emailPendienteDeGuardar ? 'Guarda el nuevo correo para poder enviar el código de verificación.' : ' '}
           />
           </Box>
 
@@ -335,16 +348,33 @@ export function MiPerfilView() {
         </DialogActions>
       </Dialog>
 
-      <Dialog open={openVerificarEmail} onClose={() => setOpenVerificarEmail(false)} maxWidth="xs" fullWidth>
+      <Dialog
+        open={openVerificarEmail}
+        onClose={() => {
+          if (verificandoEmail) return;
+          setOpenVerificarEmail(false);
+          setCodigoVerificacion('');
+        }}
+        maxWidth="xs"
+        fullWidth
+      >
         <DialogTitle sx={{ fontWeight: 600 }}>Verificar correo</DialogTitle>
         <DialogContent sx={{ display: 'flex', flexDirection: 'column', gap: 2, pt: 2 }}>
           <Typography variant="body2" color="text.secondary" sx={{ textAlign: 'center' }}>
             Se envió un código de 6 dígitos a <strong>{email}</strong>. Ingrésalo aquí:
           </Typography>
-          <OtpInput value={codigoVerificacion} onChange={setCodigoVerificacion} autoFocus />
+          <OtpInput value={codigoVerificacion} onChange={setCodigoVerificacion} autoFocus disabled={verificandoEmail} />
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => setOpenVerificarEmail(false)}>Cancelar</Button>
+          <Button
+            onClick={() => {
+              setOpenVerificarEmail(false);
+              setCodigoVerificacion('');
+            }}
+            disabled={verificandoEmail}
+          >
+            Cancelar
+          </Button>
           <AsyncButton
             variant="contained"
             onClick={handleVerificarCodigo}

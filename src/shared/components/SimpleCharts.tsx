@@ -49,7 +49,7 @@ export function SimpleBarChart({ title, subtitle, data, formatValue = defaultFor
         <Box sx={{ height }} />
       ) : (
         <Box sx={{ height }}>
-          <ResponsiveContainer width="100%" height="100%">
+          <ResponsiveContainer width="100%" height="100%" minWidth={0}>
             <BarChart data={chartData} layout="vertical" margin={{ top: 6, right: 14, left: 0, bottom: 2 }} barCategoryGap={12}>
               <CartesianGrid horizontal={false} stroke={alpha(theme.palette.text.primary, 0.08)} />
               <XAxis type="number" hide />
@@ -100,7 +100,7 @@ export function SimpleDonutChart({ title, subtitle, data, formatValue = defaultF
       ) : (
         <Box sx={{ minHeight: height, display: 'grid', gridTemplateColumns: { xs: '1fr', sm: '170px 1fr' }, gap: 2, alignItems: 'center' }}>
           <Box sx={{ height: 170, position: 'relative' }}>
-            <ResponsiveContainer width="100%" height="100%">
+            <ResponsiveContainer width="100%" height="100%" minWidth={0}>
               <PieChart>
                 <Pie
                   data={cleanData}

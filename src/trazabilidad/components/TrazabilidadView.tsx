@@ -20,12 +20,13 @@ import {
   TextField,
   Typography,
 } from '@mui/material';
-import { Add, Edit } from '@mui/icons-material';
+import { Add, Edit, QrCodeScannerOutlined } from '@mui/icons-material';
 import { useEffect, useMemo, useState } from 'react';
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { AsyncButton } from '../../shared/components/AsyncButton';
-import { BusinessTable } from '../../shared/components/BusinessTable';
+import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
+import { EmptyState } from '../../shared/components/EmptyState';
 import { TablePager } from '../../shared/components/TablePager';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 
@@ -319,17 +320,27 @@ export function TrazabilidadView() {
             { label: 'Acciones', align: 'center' },
           ]}
           sx={{ mt: 2 }}
+          showRowNumber
+          rowNumberPage={page}
+          rowNumberPageSize={pageSize}
         >
           <TableBody>
-              {rows.length === 0 ? (
+              {rows.length === 0 && !loading ? (
                 <TableRow>
-                  <TableCell colSpan={8} align="center" sx={{ py: 5, color: 'text.secondary' }}>
-                    {loading ? 'Cargando trazabilidad...' : 'No hay seriales o lotes con los filtros actuales.'}
+                  <TableCell colSpan={9} align="center">
+                    <EmptyState icon={<QrCodeScannerOutlined />} title="No hay seriales o lotes con los filtros actuales." />
+                  </TableCell>
+                </TableRow>
+              ) : rows.length === 0 && loading ? (
+                <TableRow>
+                  <TableCell colSpan={9} align="center" sx={{ py: 5, color: 'text.secondary' }}>
+                    Cargando trazabilidad...
                   </TableCell>
                 </TableRow>
               ) : (
-                rows.map((row) => (
+                rows.map((row, index) => (
                   <TableRow key={row.id} hover>
+                    <RowNumberCell index={index} />
                     <TableCell>
                       <Typography variant="body2" sx={{ fontWeight: 600 }}>{row.productoDescripcion}</Typography>
                       <Typography variant="caption" color="text.secondary">{row.productoId}</Typography>

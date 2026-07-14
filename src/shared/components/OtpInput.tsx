@@ -13,24 +13,36 @@ interface OtpInputProps {
 export function OtpInput({ value, onChange, length = 6, autoFocus, disabled, size }: OtpInputProps) {
   const inputsRef = useRef<(HTMLInputElement | null)[]>([]);
   const focusTimerRef = useRef<number | null>(null);
+  const autoFocusedRef = useRef(false);
 
   const setRef = useCallback((el: HTMLInputElement | null, i: number) => {
     inputsRef.current[i] = el;
-    if (i === 0 && autoFocus && el) {
+    if (i === 0 && autoFocus && el && !autoFocusedRef.current) {
+      autoFocusedRef.current = true;
       focusTimerRef.current = window.setTimeout(() => el.focus(), 100);
     }
   }, [autoFocus]);
 
   useEffect(() => () => { if (focusTimerRef.current !== null) window.clearTimeout(focusTimerRef.current); }, []);
 
-  const handleChange = (i: number, char: string) => {
-    const digit = char.replace(/\D/g, '');
-    if (!digit) return;
-    const newVal = value.slice(0, i) + digit + value.slice(i + 1);
-    onChange(newVal.slice(0, length));
-    if (i < length - 1) {
-      inputsRef.current[i + 1]?.focus();
+  const handleChange = (i: number, raw: string) => {
+    const digits = raw.replace(/\D/g, '');
+    if (!digits) {
+      const next = value.split('');
+      next[i] = '';
+      onChange(next.join('').slice(0, length));
+      return;
     }
+
+    const next = Array.from({ length }, (_, index) => value[index] ?? '');
+    for (let offset = 0; offset < digits.length && i + offset < length; offset += 1) {
+      next[i + offset] = digits[offset];
+    }
+    onChange(next.join('').slice(0, length));
+
+    const targetIndex = Math.min(i + digits.length, length - 1);
+    inputsRef.current[targetIndex]?.focus();
+    inputsRef.current[targetIndex]?.select?.();
   };
 
   const handleKeyDown = (i: number, e: React.KeyboardEvent) => {
@@ -48,10 +60,18 @@ export function OtpInput({ value, onChange, length = 6, autoFocus, disabled, siz
     if (e.key === 'ArrowRight' && i < length - 1) inputsRef.current[i + 1]?.focus();
   };
 
-  const handlePaste = (e: React.ClipboardEvent) => {
+  const handlePaste = (e: React.ClipboardEvent, startIndex = 0) => {
     e.preventDefault();
-    const pasted = e.clipboardData.getData('text').replace(/\D/g, '').slice(0, length);
-    if (pasted) onChange(pasted);
+    const pasted = e.clipboardData.getData('text').replace(/\D/g, '');
+    if (!pasted) return;
+    const next = Array.from({ length }, (_, index) => value[index] ?? '');
+    for (let offset = 0; offset < pasted.length && startIndex + offset < length; offset += 1) {
+      next[startIndex + offset] = pasted[offset];
+    }
+    onChange(next.join('').slice(0, length));
+    const targetIndex = Math.min(startIndex + pasted.length, length - 1);
+    inputsRef.current[targetIndex]?.focus();
+    inputsRef.current[targetIndex]?.select?.();
   };
 
   const cells: React.ReactNode[] = [];
@@ -63,7 +83,7 @@ export function OtpInput({ value, onChange, length = 6, autoFocus, disabled, siz
         value={value[i] ?? ''}
         onChange={(e) => handleChange(i, e.target.value)}
         onKeyDown={(e) => handleKeyDown(i, e)}
-        onPaste={i === 0 ? handlePaste : undefined}
+        onPaste={(e) => handlePaste(e, i)}
         disabled={disabled}
         size={size}
         slotProps={{

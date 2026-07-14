@@ -28,6 +28,8 @@ interface ImportarCatalogoResult {
   totalLeidos: number;
   insertados: number;
   actualizados: number;
+  reactivados: number;
+  descontinuados: number;
   dunInsertados: number;
   dunActualizados: number;
   errores: string[];
@@ -85,7 +87,7 @@ export function ImportadorLegacyArticulosView() {
       setTruperResult(result);
       await refreshCatalogos();
       showFeedback(
-        `Catálogo Truper importado. Leídos: ${result.totalLeidos}. Catálogo: ${result.insertados} nuevos, ${result.actualizados} actualizados.${result.dunInsertados !== undefined ? ` DUN: ${result.dunInsertados} nuevos, ${result.dunActualizados} actualizados.` : ''} ${result.errores.length > 0 ? `${result.errores.length} errores.` : ''} (${result.duracionMs}ms)`,
+        `Catálogo Truper importado. Leídos: ${result.totalLeidos}. Catálogo: ${result.insertados} nuevos, ${result.actualizados} actualizados, ${result.reactivados} reactivados, ${result.descontinuados} fuera de catálogo.${result.dunInsertados !== undefined ? ` DUN: ${result.dunInsertados} nuevos, ${result.dunActualizados} actualizados.` : ''} ${result.errores.length > 0 ? `${result.errores.length} errores.` : ''} (${result.duracionMs}ms)`,
         result.errores.length > 0 ? 'warning' : 'success',
       );
     } catch (importError) {
@@ -110,7 +112,7 @@ export function ImportadorLegacyArticulosView() {
                 Importador Catálogo Universal Truper
               </Typography>
               <Typography variant="body2" color="text.secondary">
-                Importa catalogo.csv, catalogoDun.csv e inventario.csv a las tablas universales. Se refleja automáticamente en productos, inventario, marcas, categorías y unidades del POS.
+                Importa `catalogo.csv` y `catalogoDun.csv` al catálogo general de productos. Los cambios se reflejan en productos, DUN, proveedor Truper, marcas, categorías y unidades del POS.
               </Typography>
             </Box>
             <ModuleHelpButton moduleId="importador_legacy" />
@@ -160,6 +162,7 @@ export function ImportadorLegacyArticulosView() {
               <Box sx={{ mt: 2 }}>
                 <Alert severity={truperResult.errores.length > 0 ? 'warning' : 'success'}>
                   <Typography variant="body2"><strong>Catálogo:</strong> {truperResult.totalLeidos} leídos, {truperResult.insertados} insertados, {truperResult.actualizados} actualizados.</Typography>
+                  <Typography variant="body2"><strong>Estado de catálogo:</strong> {truperResult.reactivados} reactivados y {truperResult.descontinuados} marcados como fuera de catálogo.</Typography>
                   {truperResult.dunInsertados !== undefined && (
                     <Typography variant="body2"><strong>DUN:</strong> {truperResult.dunInsertados} insertados, {truperResult.dunActualizados} actualizados.</Typography>
                   )}
@@ -201,7 +204,7 @@ export function ImportadorLegacyArticulosView() {
       <ConfirmActionDialog
         open={confirmImportOpen}
         title="Confirmar importación"
-        message={`Se importarán los archivos seleccionados al catálogo general de productos. Tablas afectadas: productos, catalogo_dun, proveedores, marcas, categorias, unidades. El inventario por sucursal se verá reflejado hasta que se realicen compras o traspasos.`}
+        message={`Se importarán los archivos seleccionados al catálogo general de productos. Tablas afectadas: productos, catalogo_dun, proveedores, marcas, categorías y unidades. El inventario por sucursal no se modifica aquí; se refleja cuando entren existencias por compras, devoluciones o traspasos.`}
         confirmText="Importar"
         confirmColor="primary"
         loading={isImporting}

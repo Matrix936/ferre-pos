@@ -19,14 +19,18 @@ import {
   PointOfSale as PointOfSaleIcon,
   ReceiptLong as ReceiptLongIcon,
   ShoppingCart as ReabastecerIcon,
+  TimelineOutlined,
+  WarningAmberOutlined,
 } from '@mui/icons-material';
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { SimpleBarChart, SimpleDonutChart } from '../../shared/components/LazySimpleCharts';
-import { BusinessTable } from '../../shared/components/BusinessTable';
+import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
+import { EmptyState } from '../../shared/components/EmptyState';
 import { TablePager } from '../../shared/components/TablePager';
 import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
+import { formatMoney } from '../../utils/money';
 
 interface DashboardStats {
   totalVendido: number;
@@ -77,8 +81,10 @@ interface IndicadorFinancieroResumen {
   ventasTarjeta: number;
   ventasTransferencia: number;
   ventasCredito: number;
+  ventasApartado: number;
   compras: number;
   cuentasPorCobrar: number;
+  cuentasPorPagar: number;
   flujoNetoEstimado: number;
 }
 
@@ -123,7 +129,7 @@ interface HistorialVentasPage {
   total: number;
 }
 
-const money = (value: number) => `$${Number(value || 0).toFixed(2)}`;
+const money = (value: number) => formatMoney(value);
 const numberText = (value: number) => Number(value || 0).toLocaleString('es-MX');
 const dateTimeText = (value?: string | null) =>
   value
@@ -333,7 +339,7 @@ export function DashboardView() {
                   Tus últimas ventas registradas en el sistema.
                 </Typography>
               </Box>
-              <Button size="small" variant="outlined" startIcon={<ReceiptLongIcon />} onClick={() => navigate('/historial-ventas')}>
+              <Button size="small" variant="outlined" startIcon={<ReceiptLongIcon />} onClick={() => navigate('/ventas/historial')}>
                 Ver historial
               </Button>
             </Box>
@@ -346,11 +352,13 @@ export function DashboardView() {
                 { label: 'Total', align: 'center' },
                 { label: 'Estado', align: 'center' },
               ]}
+              showRowNumber
               sx={{ borderTop: '1px solid', borderColor: 'divider' }}
             >
               <TableBody>
-                {actividadReciente.map((venta) => (
+                {actividadReciente.map((venta, index) => (
                   <TableRow key={venta.id} hover>
+                    <RowNumberCell index={index} />
                     <TableCell align="center" sx={{ fontWeight: 700 }}>
                       {venta.id.slice(0, 8).toUpperCase()}
                     </TableCell>
@@ -370,8 +378,8 @@ export function DashboardView() {
                 ))}
                 {!actividadReciente.length && (
                   <TableRow>
-                    <TableCell colSpan={5} align="center" sx={{ py: 3, color: 'text.secondary' }}>
-                      Aún no tienes ventas registradas recientemente.
+                    <TableCell colSpan={6} align="center">
+                      <EmptyState icon={<TimelineOutlined />} title="Aún no tienes ventas registradas recientemente." />
                     </TableCell>
                   </TableRow>
                 )}
@@ -470,6 +478,7 @@ export function DashboardView() {
         <ExecutiveCard label="Inventario valuado" value={money(inventario?.valorInventario ?? 0)} helper={`${numberText(inventario?.stockTotal ?? 0)} piezas`} onClick={() => navigate('/indicadores/inventario')} />
         <ExecutiveCard label="Ticket promedio" value={money(stats.ticketPromedio)} helper="Venta promedio por ticket" onClick={() => navigate('/indicadores/ventas')} />
         <ExecutiveCard label="Cuentas por cobrar" value={money(financiero?.cuentasPorCobrar ?? 0)} helper="Crédito pendiente" onClick={() => navigate('/clientes')} />
+        <ExecutiveCard label="Cuentas por pagar" value={money(financiero?.cuentasPorPagar ?? 0)} helper="Compromisos con proveedores" onClick={() => navigate('/cuentas')} />
         <ExecutiveCard label="Stock bajo" value={numberText(inventario?.stockBajo ?? bajoStock.length)} helper={`${numberText(inventario?.sinStock ?? 0)} sin stock`} onClick={() => navigate('/indicadores/inventario')} />
         <ExecutiveCard label="Sobreinventario" value={numberText(inventario?.sobreStock ?? 0)} helper="Capital detenido" onClick={() => navigate('/indicadores/inventario')} />
       </Box>
@@ -492,6 +501,7 @@ export function DashboardView() {
             { label: 'Tarjeta', value: financiero?.ventasTarjeta ?? 0, color: '#1976D2' },
             { label: 'Transferencia', value: financiero?.ventasTransferencia ?? 0, color: '#00897B' },
             { label: 'Crédito', value: financiero?.ventasCredito ?? 0, color: '#ED6C02' },
+            { label: 'Apartado', value: financiero?.ventasApartado ?? 0, color: '#7B1FA2' },
           ]}
           formatValue={money}
         />
@@ -518,6 +528,12 @@ export function DashboardView() {
             size="small"
             label={`${money(financiero?.cuentasPorCobrar ?? 0)} por cobrar`}
             color={(financiero?.cuentasPorCobrar ?? 0) > 0 ? 'warning' : 'success'}
+            variant="outlined"
+          />
+          <Chip
+            size="small"
+            label={`${money(financiero?.cuentasPorPagar ?? 0)} por pagar`}
+            color={(financiero?.cuentasPorPagar ?? 0) > 0 ? 'warning' : 'success'}
             variant="outlined"
           />
           <Chip
@@ -550,11 +566,15 @@ export function DashboardView() {
               { label: 'Stock', align: 'right' },
               { label: 'Mín.', align: 'right' },
             ]}
+            showRowNumber
+            rowNumberPage={bajoStockPage}
+            rowNumberPageSize={bajoStockPageSize}
             sx={{ borderTop: '1px solid', borderColor: 'divider' }}
           >
             <TableBody>
-              {bajoStock.map((item) => (
+              {bajoStock.map((item, index) => (
                 <TableRow key={`${item.productoId}-${item.sucursalId}`} hover>
+                  <RowNumberCell index={index} />
                   <TableCell>
                     <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.25, minWidth: 0 }}>
                       <AvatarProductoTruper
@@ -575,8 +595,8 @@ export function DashboardView() {
               ))}
               {bajoStock.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={5} align="center" sx={{ py: 3, color: 'text.secondary' }}>
-                    Sin alertas de bajo stock.
+                  <TableCell colSpan={6} align="center">
+                    <EmptyState icon={<WarningAmberOutlined />} title="Sin alertas de bajo stock." />
                   </TableCell>
                 </TableRow>
               )}

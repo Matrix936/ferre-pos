@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { useNavigate } from 'react-router-dom';
 import {
+  Autocomplete,
   Box,
   Button,
   Checkbox,
@@ -24,19 +25,24 @@ import {
   TextField,
   Typography,
 } from '@mui/material';
-import { AddShoppingCart, CheckCircle, Download, LocalShipping, RemoveShoppingCart, Refresh } from '@mui/icons-material';
+import { AddShoppingCart, AssignmentOutlined, CheckCircle, Download, LocalShipping, RemoveShoppingCart, Refresh } from '@mui/icons-material';
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { AsyncButton } from '../../shared/components/AsyncButton';
-import { BusinessTable } from '../../shared/components/BusinessTable';
+import { EmptyState } from '../../shared/components/EmptyState';
+import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
+import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
 import { TablePager } from '../../shared/components/TablePager';
 import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useConfig } from '../../config/context/ConfigContext';
+import { formatMoney } from '../../utils/money';
+import { ProductoInventario } from '../../inventario/types';
 
 interface ReabastoSugeridoItem {
   productoId: string;
+  codigoProveedor: string;
   descripcion: string;
   marca: string;
   categoria: string;
@@ -53,11 +59,13 @@ interface ReabastoSugeridoItem {
   precioVenta: number;
   costoEstimado: number;
   motivo: string;
+  origen?: string;
 }
 
 interface ReabastoSugeridoPage {
   rows: ReabastoSugeridoItem[];
   total: number;
+  allItems: ReabastoSugeridoItem[];
 }
 
 interface OrdenCompraSugeridaResumen {
@@ -91,6 +99,7 @@ interface ReabastoOrdenDetalleDraft {
   precioCostoSugerido: number;
   costoPromedioSugerido: number;
   ventas30Dias: number;
+  origen: string;
 }
 
 interface OrdenCompraDetalleRow {
@@ -110,12 +119,6 @@ interface EmpresaConfigFiscal {
   regimenFiscal: string;
   registroPatronal?: string | null;
   actualizadoAt: string;
-}
-
-const money = new Intl.NumberFormat('es-MX', { style: 'currency', currency: 'MXN' });
-
-function formatMoney(value: number) {
-  return money.format(Number.isFinite(value) ? value : 0);
 }
 
 function formatDate(value: string) {
@@ -155,6 +158,7 @@ export function ReabastoView() {
   const [suggestionTotal, setSuggestionTotal] = useState(0);
   const [suggestionPage, setSuggestionPage] = useState(0);
   const [suggestionPageSize, setSuggestionPageSize] = useState(10);
+  const [allMatchingItems, setAllMatchingItems] = useState<ReabastoSugeridoItem[]>([]);
   const [loadingSuggestions, setLoadingSuggestions] = useState(false);
   const [suggestionSearch, setSuggestionSearch] = useState('');
   const [suggestionProveedorFilter, setSuggestionProveedorFilter] = useState('');
@@ -166,6 +170,8 @@ export function ReabastoView() {
   const [loadingOrders, setLoadingOrders] = useState(false);
   const [ordersSearch, setOrdersSearch] = useState('');
   const [ordersEstadoFilter, setOrdersEstadoFilter] = useState('');
+  const [ordersFechaInicio, setOrdersFechaInicio] = useState('');
+  const [ordersFechaFin, setOrdersFechaFin] = useState('');
 
   const [selectedRows, setSelectedRows] = useState<ReabastoSugeridoItem[]>([]);
   const [orderDialogOpen, setOrderDialogOpen] = useState(false);
@@ -173,6 +179,11 @@ export function ReabastoView() {
   const [draftRows, setDraftRows] = useState<ReabastoOrdenDetalleDraft[]>([]);
   const [savingOrder, setSavingOrder] = useState(false);
   const [updatingOrderId, setUpdatingOrderId] = useState<string | null>(null);
+
+  const [manualSearchText, setManualSearchText] = useState('');
+  const [manualSearchResults, setManualSearchResults] = useState<ProductoInventario[]>([]);
+  const searchTimer = useRef<ReturnType<typeof setTimeout>>(null);
+  const [manualSearching, setManualSearching] = useState(false);
 
   useEffect(() => {
     if (!isSuperAdmin && user?.sucursalId) {
@@ -196,6 +207,7 @@ export function ReabastoView() {
         if (!active) return;
         setSuggestions(data.rows ?? []);
         setSuggestionTotal(Number(data.total ?? 0));
+        setAllMatchingItems(data.allItems ?? []);
       })
       .catch((error) => {
         if (!active) return;
@@ -283,9 +295,17 @@ export function ReabastoView() {
 
   const filteredOrders = useMemo(() => {
     const query = ordersSearch.trim().toLowerCase();
+    const fi = ordersFechaInicio ? new Date(`${ordersFechaInicio}T00:00:00`).getTime() : null;
+    const ff = ordersFechaFin ? new Date(`${ordersFechaFin}T23:59:59`).getTime() : null;
     return orders.filter((orden) => {
       const matchesEstado = !ordersEstadoFilter || orden.estado === ordersEstadoFilter;
       if (!matchesEstado) return false;
+      if (fi || ff) {
+        const fecha = new Date(orden.fecha).getTime();
+        if (!Number.isFinite(fecha)) return !fi && !ff;
+        if (fi && fecha < fi) return false;
+        if (ff && fecha > ff) return false;
+      }
       if (!query) return true;
       return [
         orden.id,
@@ -298,7 +318,7 @@ export function ReabastoView() {
         .toLowerCase()
         .includes(query);
     });
-  }, [orders, ordersEstadoFilter, ordersSearch]);
+  }, [orders, ordersEstadoFilter, ordersSearch, ordersFechaInicio, ordersFechaFin]);
 
   const selectableFilteredSuggestions = useMemo(
     () => filteredSuggestions.filter((item) => item.proveedorId.trim()),
@@ -336,6 +356,73 @@ export function ReabastoView() {
     setOrderNotes('');
   };
 
+  const handleManualSearch = useCallback((value: string) => {
+    setManualSearchText(value);
+    if (searchTimer.current) clearTimeout(searchTimer.current);
+    if (!value.trim() || value.trim().length < 2) {
+      setManualSearchResults([]);
+      return;
+    }
+    searchTimer.current = setTimeout(async () => {
+      setManualSearching(true);
+      try {
+        const results = await invoke<ProductoInventario[]>('buscar_productos_para_reabasto', {
+          sucursalId: sucursalScope,
+          query: value.trim(),
+          proveedorId: null,
+        });
+        setManualSearchResults(results);
+      } catch {
+        setManualSearchResults([]);
+      } finally {
+        setManualSearching(false);
+      }
+    }, 300);
+  }, [sucursalScope]);
+
+  const handleAddManualProduct = useCallback((producto: ProductoInventario) => {
+    setManualSearchText('');
+    setManualSearchResults([]);
+
+    if (!producto.proveedorId?.trim()) {
+      showFeedback('Este producto no tiene proveedor válido y no puede agregarse a una orden.', 'warning');
+      return;
+    }
+
+    if (suggestions.some((s) => s.productoId === producto.id)) {
+      showFeedback('Este producto ya está en la lista. Selecciónalo con el checkbox.', 'warning');
+      return;
+    }
+
+    const sucursalNombre = sucursales.find((s) => s.id === sucursalScope)?.nombre ?? sucursalScope ?? '';
+
+    const manualItem: ReabastoSugeridoItem = {
+      productoId: producto.id,
+      codigoProveedor: producto.codigoProveedor || '',
+      descripcion: producto.descripcion,
+      marca: producto.marca || '',
+      categoria: producto.categoria || '',
+      unidad: producto.unidad || 'Pieza',
+      proveedorId: producto.proveedorId || '',
+      proveedorNombre: (producto as any).proveedorNombre || producto.proveedorId || '',
+      sucursalId: sucursalScope || '',
+      sucursalNombre,
+      stock: producto.stock ?? 0,
+      stockMinimo: 0,
+      ventas30Dias: 0,
+      sugerido: 1,
+      costoPromedio: producto.costoPromedio || 0,
+      precioVenta: producto.precioVenta || 0,
+      costoEstimado: (producto.costoPromedio || 0) * 1,
+      motivo: 'Agregado manual',
+      origen: 'MANUAL',
+    };
+    setSuggestions((prev) => [manualItem, ...prev]);
+    setSuggestionTotal((prev) => prev + 1);
+    toggleSelection(manualItem);
+    showFeedback(`${producto.descripcion} agregado a la selección`, 'success');
+  }, [suggestions, selectedRows, sucursalScope, sucursales, showFeedback]);
+
   const toggleSelection = (item: ReabastoSugeridoItem) => {
     if (!item.proveedorId.trim()) {
       showFeedback('Este producto no tiene proveedor válido y no puede entrar a una orden.', 'warning');
@@ -346,6 +433,10 @@ export function ReabastoView() {
       const exists = current.some((row) => row.productoId === item.productoId);
       if (exists) {
         setDraftRows((draft) => draft.filter((row) => row.productoId !== item.productoId));
+        if (item.origen === 'MANUAL') {
+          setSuggestions((prev) => prev.filter((s) => s.productoId !== item.productoId));
+          setSuggestionTotal((prev) => Math.max(prev - 1, 0));
+        }
         return current.filter((row) => row.productoId !== item.productoId);
       }
 
@@ -365,6 +456,7 @@ export function ReabastoView() {
           precioCostoSugerido: item.costoPromedio,
           costoPromedioSugerido: item.costoPromedio,
           ventas30Dias: item.ventas30Dias,
+          origen: item.origen || 'SISTEMA',
         },
       ]);
       return [...current, item];
@@ -383,23 +475,15 @@ export function ReabastoView() {
     }
 
     setSelectedRows((current) => {
-      const currentWithoutVisible = current.filter(
-        (row) =>
-          !visibleSelectableSuggestions.some(
-            (item) => item.productoId === row.productoId && item.sucursalId === row.sucursalId,
-          ),
-      );
-
       if (allVisibleSelected) {
-        setDraftRows((draft) =>
-          draft.filter(
-            (row) => !visibleSelectableSuggestions.some((item) => item.productoId === row.productoId),
-          ),
-        );
-        return currentWithoutVisible;
+        setDraftRows([]);
+        return [];
       }
 
-      const rowsToAdd = visibleSelectableSuggestions.filter(
+      const allProviderItems = allMatchingItems.filter(
+        (item) => item.proveedorId === bulkSelectionProviderId,
+      );
+      const newItems = allProviderItems.filter(
         (item) =>
           !current.some((row) => row.productoId === item.productoId && row.sucursalId === item.sucursalId),
       );
@@ -408,7 +492,7 @@ export function ReabastoView() {
         const existingIds = new Set(draft.map((row) => row.productoId));
         return [
           ...draft,
-          ...rowsToAdd
+          ...newItems
             .filter((item) => !existingIds.has(item.productoId))
             .map((item) => ({
               productoId: item.productoId,
@@ -419,11 +503,12 @@ export function ReabastoView() {
               precioCostoSugerido: item.costoPromedio,
               costoPromedioSugerido: item.costoPromedio,
               ventas30Dias: item.ventas30Dias,
+              origen: 'SISTEMA',
             })),
         ];
       });
 
-      return [...currentWithoutVisible, ...visibleSelectableSuggestions];
+      return [...current, ...newItems];
     });
   };
 
@@ -446,6 +531,7 @@ export function ReabastoView() {
         precioCostoSugerido: row.costoPromedio,
         costoPromedioSugerido: row.costoPromedio,
         ventas30Dias: row.ventas30Dias,
+        origen: (row as any).origen || 'SISTEMA',
       })),
     );
     setOrderDialogOpen(true);
@@ -479,6 +565,7 @@ export function ReabastoView() {
         precioCostoSugerido: row.precioCostoSugerido,
         costoPromedioSugerido: row.costoPromedioSugerido,
         ventas30Dias: row.ventas30Dias,
+        origen: row.origen,
       }))
       .filter((row) => row.cantidadConfirmada > 0);
 
@@ -768,7 +855,7 @@ export function ReabastoView() {
               variant="contained"
               startIcon={<AddShoppingCart />}
               onClick={handleOpenOrderDialog}
-              disabled={!selectedRows.length || selectedSupplierMismatch}
+              disabled={!selectedRows.length || selectedSupplierMismatch || savingOrder}
               loading={savingOrder}
               loadingText="Generando..."
             >
@@ -801,7 +888,7 @@ export function ReabastoView() {
               </Select>
             </FormControl>
           ) : (
-            <TextField value={user?.sucursalId ?? ''} label="Sucursal" disabled sx={{ minWidth: 260 }} />
+            <TextField value={sucursales.find((s) => s.id === user?.sucursalId)?.nombre ?? user?.sucursalId ?? ''} label="Sucursal" disabled sx={{ minWidth: 260 }} />
           )}
           <TextField
             size="small"
@@ -831,7 +918,47 @@ export function ReabastoView() {
           </FormControl>
         </Stack>
 
+        <Autocomplete
+          options={manualSearchResults}
+          getOptionLabel={(option) => `${option.codigoProveedor || option.codigoBarras || ''} — ${option.descripcion}`}
+          inputValue={manualSearchText}
+          onInputChange={(_, value, reason) => {
+            if (reason === 'reset') {
+              setManualSearchText('');
+              setManualSearchResults([]);
+              return;
+            }
+            handleManualSearch(value);
+          }}
+          onChange={(_, value) => {
+            if (value) handleAddManualProduct(value);
+          }}
+          loading={manualSearching}
+          noOptionsText={manualSearchText.length < 2 ? 'Escribe al menos 2 caracteres' : 'Sin resultados'}
+          renderOption={(props, option) => {
+            const { key, ...rest } = props;
+            return (
+              <Box component="li" key={key} {...rest} sx={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+                <AvatarProductoTruper codigo={option.codigoProveedor || option.id} descripcion={option.descripcion} sx={{ width: 36, height: 36 }} />
+                <Box sx={{ display: 'flex', flexDirection: 'column' }}>
+                  <Typography variant="body2" sx={{ fontWeight: 600 }}>{option.descripcion}</Typography>
+                  <Typography variant="caption" color="text.secondary">
+                    {[option.codigoProveedor, option.codigoBarras, option.marca].filter(Boolean).join(' · ')}
+                  </Typography>
+                </Box>
+              </Box>
+            );
+          }}
+          renderInput={(params) => (
+            <TextField {...params} label="Buscar y agregar producto manualmente..." size="small" sx={{ mb: 1.5 }} />
+          )}
+          sx={{ minWidth: { xs: '100%', md: 480 } }}
+        />
+
         <BusinessTable
+          showRowNumber
+          rowNumberPage={suggestionPage}
+          rowNumberPageSize={suggestionPageSize}
           headers={[
             {
               label: (
@@ -846,6 +973,7 @@ export function ReabastoView() {
               align: 'center',
               width: 56,
             },
+            { label: 'Foto', align: 'center', width: 76 },
             { label: 'Producto', align: 'center' },
             { label: 'Proveedor', align: 'center' },
             { label: 'Sucursal', align: 'center' },
@@ -860,25 +988,31 @@ export function ReabastoView() {
           <TableBody>
               {loadingSuggestions ? (
                 <TableRow>
-                  <TableCell colSpan={10} align="center">
+                  <TableCell colSpan={12} align="center">
                     Cargando sugerencias...
                   </TableCell>
                 </TableRow>
               ) : filteredSuggestions.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={10} align="center">
-                    {suggestions.length === 0
-                      ? 'No hay productos para reabasto en esta sucursal.'
-                      : 'No hay coincidencias con los filtros aplicados.'}
+                  <TableCell colSpan={12} align="center">
+                    <EmptyState icon={<AssignmentOutlined />} title={suggestions.length === 0 ? 'No hay productos para reabasto en esta sucursal.' : 'No hay coincidencias con los filtros aplicados.'} />
                   </TableCell>
                 </TableRow>
               ) : (
-                filteredSuggestions.map((item) => {
+                filteredSuggestions.map((item, index) => {
                   const selected = selectedRows.some((row) => row.productoId === item.productoId);
                   return (
                     <TableRow key={`${item.productoId}-${item.sucursalId}`} hover>
+                      <RowNumberCell index={index} />
                       <TableCell align="center" padding="checkbox">
                         <Checkbox checked={selected} onChange={() => toggleSelection(item)} />
+                      </TableCell>
+                      <TableCell align="center">
+                        <AvatarProductoTruper
+                          codigo={item.codigoProveedor || item.productoId}
+                          descripcion={item.descripcion}
+                          sx={{ width: 42, height: 42, mx: 'auto' }}
+                        />
                       </TableCell>
                       <TableCell align="center">{item.descripcion}</TableCell>
                       <TableCell align="center">{item.proveedorNombre || 'Sin proveedor'}</TableCell>
@@ -935,10 +1069,28 @@ export function ReabastoView() {
             label="Buscar órdenes"
             placeholder="Folio, proveedor, sucursal, usuario..."
             value={ordersSearch}
-            onChange={(event) => setOrdersSearch(event.target.value)}
-            sx={{ minWidth: { xs: '100%', md: 340 } }}
+            onChange={(event) => { setOrdersSearch(event.target.value); setOrdersPage(0); }}
+            sx={{ flex: '2 1 260px', minWidth: { xs: '100%', md: 200 } }}
           />
-          <FormControl size="small" sx={{ minWidth: { xs: '100%', md: 220 } }}>
+          <TextField
+            size="small"
+            label="Desde"
+            type="date"
+            value={ordersFechaInicio}
+            onChange={(event) => { setOrdersFechaInicio(event.target.value); setOrdersPage(0); }}
+            slotProps={{ inputLabel: { shrink: true } }}
+            sx={{ flex: '0 1 160px', minWidth: { xs: '100%', md: 140 } }}
+          />
+          <TextField
+            size="small"
+            label="Hasta"
+            type="date"
+            value={ordersFechaFin}
+            onChange={(event) => { setOrdersFechaFin(event.target.value); setOrdersPage(0); }}
+            slotProps={{ inputLabel: { shrink: true } }}
+            sx={{ flex: '0 1 160px', minWidth: { xs: '100%', md: 140 } }}
+          />
+          <FormControl size="small" sx={{ flex: '0 1 160px', minWidth: { xs: '100%', md: 140 } }}>
             <InputLabel>Estado</InputLabel>
             <Select
               label="Estado"
@@ -955,6 +1107,9 @@ export function ReabastoView() {
         </Stack>
 
         <BusinessTable
+          showRowNumber
+          rowNumberPage={ordersPage}
+          rowNumberPageSize={ordersPageSize}
           headers={[
             { label: 'Folio', align: 'center' },
             { label: 'Proveedor', align: 'center' },
@@ -970,21 +1125,20 @@ export function ReabastoView() {
           <TableBody>
               {loadingOrders ? (
                 <TableRow>
-                  <TableCell colSpan={9} align="center">
+                  <TableCell colSpan={10} align="center">
                     Cargando ordenes...
                   </TableCell>
                 </TableRow>
               ) : filteredOrders.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={9} align="center">
-                    {orders.length === 0
-                      ? 'Todavía no hay órdenes generadas.'
-                      : 'No hay órdenes que coincidan con los filtros aplicados.'}
+                  <TableCell colSpan={10} align="center">
+                    <EmptyState icon={<AssignmentOutlined />} title={orders.length === 0 ? 'Todavía no hay órdenes generadas.' : 'No hay órdenes que coincidan con los filtros aplicados.'} />
                   </TableCell>
                 </TableRow>
               ) : (
-                filteredOrders.map((orden) => (
+                filteredOrders.map((orden, index) => (
                   <TableRow key={orden.id} hover>
+                    <RowNumberCell index={index} />
                     <TableCell align="center">{orden.id}</TableCell>
                     <TableCell align="center">{orden.proveedorNombre}</TableCell>
                     <TableCell align="center">{orden.sucursalNombre}</TableCell>
@@ -1094,6 +1248,7 @@ export function ReabastoView() {
               fullWidth
             />
             <BusinessTable
+              showRowNumber
               headers={[
                 { label: 'Producto', align: 'center' },
                 { label: 'Sugerido', align: 'center' },
@@ -1103,11 +1258,12 @@ export function ReabastoView() {
               ]}
             >
               <TableBody>
-                  {draftRows.map((row) => {
+                  {draftRows.map((row, index) => {
                     const cantidad = Number(row.cantidadConfirmada || row.cantidadSugerida || 0);
                     const totalLinea = cantidad * row.precioCostoSugerido;
                     return (
                       <TableRow key={row.productoId}>
+                        <RowNumberCell index={index} />
                         <TableCell align="center">{row.descripcion}</TableCell>
                         <TableCell align="center">{row.cantidadSugerida.toFixed(2)}</TableCell>
                         <TableCell align="center">

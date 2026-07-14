@@ -189,8 +189,10 @@ export function MermasAjustesView() {
               setSearch(value?.descripcion ?? '');
               setProductos([]);
             }}
-            renderOption={(props, option) => (
-              <Box component="li" {...props} sx={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+            renderOption={(props, option) => {
+              const { key, ...boxProps } = props;
+              return (
+                <Box component="li" key={key} {...boxProps} sx={{ display: 'flex', alignItems: 'center', gap: 2 }}>
                 <AvatarProductoTruper
                   codigo={option.codigoProveedor || option.id}
                   descripcion={option.descripcion}
@@ -211,8 +213,9 @@ export function MermasAjustesView() {
                   </Typography>
                 </Box>
               </Box>
-            )}
-            renderInput={(params) => (
+            );
+          }}
+          renderInput={(params) => (
               <TextField
                 {...params}
                 label="Buscar producto por descripción, código o clave"

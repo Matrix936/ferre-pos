@@ -47,6 +47,19 @@ Tambien se agrego a:
 npm run qa
 ```
 
+## Refuerzo 2026-07-05
+
+Se reforzo el motor local-first con dos ajustes:
+
+1. **Orden automatico por dependencias**
+   - `sync_upload_plans` ya no depende del orden manual del vector solamente.
+   - Ahora se ordena con `ordered_tables_from_dependencies(...)` para subir primero tablas padre y despues hijas.
+
+2. **Bajada con reintento diferido por FK**
+   - El pull incremental recorre tablas en orden de dependencias.
+   - Si una tabla hija falla por `FOREIGN KEY`, el worker la difiere y la reintenta al final del ciclo, despues de aplicar padres.
+   - Esto reduce el riesgo al reconstruir Supabase o al rehidratar una nube vacia con una base local ya madura.
+
 ## Riesgos Que Siguen Pendientes
 
 - Falta probar subida completa contra Supabase vacio con datos reales de prueba.

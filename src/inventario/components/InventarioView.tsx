@@ -1,6 +1,7 @@
 import { ReactNode, useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
+  Alert,
   Autocomplete,
   Box,
   Button,
@@ -29,14 +30,16 @@ import {
   Edit as EditIcon,
   LocalOffer as LocalOfferIcon,
   Save as SaveIcon,
+  Inventory2Outlined,
 } from '@mui/icons-material';
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { InventarioSucursalPayload, ProductoCatalogo, ProductoCatalogoPage, ProductoInventario, ProductoInventarioPage } from '../types';
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { ConfirmActionDialog } from '../../shared/components/ConfirmActionDialog';
+import { EmptyState } from '../../shared/components/EmptyState';
 import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
-import { BusinessTable } from '../../shared/components/BusinessTable';
+import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
 import { TablePager } from '../../shared/components/TablePager';
 import { TableActions } from '../../shared/components/TableActions';
 import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
@@ -47,6 +50,7 @@ import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useConfirm } from '../../shared/context/ConfirmContext';
 
 import { EtiquetasPrecioModal } from './EtiquetasPrecioModal';
+import { formatMoney, parseMoneyInput } from '../../utils/money';
 
 const QUANTITY_PATTERN = /^\d+(\.\d{0,3})?$/;
 const MONEY_PATTERN = /^\d+(\.\d{0,2})?$/;
@@ -94,7 +98,7 @@ export function InventarioView() {
   const [productosEtiqueta, setProductosEtiqueta] = useState<ProductoInventario[]>([]);
   const [deletingKey, setDeletingKey] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<ProductoInventario | null>(null);
-  const [initialSnapshot, setInitialSnapshot] = useState<{ stockMinimo: string; costoPromedio: string; precioVenta: string; precioDistribuidor: string; precioMayoreo: string; precioMedioMayoreo: string; tieneCaducidad: boolean; ultimaFechaIngreso: string; fechaCaducidad: string } | null>(null);
+  const [initialSnapshot, setInitialSnapshot] = useState<{ stockSucursalId: string; stockMinimo: string; costoPromedio: string; precioVenta: string; precioDistribuidor: string; precioMayoreo: string; precioMedioMayoreo: string; tieneCaducidad: boolean; ultimaFechaIngreso: string; fechaCaducidad: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const [loadingRows, setLoadingRows] = useState(false);
   const [loadingCatalogo, setLoadingCatalogo] = useState(false);
@@ -258,6 +262,7 @@ export function InventarioView() {
     setFechaCaducidad(producto.fechaCaducidad ?? '');
     setCatalogoInput(producto.descripcion);
     setInitialSnapshot({
+      stockSucursalId: producto.sucursalId || sucursalConsulta || userSucursalId,
       stockMinimo: String(producto.stockMinimo ?? 0),
       costoPromedio: String(producto.costoPromedio ?? producto.precioCosto ?? 0),
       precioVenta: String(producto.precioVenta ?? 0),
@@ -279,19 +284,21 @@ export function InventarioView() {
       sucursalId: stockSucursalId,
       stock: Number(stock || 0),
       stockMinimo: Number(stockMinimo || 0),
-      costoPromedio: Number(costoPromedio || 0),
-      precioVenta: Number(precioVenta || 0),
-      precioDistribuidor: Number(precioDistribuidor || 0),
-      precioMayoreo: Number(precioMayoreo || 0),
-      precioMedioMayoreo: Number(precioMedioMayoreo || 0),
+      costoPromedio: parseMoneyInput(costoPromedio),
+      precioVenta: parseMoneyInput(precioVenta),
+      precioDistribuidor: parseMoneyInput(precioDistribuidor),
+      precioMayoreo: parseMoneyInput(precioMayoreo),
+      precioMedioMayoreo: parseMoneyInput(precioMedioMayoreo),
       tieneCaducidad,
       ultimaFechaIngreso: ultimaFechaIngreso || null,
       fechaCaducidad: fechaCaducidad || null,
     };
     const confirmed = await confirmAction({
-      title: 'Actualizar inventario',
-      message: `¿Confirmas actualizar stock, costo y precio de "${productoSeleccionado.descripcion}" en esta sucursal?`,
-      confirmText: 'Actualizar',
+      title: isNuevaConfiguracionSucursal ? 'Habilitar producto en sucursal' : 'Actualizar configuración local',
+      message: isNuevaConfiguracionSucursal
+        ? `¿Confirmas habilitar "${productoSeleccionado.descripcion}" en esta sucursal con sus parámetros locales? La existencia real se registra desde Compras o ajustes auditados.`
+        : `¿Confirmas actualizar precios, mínimos y parámetros locales de "${productoSeleccionado.descripcion}" en esta sucursal?`,
+      confirmText: isNuevaConfiguracionSucursal ? 'Habilitar' : 'Actualizar',
     });
     if (!confirmed) return;
     setSaving(true);
@@ -302,7 +309,11 @@ export function InventarioView() {
       });
       setOpen(false);
       await fetchInventario();
-      showFeedback('Inventario actualizado correctamente.');
+      showFeedback(
+        isNuevaConfiguracionSucursal
+          ? 'Producto habilitado correctamente en la sucursal.'
+          : 'Configuración local del inventario actualizada correctamente.',
+      );
     } catch (error) {
       showFeedback(`Error al guardar inventario: ${error}`, 'error');
     } finally {
@@ -329,8 +340,9 @@ export function InventarioView() {
     }
   };
 
-  const hasChanges = useDirty({ stockMinimo, costoPromedio, precioVenta, precioDistribuidor, precioMayoreo, precioMedioMayoreo, tieneCaducidad, ultimaFechaIngreso, fechaCaducidad }, initialSnapshot);
+  const hasChanges = useDirty({ stockSucursalId, stockMinimo, costoPromedio, precioVenta, precioDistribuidor, precioMayoreo, precioMedioMayoreo, tieneCaducidad, ultimaFechaIngreso, fechaCaducidad }, initialSnapshot);
   const inventarioSaveDisabled = saving || !productoSeleccionado || !stockSucursalId || formInvalido || !hasChanges;
+  const isNuevaConfiguracionSucursal = !initialSnapshot;
   const closeInventarioDialog = () => setOpen(false);
   useDialogHotkeys({
     open,
@@ -364,7 +376,7 @@ export function InventarioView() {
         <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap', alignItems: 'center' }}>
           <ModuleHelpButton moduleId="inventario_sucursal" />
           <Button variant="contained" startIcon={<AddIcon />} onClick={openNew} disableElevation>
-            Agregar producto a sucursal
+            Habilitar en sucursal
           </Button>
         </Box>
       </Box>
@@ -422,8 +434,8 @@ export function InventarioView() {
                 { key: 'codigoProveedor', label: 'Código Proveedor' },
                 { key: 'descripcion', label: 'Descripción' },
                 { key: 'marca', label: 'Marca' },
-                { key: 'precioVenta', label: 'Precio Venta' },
-                { key: 'costoPromedio', label: 'Costo Promedio' },
+                { key: 'precioVenta', label: 'Precio Venta (con IVA)' },
+                { key: 'costoPromedio', label: 'Costo Promedio (sin IVA)' },
                 { key: 'stock', label: 'Stock Actual' },
                 { key: 'stockMinimo', label: 'Stock Mínimo' },
               ]}
@@ -444,8 +456,8 @@ export function InventarioView() {
           { label: '', width: 64, sx: { p: 1 } },
           { label: 'Producto' },
           { label: 'Marca' },
-          { label: 'Precio venta' },
-          { label: 'Costo prom.' },
+          { label: 'Precio venta (con IVA)' },
+          { label: 'Costo prom. (sin IVA)' },
           { label: 'Stock' },
           { label: 'Mínimo' },
           { label: 'Caduca', width: 80 },
@@ -454,10 +466,14 @@ export function InventarioView() {
         ]}
         minWidth={900}
         resetScrollKey={`${sucursalConsulta}-${searchApplied}-${page}-${pageSize}-${inventario.length}-${totalRows}`}
+        showRowNumber
+        rowNumberPage={page}
+        rowNumberPageSize={pageSize}
       >
         <TableBody>
-              {inventario.map((producto) => (
+              {inventario.map((producto, index) => (
                 <TableRow key={`${producto.id}-${producto.sucursalId}`} hover>
+                  <RowNumberCell index={index} />
                   <TableCell>{producto.codigoProveedor || producto.claveProducto || '-'}</TableCell>
                   <TableCell sx={{ p: 1 }}>
                     <AvatarProductoTruper 
@@ -470,8 +486,8 @@ export function InventarioView() {
                     {producto.esAltaRotacion && <Chip size="small" label="Alta rotación" color="warning" variant="outlined" sx={{ ml: 1, height: 20, fontSize: 11 }} />}
                   </TableCell>
                   <TableCell><Chip label={producto.marca || 'Sin marca'} size="small" sx={{ borderRadius: '6px' }} /></TableCell>
-                  <TableCell>${producto.precioVenta.toFixed(2)}</TableCell>
-                  <TableCell>${(producto.costoPromedio ?? producto.precioCosto ?? 0).toFixed(2)}</TableCell>
+                  <TableCell>{formatMoney(producto.precioVenta)}</TableCell>
+                  <TableCell>{formatMoney((producto.costoPromedio ?? producto.precioCosto ?? 0))}</TableCell>
                   <TableCell>{producto.stock} {producto.unidad}</TableCell>
                   <TableCell>{producto.stockMinimo}</TableCell>
                   <TableCell>{producto.tieneCaducidad ? 'Sí' : 'No'}</TableCell>
@@ -507,8 +523,8 @@ export function InventarioView() {
               ))}
               {!loadingRows && inventario.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={11} align="center" sx={{ py: 4, color: 'text.secondary' }}>
-                    No hay productos configurados en esta sucursal.
+                  <TableCell colSpan={12} align="center">
+                    <EmptyState icon={<Inventory2Outlined />} title="No hay productos configurados en esta sucursal." />
                   </TableCell>
                 </TableRow>
               )}
@@ -530,9 +546,14 @@ export function InventarioView() {
         />
 
       <Dialog open={open} onClose={saving ? undefined : () => setOpen(false)} maxWidth="sm" fullWidth>
-        <DialogTitle sx={{ fontWeight: 600 }}>Configurar inventario por sucursal</DialogTitle>
+        <DialogTitle sx={{ fontWeight: 600 }}>
+          {isNuevaConfiguracionSucursal ? 'Habilitar producto en sucursal' : 'Configurar inventario por sucursal'}
+        </DialogTitle>
         <Divider />
         <DialogContent sx={{ gap: 2 }}>
+          <Alert severity="info" variant="outlined">
+            Este módulo prepara el producto para operar en la sucursal: mínimos, costos y precios locales. La existencia física real entra por <strong>Compras</strong> o por ajustes auditados, no desde aquí.
+          </Alert>
           <Tabs value={inventarioTab} onChange={(_, v) => setInventarioTab(v)} sx={{ minHeight: 42, borderBottom: '1px solid', borderColor: 'divider' }}>
             <Tab label="Datos del producto" sx={{ minHeight: 42, textTransform: 'none', fontWeight: 700 }} />
             <Tab label="Precios por cliente" sx={{ minHeight: 42, textTransform: 'none', fontWeight: 700 }} />
@@ -564,7 +585,7 @@ export function InventarioView() {
               type="number"
               value={stock}
               disabled
-              helperText="Solo lectura"
+              helperText="Solo lectura. La existencia real se registra por Compras o ajustes."
               slotProps={{ htmlInput: { min: 0, step: '1', inputMode: 'decimal' } }}
             />
             <TextField
@@ -572,12 +593,13 @@ export function InventarioView() {
               type="number"
               value={stockMinimo}
               onChange={(e) => setStockMinimo(e.target.value)}
+              required
               error={stockMinimoInvalido}
               helperText={stockMinimoInvalido ? 'Máximo 3 decimales.' : undefined}
               slotProps={{ htmlInput: { min: 0, step: '1', inputMode: 'decimal' } }}
             />
             <TextField
-              label="Costo promedio"
+              label="Costo promedio (sin IVA)"
               type="number"
               value={costoPromedio}
               onChange={(e) => setCostoPromedio(e.target.value)}
@@ -616,10 +638,11 @@ export function InventarioView() {
           </InventarioTabPanel>
           <InventarioTabPanel value={inventarioTab} index={1}>
             <TextField
-              label="Precio venta"
+              label="Precio venta (con IVA)"
               type="number"
               value={precioVenta}
               onChange={(e) => setPrecioVenta(e.target.value)}
+              required
               error={precioVentaInvalido}
               helperText={precioVentaInvalido ? 'Máximo 2 decimales.' : undefined}
               slotProps={{ htmlInput: { min: 0, step: '0.01', inputMode: 'decimal' } }}
@@ -637,7 +660,7 @@ export function InventarioView() {
               </Box>
             )}
             <TextField
-              label="Precio distribuidor"
+              label="Precio distribuidor (con IVA)"
               type="number"
               value={precioDistribuidor}
               onChange={(e) => setPrecioDistribuidor(e.target.value)}
@@ -646,7 +669,7 @@ export function InventarioView() {
               slotProps={{ htmlInput: { min: 0, step: '0.01', inputMode: 'decimal' } }}
             />
             <TextField
-              label="Precio mayoreo"
+              label="Precio mayoreo (con IVA)"
               type="number"
               value={precioMayoreo}
               onChange={(e) => setPrecioMayoreo(e.target.value)}
@@ -655,7 +678,7 @@ export function InventarioView() {
               slotProps={{ htmlInput: { min: 0, step: '0.01', inputMode: 'decimal' } }}
             />
             <TextField
-              label="Precio medio mayoreo"
+              label="Precio medio mayoreo (con IVA)"
               type="number"
               value={precioMedioMayoreo}
               onChange={(e) => setPrecioMedioMayoreo(e.target.value)}

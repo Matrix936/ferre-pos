@@ -17,12 +17,13 @@ import {
   TextField,
   Typography,
 } from '@mui/material';
-import { Add as AddIcon, Delete as DeleteIcon, Edit as EditIcon, Save as SaveIcon } from '@mui/icons-material';
+import { Add as AddIcon, Delete as DeleteIcon, Edit as EditIcon, LabelOutlined, Save as SaveIcon } from '@mui/icons-material';
 import { useCatalogos } from '../context/CatalogosContext';
 import { Marca } from '../../inventario/types';
 import { AsyncButton } from '../../shared/components/AsyncButton';
-import { BusinessTable } from '../../shared/components/BusinessTable';
+import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
 import { ConfirmActionDialog } from '../../shared/components/ConfirmActionDialog';
+import { EmptyState } from '../../shared/components/EmptyState';
 import { TablePager } from '../../shared/components/TablePager';
 import { TableActions } from '../../shared/components/TableActions';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
@@ -140,10 +141,14 @@ export function MarcasView() {
           { label: 'Nombre' },
           { label: 'Acciones' },
         ]}
+        showRowNumber
+        rowNumberPage={marcasPager.page}
+        rowNumberPageSize={marcasPager.pageSize}
       >
         <TableBody>
-              {marcasPager.paginatedRows.map((marca) => (
+              {marcasPager.paginatedRows.map((marca, index) => (
                 <TableRow key={marca.id} hover>
+                  <RowNumberCell index={index} />
                   <TableCell>{marca.nombre}</TableCell>
                   <TableCell>
                     <IconButton color="primary" size="small" onClick={() => handleOpen(marca)} sx={{ mr: 1 }} disabled={Boolean(deletingId)}>
@@ -157,8 +162,8 @@ export function MarcasView() {
               ))}
               {filtered.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={2} align="center" sx={{ py: 4, color: 'text.secondary' }}>
-                    No hay marcas registradas.
+                  <TableCell colSpan={3} align="center">
+                    <EmptyState icon={<LabelOutlined />} title="No hay marcas registradas." />
                   </TableCell>
                 </TableRow>
               )}

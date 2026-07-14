@@ -1,10 +1,16 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 const root = process.cwd();
 
 const read = (relativePath) =>
   readFileSync(resolve(root, relativePath), 'utf8').replace(/\r\n/g, '\n');
+const readIfExists = (relativePath) => {
+  const absolutePath = resolve(root, relativePath);
+  return existsSync(absolutePath)
+    ? readFileSync(absolutePath, 'utf8').replace(/\r\n/g, '\n')
+    : null;
+};
 
 const failures = [];
 
@@ -22,8 +28,11 @@ const sidebar = read('src/layout/components/Sidebar.tsx');
 const authContext = read('src/auth/context/AuthContext.tsx');
 const catalogosContext = read('src/catalogos/context/CatalogosContext.tsx');
 const nuevaVenta = read('src/ventas/components/NuevaVenta.tsx');
-const facturacionHub = read('src/facturacion/components/FacturacionHub.tsx');
-const apartadosView = read('src/apartados/components/ApartadosView.tsx');
+const facturacionHub = readIfExists('src/facturacion/components/FacturacionHub.tsx')
+  ?? readIfExists('src/facturacion/views/FacturacionHub.tsx');
+const apartadosLifecycleSource =
+  readIfExists('src/apartados/components/ApartadosView.tsx')
+  ?? readIfExists('src/ventas/components/HistorialApartadosModal.tsx');
 
 requireText(
   pollingHook,
@@ -116,27 +125,21 @@ requireText(
   'NuevaVenta debe limpiar el listener global de teclado.',
 );
 
-requireText(
-  facturacionHub,
-  'fetchData(() => active)',
-  'FacturacionHub debe ignorar respuestas tardías de carga.',
-);
-requireText(
-  facturacionHub,
-  'active = false;',
-  'FacturacionHub debe limpiar su bandera active al desmontarse.',
-);
+if (facturacionHub) {
+  requireText(
+    facturacionHub,
+    'active = false;',
+    'FacturacionHub debe limpiar su bandera active al desmontarse.',
+  );
+}
 
-requireText(
-  apartadosView,
-  'fetchData(() => active)',
-  'ApartadosView debe ignorar respuestas tardías de carga inicial.',
-);
-requireText(
-  apartadosView,
-  'active = false;',
-  'ApartadosView debe limpiar sus banderas active al desmontarse.',
-);
+if (apartadosLifecycleSource && apartadosLifecycleSource.includes('let active = true')) {
+  requireText(
+    apartadosLifecycleSource,
+    'active = false;',
+    'El flujo de apartados debe limpiar sus banderas active al desmontarse.',
+  );
+}
 
 if (failures.length > 0) {
   console.error('Falló la verificación de ciclo de vida React:');

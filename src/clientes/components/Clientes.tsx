@@ -19,12 +19,13 @@ import {
   TextField,
   Typography,
 } from '@mui/material';
-import { Add as AddIcon, Delete as DeleteIcon, Edit as EditIcon, FactCheck as FiscalIcon, Payments as AbonoIcon, Save as SaveIcon } from '@mui/icons-material';
+import { Add as AddIcon, Delete as DeleteIcon, Edit as EditIcon, FactCheck as FiscalIcon, Payments as AbonoIcon, PeopleOutlined, Save as SaveIcon } from '@mui/icons-material';
 import { useAuth } from '../../auth/context/AuthContext';
 import { Cliente } from '../../inventario/types';
 import { AsyncButton } from '../../shared/components/AsyncButton';
-import { BusinessTable } from '../../shared/components/BusinessTable';
+import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
 import { ConfirmActionDialog } from '../../shared/components/ConfirmActionDialog';
+import { EmptyState } from '../../shared/components/EmptyState';
 import { TablePager } from '../../shared/components/TablePager';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
 import { useDirty } from '../../shared/hooks/useDirty';
@@ -32,6 +33,7 @@ import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
+import { formatMoney, parseMoneyInput } from '../../utils/money';
 
 
 interface ClienteDatosFiscales {
@@ -123,14 +125,14 @@ export function ClientesView() {
   const montoAbonoValido =
     MONEY_PATTERN.test(montoAbono.trim()) &&
     Number(montoAbono) > 0 &&
-    (!clienteAbono || Number(montoAbono) <= clienteAbono.saldoDeudor);
+    (!clienteAbono || parseMoneyInput(montoAbono) <= clienteAbono.saldoDeudor);
   const limiteCreditoValido =
     MONEY_PATTERN.test(limiteCredito.trim()) &&
     Number(limiteCredito) >= 0;
   const limiteCreditoMenorASaldo =
     editMode &&
     Number(limiteCredito || 0) > 0 &&
-    Math.round(Number(limiteCredito || 0) * 100) < Math.round(saldoEdicion * 100);
+    parseMoneyInput(limiteCredito) < saldoEdicion;
   const clienteFormInvalido = !nombres.trim() || !apellidoPaterno.trim() || !limiteCreditoValido || limiteCreditoMenorASaldo;
 
   const fetchClientes = async () => {
@@ -225,7 +227,7 @@ export function ClientesView() {
       return;
     }
     if (limiteCreditoMenorASaldo) {
-      showFeedback(`El límite de crédito no puede ser menor al saldo deudor actual ($${saldoEdicion.toFixed(2)}).`, 'warning');
+      showFeedback(`El límite de crédito no puede ser menor al saldo deudor actual (${formatMoney(saldoEdicion)}).`, 'warning');
       return;
     }
     const nombreCompleto = buildNombreCompleto(nombres, apellidoPaterno, apellidoMaterno);
@@ -237,7 +239,7 @@ export function ClientesView() {
       apellidoMaterno: apellidoMaterno.trim(),
       telefono: telefono.trim(),
       direccion: direccion.trim(),
-      limiteCredito: Number(limiteCredito || 0),
+      limiteCredito: parseMoneyInput(limiteCredito),
       saldoDeudor: 0,
       tipoCliente: tipoCliente,
       diasCredito: Number(diasCredito || 0),
@@ -350,7 +352,7 @@ export function ClientesView() {
 
     const confirmed = await confirmAction({
       title: 'Registrar abono',
-      message: `¿Confirmas registrar un abono por $${Number(montoAbono || 0).toFixed(2)} a "${clienteAbono.nombre}"?`,
+      message: `¿Confirmas registrar un abono por ${formatMoney(parseMoneyInput(montoAbono))} a "${clienteAbono.nombre}"?`,
       confirmText: 'Registrar',
     });
     if (!confirmed) return;
@@ -361,7 +363,7 @@ export function ClientesView() {
         abono: {
           id: crypto.randomUUID(),
           clienteId: clienteAbono.id,
-          monto: Math.round(Number(montoAbono) * 100) / 100,
+          monto: parseMoneyInput(montoAbono),
           fecha: new Date().toISOString(),
           usuarioId: user.id,
         },
@@ -458,15 +460,15 @@ export function ClientesView() {
           </Paper>
           <Paper elevation={0} sx={{ p: 1.5, borderRadius: 2, border: '1px solid', borderColor: 'divider' }}>
             <Typography variant="caption" color="text.secondary">Cartera activa</Typography>
-            <Typography variant="h6" sx={{ fontWeight: 800 }}>${resumen.carteraActiva.toFixed(2)}</Typography>
+            <Typography variant="h6" sx={{ fontWeight: 800 }}>{formatMoney(resumen.carteraActiva)}</Typography>
           </Paper>
           <Paper elevation={0} sx={{ p: 1.5, borderRadius: 2, border: '1px solid', borderColor: 'divider' }}>
             <Typography variant="caption" color="text.secondary">Cartera vencida</Typography>
-            <Typography variant="h6" sx={{ fontWeight: 800, color: resumen.carteraVencida > 0 ? 'error.main' : 'text.primary' }}>${resumen.carteraVencida.toFixed(2)}</Typography>
+            <Typography variant="h6" sx={{ fontWeight: 800, color: resumen.carteraVencida > 0 ? 'error.main' : 'text.primary' }}>{formatMoney(resumen.carteraVencida)}</Typography>
           </Paper>
           <Paper elevation={0} sx={{ p: 1.5, borderRadius: 2, border: '1px solid', borderColor: 'divider' }}>
             <Typography variant="caption" color="text.secondary">Crédito disponible</Typography>
-            <Typography variant="h6" sx={{ fontWeight: 800 }}>${resumen.creditoDisponible.toFixed(2)}</Typography>
+            <Typography variant="h6" sx={{ fontWeight: 800 }}>{formatMoney(resumen.creditoDisponible)}</Typography>
           </Paper>
         </Box>
         <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', md: '2fr 1fr' } }}>
@@ -493,6 +495,9 @@ export function ClientesView() {
       </Paper>
 
       <BusinessTable
+        showRowNumber
+        rowNumberPage={clientesPager.page}
+        rowNumberPageSize={clientesPager.pageSize}
         headers={[
           { label: 'Cliente' },
           { label: 'Tipo' },
@@ -505,14 +510,15 @@ export function ClientesView() {
         ]}
       >
         <TableBody>
-              {clientesPager.paginatedRows.map((cliente) => (
+              {clientesPager.paginatedRows.map((cliente, index) => (
                 <TableRow key={cliente.id} hover>
+                  <RowNumberCell index={index} />
                   <TableCell>{cliente.nombre}</TableCell>
                   <TableCell>{cliente.tipoCliente || 'CONSUMIDOR'}</TableCell>
                   <TableCell>{cliente.telefono || '-'}</TableCell>
-                  <TableCell>${cliente.limiteCredito.toFixed(2)}</TableCell>
-                  <TableCell>${cliente.disponible.toFixed(2)}</TableCell>
-                  <TableCell>${cliente.saldoDeudor.toFixed(2)}</TableCell>
+                  <TableCell>{formatMoney(cliente.limiteCredito)}</TableCell>
+                  <TableCell>{formatMoney(cliente.disponible)}</TableCell>
+                  <TableCell>{formatMoney(cliente.saldoDeudor)}</TableCell>
                   <TableCell align="center">{estadoChip(cliente.estadoCredito)}</TableCell>
                   <TableCell align="center">
                     <IconButton color="primary" size="small" sx={{ mr: 1 }} onClick={() => handleOpenCliente(cliente)} disabled={Boolean(deletingClienteId)}>
@@ -532,8 +538,8 @@ export function ClientesView() {
               ))}
               {filtered.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={8} align="center" sx={{ py: 4, color: 'text.secondary' }}>
-                    No hay clientes registrados.
+                  <TableCell colSpan={9} align="center">
+                    <EmptyState icon={<PeopleOutlined />} title="No hay clientes registrados." />
                   </TableCell>
                 </TableRow>
               )}
@@ -574,7 +580,7 @@ export function ClientesView() {
                 Boolean(limiteCredito) && !limiteCreditoValido
                   ? 'Debe ser mayor o igual a cero y tener máximo 2 decimales.'
                   : limiteCreditoMenorASaldo
-                    ? `No puede ser menor al saldo deudor actual: $${saldoEdicion.toFixed(2)}.`
+                    ? `No puede ser menor al saldo deudor actual: ${formatMoney(saldoEdicion)}.`
                   : 'Usa 0 para clientes sin crédito autorizado.'
               }
               slotProps={{ htmlInput: { min: 0, step: '0.01' } }}
@@ -625,7 +631,7 @@ export function ClientesView() {
             Cliente: <strong>{clienteAbono?.nombre}</strong>
           </Typography>
           <Typography variant="body2" color="text.secondary">
-            Saldo pendiente: ${clienteAbono?.saldoDeudor.toFixed(2) ?? '0.00'}
+            Saldo pendiente: {formatMoney(clienteAbono?.saldoDeudor ?? 0)}
           </Typography>
           <TextField
             label="Monto del abono"

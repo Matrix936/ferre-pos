@@ -26,7 +26,7 @@ import {
 import { useAuth } from '../../auth/context/AuthContext';
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { SearchInput } from '../../shared/components/SearchInput';
-import { BusinessTable } from '../../shared/components/BusinessTable';
+import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
 import { TablePager } from '../../shared/components/TablePager';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useConfirm } from '../../shared/context/ConfirmContext';
@@ -36,6 +36,8 @@ import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 import { buildEscposLogoRaster } from '../utils/escposLogo';
 import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
+import { useDebouncedValue } from '../../shared/hooks/useDebouncedValue';
+import { formatMoney } from '../../utils/money';
 
 interface CotizacionRow {
   id: string;
@@ -129,6 +131,7 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
   const [cotizaciones, setCotizaciones] = useState<CotizacionRow[]>([]);
   const [loading, setLoading] = useState(false);
   const [search, setSearch] = useState('');
+  const debouncedSearch = useDebouncedValue(search, 250);
   const [page, setPage] = useState(0);
   const [pageSize, setPageSizeState] = useState(10);
   const [totalRows, setTotalRows] = useState(0);
@@ -151,6 +154,7 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
       const data = await invoke<CotizacionesPage>('get_cotizaciones', {
         clienteId: null as string | null,
         sucursalId: sucursalId || null,
+        search: debouncedSearch.trim() || null,
         page: pg,
         pageSize: ps,
       });
@@ -162,14 +166,16 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
     } finally {
       if (activeRef.current) setLoading(false);
     }
-  }, [pageSize, showFeedback, sucursalId]);
+  }, [pageSize, showFeedback, sucursalId, debouncedSearch, page]);
 
   const prevOpenRef = useRef(false);
 
   useEffect(() => {
     activeRef.current = true;
     if (open) {
-      if (!prevOpenRef.current && page !== 0) {
+      if (page !== 0 && !prevOpenRef.current) {
+        setPage(0);
+      } else if (page !== 0 && debouncedSearch.trim()) {
         setPage(0);
       } else {
         cargar(page, pageSize);
@@ -177,16 +183,7 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
     }
     prevOpenRef.current = open;
     return () => { activeRef.current = false; };
-  }, [page, pageSize, open, sucursalId]);
-
-  const filtrados = cotizaciones.filter((c) => {
-    const s = search.toLowerCase();
-    return c.clienteNombre.toLowerCase().includes(s)
-      || c.nombreReferencia.toLowerCase().includes(s)
-      || c.telefonoReferencia.toLowerCase().includes(s)
-      || (c.folio && c.folio.toLowerCase().includes(s))
-      || c.id.slice(0, 8).toLowerCase().includes(s);
-  });
+  }, [page, pageSize, open, sucursalId, debouncedSearch, cargar]);
 
   const totalPages = Math.max(1, Math.ceil(totalRows / pageSize));
   const fromRow = totalRows === 0 ? 0 : page * pageSize + 1;
@@ -255,12 +252,67 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
     return false;
   };
 
+  function numeroALetras(num: number): string {
+    if (num === 0) return 'SON: CERO PESOS MEXICANOS CON 00 CENTAVOS';
+    const entero = Math.floor(num);
+    const decimal = Math.round((num - entero) * 100);
+    const unidades = ['', 'UN', 'DOS', 'TRES', 'CUATRO', 'CINCO', 'SEIS', 'SIETE', 'OCHO', 'NUEVE'];
+    const especiales = ['DIEZ', 'ONCE', 'DOCE', 'TRECE', 'CATORCE', 'QUINCE', 'DIECISÉIS', 'DIECISIETE', 'DIECIOCHO', 'DIECINUEVE'];
+    const decenas = ['', '', 'VEINTE', 'TREINTA', 'CUARENTA', 'CINCUENTA', 'SESENTA', 'SETENTA', 'OCHENTA', 'NOVENTA'];
+    const centenas = ['', 'CIEN', 'DOSCIENTOS', 'TRESCIENTOS', 'CUATROCIENTOS', 'QUINIENTOS', 'SEISCIENTOS', 'SETECIENTOS', 'OCHOCIENTOS', 'NOVECIENTOS'];
+    function convertirTresDigitos(n: number): string {
+      if (n === 0) return '';
+      let r = '';
+      const c = Math.floor(n / 100);
+      const d = Math.floor((n % 100) / 10);
+      const u = n % 10;
+      if (c > 0) {
+        if (c === 1 && d === 0 && u === 0) r += 'CIEN';
+        else r += centenas[c] || '';
+      }
+      const resto = n % 100;
+      if (resto > 0) {
+        if (r) r += ' ';
+        if (resto < 10) r += unidades[resto];
+        else if (resto < 20) r += especiales[resto - 10];
+        else {
+          if (d > 0) r += decenas[d];
+          if (u > 0) {
+            r += d === 2 ? 'I' : ' Y ';
+            r += unidades[u];
+          }
+        }
+      }
+      return r;
+    }
+    let partes: string[] = [];
+    const millones = Math.floor(entero / 1000000);
+    const miles = Math.floor((entero % 1000000) / 1000);
+    const resto = entero % 1000;
+    if (millones > 0) {
+      if (millones === 1) partes.push('UN MILLÓN');
+      else partes.push(`${convertirTresDigitos(millones)} MILLONES`);
+    }
+    if (miles > 0) {
+      if (miles === 1) partes.push('MIL');
+      else partes.push(`${convertirTresDigitos(miles)} MIL`);
+    }
+    if (resto > 0 || entero === 0) {
+      const tres = convertirTresDigitos(resto);
+      if (tres) partes.push(tres);
+    }
+    const texto = partes.join(' ');
+    return `SON: ${texto} PESOS MEXICANOS CON ${decimal.toString().padStart(2, '0')} CENTAVOS`;
+  }
+
   const descargarPDF = async () => {
     if (!detailCot) return;
     try {
-      const [empresaConfig] = await Promise.all([
+      const [empresaConfig, perifericosConfig] = await Promise.all([
         invoke<EmpresaConfigFiscal>('get_empresa_config').catch(() => null),
+        invoke<PerifericosConfig>('get_perifericos_config'),
       ]);
+      const mostrarIVA = perifericosConfig?.mostrarSubtotalIva ?? true;
       const [{ default: jsPDF }, { default: autoTable }] = await Promise.all([
         import('jspdf'),
         import('jspdf-autotable'),
@@ -273,7 +325,10 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
       const sucursal = sucursales.find((s) => s.id === detailCot.sucursalId);
 
       let y = 25;
+      const rx = pw - m;
 
+      const logoOffset = 3;
+      let logoBottom = y;
       if (logo) {
         try {
           const img = new Image();
@@ -282,94 +337,136 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
           const ratio = img.width / img.height;
           let w = 50, h = w / ratio;
           if (h > 25) { h = 25; w = h * ratio; }
-          doc.addImage(logo, 'PNG', cx - w / 2, y - h / 2, w, h);
-          y += h + 5;
+          doc.addImage(logo, 'PNG', m, y - logoOffset, w, h);
+          logoBottom = y - logoOffset + h;
         } catch { /* ignore */ }
       }
 
+      let headerY = y;
       doc.setFontSize(12);
-      if (empresaConfig?.razonSocial) doc.text(empresaConfig.razonSocial, cx, y, { align: 'center' });
-      y += 5;
+      doc.setFont('helvetica', 'bold');
+      if (empresaConfig?.razonSocial) doc.text(empresaConfig.razonSocial, rx, headerY, { align: 'right' });
+      doc.setFont('helvetica', 'normal');
+      headerY += 5;
       doc.setFontSize(8);
       if (empresaConfig?.rfc) {
-        doc.text(`RFC: ${empresaConfig.rfc}`, cx, y, { align: 'center' });
-        y += 4;
+        doc.text(`RFC: ${empresaConfig.rfc}`, rx, headerY, { align: 'right' });
+        headerY += 4;
+      }
+      if (sucursal) {
+        doc.text(`Sucursal: ${sucursal.nombre || ''}`, rx, headerY, { align: 'right' });
+        headerY += 4;
+      }
+      if (sucursal?.direccion) {
+        doc.text(`${sucursal.direccion}`, rx, headerY, { align: 'right' });
+        headerY += 4;
+      }
+      if (sucursal?.codigoPostal || sucursal?.telefono) {
+        doc.text(`CP: ${sucursal.codigoPostal || ''}  Tel: ${sucursal.telefono || ''}`, rx, headerY, { align: 'right' });
+        headerY += 4;
       }
 
-      y += 6;
+      y = Math.max(logoBottom, headerY) + 8;
 
-      doc.setFontSize(13);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(18);
       doc.text('COTIZACIÓN', cx, y, { align: 'center' });
-      y += 10;
+      doc.setFont('helvetica', 'normal');
+      y += 12;
 
       doc.setFontSize(9);
       const lx = m;
-      const rx = pw - m;
       const estadoLabel = estadosValidos.find((e) => e.value === detailCot.estado)?.label ?? detailCot.estado;
 
+      doc.setTextColor(255, 0, 0);
+      doc.setFont('helvetica', 'bold');
       doc.text(`Folio: ${folio}`, lx, y);
+      doc.setTextColor(0, 0, 0);
+      doc.setFont('helvetica', 'normal');
       doc.text(`Fecha: ${new Date(detailCot.fecha).toLocaleDateString()}`, rx, y, { align: 'right' });
       y += 5;
       doc.text(`Cliente: ${detailCot.clienteNombre}`, lx, y);
       doc.text(`Válida hasta: ${new Date(detailCot.fechaVencimiento).toLocaleDateString()}`, rx, y, { align: 'right' });
       y += 5;
       if (detailCot.nombreReferencia) {
-        doc.text(`Ref: ${detailCot.nombreReferencia}${detailCot.telefonoReferencia ? ` — Tel: ${detailCot.telefonoReferencia}` : ''}`, lx, y);
+        doc.text(`Ref: ${(detailCot.nombreReferencia || '').toUpperCase()}${detailCot.telefonoReferencia ? ` — Tel: ${detailCot.telefonoReferencia.toUpperCase()}` : ''}`, lx, y);
         y += 5;
       }
-      doc.text(`Sucursal: ${detailCot.sucursalNombre}`, lx, y);
+      doc.text(`Atendió: ${(detailCot.usuarioNombre || '').toUpperCase()}`, lx, y);
       doc.text(`Estado: ${estadoLabel}`, rx, y, { align: 'right' });
       y += 6;
-
-      if (detailCot.observaciones) {
-        doc.setFontSize(8);
-        doc.text(`Observaciones: ${detailCot.observaciones}`, m, y);
-        y += 5;
-      }
 
       const subtotal = detailCot.subtotal || detailCot.detalles.reduce((s, d) => s + d.cantidad * (d.precioOriginal || d.precioUnitario), 0);
       const descuento = detailCot.subtotal ? Math.max(0, detailCot.subtotal - detailCot.totalCotizacion) : 0;
       const total = detailCot.totalCotizacion || detailCot.detalles.reduce((s, d) => s + d.cantidad * d.precioUnitario, 0);
 
       autoTable(doc, {
-        startY: y,
-        head: [['Código', 'Descripción', 'Cant.', 'P.Unitario', 'Importe']],
-        body: detailCot.detalles.map((d) => [
+        startY: y + 6,
+        head: [['#', 'Código', 'Descripción', 'Cant.', 'Unidad', 'Precio Unitario', 'Descuento', 'Importe']],
+        body: detailCot.detalles.map((d, idx) => [
+          idx + 1,
           d.productoCodigo || '',
           d.productoDescripcion || d.productoId,
           fmt(d.cantidad),
-          `$${fmt(d.precioUnitario)}`,
+          d.productoUnidad || '—',
+          `$${fmt(d.precioOriginal)}`,
+          Math.max(0, d.precioOriginal - d.precioUnitario) * d.cantidad > 0 
+            ? `-$${fmt(Math.max(0, d.precioOriginal - d.precioUnitario) * d.cantidad)}` 
+            : '$0',
           `$${fmt(d.cantidad * d.precioUnitario)}`,
         ]),
         foot: [
-          ['', '', '', 'Subtotal', `$${fmt(subtotal)}`],
-          ...(descuento > 0 ? [['', '', '', 'Descuento', `$${fmt(descuento)}`]] : []),
-          ['', '', '', 'Total', `$${fmt(total)}`],
+          ...(mostrarIVA ? [
+            ['', '', '', '', '', '', 'Subtotal', `$${fmt(subtotal)}`],
+            ...(descuento > 0 ? [['', '', '', '', '', '', 'Descuento', `-$${fmt(descuento)}`]] : []),
+            ['', '', '', '', '', '', 'IVA 16%', `$${fmt(total - Math.round(total / 1.16))}`],
+          ] : [
+            ...(descuento > 0 ? [['', '', '', '', '', '', 'Descuento', `-$${fmt(descuento)}`]] : []),
+          ]),
+          ['', '', '', '', '', '', 'Total', `$${fmt(total)}`],
         ],
-        styles: { fontSize: 8 },
+        styles: { fontSize: 8, halign: 'center' },
         headStyles: { fillColor: [66, 66, 66] },
         footStyles: { fillColor: [255, 255, 255], textColor: [0, 0, 0], fontStyle: 'bold' },
         margin: { left: m, right: m },
         columnStyles: {
-          0: { cellWidth: 28 },
-          1: { cellWidth: 'auto' },
-          2: { cellWidth: 14, halign: 'right' },
-          3: { cellWidth: 22, halign: 'right' },
-          4: { cellWidth: 22, halign: 'right' },
+          0: { cellWidth: 7 },
+          1: { cellWidth: 18 },
+          2: { cellWidth: 'auto', halign: 'left' },
+          3: { cellWidth: 10 },
+          4: { cellWidth: 14 },
+          5: { cellWidth: 24 },
+          6: { cellWidth: 20 },
+          7: { cellWidth: 22 },
         },
       });
 
       const fy = (doc as any).lastAutoTable?.finalY || y + 20;
 
       doc.setFontSize(8);
-      doc.text('Gracias por su preferencia.', cx, fy + 10, { align: 'center' });
-      if (detailCot.estado === 'BORRADOR') {
-        doc.text('Documento informativo de cotización.', cx, fy + 15, { align: 'center' });
-      }
+      doc.setFont('helvetica', 'normal');
+      doc.text(numeroALetras(total), m, fy + 8);
 
-      if (sucursal) {
-        doc.text(`Dirección: ${sucursal.direccion || ''}`, cx, fy + 23, { align: 'center' });
-        doc.text(`CP: ${sucursal.codigoPostal || ''}  Tel: ${sucursal.telefono || ''}`, cx, fy + 28, { align: 'center' });
+      let obsY = fy + 22;
+      doc.setFontSize(9);
+      doc.setTextColor(255, 0, 0);
+      doc.setFont('helvetica', 'bold');
+      doc.text('Observaciones:', m, obsY);
+      doc.setTextColor(0, 0, 0);
+      doc.setFont('helvetica', 'normal');
+      const obsText = detailCot.observaciones || 'Ninguna';
+      const obsLines = doc.splitTextToSize(obsText, pw - m * 2);
+      obsY += 5;
+      doc.text(obsLines, m, obsY);
+      const afterObs = obsY + obsLines.length * 4 + 10;
+
+      doc.setFontSize(8);
+      doc.text('Gracias por su preferencia.', cx, afterObs, { align: 'center' });
+      if (detailCot.estado === 'BORRADOR') {
+        doc.text('Documento informativo de cotización.', cx, afterObs + 5, { align: 'center' });
+      }
+      if (detailCot.vigenciaDias) {
+        doc.text(`Precios válidos por ${detailCot.vigenciaDias} días a partir de la fecha de emisión.`, cx, afterObs + 10, { align: 'center' });
       }
 
       const pdfBlob = doc.output('blob');
@@ -410,11 +507,13 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
           fecha: new Date(detailCot.fecha).toLocaleString(),
           cajero: detailCot.usuarioNombre,
           sucursal: detailCot.sucursalNombre,
+          direccion: sucursal?.direccion,
           logoBytes,
           empresaNombre: empresaConfig?.razonSocial,
           rfc: empresaConfig?.rfc,
           regimenFiscal: empresaConfig?.regimenFiscal,
           codigoPostal: sucursal?.codigoPostal,
+          telefono: sucursal?.telefono,
           metodoPago: 'COTIZACION',
           estado: detailCot.estado,
           productos: detailCot.detalles.map((item) => ({
@@ -422,11 +521,11 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
             marca: item.productoMarca || undefined,
             cantidad: item.cantidad,
             precioUnitario: item.precioUnitario,
-            importe: Number((item.cantidad * item.precioUnitario).toFixed(2)),
+            importe: item.cantidad * item.precioUnitario,
           })),
-          subtotal: Number(subtotal.toFixed(2)),
-          descuento: Number(descuento.toFixed(2)),
-          total: Number(total.toFixed(2)),
+          subtotal,
+          descuento,
+          total,
           mensaje: detailCot.estado === 'BORRADOR' ? 'Documento informativo de cotización.' : 'Gracias por su preferencia.',
           mostrarSubtotalIva: config.mostrarSubtotalIva ?? true,
         },
@@ -469,13 +568,16 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
         <DialogContent>
           <SearchInput
             fullWidth
-            placeholder="Buscar por cliente, folio o ID..."
+            placeholder="Cliente, referencia, teléfono, folio o ID..."
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             sx={{ mb: 2 }}
           />
 
           <BusinessTable
+            showRowNumber
+            rowNumberPage={page}
+            rowNumberPageSize={pageSize}
             headers={[
               { label: 'Folio' },
               { label: 'Cliente' },
@@ -489,22 +591,23 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
             <TableBody>
               {loading ? (
                 <TableRow>
-                  <TableCell colSpan={isSuperAdmin ? 7 : 6} align="center" sx={{ py: 4, color: 'text.secondary' }}>Cargando...</TableCell>
+                  <TableCell colSpan={isSuperAdmin ? 8 : 7} align="center" sx={{ py: 4, color: 'text.secondary' }}>Cargando...</TableCell>
                 </TableRow>
-              ) : filtrados.length === 0 ? (
+              ) : cotizaciones.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={isSuperAdmin ? 7 : 6} align="center" sx={{ py: 4, color: 'text.secondary' }}>
-                    {search ? 'Sin resultados.' : 'No hay cotizaciones registradas.'}
+                  <TableCell colSpan={isSuperAdmin ? 8 : 7} align="center" sx={{ py: 4, color: 'text.secondary' }}>
+                    {debouncedSearch ? 'Sin resultados.' : 'No hay cotizaciones registradas.'}
                   </TableCell>
                 </TableRow>
               ) : (
-                filtrados.map((c) => (
+                cotizaciones.map((c, index) => (
                   <TableRow key={c.id} hover>
+                    <RowNumberCell index={index} />
                     <TableCell sx={{ fontWeight: 600 }}>{c.folio || c.id.slice(0, 8)}</TableCell>
                     <TableCell>{c.clienteNombre}{c.nombreReferencia ? ` — ${c.nombreReferencia}` : ''}</TableCell>
                     {isSuperAdmin && <TableCell>{c.sucursalNombre}</TableCell>}
                     <TableCell>{new Date(c.fecha).toLocaleDateString()}</TableCell>
-                    <TableCell>${(c.totalCotizacion || 0).toFixed(2)}</TableCell>
+                    <TableCell>{formatMoney(c.totalCotizacion ?? 0)}</TableCell>
                     <TableCell>{estadoChip(c.estado)}</TableCell>
                     <TableCell align="right">
                       <IconButton size="small" onClick={() => abrirDetalle(c.id)}><ViewIcon fontSize="small" /></IconButton>
@@ -539,7 +642,10 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
           ) : (
             <Box>
               <Box sx={{ display: 'flex', gap: 2, mb: 0.5, flexWrap: 'wrap' }}>
-                <Typography variant="body2">Estado: {estadoChip(detailCot.estado)}</Typography>
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
+                  <Typography variant="body2">Estado:</Typography>
+                  {estadoChip(detailCot.estado)}
+                </Box>
                 <Typography variant="body2">Sucursal: {detailCot.sucursalNombre}</Typography>
                 <Typography variant="body2">Vence: {new Date(detailCot.fechaVencimiento).toLocaleDateString()}</Typography>
                 {detailCot.folio && <Typography variant="body2">Folio: {detailCot.folio}</Typography>}
@@ -554,6 +660,9 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
               <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>{detailCot.observaciones}</Typography>
 
               <BusinessTable
+                showRowNumber
+                rowNumberPage={detailProductosPager.page}
+                rowNumberPageSize={detailProductosPager.pageSize}
                 headers={[
                   { label: 'Código' },
                   { label: 'Producto' },
@@ -565,8 +674,9 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
                 sx={{ mb: 3 }}
               >
                 <TableBody>
-                  {detailProductosPager.paginatedRows.map((d) => (
+                  {detailProductosPager.paginatedRows.map((d, index) => (
                     <TableRow key={d.id}>
+                      <RowNumberCell index={index} />
                       <TableCell>{d.codigoProveedor || d.productoCodigo || d.productoId}</TableCell>
                       <TableCell>
                         <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.25, minWidth: 0 }}>
@@ -595,8 +705,8 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
                     </TableRow>
                   ))}
                   <TableRow>
-                    <TableCell colSpan={5} align="right" sx={{ fontWeight: 600 }}>Total</TableCell>
-                    <TableCell align="right" sx={{ fontWeight: 700 }}>${fmt(detailCot.totalCotizacion || detailCot.detalles.reduce((s, d) => s + d.cantidad * d.precioUnitario, 0))}</TableCell>
+                    <TableCell colSpan={6} align="right" sx={{ fontWeight: 600 }}>Total</TableCell>
+                    <TableCell align="right" sx={{ fontWeight: 700 }}>{formatMoney(detailCot.totalCotizacion || detailCot.detalles.reduce((s, d) => s + d.cantidad * d.precioUnitario, 0))}</TableCell>
                   </TableRow>
                 </TableBody>
               </BusinessTable>

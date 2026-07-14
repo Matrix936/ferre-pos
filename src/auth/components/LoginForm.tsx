@@ -215,7 +215,7 @@ export function LoginForm() {
 
   const handleConnectAndDownload = async () => {
     if (!connectUrl.trim() || !connectKey.trim()) {
-      setConnectError("Project URL y Anon/Public Key son obligatorios.");
+      setConnectError("Project URL y Service Role Key son obligatorios.");
       return;
     }
 
@@ -334,8 +334,10 @@ export function LoginForm() {
                   : "Sin coincidencias"
               }
               disabled={cargando || checkingSetup || setupRequired}
-              renderOption={(props, option) => (
-                <Box component="li" {...props} sx={{ display: "flex", justifyContent: "space-between", gap: 2 }}>
+              renderOption={(props, option) => {
+                const { key, ...boxProps } = props;
+                return (
+                  <Box component="li" key={key} {...boxProps} sx={{ display: "flex", justifyContent: "space-between", gap: 2 }}>
                   <Box>
                     <Typography variant="body2" sx={{ fontWeight: 600 }}>
                       {option.nombre}
@@ -345,8 +347,9 @@ export function LoginForm() {
                     </Typography>
                   </Box>
                 </Box>
-              )}
-              renderInput={(params) => (
+              );
+            }}
+            renderInput={(params) => (
                 <TextField
                   {...params}
                   margin="normal"
@@ -434,22 +437,24 @@ export function LoginForm() {
         </Paper>
       </Container>
 
-      <InitialSetupDialog
-        open={setupOpen}
-        onClose={() => setSetupOpen(false)}
-        onComplete={(_createdEmail) => {
-          setSetupOpen(false);
-          setSetupRequired(false);
-          setSetupSuccess(true);
-          showFeedback('Configuración inicial creada. Inicia sesión con el usuario registrado.', 'success');
-          setTerminalSucursalId(localStorage.getItem("defaultSucursalId") || "");
-          setTerminalSucursalNombre(localStorage.getItem("defaultSucursalName") || "");
-          setUserSearch("");
-          setSelectedUser(null);
-          setUserOptions([]);
-          setPassword("");
-        }}
-      />
+      {setupOpen ? (
+        <InitialSetupDialog
+          open={setupOpen}
+          onClose={() => setSetupOpen(false)}
+          onComplete={(_createdEmail) => {
+            setSetupOpen(false);
+            setSetupRequired(false);
+            setSetupSuccess(true);
+            showFeedback('Configuración inicial creada. Inicia sesión con el usuario registrado.', 'success');
+            setTerminalSucursalId(localStorage.getItem("defaultSucursalId") || "");
+            setTerminalSucursalNombre(localStorage.getItem("defaultSucursalName") || "");
+            setUserSearch("");
+            setSelectedUser(null);
+            setUserOptions([]);
+            setPassword("");
+          }}
+        />
+      ) : null}
 
       <Dialog open={connectOpen} onClose={() => !connectBusy && setConnectOpen(false)} maxWidth="sm" fullWidth>
         <DialogTitle sx={{ fontWeight: 700 }}>
@@ -472,7 +477,7 @@ export function LoginForm() {
                 required
               />
               <TextField
-                label="Anon/Public Key"
+                label="Service Role Key"
                 value={connectKey}
                 onChange={(event) => setConnectKey(event.target.value)}
                 disabled={connectBusy}
@@ -527,7 +532,9 @@ export function LoginForm() {
         </DialogActions>
       </Dialog>
 
-      <RecuperarPasswordDialog open={openRecuperar} onClose={() => setOpenRecuperar(false)} />
+      {openRecuperar ? (
+        <RecuperarPasswordDialog open={openRecuperar} onClose={() => setOpenRecuperar(false)} />
+      ) : null}
 
     </Box>
   );

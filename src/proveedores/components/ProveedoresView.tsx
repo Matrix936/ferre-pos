@@ -16,12 +16,13 @@ import {
   TextField,
   Typography,
 } from '@mui/material';
-import { Add as AddIcon, Delete as DeleteIcon, Edit as EditIcon, Save as SaveIcon } from '@mui/icons-material';
+import { Add as AddIcon, Delete as DeleteIcon, Edit as EditIcon, LocalShippingOutlined, Save as SaveIcon } from '@mui/icons-material';
 import { invoke } from '@tauri-apps/api/core';
 import { Proveedor } from '../../inventario/types';
 import { AsyncButton } from '../../shared/components/AsyncButton';
-import { BusinessTable } from '../../shared/components/BusinessTable';
+import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
 import { ConfirmActionDialog } from '../../shared/components/ConfirmActionDialog';
+import { EmptyState } from '../../shared/components/EmptyState';
 import { TablePager } from '../../shared/components/TablePager';
 import { TableActions } from '../../shared/components/TableActions';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
@@ -192,7 +193,10 @@ export function ProveedoresView() {
         </Box>
       </Paper>
 
-      <BusinessTable
+<BusinessTable
+        showRowNumber
+        rowNumberPage={proveedoresPager.page}
+        rowNumberPageSize={proveedoresPager.pageSize}
         headers={[
           { label: 'Nombre' },
           { label: 'Contacto' },
@@ -205,8 +209,9 @@ export function ProveedoresView() {
         resetScrollKey={`${search}-${proveedoresPager.page}-${proveedoresPager.pageSize}-${proveedoresPager.totalRows}`}
       >
         <TableBody>
-              {proveedoresPager.paginatedRows.map((proveedor) => (
+              {proveedoresPager.paginatedRows.map((proveedor, index) => (
                 <TableRow key={proveedor.id} hover>
+                  <RowNumberCell index={index} />
                   <TableCell>{proveedor.nombre}</TableCell>
                   <TableCell>{proveedor.contactoNombre || '-'}</TableCell>
                   <TableCell>{proveedor.telefono || '-'}</TableCell>
@@ -224,8 +229,8 @@ export function ProveedoresView() {
               ))}
               {filtered.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={6} align="center" sx={{ py: 4, color: 'text.secondary' }}>
-                    No hay proveedores registrados.
+                  <TableCell colSpan={7} align="center">
+                    <EmptyState icon={<LocalShippingOutlined />} title="No hay proveedores registrados." />
                   </TableCell>
                 </TableRow>
               )}

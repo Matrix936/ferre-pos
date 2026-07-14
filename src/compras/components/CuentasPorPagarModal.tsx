@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { useNavigate } from 'react-router-dom';
 import {
@@ -13,15 +13,21 @@ import {
   Paper,
   TextField,
   Typography,
+  IconButton,
   TableBody,
   TableCell,
   TableRow,
 } from '@mui/material';
-import { BusinessTable } from '../../shared/components/BusinessTable';
+import { ReceiptLongOutlined, VisibilityOutlined } from '@mui/icons-material';
+import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
+import { EmptyState } from '../../shared/components/EmptyState';
 import { TablePager } from '../../shared/components/TablePager';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { useFeedback } from '../../shared/hooks/useFeedback';
+import { formatMoney } from '../../utils/money';
 import { PagoCompraModal } from './PagoCompraModal';
+import { TableActions } from '../../shared/components/TableActions';
+import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
 
 interface CuentasPorPagarModalProps {
   open: boolean;
@@ -44,11 +50,23 @@ interface CompraPendiente {
   referenciaOrigen?: string | null;
 }
 
+interface CompraDetalleRow {
+  id: string;
+  compraId: string;
+  productoId: string;
+  codigoProveedor: string;
+  descripcion: string;
+  marca: string;
+  unidad: string;
+  cantidad: number;
+  precioCostoPactado: number;
+  subtotal: number;
+}
+
 const fmtDate = (str: string | null) =>
   str ? new Date(str).toLocaleDateString('es-MX') : '-';
 
-const fmtMoney = (v: number) =>
-  `$${v.toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ',')}`;
+const fmtMoney = (v: number) => formatMoney(v);
 
 export function CuentasPorPagarModal({ open, onClose, sucursalId }: CuentasPorPagarModalProps) {
   const navigate = useNavigate();
@@ -57,6 +75,10 @@ export function CuentasPorPagarModal({ open, onClose, sucursalId }: CuentasPorPa
   const [search, setSearch] = useState('');
   const [estadoFiltro, setEstadoFiltro] = useState('TODAS');
   const [pagoModal, setPagoModal] = useState<CompraPendiente | null>(null);
+  const [detalleCompra, setDetalleCompra] = useState<CompraPendiente | null>(null);
+  const [detalleRows, setDetalleRows] = useState<CompraDetalleRow[]>([]);
+  const [detalleSearch, setDetalleSearch] = useState('');
+  const [loadingDetalle, setLoadingDetalle] = useState(false);
   const { showFeedback } = useFeedback();
 
   const filteredCompras = compras.filter((c) => {
@@ -109,7 +131,19 @@ export function CuentasPorPagarModal({ open, onClose, sucursalId }: CuentasPorPa
   const comprasCredito = compras.filter((compra) => compra.condicionPago !== 'CONTADO').length;
   const comprasPendientes = compras.filter((compra) => compra.saldoPendiente > 0).length;
 
+  const filteredDetalleRows = useMemo(() => {
+    const q = detalleSearch.trim().toLowerCase();
+    if (!q) return detalleRows;
+    return detalleRows.filter((row) =>
+      row.codigoProveedor.toLowerCase().includes(q) ||
+      row.descripcion.toLowerCase().includes(q) ||
+      row.marca.toLowerCase().includes(q) ||
+      row.unidad.toLowerCase().includes(q),
+    );
+  }, [detalleRows, detalleSearch]);
+
   const pager = useLocalPagination(filteredCompras);
+  const detallePager = useLocalPagination(filteredDetalleRows);
 
   const estadoChip = (compra: CompraPendiente) => {
     if (compra.saldoPendiente <= 0 || compra.estadoPago === 'PAGADO') {
@@ -126,6 +160,22 @@ export function CuentasPorPagarModal({ open, onClose, sucursalId }: CuentasPorPa
     if (!referencia) return;
     onClose();
     navigate(`/compras?ordenId=${encodeURIComponent(referencia)}`);
+  };
+
+  const handleOpenDetalle = async (compra: CompraPendiente) => {
+    setDetalleCompra(compra);
+    setDetalleRows([]);
+    setDetalleSearch('');
+    setLoadingDetalle(true);
+    try {
+      const rows = await invoke<CompraDetalleRow[]>('get_detalle_compra', { compraId: compra.id });
+      setDetalleRows(rows);
+    } catch (error) {
+      setDetalleCompra(null);
+      showFeedback(`No se pudo cargar el detalle: ${error}`, 'error');
+    } finally {
+      setLoadingDetalle(false);
+    }
   };
 
   return (
@@ -188,23 +238,27 @@ export function CuentasPorPagarModal({ open, onClose, sucursalId }: CuentasPorPa
               { label: 'Días vencido', align: 'center' },
               { label: 'Acción', align: 'center' },
             ]}
+            showRowNumber
+            rowNumberPage={pager.page}
+            rowNumberPageSize={pager.pageSize}
           >
             <TableBody>
               {loading ? (
                 <TableRow>
-                  <TableCell colSpan={11} align="center" sx={{ py: 4, color: 'text.secondary' }}>
+                  <TableCell colSpan={12} align="center" sx={{ py: 4, color: 'text.secondary' }}>
                     Cargando...
                   </TableCell>
                 </TableRow>
               ) : filteredCompras.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={11} align="center" sx={{ py: 4, color: 'text.secondary' }}>
-                    {search ? 'No se encontraron resultados.' : 'No hay movimientos de compras para esta sucursal.'}
+                  <TableCell colSpan={12} align="center">
+                    <EmptyState icon={<ReceiptLongOutlined />} title={search ? 'No se encontraron resultados.' : 'No hay movimientos de compras para esta sucursal.'} />
                   </TableCell>
                 </TableRow>
               ) : (
-                pager.paginatedRows.map((compra) => (
+                pager.paginatedRows.map((compra, index) => (
                   <TableRow key={compra.id} hover>
+                    <RowNumberCell index={index} />
                     <TableCell align="left">{compra.proveedorNombre}</TableCell>
                     <TableCell align="center">
                       <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 0.5 }}>
@@ -250,22 +304,27 @@ export function CuentasPorPagarModal({ open, onClose, sucursalId }: CuentasPorPa
                       </Typography>
                     </TableCell>
                     <TableCell align="center">
-                      {compra.saldoPendiente > 0 ? (
-                        <Button
-                          size="small"
-                          variant="outlined"
-                          onClick={() => setPagoModal(compra)}
-                        >
-                          Pagar
-                        </Button>
-                      ) : (
-                        <Chip
-                          size="small"
-                          variant="outlined"
-                          color="success"
-                          label="Sin saldo"
-                        />
-                      )}
+                      <Box sx={{ display: 'flex', justifyContent: 'center', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+                        <IconButton size="small" onClick={() => handleOpenDetalle(compra)} aria-label="Ver detalle de compra">
+                          <VisibilityOutlined fontSize="small" />
+                        </IconButton>
+                        {compra.saldoPendiente > 0 ? (
+                          <Button
+                            size="small"
+                            variant="outlined"
+                            onClick={() => setPagoModal(compra)}
+                          >
+                            Pagar
+                          </Button>
+                        ) : (
+                          <Chip
+                            size="small"
+                            variant="outlined"
+                            color="success"
+                            label="Sin saldo"
+                          />
+                        )}
+                      </Box>
                     </TableCell>
                   </TableRow>
                 ))
@@ -305,6 +364,136 @@ export function CuentasPorPagarModal({ open, onClose, sucursalId }: CuentasPorPa
           saldoPendiente={pagoModal.saldoPendiente}
         />
       )}
+      <Dialog open={!!detalleCompra} onClose={() => setDetalleCompra(null)} maxWidth="lg" fullWidth>
+        <DialogTitle>Detalle de compra</DialogTitle>
+        <DialogContent>
+          {detalleCompra && (
+            <Box sx={{ display: 'grid', gap: 2 }}>
+              <Box
+                sx={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: { xs: 'flex-start', md: 'center' },
+                  flexWrap: 'wrap',
+                  gap: 2,
+                  mb: 1,
+                }}
+              >
+                <Box>
+                  <Typography variant="subtitle1" sx={{ fontWeight: 800 }}>
+                    {detalleCompra.proveedorNombre}
+                  </Typography>
+                  <Typography variant="body2" color="text.secondary">
+                    Folio: {detalleCompra.id} · Fecha: {fmtDate(detalleCompra.fecha)} · Total: {fmtMoney(detalleCompra.total)}
+                  </Typography>
+                </Box>
+                <TableActions
+                  filename={`compra_${detalleCompra.id}`}
+                  rows={filteredDetalleRows.map((row) => ({
+                    foto: row.codigoProveedor,
+                    codigoProveedor: row.codigoProveedor,
+                    descripcion: row.descripcion,
+                    marca: row.marca,
+                    unidad: row.unidad,
+                    cantidad: row.cantidad,
+                    precioCostoPactado: Number(row.precioCostoPactado.toFixed(2)),
+                    subtotal: Number(row.subtotal.toFixed(2)),
+                  }))}
+                  columns={[
+                    { key: 'foto', label: 'Código foto' },
+                    { key: 'codigoProveedor', label: 'Código proveedor' },
+                    { key: 'descripcion', label: 'Descripción' },
+                    { key: 'marca', label: 'Marca' },
+                    { key: 'unidad', label: 'Unidad' },
+                    { key: 'cantidad', label: 'Cantidad' },
+                    { key: 'precioCostoPactado', label: 'Costo pactado' },
+                    { key: 'subtotal', label: 'Subtotal' },
+                  ]}
+                />
+              </Box>
+              <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: '360px' }, gap: 2 }}>
+                <TextField
+                  fullWidth
+                  label="Buscar producto en la compra"
+                  placeholder="Código, descripción, marca o unidad"
+                  value={detalleSearch}
+                  onChange={(event) => setDetalleSearch(event.target.value)}
+                />
+              </Box>
+              <BusinessTable
+                headers={[
+                  { label: 'Foto', align: 'center' },
+                  { label: 'Código proveedor', align: 'center' },
+                  { label: 'Descripción', align: 'left' },
+                  { label: 'Marca', align: 'center' },
+                  { label: 'Unidad', align: 'center' },
+                  { label: 'Cantidad', align: 'right' },
+                  { label: 'Costo pactado', align: 'right' },
+                  { label: 'Subtotal', align: 'right' },
+                ]}
+                showRowNumber
+                rowNumberPage={detallePager.page}
+                rowNumberPageSize={detallePager.pageSize}
+              >
+                <TableBody>
+                  {loadingDetalle ? (
+                    <TableRow>
+                      <TableCell colSpan={9} align="center" sx={{ py: 4, color: 'text.secondary' }}>
+                        Cargando detalle...
+                      </TableCell>
+                    </TableRow>
+                  ) : filteredDetalleRows.length === 0 ? (
+                    <TableRow>
+                      <TableCell colSpan={9} align="center">
+                        <EmptyState icon={<ReceiptLongOutlined />} title={detalleSearch ? 'No se encontraron productos con ese criterio.' : 'No hay productos registrados en esta compra.'} />
+                      </TableCell>
+                    </TableRow>
+                  ) : (
+                    detallePager.paginatedRows.map((row, index) => (
+                      <TableRow key={row.id} hover>
+                        <RowNumberCell index={index} />
+                        <TableCell align="center" sx={{ p: 1 }}>
+                          <AvatarProductoTruper
+                            codigo={row.codigoProveedor}
+                            descripcion={row.descripcion}
+                            hoverZoom
+                          />
+                        </TableCell>
+                        <TableCell align="center">{row.codigoProveedor || '-'}</TableCell>
+                        <TableCell align="left">{row.descripcion}</TableCell>
+                        <TableCell align="center">{row.marca || '-'}</TableCell>
+                        <TableCell align="center">{row.unidad || '-'}</TableCell>
+                        <TableCell align="right">{row.cantidad.toFixed(3).replace(/\.000$/, '')}</TableCell>
+                        <TableCell align="right">{fmtMoney(row.precioCostoPactado)}</TableCell>
+                        <TableCell align="right">{fmtMoney(row.subtotal)}</TableCell>
+                      </TableRow>
+                    ))
+                  )}
+                </TableBody>
+              </BusinessTable>
+              {filteredDetalleRows.length > 0 && (
+                <TablePager
+                  page={detallePager.page}
+                  pageSize={detallePager.pageSize}
+                  totalPages={detallePager.totalPages}
+                  totalRows={detallePager.totalRows}
+                  fromRow={detallePager.fromRow}
+                  toRow={detallePager.toRow}
+                  canPreviousPage={detallePager.canPreviousPage}
+                  canNextPage={detallePager.canNextPage}
+                  onPreviousPage={detallePager.previousPage}
+                  onNextPage={detallePager.nextPage}
+                  onPageSizeChange={detallePager.setPageSize}
+                  rowLabel="productos"
+                />
+              )}
+            </Box>
+          )}
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setDetalleCompra(null)}>Cerrar</Button>
+        </DialogActions>
+      </Dialog>
     </>
   );
 }

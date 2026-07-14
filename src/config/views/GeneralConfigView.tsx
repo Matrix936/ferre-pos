@@ -17,6 +17,7 @@ import { AsyncButton } from '../../shared/components/AsyncButton';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { useAuth } from '../../auth/context/AuthContext';
 import { useFeedback } from '../../shared/hooks/useFeedback';
+import { parseMoneyInput } from '../../utils/money';
 import {
   configActionButtonSx,
   configIconBadgeSx,
@@ -31,6 +32,7 @@ interface ConfigGeneral {
   articuloDiversoTopeLinea: number;
   articuloDiversoTopeVenta: number;
   promocionesAcumulables: boolean;
+  permitirPrecioManualTodos: boolean;
   smtpHost: string;
   smtpPort: string;
   smtpUsuario: string;
@@ -52,6 +54,7 @@ export function GeneralConfigView() {
   const [articuloDiversoTopeLinea, setArticuloDiversoTopeLinea] = useState(0);
   const [articuloDiversoTopeVenta, setArticuloDiversoTopeVenta] = useState(0);
   const [promocionesAcumulables, setPromocionesAcumulables] = useState(false);
+  const [permitirPrecioManualTodos, setPermitirPrecioManualTodos] = useState(true);
   const [smtpHost, setSmtpHost] = useState('smtp.gmail.com');
   const [smtpPort, setSmtpPort] = useState('587');
   const [smtpUsuario, setSmtpUsuario] = useState('');
@@ -68,11 +71,12 @@ export function GeneralConfigView() {
 
   const buildConfigPayload = () => ({
     sucursalId,
-    mayoreoGlobal: Math.max(0, Number(mayoreoGlobal || 0)),
+    mayoreoGlobal: parseMoneyInput(String(mayoreoGlobal || 0)),
     stockMinimoDefault: Math.max(0, Number(stockMinimoDefault || 0)),
     articuloDiversoTopeLinea: Math.max(0, Number(articuloDiversoTopeLinea || 0)),
     articuloDiversoTopeVenta: Math.max(0, Number(articuloDiversoTopeVenta || 0)),
     promocionesAcumulables,
+    permitirPrecioManualTodos,
     smtpHost: smtpHost || null,
     smtpPort: smtpPort || null,
     smtpUsuario: smtpUsuario || null,
@@ -91,6 +95,7 @@ export function GeneralConfigView() {
         setArticuloDiversoTopeLinea(Number(config.articuloDiversoTopeLinea || 0));
         setArticuloDiversoTopeVenta(Number(config.articuloDiversoTopeVenta || 0));
         setPromocionesAcumulables(Boolean(config.promocionesAcumulables));
+        setPermitirPrecioManualTodos(config.permitirPrecioManualTodos !== false);
         setSmtpHost(config.smtpHost || 'smtp.gmail.com');
         setSmtpPort(config.smtpPort || '587');
         setSmtpUsuario(config.smtpUsuario || '');
@@ -344,6 +349,18 @@ export function GeneralConfigView() {
             <MenuItem value="MEJOR">Aplicar solo la mejor promoción</MenuItem>
             <MenuItem value="ACUMULAR">Acumular promociones compatibles</MenuItem>
           </TextField>
+          {esSuperadmin && (
+            <TextField
+              select
+              label="Política de precios manuales"
+              value={permitirPrecioManualTodos ? 'TODOS' : 'SOLO_ADMIN'}
+              onChange={(e) => setPermitirPrecioManualTodos(e.target.value === 'TODOS')}
+              helperText="Define si cualquier usuario puede editar manualmente el precio de venta, o solo ADMIN y SUPERADMIN."
+            >
+              <MenuItem value="TODOS">Todos los usuarios</MenuItem>
+              <MenuItem value="SOLO_ADMIN">Solo ADMIN y SUPERADMIN</MenuItem>
+            </TextField>
+          )}
           <TextField
             label="Tope por línea"
             type="number"

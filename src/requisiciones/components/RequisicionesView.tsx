@@ -27,12 +27,14 @@ import {
   Cancel as CancelarIcon,
   KeyboardReturn as DevolverIcon,
   Save as SaveIcon,
+  AssignmentOutlined,
   TaskAlt as RecibirIcon,
 } from '@mui/icons-material';
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
+import { EmptyState } from '../../shared/components/EmptyState';
 import { SearchInput } from '../../shared/components/SearchInput';
-import { BusinessTable } from '../../shared/components/BusinessTable';
+import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
 import { TablePager } from '../../shared/components/TablePager';
 import { useDebouncedValue } from '../../shared/hooks/useDebouncedValue';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
@@ -265,13 +267,15 @@ export function RequisicionesView() {
           { label: 'Estado' },
           { label: 'Acciones', align: 'right' },
         ]}
+        showRowNumber rowNumberPage={pager.page} rowNumberPageSize={pager.pageSize}
       >
         <TableBody>
               {pager.paginatedRows.length === 0 ? (
-                <TableRow><TableCell colSpan={5} align="center">No se encontraron requisiciones</TableCell></TableRow>
+                <TableRow><TableCell colSpan={6} align="center"><EmptyState icon={<AssignmentOutlined />} title="No se encontraron requisiciones" /></TableCell></TableRow>
               ) : (
-                pager.paginatedRows.map((r) => (
+                pager.paginatedRows.map((r, index) => (
                   <TableRow key={r.id} hover>
+                    <RowNumberCell index={index} />
                     <TableCell sx={{ fontWeight: 600 }}>{r.sucursalNombre}</TableCell>
                     <TableCell>{r.sucursalBodegaNombre}</TableCell>
                     <TableCell>{new Date(r.fecha).toLocaleDateString()}</TableCell>
@@ -322,16 +326,19 @@ export function RequisicionesView() {
               setBusqueda('');
               setOpcionesBusqueda([]);
             }}
-            renderOption={(props, option) => (
-              <Box component="li" {...props} sx={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+            renderOption={(props, option) => {
+              const { key, ...boxProps } = props;
+              return (
+                <Box component="li" key={key} {...boxProps} sx={{ display: 'flex', alignItems: 'center', gap: 2 }}>
                 <AvatarProductoTruper codigo={option.codigoProveedor || option.id} descripcion={option.descripcion} sx={{ width: 36, height: 36 }} />
                 <Box>
                   <Typography variant="body2" sx={{ fontWeight: 600 }}>{option.descripcion}</Typography>
                   {option.codigoProveedor && <Typography variant="caption" color="text.secondary">Código: {option.codigoProveedor}</Typography>}
                 </Box>
               </Box>
-            )}
-            renderInput={(params) => <TextField {...params} label="Buscar producto" />}
+            );
+          }}
+          renderInput={(params) => <TextField {...params} label="Buscar producto" />}
             sx={{ mb: 1 }}
           />
           {detalles.map((d, i) => (
@@ -368,7 +375,10 @@ export function RequisicionesView() {
           ) : (
             <Box>
               <Box sx={{ display: 'flex', gap: 2, mb: 2 }}>
-                <Typography variant="body2">Estado: {estadoChip(detailReq.estado)}</Typography>
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
+                  <Typography variant="body2">Estado:</Typography>
+                  {estadoChip(detailReq.estado)}
+                </Box>
                 <Typography variant="body2">Traspaso: {detailReq.traspasoId ?? '—'}</Typography>
                 <Typography variant="body2" color="text.secondary">{detailReq.observaciones}</Typography>
               </Box>
@@ -379,11 +389,13 @@ export function RequisicionesView() {
                   { label: 'Solicitado', align: 'right' },
                   { label: 'Despachado', align: 'right' },
                 ]}
+                showRowNumber
                 sx={{ mb: 2 }}
               >
                 <TableBody>
-                    {detailReq.detalles.map((d) => (
+                    {detailReq.detalles.map((d, index) => (
                       <TableRow key={d.id}>
+                        <RowNumberCell index={index} />
                         <TableCell>{d.productoDescripcion || d.productoId}</TableCell>
                         <TableCell align="right">{d.cantidadSolicitada}</TableCell>
                         <TableCell align="right">{d.cantidadDespachada}</TableCell>

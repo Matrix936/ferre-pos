@@ -29,15 +29,17 @@ import {
   Edit as EditIcon,
   Lock as LockIcon,
   LockOpen as LockOpenIcon,
+  PersonOutlined,
   Save as SaveIcon,
   WarningAmberOutlined as WarningAmberOutlinedIcon,
 } from '@mui/icons-material';
 import { invoke } from '@tauri-apps/api/core';
 import { Usuario } from '../types';
 import { Role } from '../../auth/types';
+import { EmptyState } from '../../shared/components/EmptyState';
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { OtpInput } from '../../shared/components/OtpInput';
-import { BusinessTable } from '../../shared/components/BusinessTable';
+import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
 import { ConfirmActionDialog } from '../../shared/components/ConfirmActionDialog';
 import { TableActions } from '../../shared/components/TableActions';
 import { TablePager } from '../../shared/components/TablePager';
@@ -178,6 +180,7 @@ export function UsuariosView() {
       setEmailVerificado(true);
       setOpenVerificarEmail(false);
       setCodigoVerificacion('');
+      await refreshCatalogos();
       showFeedback('Correo verificado exitosamente.', 'success');
     } catch (error) {
       showFeedback(`Código inválido: ${error}`, 'error');
@@ -372,10 +375,14 @@ export function UsuariosView() {
         ]}
         minWidth={760}
         resetScrollKey={`${search}-${usuariosPager.page}-${usuariosPager.pageSize}-${usuariosPager.totalRows}`}
+        showRowNumber
+        rowNumberPage={usuariosPager.page}
+        rowNumberPageSize={usuariosPager.pageSize}
       >
         <TableBody>
-              {usuariosPager.paginatedRows.map((usuario) => (
+              {usuariosPager.paginatedRows.map((usuario, index) => (
                 <TableRow key={usuario.id} hover sx={{ '&:last-child td, &:last-child th': { border: 0 } }}>
+                  <RowNumberCell index={index} />
                   <TableCell>{usuario.nombre}</TableCell>
                   <TableCell>
                     <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 1 }}>
@@ -474,8 +481,8 @@ export function UsuariosView() {
               ))}
               {filteredUsuarios.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={6} align="center" sx={{ py: 4, color: 'text.secondary' }}>
-                    No hay usuarios registrados.
+                  <TableCell colSpan={7} align="center">
+                    <EmptyState icon={<PersonOutlined />} title="No hay usuarios registrados." />
                   </TableCell>
                 </TableRow>
               )}
@@ -513,6 +520,7 @@ export function UsuariosView() {
               onChange={(event) => setEmail(event.target.value)}
               fullWidth
               required
+              disabled={openVerificarEmail}
               slotProps={{
                 input: {
                   endAdornment: (
@@ -612,16 +620,33 @@ export function UsuariosView() {
         </DialogActions>
       </Dialog>
 
-      <Dialog open={openVerificarEmail} onClose={() => setOpenVerificarEmail(false)} maxWidth="xs" fullWidth>
+      <Dialog
+        open={openVerificarEmail}
+        onClose={() => {
+          if (verificandoEmail) return;
+          setOpenVerificarEmail(false);
+          setCodigoVerificacion('');
+        }}
+        maxWidth="xs"
+        fullWidth
+      >
         <DialogTitle sx={{ fontWeight: 600 }}>Verificar correo</DialogTitle>
         <DialogContent sx={{ display: 'flex', flexDirection: 'column', gap: 2, pt: 2 }}>
           <Typography variant="body2" color="text.secondary" sx={{ textAlign: 'center' }}>
             Se envió un código de 6 dígitos a <strong>{email}</strong>. Ingrésalo aquí:
           </Typography>
-          <OtpInput value={codigoVerificacion} onChange={setCodigoVerificacion} autoFocus />
+          <OtpInput value={codigoVerificacion} onChange={setCodigoVerificacion} autoFocus disabled={verificandoEmail} />
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => setOpenVerificarEmail(false)}>Cancelar</Button>
+          <Button
+            onClick={() => {
+              setOpenVerificarEmail(false);
+              setCodigoVerificacion('');
+            }}
+            disabled={verificandoEmail}
+          >
+            Cancelar
+          </Button>
           <AsyncButton
             variant="contained"
             onClick={handleVerificarCodigo}

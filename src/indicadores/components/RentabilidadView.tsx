@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Alert, Box, Button, TableBody, TableCell, TableRow } from '@mui/material';
+import BarChartOutlined from '@mui/icons-material/BarChartOutlined';
 import DownloadIcon from '@mui/icons-material/Download';
 import { useAuth } from '../../auth/context/AuthContext';
 import { IndicadorFiltro, IndicadorFiltros, IndicadorLoadingBanner, IndicadorPage, MetricCard, MetricGrid, comparisonText, emptyIndicadorFiltro, money, numberText, percent, previousPeriodFiltro, toBackendFiltro } from './IndicadoresCommon';
 import { SimpleBarChart } from '../../shared/components/LazySimpleCharts';
-import { BusinessTable } from '../../shared/components/BusinessTable';
+import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
+import { EmptyState } from '../../shared/components/EmptyState';
 import { TablePager } from '../../shared/components/TablePager';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { downloadCsv } from '../../shared/utils/csv';
@@ -121,6 +123,7 @@ export function RentabilidadView() {
         </Button>
       </Box>
       <BusinessTable
+        showRowNumber rowNumberPage={pager.page} rowNumberPageSize={pager.pageSize}
         headers={[
           { label: 'Producto' },
           { label: 'Marca' },
@@ -132,8 +135,9 @@ export function RentabilidadView() {
         ]}
       >
         <TableBody>
-              {pager.paginatedRows.map((item) => (
+              {pager.paginatedRows.map((item, index) => (
                 <TableRow key={item.productoId} hover>
+                  <RowNumberCell index={index} />
                   <TableCell>
                     <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.25, minWidth: 0 }}>
                       <AvatarProductoTruper
@@ -153,7 +157,7 @@ export function RentabilidadView() {
                 </TableRow>
               ))}
               {pager.totalRows === 0 && (
-                <TableRow><TableCell colSpan={7} sx={{ py: 4, color: 'text.secondary' }}>Sin ventas para calcular rentabilidad.</TableCell></TableRow>
+                <TableRow><TableCell colSpan={8} align="center"><EmptyState icon={<BarChartOutlined />} title="Sin ventas para calcular rentabilidad." /></TableCell></TableRow>
               )}
         </TableBody>
       </BusinessTable>

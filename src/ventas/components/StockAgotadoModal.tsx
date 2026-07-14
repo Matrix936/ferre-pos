@@ -1,15 +1,11 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import {
-  Dialog,
-  DialogTitle,
-  DialogContent,
-  DialogActions,
-  Button,
-  Box,
-  Typography,
-  Stack,
-  IconButton,
+  Accordion, AccordionDetails, AccordionSummary,
+  Dialog, DialogTitle, DialogContent, DialogActions,
+  Button, Box, Typography, Stack, IconButton,
 } from '@mui/material';
+import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
 import { WarningAmber as WarningIcon, ChevronLeft as ChevronLeftIcon, ChevronRight as ChevronRightIcon } from '@mui/icons-material';
 import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
 
@@ -22,31 +18,64 @@ interface AlternativaSugerida {
   codigoProveedor: string;
 }
 
+interface StockOtraSucursal {
+  sucursal_id: string;
+  sucursal_nombre: string;
+  stock: number;
+}
+
 interface StockAgotadoModalProps {
   open: boolean;
   onClose: () => void;
   productoDescripcion: string;
   productoCodigo: string;
+  productoId: string;
+  sucursalId: string;
   alternativas: AlternativaSugerida[];
   onAgregar: (productoId: string) => void;
 }
 
-const fmt = (v: number) => {
-  if (Number.isInteger(v)) return v.toString();
-  return v.toFixed(2);
-};
+import { formatMoney } from '../../utils/money';
+
+const fmt = (v: number) => formatMoney(v);
 
 export function StockAgotadoModal({
   open,
   onClose,
   productoDescripcion,
   productoCodigo,
+  productoId,
+  sucursalId,
   alternativas,
   onAgregar,
 }: StockAgotadoModalProps) {
   const [pagina, setPagina] = useState(0);
+  const [otrasSucursales, setOtrasSucursales] = useState<StockOtraSucursal[]>([]);
+  const [cargandoOtrasSucursales, setCargandoOtrasSucursales] = useState(false);
   const totalPaginas = Math.max(1, Math.ceil(alternativas.length / 3));
   const visibles = alternativas.slice(pagina * 3, pagina * 3 + 3);
+
+  useEffect(() => {
+    if (!productoId || !sucursalId) return;
+    let isMounted = true;
+    setCargandoOtrasSucursales(true);
+    invoke<StockOtraSucursal[]>('obtener_stock_otras_sucursales', {
+      productoId,
+      sucursalId,
+    })
+      .then((data) => {
+        if (isMounted) setOtrasSucursales(data);
+      })
+      .catch((err) => {
+        console.error('Error al consultar stock en otras sucursales:', err);
+      })
+      .finally(() => {
+        if (isMounted) setCargandoOtrasSucursales(false);
+      });
+    return () => {
+      isMounted = false;
+    };
+  }, [productoId, sucursalId]);
 
   return (
     <Dialog open={open} onClose={onClose} maxWidth="sm" fullWidth>
@@ -66,6 +95,44 @@ export function StockAgotadoModal({
         <Typography variant="body2" color="text.secondary">
           No hay existencia en esta sucursal.
         </Typography>
+
+        {otrasSucursales.length > 0 && (
+          <Accordion
+            disableGutters
+            elevation={0}
+            sx={{
+              border: '1px solid',
+              borderColor: 'divider',
+              '&:before': { display: 'none' },
+            }}
+          >
+            <AccordionSummary expandIcon={<ExpandMoreIcon />}>
+              <Typography variant="body2" color="text.secondary">
+                Stock en otras sucursales ({otrasSucursales.length})
+              </Typography>
+            </AccordionSummary>
+            <AccordionDetails sx={{ pt: 0 }}>
+              <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.5 }}>
+                {otrasSucursales.map((s) => (
+                  <Box
+                    key={s.sucursal_id}
+                    sx={{ display: 'flex', justifyContent: 'space-between' }}
+                  >
+                    <Typography variant="body2">{s.sucursal_nombre}</Typography>
+                    <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                      {s.stock} pzas
+                    </Typography>
+                  </Box>
+                ))}
+              </Box>
+            </AccordionDetails>
+          </Accordion>
+        )}
+        {!cargandoOtrasSucursales && otrasSucursales.length === 0 && (
+          <Typography variant="body2" color="text.secondary" sx={{ fontStyle: 'italic', mt: 0.5 }}>
+            Sin stock disponible en otras sucursales.
+          </Typography>
+        )}
 
         {alternativas.length > 0 ? (
           <Box sx={{ mt: 1 }}>
@@ -102,10 +169,10 @@ export function StockAgotadoModal({
                   </Box>
                   <Box sx={{ textAlign: 'right', minWidth: 80 }}>
                     <Typography variant="body2" sx={{ fontWeight: 800 }}>
-                      ${fmt(alt.precioVenta)}
+                      {fmt(alt.precioVenta)}
                     </Typography>
                     <Typography variant="caption" color="text.secondary">
-                      Stock: {fmt(alt.stock)}
+                      Stock: {alt.stock}
                     </Typography>
                   </Box>
                   <Button size="small" variant="outlined" onClick={() => onAgregar(alt.id)} sx={{ flexShrink: 0 }}>
