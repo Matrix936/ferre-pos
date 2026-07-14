@@ -451,14 +451,22 @@ mod tests {
             );
             CREATE TABLE productos (
                 id TEXT PRIMARY KEY,
+                marca_id TEXT,
                 descripcion TEXT NOT NULL,
                 eliminado INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE marcas (
+                id TEXT PRIMARY KEY,
+                nombre TEXT NOT NULL
             );
             CREATE TABLE inventario_sucursal (
                 producto_id TEXT NOT NULL,
                 sucursal_id TEXT NOT NULL,
                 stock REAL NOT NULL,
                 stock_minimo REAL NOT NULL,
+                precio_distribuidor REAL NOT NULL DEFAULT 0,
+                precio_mayoreo REAL NOT NULL DEFAULT 0,
+                precio_medio_mayoreo REAL NOT NULL DEFAULT 0,
                 eliminado INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE cajas_sesiones (
@@ -501,7 +509,11 @@ mod tests {
             [],
         )?;
         conn.execute(
-            "INSERT INTO productos (id, descripcion) VALUES ('P1', 'Martillo')",
+            "INSERT INTO marcas (id, nombre) VALUES ('M1', 'Truper')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO productos (id, marca_id, descripcion) VALUES ('P1', 'M1', 'Martillo')",
             [],
         )?;
         conn.execute(

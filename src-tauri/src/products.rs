@@ -2,7 +2,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 
 use crate::errors::AppError;
-use crate::validation::round_money;
+use crate::money::round_money;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -10,7 +10,10 @@ pub struct PromocionAplicadaPreview {
     pub(crate) id: String,
     pub(crate) nombre: String,
     pub(crate) tipo_descuento: String,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub(crate) valor: f64,
+    #[serde(default)]
+    pub(crate) permite_perdida: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -31,8 +34,11 @@ pub struct ProductoConStock {
     pub(crate) categoria_id: String,
     #[serde(default)]
     pub(crate) unidad_id: String,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub(crate) precio_costo: f64,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub(crate) costo_promedio: f64,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub(crate) precio_venta: f64,
     pub(crate) sat_clave_prod_serv: String,
     pub(crate) sat_clave_unidad: String,
@@ -40,13 +46,17 @@ pub struct ProductoConStock {
     pub(crate) stock: f64,
     pub(crate) stock_minimo: f64,
     pub(crate) requiere_trazabilidad: bool,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents_opt", serialize_with = "crate::money::serialize_cents_opt")]
     pub(crate) precio_original: Option<f64>,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents_opt", serialize_with = "crate::money::serialize_cents_opt")]
     pub(crate) precio_descontado: Option<f64>,
     pub(crate) nombre_promo: Option<String>,
     pub(crate) promocion_id: Option<String>,
     #[serde(default)]
-    pub(crate) promo_tipo_descuento: Option<String>,
+    pub(crate) permite_perdida: bool,
     #[serde(default)]
+    pub(crate) promo_tipo_descuento: Option<String>,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents_opt", serialize_with = "crate::money::serialize_cents_opt")]
     pub(crate) promo_valor: Option<f64>,
     #[serde(default)]
     pub(crate) promociones_activas: Vec<String>,
@@ -70,22 +80,32 @@ pub struct ProductoConStock {
     pub(crate) margen_mercado: String,
     pub(crate) caja_inner: f64,
     pub(crate) caja_master: f64,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub(crate) precio_base: f64,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub(crate) precio_minimo_venta: f64,
     pub(crate) es_alta_rotacion: bool,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub(crate) precio_distribuidor_con_iva: f64,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub(crate) precio_mayoreo_con_iva: f64,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub(crate) precio_publico_con_iva: f64,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub(crate) precio_medio_mayoreo_con_iva: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub(crate) precio_distribuidor: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub(crate) precio_mayoreo: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub(crate) precio_medio_mayoreo: f64,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub(crate) precio_distribuidor_sin_iva: f64,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub(crate) precio_mayoreo_sin_iva: f64,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub(crate) precio_publico_sin_iva: f64,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub(crate) precio_medio_mayoreo_sin_iva: f64,
     pub(crate) familia_codigo: String,
     pub(crate) familia_descripcion: String,
@@ -105,6 +125,7 @@ struct ActivePromotion {
     nombre: String,
     tipo_descuento: String,
     valor: f64,
+    permite_perdida: bool,
 }
 
 pub(crate) fn discounted_price(precio: f64, tipo_descuento: &str, valor: f64) -> f64 {
@@ -155,9 +176,18 @@ fn find_active_promotions(
 ) -> Result<Vec<ActivePromotion>, AppError> {
     let mut stmt = conn.prepare(
         "
-        SELECT pr.id, pr.nombre, pr.tipo_descuento, pr.valor
+        SELECT pr.id, pr.nombre, pr.tipo_descuento, pr.valor,
+               CASE
+                 WHEN pr.permite_perdida = 1 OR ppp.promocion_id IS NOT NULL THEN 1
+                 ELSE 0
+               END AS permite_perdida
         FROM promociones pr
         INNER JOIN promocion_sucursales ps ON ps.promocion_id = pr.id
+        LEFT JOIN promociones_perdida_permitida ppp
+          ON ppp.promocion_id = pr.id
+         AND ppp.producto_id = ?2
+         AND ppp.sucursal_id = ?1
+         AND ppp.eliminado = 0
         WHERE ps.sucursal_id = ?1
           AND ps.eliminado = 0
           AND pr.activo = 1
@@ -193,6 +223,7 @@ fn find_active_promotions(
             nombre: row.get(1)?,
             tipo_descuento: row.get(2)?,
             valor: row.get(3)?,
+            permite_perdida: row.get::<_, i64>(4)? != 0,
         })
     })?;
 
@@ -246,10 +277,10 @@ pub(crate) fn apply_active_promotion(
         if discounted >= original {
             continue;
         }
-        if discounted + 0.0001 < product.costo_promedio {
+        if !promo.permite_perdida && discounted + 0.0001 < product.costo_promedio {
             continue;
         }
-        if product.precio_minimo_venta > 0.0 && discounted + 0.0001 < product.precio_minimo_venta {
+        if !promo.permite_perdida && product.precio_minimo_venta > 0.0 && discounted + 0.0001 < product.precio_minimo_venta {
             continue;
         }
         valid_promos.push((promo, discounted));
@@ -268,10 +299,10 @@ pub(crate) fn apply_active_promotion(
             if discounted >= current_price {
                 continue;
             }
-            if discounted + 0.0001 < product.costo_promedio {
+            if !promo.permite_perdida && discounted + 0.0001 < product.costo_promedio {
                 continue;
             }
-            if product.precio_minimo_venta > 0.0 && discounted + 0.0001 < product.precio_minimo_venta {
+            if !promo.permite_perdida && product.precio_minimo_venta > 0.0 && discounted + 0.0001 < product.precio_minimo_venta {
                 continue;
             }
             current_price = discounted;
@@ -293,12 +324,14 @@ pub(crate) fn apply_active_promotion(
                 nombre: promo.nombre.clone(),
                 tipo_descuento: promo.tipo_descuento.clone(),
                 valor: promo.valor,
+                permite_perdida: promo.permite_perdida,
             })
             .collect();
         product.precio_original = Some(original);
         product.precio_descontado = Some(current_price);
         product.nombre_promo = applied_promos.first().map(|promo| promo.nombre.clone());
         product.promocion_id = applied_promos.first().map(|promo| promo.id.clone());
+        product.permite_perdida = applied_promos.iter().any(|promo| promo.permite_perdida);
         product.promo_tipo_descuento = applied_promos
             .first()
             .map(|promo| promo.tipo_descuento.clone());
@@ -318,8 +351,8 @@ pub(crate) fn apply_active_promotion(
 
     let (promo, discounted) = &valid_promos[best_index];
     if *discounted < original
-        && *discounted + 0.0001 >= product.costo_promedio
-        && (product.precio_minimo_venta <= 0.0 || *discounted + 0.0001 >= product.precio_minimo_venta)
+        && (promo.permite_perdida || (*discounted + 0.0001 >= product.costo_promedio
+            && (product.precio_minimo_venta <= 0.0 || *discounted + 0.0001 >= product.precio_minimo_venta)))
     {
         product.promociones_activas = vec![promo.nombre.clone()];
         product.promociones_aplicadas = vec![PromocionAplicadaPreview {
@@ -327,11 +360,13 @@ pub(crate) fn apply_active_promotion(
             nombre: promo.nombre.clone(),
             tipo_descuento: promo.tipo_descuento.clone(),
             valor: promo.valor,
+            permite_perdida: promo.permite_perdida,
         }];
         product.precio_original = Some(original);
         product.precio_descontado = Some(*discounted);
         product.nombre_promo = Some(promo.nombre.clone());
         product.promocion_id = Some(promo.id.clone());
+        product.permite_perdida = promo.permite_perdida;
         product.promo_tipo_descuento = Some(promo.tipo_descuento.clone());
         product.promo_valor = Some(promo.valor);
         product.precio_venta = *discounted;
@@ -399,6 +434,7 @@ pub(crate) fn map_producto_con_stock(row: &Row<'_>) -> rusqlite::Result<Producto
         precio_descontado: None,
         nombre_promo: None,
         promocion_id: None,
+        permite_perdida: false,
         promo_tipo_descuento: None,
         promo_valor: None,
         promociones_activas: Vec::new(),

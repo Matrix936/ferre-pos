@@ -1,4 +1,4 @@
-use crate::validation::round_money;
+use crate::money::round_money;
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize, Clone)]
@@ -18,6 +18,7 @@ pub(crate) struct LabelItemInput {
     pub(crate) codigo_barras: Option<String>,
     pub(crate) codigo_proveedor: Option<String>,
     pub(crate) clave_producto: Option<String>,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub(crate) precio_venta: f64,
 }
 
@@ -36,7 +37,9 @@ pub(crate) struct TicketProductoInput {
     pub(crate) descripcion: String,
     pub(crate) marca: Option<String>,
     pub(crate) cantidad: f64,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub(crate) precio_unitario: f64,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub(crate) importe: f64,
 }
 
@@ -48,11 +51,11 @@ pub(crate) struct TicketPayloadInput {
     pub(crate) fecha: String,
     pub(crate) cajero: String,
     pub(crate) sucursal: String,
+    pub(crate) direccion: Option<String>,
     pub(crate) logo_bytes: Option<Vec<u8>>,
     pub(crate) empresa_nombre: Option<String>,
     pub(crate) rfc: Option<String>,
-    pub(crate) regimen_fiscal: Option<String>,
-    pub(crate) codigo_postal: Option<String>,
+    pub(crate) telefono: Option<String>,
     pub(crate) metodo_pago: String,
     pub(crate) estado: Option<String>,
     pub(crate) productos: Vec<TicketProductoInput>,
@@ -61,6 +64,9 @@ pub(crate) struct TicketPayloadInput {
     pub(crate) total: f64,
     pub(crate) recibido: Option<f64>,
     pub(crate) cambio: Option<f64>,
+    pub(crate) anticipo: Option<f64>,
+    pub(crate) saldo_pendiente: Option<f64>,
+    pub(crate) fecha_vencimiento: Option<String>,
     pub(crate) mensaje: Option<String>,
     pub(crate) mostrar_subtotal_iva: Option<bool>,
 }
@@ -137,6 +143,67 @@ fn fit_text(value: &str, width: usize) -> String {
         text.push_str("...");
     }
     text
+}
+
+fn wrap_ticket_text_lines(value: &str, width: usize) -> Vec<String> {
+    if width == 0 {
+        return Vec::new();
+    }
+
+    let normalized = value
+        .replace('\r', " ")
+        .replace('\n', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+
+    let mut lines = Vec::new();
+    let mut current = String::new();
+
+    for word in normalized.split_whitespace() {
+        let word_len = word.chars().count();
+        let candidate_len = if current.is_empty() {
+            word_len
+        } else {
+            current.chars().count() + 1 + word_len
+        };
+
+        if candidate_len <= width {
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(word);
+            continue;
+        }
+
+        if !current.is_empty() {
+            lines.push(current);
+            current = String::new();
+        }
+
+        if word_len <= width {
+            current.push_str(word);
+            continue;
+        }
+
+        let chars = word.chars().collect::<Vec<_>>();
+        let mut start = 0usize;
+        while start < chars.len() {
+            let end = (start + width).min(chars.len());
+            lines.push(chars[start..end].iter().collect());
+            start = end;
+        }
+    }
+
+    if !current.is_empty() {
+        lines.push(current);
+    }
+
+    lines
 }
 
 fn ticket_two_columns(left: &str, right: &str, width: usize) -> String {
@@ -510,26 +577,6 @@ pub(crate) fn build_ticket_escpos(
             width,
         ),
     );
-    escpos_text_line(
-        &mut buffer,
-        &fit_text(
-            &format!(
-                "Regimen Fiscal: {}",
-                optional_ticket_text(&ticket.regimen_fiscal, "N/D")
-            ),
-            width,
-        ),
-    );
-    escpos_text_line(
-        &mut buffer,
-        &fit_text(
-            &format!(
-                "C.P.: {}",
-                optional_ticket_text(&ticket.codigo_postal, "N/D")
-            ),
-            width,
-        ),
-    );
     escpos_text_line(&mut buffer, &fit_text(&ticket.sucursal, width));
     if let Some(titulo) = ticket
         .titulo_documento
@@ -566,14 +613,23 @@ pub(crate) fn build_ticket_escpos(
     escpos_text_line(&mut buffer, &separator);
 
     for producto in &ticket.productos {
-        escpos_text_line(&mut buffer, &fit_text(&producto.descripcion, width));
+        let description_lines = wrap_ticket_text_lines(&producto.descripcion, width);
+        if description_lines.is_empty() {
+            escpos_text_line(&mut buffer, "");
+        } else {
+            for line in description_lines {
+                escpos_text_line(&mut buffer, &line);
+            }
+        }
         if let Some(marca) = producto
             .marca
             .as_ref()
             .map(|value| value.trim())
             .filter(|value| !value.is_empty())
         {
-            escpos_text_line(&mut buffer, &fit_text(marca, width));
+            for line in wrap_ticket_text_lines(marca, width) {
+                escpos_text_line(&mut buffer, &line);
+            }
         }
         let cantidad_precio = format!(
             "{:.3} x {}",
@@ -607,6 +663,24 @@ pub(crate) fn build_ticket_escpos(
                 width,
             ),
         );
+    }
+    if let Some(anticipo) = ticket.anticipo.filter(|a| *a > 0.0) {
+        escpos_text_line(
+            &mut buffer,
+            &ticket_two_columns("Pago recibido", &money_text(anticipo), width),
+        );
+    }
+    if let Some(saldo) = ticket.saldo_pendiente.filter(|s| *s > 0.0) {
+        escpos_text_line(
+            &mut buffer,
+            &ticket_two_columns("Saldo pendiente", &money_text(saldo), width),
+        );
+        if let Some(vencimiento) = &ticket.fecha_vencimiento {
+            escpos_text_line(
+                &mut buffer,
+                &ticket_two_columns("Vence", vencimiento, width),
+            );
+        }
     }
     escpos_text_line(
         &mut buffer,
@@ -655,6 +729,25 @@ pub(crate) fn build_ticket_escpos(
     {
         escpos_text_line(&mut buffer, &fit_text(mensaje, width));
     }
+    if let Some(direccion) = ticket
+        .direccion
+        .as_ref()
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        escpos_text_line(&mut buffer, "");
+        for line in wrap_ticket_text_lines(direccion, width) {
+            escpos_text_line(&mut buffer, &line);
+        }
+    }
+    if let Some(telefono) = ticket
+        .telefono
+        .as_ref()
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        escpos_text_line(&mut buffer, &fit_text(&format!("Tel.: {telefono}"), width));
+    }
     buffer.extend_from_slice(&[0x1B, 0x61, 0x00]);
 
     buffer.extend_from_slice(b"\n\n\n");
@@ -674,11 +767,11 @@ mod tests {
             fecha: "2026-06-14 12:00".to_string(),
             cajero: "Caja".to_string(),
             sucursal: "Matriz".to_string(),
+            direccion: Some("Av. Principal 123, Centro".to_string()),
             logo_bytes: None,
             empresa_nombre: Some("Ferreteria".to_string()),
             rfc: Some("XAXX010101000".to_string()),
-            regimen_fiscal: Some("601".to_string()),
-            codigo_postal: Some("69000".to_string()),
+            telefono: Some("951 000 0000".to_string()),
             metodo_pago: "EFECTIVO".to_string(),
             estado: Some("COMPLETADA".to_string()),
             productos: vec![TicketProductoInput {
@@ -693,6 +786,9 @@ mod tests {
             total: 116.0,
             recibido: Some(200.0),
             cambio: Some(84.0),
+            anticipo: None,
+            saldo_pendiente: None,
+            fecha_vencimiento: None,
             mensaje: Some("Gracias".to_string()),
             mostrar_subtotal_iva: Some(true),
         }
@@ -770,7 +866,13 @@ mod tests {
     #[test]
     fn label_plain_text_contains_key_fields() {
         let payload = valid_label_payload();
-        let text = build_label_plain_text(&payload).expect("La etiqueta en texto debe ser válida");
+        let text = match build_label_plain_text(&payload) {
+            Ok(value) => value,
+            Err(err) => {
+                assert!(false, "La etiqueta en texto debe ser válida: {err}");
+                String::new()
+            }
+        };
 
         assert!(text.contains("FERRE-MATERIALES LA MIXTECA"));
         assert!(text.contains("MARTILLO DE PRUEBA"));
@@ -781,8 +883,20 @@ mod tests {
     #[test]
     fn label_tspl_uses_requested_size() {
         let payload = valid_label_payload();
-        let bytes = build_label_tspl(&payload, 60, 40, 3).expect("La etiqueta TSPL debe ser válida");
-        let script = String::from_utf8(bytes).expect("TSPL debe ser texto ASCII válido");
+        let bytes = match build_label_tspl(&payload, 60, 40, 3) {
+            Ok(value) => value,
+            Err(err) => {
+                assert!(false, "La etiqueta TSPL debe ser válida: {err}");
+                Vec::new()
+            }
+        };
+        let script = match String::from_utf8(bytes) {
+            Ok(value) => value,
+            Err(err) => {
+                assert!(false, "TSPL debe ser texto ASCII válido: {err}");
+                String::new()
+            }
+        };
 
         assert!(script.contains("SIZE 60 mm,40 mm"));
         assert!(script.contains("GAP 3 mm,0 mm"));

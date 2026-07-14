@@ -1,7 +1,7 @@
 use crate::errors::{map_write_error, AppError};
+use crate::money::round_money;
 use crate::validation::{
     normalize_email_trim, normalize_plain_trim, normalize_title_trim, normalize_upper_trim,
-    round_money,
 };
 use csv::StringRecord;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -42,6 +42,7 @@ pub struct LegacyArticleRow {
     pub marca_nombre: Option<String>,
     pub descripcion_catalogo: Option<String>,
     pub precio_compra: Option<f64>,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents_opt", serialize_with = "crate::money::serialize_cents_opt")]
     pub precio_venta: Option<f64>,
     pub mayoreo_apartir: Option<f64>,
     pub cant_min_stock: Option<f64>,
@@ -1242,6 +1243,9 @@ mod tests {
                 precio_costo REAL NOT NULL,
                 costo_promedio REAL NOT NULL,
                 precio_venta REAL NOT NULL,
+                precio_distribuidor_con_iva REAL NOT NULL DEFAULT 0,
+                precio_mayoreo_con_iva REAL NOT NULL DEFAULT 0,
+                precio_medio_mayoreo_con_iva REAL NOT NULL DEFAULT 0,
                 sat_clave_prod_serv TEXT NOT NULL,
                 sat_clave_unidad TEXT NOT NULL,
                 mayoreo_apartir REAL NOT NULL DEFAULT 0,
@@ -1263,6 +1267,9 @@ mod tests {
                 stock_minimo REAL NOT NULL,
                 costo_promedio REAL NOT NULL,
                 precio_venta REAL NOT NULL,
+                precio_distribuidor REAL NOT NULL DEFAULT 0,
+                precio_mayoreo REAL NOT NULL DEFAULT 0,
+                precio_medio_mayoreo REAL NOT NULL DEFAULT 0,
                 sincronizado INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL,
                 eliminado INTEGER NOT NULL DEFAULT 0,

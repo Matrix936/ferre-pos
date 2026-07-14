@@ -65,8 +65,9 @@ pub(crate) struct BackupLocal {
 }
 
 pub(crate) fn backup_dir() -> Result<PathBuf, AppError> {
-    let dir = std::env::current_dir()
-        .map_err(|error| AppError::Db(format!("No se pudo resolver la carpeta local: {error}")))?
+    let dir = dirs::data_dir()
+        .ok_or_else(|| AppError::Db("No se pudo determinar el directorio de datos del usuario.".to_string()))?
+        .join("Ferre-POS")
         .join("respaldos");
     fs::create_dir_all(&dir).map_err(|error| {
         AppError::Db(format!("No se pudo crear la carpeta de respaldos: {error}"))

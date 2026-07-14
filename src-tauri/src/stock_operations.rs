@@ -6,7 +6,8 @@ use serde::Deserialize;
 use crate::errors::{map_write_error, AppError};
 use crate::ids::generate_uuid_like;
 use crate::inventory::insertar_movimiento_inventario;
-use crate::validation::{money_to_cents, normalize_plain_trim, round_money};
+use crate::money::{money_to_cents, round_money};
+use crate::validation::normalize_plain_trim;
 
 #[derive(Debug, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -14,7 +15,10 @@ pub(crate) struct CompraDetalleInput {
     pub(crate) id: String,
     pub(crate) producto_id: String,
     pub(crate) cantidad: f64,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub(crate) precio_costo_pactado: f64,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents_opt", serialize_with = "crate::money::serialize_cents_opt")]
+    pub(crate) subtotal_pactado: Option<f64>,
     #[serde(default)]
     pub(crate) tiene_caducidad: bool,
     #[serde(default)]
@@ -145,8 +149,13 @@ pub(crate) fn consolidate_purchase_lines(
         if let Some(index) = index_by_product.get(&product_id).copied() {
             let existing = &mut consolidated[index];
             let total_quantity = existing.cantidad + detail.cantidad;
-            let total_cost = (existing.cantidad * existing.precio_costo_pactado)
-                + (detail.cantidad * detail.precio_costo_pactado);
+            let existing_total = existing
+                .subtotal_pactado
+                .unwrap_or(existing.cantidad * existing.precio_costo_pactado);
+            let detail_total = detail
+                .subtotal_pactado
+                .unwrap_or(detail.cantidad * detail.precio_costo_pactado);
+            let total_cost = existing_total + detail_total;
             if !total_quantity.is_finite() || !total_cost.is_finite() || total_quantity <= 0.0 {
                 return Err(AppError::Validation(
                     "La compra excede las cantidades o importes permitidos.".to_string(),
@@ -154,6 +163,7 @@ pub(crate) fn consolidate_purchase_lines(
             }
             existing.cantidad = total_quantity;
             existing.precio_costo_pactado = round_money(total_cost / total_quantity);
+            existing.subtotal_pactado = Some(round_money(total_cost));
             existing.tiene_caducidad = existing.tiene_caducidad || detail.tiene_caducidad;
             if existing.ultima_fecha_ingreso.is_none() {
                 existing.ultima_fecha_ingreso = detail.ultima_fecha_ingreso.clone();
@@ -168,6 +178,7 @@ pub(crate) fn consolidate_purchase_lines(
                 producto_id: product_id,
                 cantidad: detail.cantidad,
                 precio_costo_pactado: round_money(detail.precio_costo_pactado),
+                subtotal_pactado: detail.subtotal_pactado.map(round_money),
                 tiene_caducidad: detail.tiene_caducidad,
                 ultima_fecha_ingreso: detail.ultima_fecha_ingreso.clone(),
                 fecha_caducidad: detail.fecha_caducidad.clone(),
@@ -179,7 +190,9 @@ pub(crate) fn consolidate_purchase_lines(
 
 pub(crate) fn purchase_total_cents(details: &[CompraDetalleInput]) -> Result<i64, AppError> {
     details.iter().try_fold(0_i64, |total, detail| {
-        let line_total = detail.cantidad * detail.precio_costo_pactado;
+        let line_total = detail
+            .subtotal_pactado
+            .unwrap_or(detail.cantidad * detail.precio_costo_pactado);
         if !line_total.is_finite() || line_total <= 0.0 {
             return Err(AppError::Validation(
                 "La compra contiene un importe inválido.".to_string(),
@@ -200,7 +213,7 @@ pub(crate) fn post_purchase(
 ) -> Result<PurchasePostingResult, AppError> {
     validate_purchase(input)?;
     let details = consolidate_purchase_lines(&input.detalles)?;
-    let total = crate::validation::cents_to_money(purchase_total_cents(&details)?);
+    let total = crate::money::cents_to_money(purchase_total_cents(&details)?);
     if !total.is_finite() || total <= 0.0 {
         return Err(AppError::Validation(
             "La compra tiene un total inválido.".to_string(),
@@ -294,7 +307,11 @@ pub(crate) fn post_purchase(
         // en la unidad base del inventario. Las conversiones comerciales se aplican
         // únicamente al vender o reservar mercancía desde mostrador.
         let stock_qty = detail.cantidad;
-        let unit_cost = round_money(detail.precio_costo_pactado);
+        let unit_cost = if let Some(subtotal_pactado) = detail.subtotal_pactado {
+            subtotal_pactado / stock_qty
+        } else {
+            detail.precio_costo_pactado
+        };
         let (current_stock, current_cost) =
             inventory_average_cost(tx, &detail.producto_id, &input.sucursal_id)?;
         let new_stock = current_stock + stock_qty;
@@ -542,6 +559,13 @@ fn validate_purchase_line(detail: &CompraDetalleInput) -> Result<(), AppError> {
             "El precio costo pactado debe ser mayor que cero.".to_string(),
         ));
     }
+    if let Some(subtotal_pactado) = detail.subtotal_pactado {
+        if !subtotal_pactado.is_finite() || subtotal_pactado <= 0.0 {
+            return Err(AppError::Validation(
+                "El subtotal pactado de la compra debe ser mayor que cero.".to_string(),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -633,6 +657,7 @@ mod tests {
             producto_id: "PROD-1".to_string(),
             cantidad: quantity,
             precio_costo_pactado: cost,
+            subtotal_pactado: None,
             tiene_caducidad: false,
             ultima_fecha_ingreso: None,
             fecha_caducidad: None,
@@ -656,6 +681,9 @@ mod tests {
                 precio_costo REAL NOT NULL DEFAULT 0,
                 costo_promedio REAL NOT NULL DEFAULT 0,
                 precio_venta REAL NOT NULL DEFAULT 0,
+                precio_distribuidor_con_iva REAL NOT NULL DEFAULT 0,
+                precio_mayoreo_con_iva REAL NOT NULL DEFAULT 0,
+                precio_medio_mayoreo_con_iva REAL NOT NULL DEFAULT 0,
                 sincronizado INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT,
                 eliminado INTEGER NOT NULL DEFAULT 0
@@ -667,6 +695,12 @@ mod tests {
                 stock_minimo REAL NOT NULL DEFAULT 0,
                 costo_promedio REAL NOT NULL DEFAULT 0,
                 precio_venta REAL NOT NULL DEFAULT 0,
+                precio_distribuidor REAL NOT NULL DEFAULT 0,
+                precio_mayoreo REAL NOT NULL DEFAULT 0,
+                precio_medio_mayoreo REAL NOT NULL DEFAULT 0,
+                tiene_caducidad INTEGER NOT NULL DEFAULT 0,
+                ultima_fecha_ingreso TEXT,
+                fecha_caducidad TEXT,
                 eliminado INTEGER NOT NULL DEFAULT 0,
                 sincronizado INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT,
@@ -678,6 +712,21 @@ mod tests {
                 sucursal_id TEXT NOT NULL,
                 fecha TEXT NOT NULL,
                 total REAL NOT NULL,
+                condicion_pago TEXT NOT NULL DEFAULT 'CONTADO',
+                fecha_vencimiento TEXT,
+                estado_pago TEXT NOT NULL DEFAULT 'PENDIENTE',
+                proyecto_id TEXT,
+                sync_uuid TEXT NOT NULL,
+                sincronizado INTEGER NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE pagos_compras (
+                id TEXT PRIMARY KEY,
+                compra_id TEXT NOT NULL,
+                monto REAL NOT NULL,
+                fecha TEXT NOT NULL,
+                metodo_pago TEXT NOT NULL,
+                afecta_caja INTEGER NOT NULL DEFAULT 0,
                 sync_uuid TEXT NOT NULL,
                 sincronizado INTEGER NOT NULL,
                 updated_at TEXT NOT NULL
@@ -712,12 +761,14 @@ mod tests {
             INSERT INTO sucursales VALUES ('SUC-1', 0);
             INSERT INTO productos (
                 id, proveedor_id, precio_costo, costo_promedio, precio_venta,
+                precio_distribuidor_con_iva, precio_mayoreo_con_iva, precio_medio_mayoreo_con_iva,
                 sincronizado, updated_at, eliminado
-            ) VALUES ('PROD-1', 'PROV-1', 40, 40, 80, 1, datetime('now'), 0);
+            ) VALUES ('PROD-1', 'PROV-1', 40, 40, 80, 0, 0, 0, 1, datetime('now'), 0);
             INSERT INTO inventario_sucursal (
                 producto_id, sucursal_id, stock, stock_minimo, costo_promedio,
-                precio_venta, eliminado, sincronizado, updated_at
-            ) VALUES ('PROD-1', 'SUC-1', 10, 1, 40, 80, 0, 1, datetime('now'));
+                precio_venta, precio_distribuidor, precio_mayoreo, precio_medio_mayoreo,
+                eliminado, sincronizado, updated_at
+            ) VALUES ('PROD-1', 'SUC-1', 10, 1, 40, 80, 0, 0, 0, 0, 1, datetime('now'));
             ",
         )
         .map_err(|error| error.to_string())

@@ -11,3 +11,5 @@
 *.db-journal
 *.db-shm
 *.db-wal
+
+# OpenSSL está linkeado estáticamente, no se necesitan DLLs externas

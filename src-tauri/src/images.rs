@@ -26,16 +26,16 @@ pub async fn obtener_foto_producto(
         return Ok(file_path.to_string_lossy().to_string());
     }
     
-    let url_banco = format!("https://www.truper.com/admin/images/ch/{}.jpg", codigo);
     let url_simple = format!("https://www.truper.com/media/catalog/product/{}.jpg", codigo);
     let url_anidada = format!("https://www.truper.com/media/catalog/product/{}/{}/{}.jpg", codigo.chars().nth(0).unwrap_or('0'), codigo.chars().nth(1).unwrap_or('0'), codigo);
+    let url_banco = format!("https://www.truper.com/admin/images/ch/{}.jpg", codigo);
     
     let client = reqwest::Client::builder()
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
         .build()
         .map_err(|e| e.to_string())?;
 
-    let urls_to_try = vec![url_banco, url_simple, url_anidada];
+    let urls_to_try = vec![url_simple, url_anidada, url_banco];
     let mut response_bytes: Option<Vec<u8>> = None;
 
     for url in urls_to_try {

@@ -1041,6 +1041,9 @@ mod tests {
                 producto_id TEXT,
                 sucursal_id TEXT,
                 stock REAL,
+                precio_distribuidor REAL NOT NULL DEFAULT 0,
+                precio_mayoreo REAL NOT NULL DEFAULT 0,
+                precio_medio_mayoreo REAL NOT NULL DEFAULT 0,
                 eliminado INTEGER,
                 PRIMARY KEY (producto_id, sucursal_id)
             );
@@ -1065,8 +1068,8 @@ mod tests {
         conn.execute(
             "
             INSERT INTO inventario_sucursal
-                (producto_id, sucursal_id, stock, eliminado, precio_distribuidor, precio_mayoreo, precio_medio_mayoreo)
-            VALUES ('PROD-1', 'SUC-1', ?1, 0, 0.0, 0.0, 0.0)
+                (producto_id, sucursal_id, stock, precio_distribuidor, precio_mayoreo, precio_medio_mayoreo, eliminado)
+            VALUES ('PROD-1', 'SUC-1', ?1, 0.0, 0.0, 0.0, 0)
             ",
             [quantity],
         )

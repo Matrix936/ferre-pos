@@ -5,13 +5,14 @@ use crate::authorization;
 use crate::db::DbPool;
 use crate::errors::{map_write_error, AppError};
 use crate::ids::generate_uuid_like;
-use crate::validation::{cents_to_money, money_to_cents, normalize_money};
+use crate::money::{cents_to_money, money_to_cents, normalize_money};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CreditPaymentInput {
     id: String,
     cliente_id: String,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     monto: f64,
     fecha: String,
     usuario_id: String,
@@ -92,16 +93,17 @@ pub(crate) fn register_payment(
     tx.execute(
         "
         INSERT INTO caja_movimientos (
-            id, sesion_id, tipo, monto, motivo, afecta_efectivo,
+            id, sesion_id, tipo, monto, motivo, origen, afecta_efectivo,
             sync_uuid, sincronizado, updated_at
         )
-        VALUES (?1, ?2, 'INGRESO', ?3, ?4, 1, ?5, 0, datetime('now'))
+        VALUES (?1, ?2, 'INGRESO', ?3, ?4, ?5, 1, ?6, 0, datetime('now'))
         ",
         params![
-            format!("ABONO-{}", input.id),
+            generate_uuid_like(),
             cash_session_id,
             amount,
             format!("ABONO A CRÉDITO CLIENTE #{}", input.cliente_id),
+            "ABONO_CREDITO",
             generate_uuid_like()
         ],
     )
@@ -281,7 +283,7 @@ mod tests {
             .map_err(|error| error.to_string())?;
         let cash_amount: f64 = conn
             .query_row(
-                "SELECT monto FROM caja_movimientos WHERE id = 'ABONO-AB-1'",
+                "SELECT monto FROM caja_movimientos WHERE motivo = 'ABONO A CRÉDITO CLIENTE #CLI-1'",
                 [],
                 |row| row.get(0),
             )
@@ -376,6 +378,7 @@ mod tests {
                     tipo TEXT NOT NULL,
                     monto REAL NOT NULL,
                     motivo TEXT NOT NULL,
+                    origen TEXT NOT NULL DEFAULT 'MANUAL',
                     afecta_efectivo INTEGER NOT NULL,
                     sync_uuid TEXT NOT NULL,
                     sincronizado INTEGER NOT NULL,

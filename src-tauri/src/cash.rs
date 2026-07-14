@@ -1,6 +1,7 @@
 use crate::errors::{map_write_error, AppError};
 use crate::ids::generate_uuid_like;
-use crate::validation::{cents_to_money, money_to_cents, normalize_money, normalize_plain_trim};
+use crate::money::{cents_to_money, money_to_cents, normalize_money};
+use crate::validation::normalize_plain_trim;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 
@@ -11,9 +12,12 @@ pub struct CashSession {
     pub usuario_id: String,
     pub sucursal_id: String,
     pub fecha_apertura: String,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub monto_inicial: f64,
     pub fecha_cierre: Option<String>,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents_opt", serialize_with = "crate::money::serialize_cents_opt")]
     pub monto_final_real: Option<f64>,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub monto_esperado: f64,
     pub estado: String,
 }
@@ -22,9 +26,13 @@ pub struct CashSession {
 #[serde(rename_all = "camelCase")]
 pub struct CashState {
     pub sesion: CashSession,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub ventas_efectivo: f64,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub ingresos: f64,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub egresos: f64,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub monto_esperado_actual: f64,
 }
 
@@ -35,6 +43,7 @@ pub struct OpenCashInput {
     pub usuario_id: String,
     pub sucursal_id: String,
     pub fecha_apertura: String,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub monto_inicial: f64,
 }
 
@@ -44,6 +53,7 @@ pub struct CashMovementInput {
     pub id: String,
     pub sesion_id: String,
     pub tipo: String,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub monto: f64,
     pub motivo: String,
 }
@@ -53,6 +63,7 @@ pub struct CashMovementInput {
 pub struct CloseCashInput {
     pub sesion_id: String,
     pub fecha_cierre: String,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub monto_final_real: f64,
 }
 
@@ -596,6 +607,7 @@ mod tests {
                 tipo TEXT NOT NULL,
                 monto REAL NOT NULL,
                 motivo TEXT NOT NULL,
+                origen TEXT NOT NULL DEFAULT 'MANUAL',
                 afecta_efectivo INTEGER NOT NULL DEFAULT 1,
                 sync_uuid TEXT NOT NULL,
                 sincronizado INTEGER NOT NULL DEFAULT 0,
@@ -678,16 +690,17 @@ mod tests {
                 sesion_id TEXT,
                 tipo TEXT,
                 monto REAL,
-                afecta_efectivo INTEGER
+                afecta_efectivo INTEGER,
+                origen TEXT
             );
             INSERT INTO ventas VALUES
                 ('USR-1', 'SUC-1', 'EFECTIVO', 'COMPLETADA', '2026-06-14T10:00:00', 50.25),
                 ('USR-1', 'SUC-1', 'TARJETA', 'COMPLETADA', '2026-06-14T10:01:00', 100),
                 ('USR-1', 'SUC-1', 'EFECTIVO', 'CANCELADA', '2026-06-14T10:02:00', 200);
             INSERT INTO caja_movimientos VALUES
-                ('CAJA-1', 'INGRESO', 10.10, 1),
-                ('CAJA-1', 'EGRESO', 5.05, 1),
-                ('CAJA-1', 'EGRESO', 30, 0);
+                ('CAJA-1', 'INGRESO', 10.10, 1, 'MANUAL'),
+                ('CAJA-1', 'EGRESO', 5.05, 1, 'MANUAL'),
+                ('CAJA-1', 'EGRESO', 30, 0, 'MANUAL');
             ",
         )
         .map_err(|error| error.to_string())?;

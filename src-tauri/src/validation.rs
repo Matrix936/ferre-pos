@@ -111,48 +111,8 @@ pub(crate) fn validate_uuid_sat_like(uuid: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-pub(crate) fn normalize_money(
-    value: f64,
-    field_name: &str,
-    allow_zero: bool,
-) -> Result<f64, AppError> {
-    if !value.is_finite() {
-        return Err(AppError::Validation(format!(
-            "{field_name} debe ser un número válido."
-        )));
-    }
-    if value < 0.0 || (!allow_zero && value <= 0.0) {
-        let message = if allow_zero {
-            format!("{field_name} no puede ser negativo.")
-        } else {
-            format!("{field_name} debe ser mayor que cero.")
-        };
-        return Err(AppError::Validation(message));
-    }
-    Ok((value * 100.0).round() / 100.0)
-}
-
-pub(crate) fn round_money(value: f64) -> f64 {
-    (value * 100.0).round() / 100.0
-}
-
 pub(crate) fn round_quantity(value: f64) -> f64 {
     (value * 1000.0).round() / 1000.0
-}
-
-pub(crate) fn money_to_cents(value: f64) -> i64 {
-    (value * 100.0).round() as i64
-}
-
-pub(crate) fn cents_to_money(value: i64) -> f64 {
-    value as f64 / 100.0
-}
-
-pub(crate) fn sum_money_cents<I>(values: I) -> f64
-where
-    I: IntoIterator<Item = f64>,
-{
-    cents_to_money(values.into_iter().map(money_to_cents).sum::<i64>())
 }
 
 pub(crate) fn normalize_page_args(page: i64, page_size: i64) -> (i64, i64) {
