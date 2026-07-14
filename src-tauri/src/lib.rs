@@ -1398,6 +1398,10 @@ pub struct ConfiguracionGeneral {
     articulo_diverso_tope_venta: f64,
     promociones_acumulables: bool,
     permitir_precio_manual_todos: bool,
+    permitir_devolucion_usuario: bool,
+    monto_max_devolucion_usuario: f64,
+    permitir_cancelacion_usuario: bool,
+    monto_max_cancelacion_usuario: f64,
     smtp_host: String,
     smtp_port: String,
     smtp_usuario: String,
@@ -1417,6 +1421,10 @@ pub struct ConfiguracionGeneralInput {
     articulo_diverso_tope_venta: Option<f64>,
     promociones_acumulables: Option<bool>,
     permitir_precio_manual_todos: Option<bool>,
+    permitir_devolucion_usuario: Option<bool>,
+    monto_max_devolucion_usuario: Option<f64>,
+    permitir_cancelacion_usuario: Option<bool>,
+    monto_max_cancelacion_usuario: Option<f64>,
     smtp_host: Option<String>,
     smtp_port: Option<String>,
     smtp_usuario: Option<String>,
@@ -5682,6 +5690,30 @@ fn migrate_configuracion_general(conn: &Connection) -> Result<(), AppError> {
         "configuracion_general",
         "email_nombre_remitente",
         "TEXT NOT NULL DEFAULT ''",
+    )?;
+    add_column_if_missing(
+        conn,
+        "configuracion_general",
+        "permitir_cancelacion_usuario",
+        "INTEGER NOT NULL DEFAULT 0 CHECK(permitir_cancelacion_usuario IN (0, 1))",
+    )?;
+    add_column_if_missing(
+        conn,
+        "configuracion_general",
+        "monto_max_cancelacion_usuario",
+        "REAL NOT NULL DEFAULT 0",
+    )?;
+    add_column_if_missing(
+        conn,
+        "configuracion_general",
+        "permitir_devolucion_usuario",
+        "INTEGER NOT NULL DEFAULT 0 CHECK(permitir_devolucion_usuario IN (0, 1))",
+    )?;
+    add_column_if_missing(
+        conn,
+        "configuracion_general",
+        "monto_max_devolucion_usuario",
+        "REAL NOT NULL DEFAULT 0",
     )?;
     Ok(())
 }
@@ -14152,14 +14184,18 @@ async fn get_configuracion_general(
             .map_err(to_command_error)?;
         let config = conn
             .query_row(
-                "
-                 SELECT sucursal_id, mayoreo_global,
-                        COALESCE(stock_minimo_default, 5),
-                        COALESCE(articulo_diverso_tope_linea, 0),
-                        COALESCE(articulo_diverso_tope_venta, 0),
-                        COALESCE(promociones_acumulables, 0),
-                        COALESCE(permitir_precio_manual_todos, 1),
-                        COALESCE(smtp_host, 'smtp.gmail.com'), COALESCE(smtp_port, ''), COALESCE(smtp_usuario, ''), COALESCE(smtp_password, ''), COALESCE(email_origen, ''), COALESCE(email_nombre_remitente, ''), updated_at
+                 "
+                  SELECT sucursal_id, mayoreo_global,
+                         COALESCE(stock_minimo_default, 5),
+                         COALESCE(articulo_diverso_tope_linea, 0),
+                         COALESCE(articulo_diverso_tope_venta, 0),
+                         COALESCE(promociones_acumulables, 0),
+                         COALESCE(permitir_precio_manual_todos, 1),
+                         COALESCE(permitir_devolucion_usuario, 0),
+                         COALESCE(monto_max_devolucion_usuario, 0),
+                         COALESCE(permitir_cancelacion_usuario, 0),
+                         COALESCE(monto_max_cancelacion_usuario, 0),
+                         COALESCE(smtp_host, 'smtp.gmail.com'), COALESCE(smtp_port, ''), COALESCE(smtp_usuario, ''), COALESCE(smtp_password, ''), COALESCE(email_origen, ''), COALESCE(email_nombre_remitente, ''), updated_at
                  FROM configuracion_general
                  WHERE sucursal_id = ?1
                 ",
@@ -14173,13 +14209,17 @@ async fn get_configuracion_general(
                         articulo_diverso_tope_venta: row.get(4)?,
                         promociones_acumulables: row.get::<_, i64>(5)? == 1,
                         permitir_precio_manual_todos: row.get::<_, i64>(6)? == 1,
-                        smtp_host: row.get(7)?,
-                        smtp_port: row.get(8)?,
-                        smtp_usuario: row.get(9)?,
-                        smtp_password: row.get(10)?,
-                        email_origen: row.get(11)?,
-                        email_nombre_remitente: row.get(12)?,
-                        updated_at: row.get(13)?,
+                        permitir_devolucion_usuario: row.get::<_, i64>(7)? == 1,
+                        monto_max_devolucion_usuario: row.get(8)?,
+                        permitir_cancelacion_usuario: row.get::<_, i64>(9)? == 1,
+                        monto_max_cancelacion_usuario: row.get(10)?,
+                        smtp_host: row.get(11)?,
+                        smtp_port: row.get(12)?,
+                        smtp_usuario: row.get(13)?,
+                        smtp_password: row.get(14)?,
+                        email_origen: row.get(15)?,
+                        email_nombre_remitente: row.get(16)?,
+                        updated_at: row.get(17)?,
                     })
                 },
             )
@@ -14194,6 +14234,10 @@ async fn get_configuracion_general(
             articulo_diverso_tope_venta: 0.0,
             promociones_acumulables: false,
             permitir_precio_manual_todos: true,
+            permitir_devolucion_usuario: false,
+            monto_max_devolucion_usuario: 0.0,
+            permitir_cancelacion_usuario: false,
+            monto_max_cancelacion_usuario: 0.0,
             smtp_host: String::new(),
             smtp_port: String::new(),
             smtp_usuario: String::new(),
@@ -14221,6 +14265,16 @@ async fn guardar_configuracion_general(
             "Solo SUPERADMIN puede modificar la configuración de precios manuales.".to_string(),
         );
     }
+    if config.permitir_devolucion_usuario.is_some() && !is_superadmin(&actor) {
+        return Err(
+            "Solo SUPERADMIN puede modificar la configuración de auto-autorización de devoluciones.".to_string(),
+        );
+    }
+    if config.permitir_cancelacion_usuario.is_some() && !is_superadmin(&actor) {
+        return Err(
+            "Solo SUPERADMIN puede modificar la configuración de auto-autorización de cancelaciones.".to_string(),
+        );
+    }
     let mayoreo_global = config.mayoreo_global.unwrap_or(0).max(0);
     let stock_minimo_default = config
         .stock_minimo_default
@@ -14230,6 +14284,10 @@ async fn guardar_configuracion_general(
     let articulo_diverso_tope_venta = config.articulo_diverso_tope_venta.unwrap_or(0.0).max(0.0);
     let promociones_acumulables = config.promociones_acumulables.unwrap_or(false);
     let permitir_precio_manual_todos = config.permitir_precio_manual_todos.unwrap_or(true);
+    let permitir_devolucion_usuario = config.permitir_devolucion_usuario.unwrap_or(false);
+    let monto_max_devolucion_usuario = config.monto_max_devolucion_usuario.unwrap_or(0.0).max(0.0);
+    let permitir_cancelacion_usuario = config.permitir_cancelacion_usuario.unwrap_or(false);
+    let monto_max_cancelacion_usuario = config.monto_max_cancelacion_usuario.unwrap_or(0.0).max(0.0);
     let smtp_host = config.smtp_host.unwrap_or_default();
     let smtp_port = config.smtp_port.unwrap_or_default();
     let smtp_usuario = config.smtp_usuario.unwrap_or_default();
@@ -14248,10 +14306,12 @@ async fn guardar_configuracion_general(
                 sucursal_id, mayoreo_global, stock_minimo_default,
                 articulo_diverso_tope_linea, articulo_diverso_tope_venta,
                 promociones_acumulables, permitir_precio_manual_todos,
+                permitir_devolucion_usuario, monto_max_devolucion_usuario,
+                permitir_cancelacion_usuario, monto_max_cancelacion_usuario,
                 smtp_host, smtp_port, smtp_usuario, smtp_password,
                 email_origen, email_nombre_remitente, sincronizado, updated_at
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, datetime('now'))
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 0, datetime('now'))
             ON CONFLICT(sucursal_id) DO UPDATE SET
                 mayoreo_global = excluded.mayoreo_global,
                 stock_minimo_default = excluded.stock_minimo_default,
@@ -14259,6 +14319,10 @@ async fn guardar_configuracion_general(
                 articulo_diverso_tope_venta = excluded.articulo_diverso_tope_venta,
                 promociones_acumulables = excluded.promociones_acumulables,
                 permitir_precio_manual_todos = excluded.permitir_precio_manual_todos,
+                permitir_devolucion_usuario = excluded.permitir_devolucion_usuario,
+                monto_max_devolucion_usuario = excluded.monto_max_devolucion_usuario,
+                permitir_cancelacion_usuario = excluded.permitir_cancelacion_usuario,
+                monto_max_cancelacion_usuario = excluded.monto_max_cancelacion_usuario,
                 smtp_host = excluded.smtp_host,
                 smtp_port = excluded.smtp_port,
                 smtp_usuario = excluded.smtp_usuario,
@@ -14276,6 +14340,10 @@ async fn guardar_configuracion_general(
                 articulo_diverso_tope_venta,
                 if promociones_acumulables { 1 } else { 0 },
                 if permitir_precio_manual_todos { 1 } else { 0 },
+                if permitir_devolucion_usuario { 1 } else { 0 },
+                monto_max_devolucion_usuario,
+                if permitir_cancelacion_usuario { 1 } else { 0 },
+                monto_max_cancelacion_usuario,
                 smtp_host,
                 smtp_port,
                 smtp_usuario,
@@ -14288,7 +14356,7 @@ async fn guardar_configuracion_general(
         .map_err(to_command_error)?;
         let updated = conn
             .query_row(
-            "SELECT sucursal_id, mayoreo_global, COALESCE(stock_minimo_default, 5), COALESCE(articulo_diverso_tope_linea, 0), COALESCE(articulo_diverso_tope_venta, 0), COALESCE(promociones_acumulables, 0), COALESCE(permitir_precio_manual_todos, 1), COALESCE(smtp_host, 'smtp.gmail.com'), COALESCE(smtp_port, ''), COALESCE(smtp_usuario, ''), COALESCE(smtp_password, ''), COALESCE(email_origen, ''), COALESCE(email_nombre_remitente, ''), updated_at FROM configuracion_general WHERE sucursal_id = ?1",
+            "SELECT sucursal_id, mayoreo_global, COALESCE(stock_minimo_default, 5), COALESCE(articulo_diverso_tope_linea, 0), COALESCE(articulo_diverso_tope_venta, 0), COALESCE(promociones_acumulables, 0), COALESCE(permitir_precio_manual_todos, 1), COALESCE(permitir_devolucion_usuario, 0), COALESCE(monto_max_devolucion_usuario, 0), COALESCE(permitir_cancelacion_usuario, 0), COALESCE(monto_max_cancelacion_usuario, 0), COALESCE(smtp_host, 'smtp.gmail.com'), COALESCE(smtp_port, ''), COALESCE(smtp_usuario, ''), COALESCE(smtp_password, ''), COALESCE(email_origen, ''), COALESCE(email_nombre_remitente, ''), updated_at FROM configuracion_general WHERE sucursal_id = ?1",
             [&config.sucursal_id],
             |row| {
                 Ok(ConfiguracionGeneral {
@@ -14299,13 +14367,17 @@ async fn guardar_configuracion_general(
                     articulo_diverso_tope_venta: row.get(4)?,
                     promociones_acumulables: row.get::<_, i64>(5)? == 1,
                     permitir_precio_manual_todos: row.get::<_, i64>(6)? == 1,
-                    smtp_host: row.get(7)?,
-                    smtp_port: row.get(8)?,
-                    smtp_usuario: row.get(9)?,
-                    smtp_password: row.get(10)?,
-                    email_origen: row.get(11)?,
-                    email_nombre_remitente: row.get(12)?,
-                    updated_at: row.get(13)?,
+                    permitir_devolucion_usuario: row.get::<_, i64>(7)? == 1,
+                    monto_max_devolucion_usuario: row.get(8)?,
+                    permitir_cancelacion_usuario: row.get::<_, i64>(9)? == 1,
+                    monto_max_cancelacion_usuario: row.get(10)?,
+                    smtp_host: row.get(11)?,
+                    smtp_port: row.get(12)?,
+                    smtp_usuario: row.get(13)?,
+                    smtp_password: row.get(14)?,
+                    email_origen: row.get(15)?,
+                    email_nombre_remitente: row.get(16)?,
+                    updated_at: row.get(17)?,
                 })
             },
             )
@@ -23889,11 +23961,14 @@ async fn validar_clave_autorizacion_cancelacion(
     state_sesion: tauri::State<'_, SesionActual>,
     usuario_autorizo_id: String,
     usuario_autorizo_clave: String,
+    venta_id: String,
 ) -> AppResult<()> {
     let actor = current_session_user(&state_sesion)?;
     if actor.id != usuario_autorizo_id {
         return Err("Solo puedes validar tu propia contraseña.".to_string());
     }
+    let es_usuario_no_admin = !is_admin_role(&actor.role);
+    let sucursal_id = actor.sucursal_id.clone();
     let pool = state_db.0.clone();
     run_blocking_task("La validación de clave de cancelación", move || {
         let mut conn = pool
@@ -23904,13 +23979,37 @@ async fn validar_clave_autorizacion_cancelacion(
             .transaction()
             .map_err(AppError::from)
             .map_err(to_command_error)?;
-        validate_authorizer_password(
-            &tx,
-            &usuario_autorizo_id,
-            &usuario_autorizo_clave,
-            &actor.sucursal_id,
-        )
-        .map_err(to_command_error)?;
+
+        let require_admin = if es_usuario_no_admin {
+            let (total,): (f64,) = tx
+                .query_row(
+                    "SELECT total FROM ventas WHERE id = ?1",
+                    [&venta_id],
+                    |row| Ok((row.get(0)?,)),
+                )
+                .map_err(|_| to_command_error(AppError::Validation("Venta no encontrada.".to_string())))?;
+            let (permitir, monto_max): (bool, f64) = tx
+                .query_row(
+                    "SELECT COALESCE(permitir_cancelacion_usuario, 0), COALESCE(monto_max_cancelacion_usuario, 0) FROM configuracion_general WHERE sucursal_id = ?1",
+                    [&sucursal_id],
+                    |row| Ok((row.get::<_, i64>(0)? == 1, row.get(1)?)),
+                )
+                .optional()
+                .map_err(AppError::from)
+                .map_err(to_command_error)?
+                .unwrap_or((false, 0.0));
+            if !permitir || total > monto_max {
+                return Err(to_command_error(AppError::Auth(
+                    "Esta operación excede el monto permitido para auto-autorización. Se requiere que un ADMIN o SUPERADMIN inicie la cancelación desde su propia sesión.".to_string(),
+                )));
+            }
+            false
+        } else {
+            true
+        };
+
+        validate_authorizer_password(&tx, &usuario_autorizo_id, &usuario_autorizo_clave, &sucursal_id, require_admin)
+            .map_err(to_command_error)?;
         tx.commit().map_err(AppError::from).map_err(to_command_error)
     })
     .await
@@ -23983,7 +24082,7 @@ async fn registrar_devolucion(
     devolucion: RegistrarDevolucionInput,
 ) -> AppResult<()> {
     validate_registrar_devolucion(&devolucion)?;
-    let actor = require_admin_or_superadmin(&state_sesion)?;
+    let actor = current_session_user(&state_sesion)?;
     if actor.id != devolucion.usuario_solicito_id {
         return Err("No puedes registrar devoluciones a nombre de otro usuario.".to_string());
     }
@@ -24020,32 +24119,6 @@ fn registrar_devolucion_blocking(
     ensure_can_read_sucursal(&actor, &sucursal_id)?;
     if estado != "COMPLETADA" {
         return Err("Solo se pueden devolver productos de ventas completadas.".to_string());
-    }
-
-    let autorizador = get_active_usuario_by_id(&tx, &devolucion.usuario_autorizo_id)?;
-    ensure_admin_or_superadmin(&autorizador)?;
-    if !is_superadmin(&autorizador) && autorizador.sucursal_id != sucursal_id {
-        return Err(
-            "El ADMIN autorizador solo puede aprobar devoluciones de su sucursal.".to_string(),
-        );
-    }
-    let autorizador_password: String = tx
-        .query_row(
-            "SELECT password_hash FROM usuarios WHERE id = ?1 AND eliminado = 0 AND COALESCE(activo, 1) = 1",
-            [&devolucion.usuario_autorizo_id],
-            |row| row.get(0),
-        )
-        .map_err(AppError::from)
-        .map_err(to_command_error)?;
-    let password_ok = verify_password_and_migrate(
-        &tx,
-        &devolucion.usuario_autorizo_id,
-        &devolucion.usuario_autorizo_clave,
-        &autorizador_password,
-    )
-    .map_err(to_command_error)?;
-    if !password_ok {
-        return Err("Contraseña/PIN de autorización inválido.".to_string());
     }
 
     let caja_id = if metodo_pago == "EFECTIVO" {
@@ -24157,6 +24230,68 @@ fn registrar_devolucion_blocking(
     if !total_devuelto.is_finite() || total_devuelto <= 0.0 {
         return Err("La devolución tiene un total inválido.".to_string());
     }
+
+    // Authorization: self-auth for USUARIO or admin for ADMIN/SUPERADMIN
+    if !is_admin_role(&actor.role) && actor.id == devolucion.usuario_autorizo_id {
+        let (permitir, monto_max): (bool, f64) = tx
+            .query_row(
+                "SELECT COALESCE(permitir_devolucion_usuario, 0), COALESCE(monto_max_devolucion_usuario, 0) FROM configuracion_general WHERE sucursal_id = ?1",
+                [&sucursal_id],
+                |row| Ok((row.get::<_, i64>(0)? == 1, row.get(1)?)),
+            )
+            .optional()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?
+            .unwrap_or((false, 0.0));
+        if !permitir || total_devuelto > monto_max {
+            return Err("Esta devolución excede el monto permitido para auto-autorización. Se requiere que un ADMIN o SUPERADMIN la autorice.".to_string());
+        }
+        let password_hash: String = tx
+            .query_row(
+                "SELECT password_hash FROM usuarios WHERE id = ?1 AND eliminado = 0 AND COALESCE(activo, 1) = 1",
+                [&actor.id],
+                |row| row.get(0),
+            )
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        let password_ok = verify_password_and_migrate(
+            &tx,
+            &actor.id,
+            &devolucion.usuario_autorizo_clave,
+            &password_hash,
+        )
+        .map_err(to_command_error)?;
+        if !password_ok {
+            return Err("Contraseña/PIN de autorización inválido.".to_string());
+        }
+    } else {
+        let autorizador = get_active_usuario_by_id(&tx, &devolucion.usuario_autorizo_id)?;
+        ensure_admin_or_superadmin(&autorizador)?;
+        if !is_superadmin(&autorizador) && autorizador.sucursal_id != sucursal_id {
+            return Err(
+                "El ADMIN autorizador solo puede aprobar devoluciones de su sucursal.".to_string(),
+            );
+        }
+        let autorizador_password: String = tx
+            .query_row(
+                "SELECT password_hash FROM usuarios WHERE id = ?1 AND eliminado = 0 AND COALESCE(activo, 1) = 1",
+                [&devolucion.usuario_autorizo_id],
+                |row| row.get(0),
+            )
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        let password_ok = verify_password_and_migrate(
+            &tx,
+            &devolucion.usuario_autorizo_id,
+            &devolucion.usuario_autorizo_clave,
+            &autorizador_password,
+        )
+        .map_err(to_command_error)?;
+        if !password_ok {
+            return Err("Contraseña/PIN de autorización inválido.".to_string());
+        }
+    }
+
     tx.execute(
         "
         INSERT INTO devoluciones (
@@ -24347,6 +24482,23 @@ fn registrar_devolucion_blocking(
                     .to_string(),
             );
         }
+    }
+
+    if !is_admin_role(&actor.role) && actor.id == devolucion.usuario_autorizo_id {
+        registrar_bitacora_tx(
+            &tx,
+            "devolucion",
+            &devolucion.id,
+            "DEVOLUCION_AUTO_AUTORIZADA",
+            &format!(
+                "Auto-autorizada por USUARIO {} con monto ${:.2}",
+                actor.id, total_devuelto
+            ),
+            &actor.id,
+            Some(&sucursal_id),
+            r#"{"auto_autorizado":true}"#,
+        )
+        .map_err(to_command_error)?;
     }
 
     registrar_bitacora_tx(

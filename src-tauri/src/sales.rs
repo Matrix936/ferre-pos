@@ -670,7 +670,8 @@ pub fn cancel_sale(
         ));
     }
 
-    validate_cancellation_authorizer(&tx, &input, &branch_id)?;
+    validate_cancellation_authorizer(&tx, &input, &branch_id, total, &actor.id, &actor.role)?;
+    let auto_autorizado = !is_admin_role(&actor.role) && input.authorized_user_id == actor.id;
     let cash_session_id: Option<String> = tx
         .query_row(
             "
@@ -899,6 +900,19 @@ pub fn cancel_sale(
         }
     }
 
+    if auto_autorizado {
+        audit::record(
+            &tx,
+            "VENTA",
+            &input.sale_id,
+            "CANCELACION_AUTO_AUTORIZADA",
+            &format!("Auto-autorizada por USUARIO {} con monto ${:.2}", actor.id, total),
+            &actor.id,
+            Some(&branch_id),
+            r#"{"auto_autorizado":true}"#,
+        )?;
+    }
+
     tx.commit()?;
     Ok(())
 }
@@ -937,6 +951,7 @@ pub fn validate_authorizer_password(
     authorized_user_id: &str,
     authorization_secret: &str,
     sale_branch_id: &str,
+    require_admin: bool,
 ) -> Result<(), AppError> {
     let (role, branch_id, password): (String, String, String) = tx
         .query_row(
@@ -953,12 +968,12 @@ pub fn validate_authorizer_password(
         .map_err(|_| {
             AppError::Auth("El usuario autorizador no existe o está bloqueado.".to_string())
         })?;
-    if !is_admin_role(&role) {
+    if require_admin && !is_admin_role(&role) {
         return Err(AppError::Auth(
             "Solo un ADMIN o SUPERADMIN puede autorizar cancelaciones.".to_string(),
         ));
     }
-    if !role.eq_ignore_ascii_case("SUPERADMIN") && branch_id != sale_branch_id {
+    if require_admin && !role.eq_ignore_ascii_case("SUPERADMIN") && branch_id != sale_branch_id {
         return Err(AppError::Auth(
             "El ADMIN autorizador solo puede cancelar ventas de su propia sucursal.".to_string(),
         ));
@@ -980,13 +995,28 @@ fn validate_cancellation_authorizer(
     tx: &rusqlite::Transaction<'_>,
     input: &CancelSaleInput,
     sale_branch_id: &str,
+    sale_total: f64,
+    session_user_id: &str,
+    session_user_role: &str,
 ) -> Result<(), AppError> {
-    validate_authorizer_password(
-        tx,
-        &input.authorized_user_id,
-        &input.authorization_secret,
-        sale_branch_id,
-    )
+    let same_user = input.authorized_user_id == session_user_id;
+    if same_user && !is_admin_role(session_user_role) {
+        let (permitir, monto_max): (bool, f64) = tx
+            .query_row(
+                "SELECT COALESCE(permitir_cancelacion_usuario, 0), COALESCE(monto_max_cancelacion_usuario, 0) FROM configuracion_general WHERE sucursal_id = ?1",
+                [sale_branch_id],
+                |row| Ok((row.get::<_, i64>(0)? == 1, row.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or((false, 0.0));
+        if permitir && sale_total <= monto_max {
+            return validate_authorizer_password(tx, &input.authorized_user_id, &input.authorization_secret, sale_branch_id, false);
+        }
+        return Err(AppError::Auth(
+            "Esta operación excede el monto permitido para auto-autorización. Se requiere que un ADMIN o SUPERADMIN inicie la cancelación desde su propia sesión.".to_string(),
+        ));
+    }
+    validate_authorizer_password(tx, &input.authorized_user_id, &input.authorization_secret, sale_branch_id, true)
 }
 
 fn load_cancellable_lines(
@@ -1509,7 +1539,11 @@ mod tests {
                 articulo_diverso_tope_linea REAL NOT NULL DEFAULT 0,
                 articulo_diverso_tope_venta REAL NOT NULL DEFAULT 0,
                 promociones_acumulables INTEGER NOT NULL DEFAULT 0,
-                permitir_precio_manual_todos INTEGER NOT NULL DEFAULT 1
+                permitir_precio_manual_todos INTEGER NOT NULL DEFAULT 1,
+                permitir_devolucion_usuario INTEGER NOT NULL DEFAULT 0,
+                monto_max_devolucion_usuario REAL NOT NULL DEFAULT 0,
+                permitir_cancelacion_usuario INTEGER NOT NULL DEFAULT 0,
+                monto_max_cancelacion_usuario REAL NOT NULL DEFAULT 0
             );
             CREATE TABLE producto_trazabilidad (
                 id TEXT PRIMARY KEY,

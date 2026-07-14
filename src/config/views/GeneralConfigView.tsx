@@ -2,9 +2,8 @@ import { useState, useEffect } from 'react';
 import {
   Box, Paper, TextField, Alert, CircularProgress,
   FormControl, InputLabel, Select, MenuItem,
-  Typography,
-  Chip,
-  InputAdornment,
+  Typography, Chip, InputAdornment,
+  Checkbox, FormControlLabel,
 } from '@mui/material';
 import {
   PointOfSale as PointOfSaleIcon,
@@ -33,6 +32,10 @@ interface ConfigGeneral {
   articuloDiversoTopeVenta: number;
   promocionesAcumulables: boolean;
   permitirPrecioManualTodos: boolean;
+  permitirDevolucionUsuario: boolean;
+  montoMaxDevolucionUsuario: number;
+  permitirCancelacionUsuario: boolean;
+  montoMaxCancelacionUsuario: number;
   smtpHost: string;
   smtpPort: string;
   smtpUsuario: string;
@@ -55,6 +58,10 @@ export function GeneralConfigView() {
   const [articuloDiversoTopeVenta, setArticuloDiversoTopeVenta] = useState(0);
   const [promocionesAcumulables, setPromocionesAcumulables] = useState(false);
   const [permitirPrecioManualTodos, setPermitirPrecioManualTodos] = useState(true);
+  const [permitirDevolucionUsuario, setPermitirDevolucionUsuario] = useState(false);
+  const [montoMaxDevolucionUsuario, setMontoMaxDevolucionUsuario] = useState(0);
+  const [permitirCancelacionUsuario, setPermitirCancelacionUsuario] = useState(false);
+  const [montoMaxCancelacionUsuario, setMontoMaxCancelacionUsuario] = useState(0);
   const [smtpHost, setSmtpHost] = useState('smtp.gmail.com');
   const [smtpPort, setSmtpPort] = useState('587');
   const [smtpUsuario, setSmtpUsuario] = useState('');
@@ -77,6 +84,10 @@ export function GeneralConfigView() {
     articuloDiversoTopeVenta: Math.max(0, Number(articuloDiversoTopeVenta || 0)),
     promocionesAcumulables,
     permitirPrecioManualTodos,
+    permitirDevolucionUsuario,
+    montoMaxDevolucionUsuario: Math.max(0, Number(montoMaxDevolucionUsuario || 0)),
+    permitirCancelacionUsuario,
+    montoMaxCancelacionUsuario: Math.max(0, Number(montoMaxCancelacionUsuario || 0)),
     smtpHost: smtpHost || null,
     smtpPort: smtpPort || null,
     smtpUsuario: smtpUsuario || null,
@@ -96,6 +107,10 @@ export function GeneralConfigView() {
         setArticuloDiversoTopeVenta(Number(config.articuloDiversoTopeVenta || 0));
         setPromocionesAcumulables(Boolean(config.promocionesAcumulables));
         setPermitirPrecioManualTodos(config.permitirPrecioManualTodos !== false);
+        setPermitirDevolucionUsuario(Boolean(config.permitirDevolucionUsuario));
+        setMontoMaxDevolucionUsuario(Number(config.montoMaxDevolucionUsuario || 0));
+        setPermitirCancelacionUsuario(Boolean(config.permitirCancelacionUsuario));
+        setMontoMaxCancelacionUsuario(Number(config.montoMaxCancelacionUsuario || 0));
         setSmtpHost(config.smtpHost || 'smtp.gmail.com');
         setSmtpPort(config.smtpPort || '587');
         setSmtpUsuario(config.smtpUsuario || '');
@@ -360,6 +375,38 @@ export function GeneralConfigView() {
               <MenuItem value="TODOS">Todos los usuarios</MenuItem>
               <MenuItem value="SOLO_ADMIN">Solo ADMIN y SUPERADMIN</MenuItem>
             </TextField>
+          )}
+          {esSuperadmin && (
+            <>
+              <FormControlLabel
+                control={<Checkbox checked={permitirCancelacionUsuario} onChange={(e) => setPermitirCancelacionUsuario(e.target.checked)} />}
+                label="Permitir auto-autorización de cancelaciones por USUARIO"
+              />
+              {permitirCancelacionUsuario && (
+                <TextField
+                  label="Monto máximo para cancelación"
+                  type="number"
+                  value={montoMaxCancelacionUsuario}
+                  onChange={(e) => setMontoMaxCancelacionUsuario(Number(e.target.value || 0))}
+                  helperText="Monto máximo que un cajero puede auto-autorizar. Usa 0 para no permitir ninguna."
+                  slotProps={{ htmlInput: { min: 0, step: '0.01' } }}
+                />
+              )}
+              <FormControlLabel
+                control={<Checkbox checked={permitirDevolucionUsuario} onChange={(e) => setPermitirDevolucionUsuario(e.target.checked)} />}
+                label="Permitir auto-autorización de devoluciones por USUARIO"
+              />
+              {permitirDevolucionUsuario && (
+                <TextField
+                  label="Monto máximo para devolución"
+                  type="number"
+                  value={montoMaxDevolucionUsuario}
+                  onChange={(e) => setMontoMaxDevolucionUsuario(Number(e.target.value || 0))}
+                  helperText="Monto máximo que un cajero puede auto-autorizar en una devolución. Usa 0 para no permitir ninguna."
+                  slotProps={{ htmlInput: { min: 0, step: '0.01' } }}
+                />
+              )}
+            </>
           )}
           <TextField
             label="Tope por línea"

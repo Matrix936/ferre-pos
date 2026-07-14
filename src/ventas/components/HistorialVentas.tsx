@@ -704,8 +704,13 @@ export function HistorialVentasView() {
               <Typography variant="body2" color="text.secondary">
                 Motivo: <strong>{motivoCancelacion}</strong>
               </Typography>
+              <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
+                {user?.role === 'USUARIO'
+                  ? 'Ingresa tu contraseña para auto-autorizar la cancelación.'
+                  : 'Ingresa la contraseña del autorizador (ADMIN/SUPERADMIN).'}
+              </Typography>
               <TextField
-                label="Contraseña/PIN autorizador"
+                label={user?.role === 'USUARIO' ? 'Tu contraseña' : 'Contraseña/PIN autorizador'}
                 type="password"
                 value={usuarioAutorizoClave}
                 onChange={(e) => setUsuarioAutorizoClave(e.target.value)}
@@ -727,6 +732,7 @@ export function HistorialVentasView() {
                       await invoke('validar_clave_autorizacion_cancelacion', {
                         usuarioAutorizoId: user?.id,
                         usuarioAutorizoClave: usuarioAutorizoClave.trim(),
+                        ventaId: selectedVenta?.id,
                       });
                       setCancelStep(2);
                     } catch (error) {
@@ -737,7 +743,7 @@ export function HistorialVentasView() {
                   }}
                   loading={loadingValidate}
                   loadingText="Validando..."
-                >Autorizar y continuar</AsyncButton>
+                >{user?.role === 'USUARIO' ? 'Auto-autorizar' : 'Autorizar y continuar'}</AsyncButton>
               </Box>
             </>
           )}
