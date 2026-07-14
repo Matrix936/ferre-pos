@@ -21136,7 +21136,11 @@ fn apply_remote_delta_rows(
                 update_columns.join(", ")
             )
         };
-        tx.execute(&sql, params_from_iter(values.iter()))?;
+        if let Err(e) = tx.execute(&sql, params_from_iter(values.iter())) {
+            let sync_key = sync_key_from_values(conflict_columns, &columns, &values);
+            log::warn!("[sync-worker] fila omitida en {table}/{sync_key}: {e}");
+            continue;
+        }
 
         let mut where_parts = Vec::new();
         let mut key_values = Vec::new();
@@ -23084,7 +23088,7 @@ fn run_auto_pull_once(pool: &DbPool) -> AppResult<usize> {
         match pull_delta_table(pool, &client, &config, table, &sucursal_ids) {
             Ok(downloaded) => total += downloaded,
             Err(error) => {
-                println!("[sync-worker] bajada de {table} pospuesta: {error}");
+                log::error!("[sync-worker] bajada de {table} pospuesta: {error}");
                 errors.push(format!("{table}: {error}"));
             }
         }

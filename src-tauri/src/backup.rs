@@ -3,6 +3,7 @@ use crate::ids::current_timestamp_string;
 use crate::schema::table_columns;
 use crate::sqlite_json::{is_safe_identifier, json_to_sql_value, value_ref_to_json};
 use crate::UUID_SYNC_TABLES;
+use log::warn;
 use rusqlite::types::ValueRef;
 use rusqlite::{params_from_iter, Connection};
 use serde::{Deserialize, Serialize};
@@ -191,6 +192,8 @@ pub(crate) fn apply_backup_to_conn(
             tx.execute(&format!("DELETE FROM {table}"), [])?;
         }
 
+        let mut filas_con_error: Vec<String> = Vec::new();
+
         for table in BACKUP_TABLES.iter().chain(if is_remote_backup {
             [].iter()
         } else {
@@ -240,8 +243,23 @@ pub(crate) fn apply_backup_to_conn(
                     columns.join(", "),
                     placeholders
                 );
-                tx.execute(&sql, params_from_iter(values.iter()))?;
+                if let Err(e) = tx.execute(&sql, params_from_iter(values.iter())) {
+                    let id = object.get("id")
+                        .or_else(|| object.get("codigo"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("?");
+                    warn!("[apply-backup] fila omitida en {table}/{id}: {e}");
+                    filas_con_error.push(format!("{table}/{id}: {e}"));
+                }
             }
+        }
+
+        if !filas_con_error.is_empty() {
+            warn!(
+                "[apply-backup] {} fila(s) con error: {}",
+                filas_con_error.len(),
+                filas_con_error.join(" | ")
+            );
         }
 
         let fk_violations: i64 =
@@ -255,6 +273,13 @@ pub(crate) fn apply_backup_to_conn(
         }
 
         tx.commit()?;
+        if !filas_con_error.is_empty() {
+            return Err(AppError::Validation(format!(
+                "Respaldo aplicado parcialmente. {} fila(s) omitidas por error: {}",
+                filas_con_error.len(),
+                filas_con_error.join(" | ")
+            )));
+        }
         Ok(())
     })();
 
