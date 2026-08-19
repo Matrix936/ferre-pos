@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
   Alert,
@@ -9,23 +9,35 @@ import {
   Checkbox,
   Chip,
   CircularProgress,
+  Divider,
   FormControlLabel,
+  FormHelperText,
+  IconButton,
   MenuItem,
   Paper,
   Radio,
   RadioGroup,
+  Step,
+  StepLabel,
+  Stepper,
   TableBody,
   TableCell,
   TableRow,
   TextField,
+  Tooltip,
   Typography,
 } from '@mui/material';
 import {
+  Add as AddIcon,
   FileOpen as FileOpenIcon,
   CategoryOutlined,
+  InfoOutlined,
   PriceCheck as PriceCheckIcon,
   Refresh as RefreshIcon,
+  RemoveCircleOutlined as RemoveCircleIcon,
+  Replay as ReplayIcon,
   Save as ImportIcon,
+  SyncAlt as SyncAltIcon,
 } from '@mui/icons-material';
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { EmptyState } from '../../shared/components/EmptyState';
@@ -167,6 +179,28 @@ interface AplicarActualizarCatalogoTruperResult {
 
 const alignmentKey = (row: Pick<CostoTruperInventarioPreview, 'productoId' | 'sucursalId'>) => `${row.productoId}|${row.sucursalId}`;
 
+type KpiTone = 'success' | 'info' | 'warning' | 'error' | 'default';
+const kpiToneColor: Record<KpiTone, { border: string; bg: string; text: string }> = {
+  success: { border: 'success.main', bg: 'success.light', text: 'success.dark' },
+  info: { border: 'info.main', bg: 'info.light', text: 'info.dark' },
+  warning: { border: 'warning.main', bg: 'warning.light', text: 'warning.dark' },
+  error: { border: 'error.main', bg: 'error.light', text: 'error.dark' },
+  default: { border: 'divider', bg: 'action.hover', text: 'text.primary' },
+};
+
+function KpiChip({ label, value, tone = 'default', icon }: { label: string; value: string | number; tone?: KpiTone; icon?: ReactNode }) {
+  const colors = kpiToneColor[tone];
+  return (
+    <Paper variant="outlined" sx={{ borderColor: colors.border, bgcolor: colors.bg, p: 1.25, minWidth: 150, display: 'flex', alignItems: 'center', gap: 1 }}>
+      {icon}
+      <Box sx={{ minWidth: 0 }}>
+        <Typography variant="h6" sx={{ lineHeight: 1.1, color: colors.text }}>{value}</Typography>
+        <Typography variant="caption" color="text.secondary" sx={{ lineHeight: 1.2, display: 'block' }}>{label}</Typography>
+      </Box>
+    </Paper>
+  );
+}
+
 export function ImportadorLegacyArticulosView() {
   const { user } = useAuth();
   const { sucursales, refreshCatalogos } = useCatalogos();
@@ -201,11 +235,11 @@ const [confirmAlignmentOpen, setConfirmAlignmentOpen] = useState(false);
   const [isPreviewing, setIsPreviewing] = useState(false);
   const [isUpdating, setIsUpdating] = useState(false);
   const [confirmUpdateOpen, setConfirmUpdateOpen] = useState(false);
+  const [updActiveStep, setUpdActiveStep] = useState(0);
 
   const canImport = truperFileCatalog !== null && sucursalId.trim().length > 0 && !isParsing && !isSimulating && !isImporting;
   const isSuperAdmin = user?.role === 'SUPERADMIN';
-  const canPreviewUpdate = updFileCatalog !== null && !isPreviewing && !isUpdating;
-  const canApplyUpdate = updPreview !== null && updAmbiguedadesRevisadas && !isPreviewing && !isUpdating;
+  const canApplyUpdate = updPreview !== null && (updPreview.ambiguedades.length === 0 || updAmbiguedadesRevisadas) && !isPreviewing && !isUpdating;
   const updAmbiguityPager = useLocalPagination(updPreview?.ambiguedades ?? []);
 
   const loadAlignmentRows = async () => {
@@ -305,7 +339,49 @@ const [confirmAlignmentOpen, setConfirmAlignmentOpen] = useState(false);
   };
 
   const toggleUpdSucursal = (id: string) => {
-    setUpdSucursalIds((current) => (current.includes(id) ? current.filter((s) => s !== id) : [...current, id]));
+    setUpdSucursalIds((current) => {
+      const next = current.includes(id) ? current.filter((s) => s !== id) : [...current, id];
+      invalidateUpdResult();
+      if (updActiveStep >= 2) setUpdActiveStep(1);
+      return next;
+    });
+  };
+
+  const invalidateUpdResult = () => {
+    setUpdPreview(null);
+    setUpdResult(null);
+    setUpdAmbiguedadesRevisadas(false);
+  };
+
+  const changeUpdAlcance = (value: 'general' | 'sucursales') => {
+    setUpdAlcance(value);
+    invalidateUpdResult();
+    if (updActiveStep >= 2) setUpdActiveStep(1);
+  };
+
+  const updCanContinue = () => {
+    if (updActiveStep === 0) return updFileCatalog !== null;
+    if (updActiveStep === 1) return updAlcance === 'general' || updSucursalIds.length > 0;
+    if (updActiveStep === 2) return updPreview !== null;
+    return false;
+  };
+
+  const goUpdNext = () => {
+    if (!updCanContinue()) return;
+    setUpdActiveStep((step) => Math.min(3, step + 1));
+  };
+
+  const goUpdBack = () => setUpdActiveStep((step) => Math.max(0, step - 1));
+
+  const restartUpdWizard = () => {
+    setUpdActiveStep(0);
+    setUpdFileCatalog(null);
+    setUpdFileDun(null);
+    setUpdAlcance('general');
+    setUpdSucursalIds([]);
+    setUpdActualizarPrecios(true);
+    setUpdForzarCostos(false);
+    invalidateUpdResult();
   };
 
   const handleSelectUpdFile = async (type: 'catalog' | 'dun') => {
@@ -315,9 +391,8 @@ const [confirmAlignmentOpen, setConfirmAlignmentOpen] = useState(false);
       const info = { path: selected.filePath, name: selected.fileName };
       if (type === 'catalog') setUpdFileCatalog(info);
       else setUpdFileDun(info);
-      setUpdPreview(null);
-      setUpdResult(null);
-      setUpdAmbiguedadesRevisadas(false);
+      invalidateUpdResult();
+      setUpdActiveStep(0);
     } catch (selectError) {
       showFeedback(String(selectError), 'error');
     }
@@ -757,220 +832,369 @@ const [confirmAlignmentOpen, setConfirmAlignmentOpen] = useState(false);
                   Actualizar Catálogo Truper
                 </Typography>
                 <Typography variant="body2" color="text.secondary">
-                  Actualiza el catálogo general (productos Truper) con un `catalogo.csv` reciente y opcionalmente los costos y precios de venta por sucursal. Las filas ambiguas (mismo código con EANs distintos o duplicados) se omiten del catálogo y se muestran para revisión.
+                  Actualiza el catálogo de productos Truper con un catalogo.csv reciente. El asistente te guía paso a paso y no modifica nada hasta que confirmas al final.
                 </Typography>
               </Box>
 
-              <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1.5, mb: 2 }}>
-                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, flexWrap: 'wrap' }}>
-                  <Button variant="outlined" startIcon={<FileOpenIcon />} disabled={isPreviewing || isUpdating} onClick={() => handleSelectUpdFile('catalog')}>
-                    catalogo.csv *
-                  </Button>
-                  {updFileCatalog && <Chip size="small" color="primary" label={updFileCatalog.name} onDelete={() => { setUpdFileCatalog(null); setUpdPreview(null); setUpdResult(null); }} />}
-                </Box>
-                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, flexWrap: 'wrap' }}>
-                  <Button variant="outlined" startIcon={<FileOpenIcon />} disabled={isPreviewing || isUpdating} onClick={() => handleSelectUpdFile('dun')}>
-                    catalogoDun.csv (opcional)
-                  </Button>
-                  {updFileDun && <Chip size="small" color="info" label={updFileDun.name} onDelete={() => { setUpdFileDun(null); }} />}
-                </Box>
-              </Box>
+              <Stepper activeStep={updActiveStep} sx={{ mb: 3 }}>
+                <Step><StepLabel>Archivos</StepLabel></Step>
+                <Step><StepLabel>Alcance</StepLabel></Step>
+                <Step><StepLabel>Revisión</StepLabel></Step>
+                <Step><StepLabel>Aplicar</StepLabel></Step>
+              </Stepper>
 
-              <RadioGroup
-                row
-                value={updAlcance}
-                onChange={(event) => setUpdAlcance(event.target.value as 'general' | 'sucursales')}
-                sx={{ mb: 2 }}
-              >
-                <FormControlLabel value="general" control={<Radio size="small" />} label="Solo catálogo general" />
-                <FormControlLabel value="sucursales" control={<Radio size="small" />} label="Catálogo general + sucursales seleccionadas" />
-              </RadioGroup>
-
-              {updAlcance === 'sucursales' && (
-                <Box sx={{ mb: 2 }}>
-                  <Typography variant="body2" sx={{ fontWeight: 700, mb: 0.5 }}>
-                    Sucursales
-                  </Typography>
-                  <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1 }}>
-                    {sucursales.map((sucursal) => (
-                      <FormControlLabel
-                        key={sucursal.id}
-                        control={<Checkbox size="small" checked={updSucursalIds.includes(sucursal.id)} onChange={() => toggleUpdSucursal(sucursal.id)} />}
-                        label={sucursal.nombre}
-                      />
-                    ))}
+              {updActiveStep === 0 && (
+                <Box sx={{ mb: 2, display: 'flex', flexDirection: 'column', gap: 1.5 }}>
+                  <Box>
+                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, flexWrap: 'wrap' }}>
+                      <Button variant="outlined" startIcon={<FileOpenIcon />} disabled={isPreviewing || isUpdating} onClick={() => handleSelectUpdFile('catalog')}>
+                        catalogo.csv *
+                      </Button>
+                      {updFileCatalog && <Chip size="small" color="primary" label={updFileCatalog.name} onDelete={() => { setUpdFileCatalog(null); invalidateUpdResult(); }} />}
+                    </Box>
+                    <Typography variant="caption" color="text.secondary">Catálogo de precios y descripciones Truper. Archivo obligatorio.</Typography>
+                  </Box>
+                  <Box>
+                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, flexWrap: 'wrap' }}>
+                      <Button variant="outlined" startIcon={<FileOpenIcon />} disabled={isPreviewing || isUpdating} onClick={() => handleSelectUpdFile('dun')}>
+                        catalogoDun.csv (opcional)
+                      </Button>
+                      {updFileDun && <Chip size="small" color="info" label={updFileDun.name} onDelete={() => { setUpdFileDun(null); }} />}
+                    </Box>
+                    <Typography variant="caption" color="text.secondary">Códigos de caja (DUN-14) por producto. Si no lo cargas, no se actualizarán.</Typography>
                   </Box>
                 </Box>
               )}
 
-              <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 2, mb: 2 }}>
-                <FormControlLabel
-                  control={(
-                    <Checkbox
-                      checked={updActualizarPrecios}
-                      onChange={(event) => setUpdActualizarPrecios(event.target.checked)}
-                    />
-                  )}
-                  label="Actualizar precios de venta por sucursal (precio_venta, distribuidor, mayoreo, medio mayoreo)"
-                />
-                <FormControlLabel
-                  control={(
-                    <Checkbox
-                      checked={updForzarCostos}
-                      onChange={(event) => setUpdForzarCostos(event.target.checked)}
-                    />
-                  )}
-                  label="Forzar costos protegidos (sobreescribe los que tienen historial real)"
-                />
-              </Box>
+              {updActiveStep === 1 && (
+                <Box sx={{ mb: 2 }}>
+                  <RadioGroup
+                    row
+                    value={updAlcance}
+                    onChange={(event) => changeUpdAlcance(event.target.value as 'general' | 'sucursales')}
+                    sx={{ mb: 2 }}
+                  >
+                    <FormControlLabel value="general" control={<Radio size="small" />} label="Solo catálogo general" />
+                    <FormControlLabel value="sucursales" control={<Radio size="small" />} label="Catálogo general + sucursales" />
+                  </RadioGroup>
 
-              <Box sx={{ display: 'flex', justifyContent: 'flex-end', gap: 1, mb: 2 }}>
-                <AsyncButton
-                  variant="outlined"
-                  color="primary"
-                  onClick={executePreviewUpdate}
-                  disabled={!canPreviewUpdate}
-                  loading={isPreviewing}
-                  loadingText="Preparando preview..."
-                >
-                  Ver preview
-                </AsyncButton>
-              </Box>
-
-              {updPreview && (
-                <>
-                  <Alert severity={updPreview.ambiguedadesOmitidas > 0 || updPreview.errores.length > 0 ? 'warning' : 'info'} sx={{ mb: 2 }}>
-                    <Typography variant="body2"><strong>Preview (solo lectura):</strong> {updPreview.totalLeidos} leídos, {updPreview.nuevos} nuevos, {updPreview.conCambio} con cambio, {updPreview.sinCambio} sin cambio.</Typography>
-                    <Typography variant="body2"><strong>Descontinuados estimados:</strong> {updPreview.descontinuadosEstimados}. <strong>Costos:</strong> {updPreview.costosActualizables} actualizables, {updPreview.costosProtegidos} protegidos.</Typography>
-                    <Typography variant="body2"><strong>Ambigüedades omitidas del catálogo:</strong> {updPreview.ambiguedadesOmitidas}</Typography>
-                    {updPreview.sucursales.length > 0 && (
-                      <Box sx={{ mt: 1 }}>
-                        {updPreview.sucursales.map((sucursal) => (
-                          <Typography key={sucursal.sucursalId} variant="body2">
-                            <strong>{sucursal.nombre}:</strong> {sucursal.filasConCambio} filas con cambio ({sucursal.costoActualizables} costos a actualizar, {sucursal.costoProtegidas} protegidas, {sucursal.preciosAActualizar} precios). Impacto valuación: {formatMoney(sucursal.impactoValuacion)}
-                          </Typography>
+                  {updAlcance === 'sucursales' && (
+                    <Box sx={{ mb: 2 }}>
+                      <Typography variant="body2" sx={{ fontWeight: 700, mb: 0.5 }}>
+                        ¿En qué sucursales actualizo el inventario?
+                      </Typography>
+                      <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1, mb: 1 }}>
+                        {sucursales.map((sucursal) => (
+                          <FormControlLabel
+                            key={sucursal.id}
+                            control={<Checkbox size="small" checked={updSucursalIds.includes(sucursal.id)} onChange={() => toggleUpdSucursal(sucursal.id)} />}
+                            label={sucursal.nombre}
+                          />
                         ))}
                       </Box>
-                    )}
-                    {updPreview.errores.length > 0 && (
-                      <Box sx={{ mt: 1, maxHeight: 160, overflow: 'auto' }}>
-                        {updPreview.errores.slice(0, 20).map((e, i) => <Typography key={i} variant="caption" sx={{ display: 'block' }}>{e}</Typography>)}
-                      </Box>
-                    )}
-                  </Alert>
-
-                  {updPreview.ambiguedades.length > 0 && (
-                    <Box sx={{ mb: 2 }}>
-                      <Alert severity="warning" sx={{ mb: 1 }}>
-                        Las siguientes filas son <strong>ambiguas</strong> y serán <strong>omitidas</strong> (ni se crean ni se actualizan): códigos con más de un EAN distinto, EANs duplicados en el archivo, o códigos que existen más de una vez en el catálogo sin EAN que los distinga.
-                      </Alert>
+                      {updSucursalIds.length === 0 && (
+                        <FormHelperText error sx={{ mb: 1 }}>Selecciona al menos una sucursal para continuar.</FormHelperText>
+                      )}
                       <FormControlLabel
                         control={(
                           <Checkbox
-                            checked={updAmbiguedadesRevisadas}
-                            onChange={(event) => setUpdAmbiguedadesRevisadas(event.target.checked)}
+                            checked={updActualizarPrecios}
+                            onChange={(event) => setUpdActualizarPrecios(event.target.checked)}
                           />
                         )}
-                        label="Revisé las ambigüedades y quiero continuar"
-                        sx={{ mb: 1 }}
-                      />
-                      <BusinessTable
-                        headers={[
-                          { label: 'Código', align: 'center' },
-                          { label: 'Filas en conflicto' },
-                          { label: 'Ya existen en el catálogo' },
-                        ]}
-                        minWidth={900}
-                        showRowNumber
-                        rowNumberPage={updAmbiguityPager.page}
-                        rowNumberPageSize={updAmbiguityPager.pageSize}
-                        density="comfortable"
-                      >
-                        <TableBody>
-                          {updAmbiguityPager.paginatedRows.map((ambiguedad, index) => (
-                            <TableRow key={ambiguedad.codigo} hover>
-                              <RowNumberCell index={index} />
-                              <TableCell align="center" sx={{ fontWeight: 700, whiteSpace: 'nowrap' }}>{ambiguedad.codigo}</TableCell>
-                              <TableCell>
-                                {ambiguedad.filas.map((fila, i) => (
-                                  <Typography key={i} variant="body2">
-                                    {fila.descripcion} <Chip size="small" variant="outlined" label={fila.ean || 'sin EAN'} />
-                                  </Typography>
-                                ))}
-                              </TableCell>
-                              <TableCell>
-                                {ambiguedad.conflictosExistentes.length === 0 && <Typography variant="body2" color="text.secondary">Ninguno (solo hay duplicados en el archivo)</Typography>}
-                                {ambiguedad.conflictosExistentes.map((conflicto) => (
-                                  <Typography key={conflicto.productoId} variant="body2">
-                                    {conflicto.descripcion} <Chip size="small" variant="outlined" label={conflicto.ean || conflicto.productoId} />
-                                  </Typography>
-                                ))}
-                              </TableCell>
-                            </TableRow>
-                          ))}
-                          {updAmbiguityPager.paginatedRows.length === 0 && (
-                            <TableRow>
-                              <TableCell colSpan={3} align="center">
-                                <EmptyState icon={<CategoryOutlined />} title="Sin ambigüedades" message="No hay filas ambiguas en este catálogo." />
-                              </TableCell>
-                            </TableRow>
-                          )}
-                        </TableBody>
-                      </BusinessTable>
-                      <TablePager
-                        page={updAmbiguityPager.page}
-                        pageSize={updAmbiguityPager.pageSize}
-                        totalPages={updAmbiguityPager.totalPages}
-                        totalRows={updAmbiguityPager.totalRows}
-                        fromRow={updAmbiguityPager.fromRow}
-                        toRow={updAmbiguityPager.toRow}
-                        canPreviousPage={updAmbiguityPager.canPreviousPage}
-                        canNextPage={updAmbiguityPager.canNextPage}
-                        onPreviousPage={updAmbiguityPager.previousPage}
-                        onNextPage={updAmbiguityPager.nextPage}
-                        onPageSizeChange={updAmbiguityPager.setPageSize}
-                        rowLabel="ambigüedades"
+                        label="Actualizar los precios de venta de esas sucursales (mostrador, distribuidor, mayoreo, medio mayoreo)"
                       />
                     </Box>
                   )}
-                </>
+
+                  <Box sx={{ display: 'flex', alignItems: 'center' }}>
+                    <FormControlLabel
+                      control={(
+                        <Checkbox
+                          checked={updForzarCostos}
+                          onChange={(event) => setUpdForzarCostos(event.target.checked)}
+                        />
+                      )}
+                      label="Opción avanzada: forzar costos protegidos"
+                    />
+                    <Tooltip title="Por defecto, los costos con historial real (compras, ventas o inventario) quedan protegidos. Activa esto para sobreescribirlos con el costo del catálogo.">
+                      <IconButton size="small"><InfoOutlined fontSize="small" /></IconButton>
+                    </Tooltip>
+                  </Box>
+                </Box>
               )}
 
-              {updResult && (
-                <Alert severity={updResult.ambiguedadesOmitidas > 0 || updResult.errores.length > 0 ? 'warning' : 'success'} sx={{ mb: 2 }}>
-                  <Typography variant="body2"><strong>Resultado real:</strong> {updResult.totalLeidos} leídos, {updResult.insertados} nuevos, {updResult.actualizados} actualizados, {updResult.reactivados} reactivados, {updResult.descontinuados} descontinuados.</Typography>
-                  <Typography variant="body2"><strong>Costos:</strong> {updResult.costosActualizados} actualizados, {updResult.costosProtegidos} protegidos. <strong>DUN:</strong> {updResult.dunInsertados} insertados, {updResult.dunActualizados} actualizados.</Typography>
-                  <Typography variant="body2"><strong>Ambigüedades omitidas:</strong> {updResult.ambiguedadesOmitidas}</Typography>
-                  {updResult.sucursales.length > 0 && (
-                    <Box sx={{ mt: 1 }}>
-                      {updResult.sucursales.map((sucursal) => (
-                        <Typography key={sucursal.sucursalId} variant="body2">
-                          <strong>{sucursal.nombre}:</strong> {sucursal.filasActualizadas} filas actualizadas, {sucursal.costoProtegidas} costos protegidos, {sucursal.preciosActualizados} precios. Impacto valuación: {formatMoney(sucursal.impactoValuacion)}
+              {updActiveStep === 2 && (
+                <Box sx={{ mb: 2 }}>
+                  <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 2, flexWrap: 'wrap' }}>
+                    <AsyncButton
+                      variant="outlined"
+                      color="primary"
+                      onClick={executePreviewUpdate}
+                      disabled={!updFileCatalog || isPreviewing || isUpdating}
+                      loading={isPreviewing}
+                      loadingText="Analizando catálogo..."
+                    >
+                      Ver preview
+                    </AsyncButton>
+                    {updPreview && (
+                      <Typography variant="caption" color="text.secondary">
+                        El preview es solo lectura: no se modifica nada hasta que confirmes en el último paso.
+                      </Typography>
+                    )}
+                  </Box>
+
+                  {!updPreview && !isPreviewing && (
+                    <Alert severity="info">
+                      Ejecuta "Ver preview" para analizar el catálogo y conocer el impacto antes de aplicar.
+                    </Alert>
+                  )}
+
+                  {updPreview && (
+                    <>
+                      <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1.5, mb: 1 }}>
+                        <KpiChip label="Productos nuevos (se crearán)" value={updPreview.nuevos} tone="success" icon={<AddIcon />} />
+                        <KpiChip label="Se actualizarán" value={updPreview.conCambio} tone="info" icon={<SyncAltIcon />} />
+                        <KpiChip label="Sin cambios" value={updPreview.sinCambio} tone="default" />
+                        <KpiChip label="Dejarán de estar en catálogo" value={updPreview.descontinuadosEstimados} tone="warning" icon={<RemoveCircleIcon />} />
+                      </Box>
+                      <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1.5, mb: 2 }}>
+                        <KpiChip label="Costos a actualizar" value={updPreview.costosActualizables} tone="info" />
+                        <KpiChip label="Costos protegidos (con historial)" value={updPreview.costosProtegidos} tone="warning" />
+                      </Box>
+                      {updPreview.sucursales.length > 0 && (
+                        <Box sx={{ mb: 2, overflowX: 'auto' }}>
+                          <Typography variant="body2" sx={{ fontWeight: 700, mb: 0.5 }}>
+                            Impacto por sucursal
+                          </Typography>
+                          <BusinessTable
+                            headers={[
+                              { label: 'Sucursal' },
+                              { label: 'Filas con cambio', align: 'center' },
+                              { label: 'Costos a actualizar', align: 'center' },
+                              { label: 'Costos protegidos', align: 'center' },
+                              { label: 'Precios a actualizar', align: 'center' },
+                              { label: 'Impacto valuación', align: 'right' },
+                            ]}
+                            minWidth={760}
+                            density="comfortable"
+                          >
+                            <TableBody>
+                              {updPreview.sucursales.map((sucursal) => (
+                                <TableRow key={sucursal.sucursalId} hover>
+                                  <TableCell sx={{ fontWeight: 700, whiteSpace: 'nowrap' }}>{sucursal.nombre}</TableCell>
+                                  <TableCell align="center">{sucursal.filasConCambio}</TableCell>
+                                  <TableCell align="center">{sucursal.costoActualizables}</TableCell>
+                                  <TableCell align="center">{sucursal.costoProtegidas}</TableCell>
+                                  <TableCell align="center">{sucursal.preciosAActualizar}</TableCell>
+                                  <TableCell align="right">{formatMoney(sucursal.impactoValuacion)}</TableCell>
+                                </TableRow>
+                              ))}
+                            </TableBody>
+                          </BusinessTable>
+                        </Box>
+                      )}
+                      {updPreview.ambiguedadesOmitidas > 0 && (
+                        <Alert severity="warning" sx={{ mb: 2 }}>
+                          <strong>{updPreview.ambiguedadesOmitidas} filas ambiguas</strong> se omitirán. Las revisarás en el siguiente paso antes de aplicar.
+                        </Alert>
+                      )}
+                      {updPreview.errores.length > 0 && (
+                        <Box sx={{ mb: 2 }}>
+                          <Typography variant="body2" color="error" sx={{ mb: 0.5 }}>
+                            {updPreview.errores.length} advertencia(s) al leer el archivo:
+                          </Typography>
+                          <Box sx={{ maxHeight: 140, overflow: 'auto', border: '1px solid', borderColor: 'divider', borderRadius: 1, p: 1 }}>
+                            {updPreview.errores.slice(0, 20).map((e, i) => (
+                              <Typography key={i} variant="caption" sx={{ display: 'block' }}>{e}</Typography>
+                            ))}
+                          </Box>
+                        </Box>
+                      )}
+                    </>
+                  )}
+                </Box>
+              )}
+
+              {updActiveStep === 3 && (
+                <Box sx={{ mb: 2 }}>
+                  {!updResult ? (
+                    <>
+                      {updPreview && updPreview.ambiguedades.length > 0 && (
+                        <Box sx={{ mb: 2 }}>
+                          <Alert severity="warning" sx={{ mb: 1 }}>
+                            Estas filas tienen un mismo código con varios EANs o EANs duplicados. Se <strong>omiten</strong> para no actualizar el producto equivocado. Si alguna te interesa, revísala manualmente después.
+                          </Alert>
+                          <FormControlLabel
+                            control={(
+                              <Checkbox
+                                checked={updAmbiguedadesRevisadas}
+                                onChange={(event) => setUpdAmbiguedadesRevisadas(event.target.checked)}
+                              />
+                            )}
+                            label="Revisé las ambigüedades y quiero continuar"
+                            sx={{ mb: 1 }}
+                          />
+                          <BusinessTable
+                            headers={[
+                              { label: 'Código', align: 'center' },
+                              { label: 'Filas en conflicto' },
+                              { label: 'Ya existen en el catálogo' },
+                            ]}
+                            minWidth={900}
+                            showRowNumber
+                            rowNumberPage={updAmbiguityPager.page}
+                            rowNumberPageSize={updAmbiguityPager.pageSize}
+                            density="comfortable"
+                          >
+                            <TableBody>
+                              {updAmbiguityPager.paginatedRows.map((ambiguedad, index) => (
+                                <TableRow key={ambiguedad.codigo} hover>
+                                  <RowNumberCell index={index} />
+                                  <TableCell align="center" sx={{ fontWeight: 700, whiteSpace: 'nowrap' }}>{ambiguedad.codigo}</TableCell>
+                                  <TableCell>
+                                    {ambiguedad.filas.map((fila, i) => (
+                                      <Typography key={i} variant="body2">
+                                        {fila.descripcion} <Chip size="small" variant="outlined" label={fila.ean || 'sin EAN'} />
+                                      </Typography>
+                                    ))}
+                                  </TableCell>
+                                  <TableCell>
+                                    {ambiguedad.conflictosExistentes.length === 0 && <Typography variant="body2" color="text.secondary">Ninguno (solo hay duplicados en el archivo)</Typography>}
+                                    {ambiguedad.conflictosExistentes.map((conflicto) => (
+                                      <Typography key={conflicto.productoId} variant="body2">
+                                        {conflicto.descripcion} <Chip size="small" variant="outlined" label={conflicto.ean || conflicto.productoId} />
+                                      </Typography>
+                                    ))}
+                                  </TableCell>
+                                </TableRow>
+                              ))}
+                              {updAmbiguityPager.paginatedRows.length === 0 && (
+                                <TableRow>
+                                  <TableCell colSpan={3} align="center">
+                                    <EmptyState icon={<CategoryOutlined />} title="Sin ambigüedades" message="No hay filas ambiguas en este catálogo." />
+                                  </TableCell>
+                                </TableRow>
+                              )}
+                            </TableBody>
+                          </BusinessTable>
+                          <TablePager
+                            page={updAmbiguityPager.page}
+                            pageSize={updAmbiguityPager.pageSize}
+                            totalPages={updAmbiguityPager.totalPages}
+                            totalRows={updAmbiguityPager.totalRows}
+                            fromRow={updAmbiguityPager.fromRow}
+                            toRow={updAmbiguityPager.toRow}
+                            canPreviousPage={updAmbiguityPager.canPreviousPage}
+                            canNextPage={updAmbiguityPager.canNextPage}
+                            onPreviousPage={updAmbiguityPager.previousPage}
+                            onNextPage={updAmbiguityPager.nextPage}
+                            onPageSizeChange={updAmbiguityPager.setPageSize}
+                            rowLabel="ambigüedades"
+                          />
+                        </Box>
+                      )}
+
+                      {updPreview && (
+                        <Alert severity="info" sx={{ mb: 1 }}>
+                          Al confirmar: se aplicarán los cambios del catálogo{updAlcance === 'sucursales' ? ` en las sucursales seleccionadas${updActualizarPrecios ? ' con sus precios de venta actualizados' : ' sin tocar precios de venta'}` : ' sin tocar costos ni precios por sucursal'}{updForzarCostos ? ' y se forzarán los costos protegidos' : '; los costos con historial real quedarán protegidos'}.
+                        </Alert>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <Alert severity={updResult.ambiguedadesOmitidas > 0 || updResult.errores.length > 0 ? 'warning' : 'success'} sx={{ mb: 2 }}>
+                        <Typography variant="body2">
+                          <strong>Actualización aplicada.</strong> Se leyeron {updResult.totalLeidos} productos del catálogo.
                         </Typography>
-                      ))}
-                    </Box>
+                      </Alert>
+                      <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1.5, mb: 1 }}>
+                        <KpiChip label="Productos creados" value={updResult.insertados} tone="success" icon={<AddIcon />} />
+                        <KpiChip label="Productos actualizados" value={updResult.actualizados} tone="info" icon={<SyncAltIcon />} />
+                        <KpiChip label="Reactivados" value={updResult.reactivados} tone="default" />
+                        <KpiChip label="Dejaron de estar en catálogo" value={updResult.descontinuados} tone="warning" icon={<RemoveCircleIcon />} />
+                        <KpiChip label="Ambigüedades omitidas" value={updResult.ambiguedadesOmitidas} tone="warning" />
+                      </Box>
+                      <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1.5, mb: 2 }}>
+                        <KpiChip label="Costos actualizados" value={updResult.costosActualizados} tone="info" />
+                        <KpiChip label="Costos protegidos" value={updResult.costosProtegidos} tone="default" />
+                        <KpiChip label="DUN nuevos" value={updResult.dunInsertados} tone="info" />
+                        <KpiChip label="DUN actualizados" value={updResult.dunActualizados} tone="info" />
+                      </Box>
+                      {updResult.sucursales.length > 0 && (
+                        <Box sx={{ mb: 2, overflowX: 'auto' }}>
+                          <Typography variant="body2" sx={{ fontWeight: 700, mb: 0.5 }}>
+                            Resultado por sucursal
+                          </Typography>
+                          <BusinessTable
+                            headers={[
+                              { label: 'Sucursal' },
+                              { label: 'Filas actualizadas', align: 'center' },
+                              { label: 'Costos protegidos', align: 'center' },
+                              { label: 'Precios actualizados', align: 'center' },
+                              { label: 'Impacto valuación', align: 'right' },
+                            ]}
+                            minWidth={640}
+                            density="comfortable"
+                          >
+                            <TableBody>
+                              {updResult.sucursales.map((sucursal) => (
+                                <TableRow key={sucursal.sucursalId} hover>
+                                  <TableCell sx={{ fontWeight: 700, whiteSpace: 'nowrap' }}>{sucursal.nombre}</TableCell>
+                                  <TableCell align="center">{sucursal.filasActualizadas}</TableCell>
+                                  <TableCell align="center">{sucursal.costoProtegidas}</TableCell>
+                                  <TableCell align="center">{sucursal.preciosActualizados}</TableCell>
+                                  <TableCell align="right">{formatMoney(sucursal.impactoValuacion)}</TableCell>
+                                </TableRow>
+                              ))}
+                            </TableBody>
+                          </BusinessTable>
+                        </Box>
+                      )}
+                      {updResult.errores.length > 0 && (
+                        <Box sx={{ mb: 1 }}>
+                          <Typography variant="body2" color="error" sx={{ mb: 0.5 }}>
+                            {updResult.errores.length} advertencia(s) durante la aplicación:
+                          </Typography>
+                          <Box sx={{ maxHeight: 140, overflow: 'auto', border: '1px solid', borderColor: 'divider', borderRadius: 1, p: 1 }}>
+                            {updResult.errores.slice(0, 20).map((e, i) => (
+                              <Typography key={i} variant="caption" sx={{ display: 'block' }}>{e}</Typography>
+                            ))}
+                          </Box>
+                        </Box>
+                      )}
+                      <Typography variant="caption" color="text.secondary">Duración: {updResult.duracionMs}ms</Typography>
+                    </>
                   )}
-                  {updResult.errores.length > 0 && (
-                    <Box sx={{ mt: 1, maxHeight: 160, overflow: 'auto' }}>
-                      {updResult.errores.slice(0, 20).map((e, i) => <Typography key={i} variant="caption" sx={{ display: 'block' }}>{e}</Typography>)}
-                    </Box>
-                  )}
-                  <Typography variant="body2"><strong>Duración:</strong> {updResult.duracionMs}ms</Typography>
-                </Alert>
+                </Box>
               )}
 
-              <Box sx={{ display: 'flex', justifyContent: 'flex-end' }}>
-                <AsyncButton
-                  variant="contained"
-                  color="primary"
-                  startIcon={<ImportIcon />}
-                  disabled={!canApplyUpdate}
-                  loading={isUpdating}
-                  loadingText="Actualizando..."
-                  onClick={() => setConfirmUpdateOpen(true)}
-                >
-                  Aplicar actualización
-                </AsyncButton>
+              <Divider sx={{ my: 2 }} />
+              <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <Button onClick={goUpdBack} disabled={updActiveStep === 0 || isPreviewing || isUpdating}>Atrás</Button>
+                {updActiveStep < 3 && (
+                  <AsyncButton variant="contained" color="primary" onClick={goUpdNext} disabled={!updCanContinue()}>
+                    Continuar
+                  </AsyncButton>
+                )}
+                {updActiveStep === 3 && !updResult && (
+                  <AsyncButton
+                    variant="contained"
+                    color="primary"
+                    startIcon={<ImportIcon />}
+                    disabled={!canApplyUpdate}
+                    loading={isUpdating}
+                    loadingText="Actualizando..."
+                    onClick={() => setConfirmUpdateOpen(true)}
+                  >
+                    Aplicar actualización
+                  </AsyncButton>
+                )}
+                {updActiveStep === 3 && updResult && (
+                  <Button variant="outlined" color="primary" startIcon={<ReplayIcon />} onClick={restartUpdWizard} disabled={isUpdating}>
+                    Comenzar de nuevo
+                  </Button>
+                )}
               </Box>
             </Paper>
           )}
@@ -1008,7 +1232,7 @@ onCancel={() => setConfirmAlignmentOpen(false)}
       <ConfirmActionDialog
         open={confirmUpdateOpen}
         title="Confirmar actualización de catálogo Truper"
-        message={`Se actualizará el catálogo general Truper (${updPreview?.conCambio ?? 0} productos con cambio, ${updPreview?.nuevos ?? 0} nuevos, ${updPreview?.descontinuadosEstimados ?? 0} descontinuados estimados). ${updAlcance === 'sucursales' ? `También se actualizarán ${updPreview?.sucursales.length ?? 0} sucursales.` : 'No se tocarán costos ni precios por sucursal.'} ${updForzarCostos ? 'Se forzarán los costos protegidos.' : 'Los costos con historial real/inventario quedarán protegidos.'} ${updPreview && updPreview.ambiguedadesOmitidas > 0 ? `${updPreview.ambiguedadesOmitidas} filas ambiguas se omitirán (ni se crean ni se actualizan).` : ''}`}
+        message={`Se aplicarán los cambios del catálogo Truper. Esto creará ${updPreview?.nuevos ?? 0} productos nuevos, actualizará ${updPreview?.conCambio ?? 0} y marcará ${updPreview?.descontinuadosEstimados ?? 0} como fuera de catálogo. ${updAlcance === 'sucursales' ? `Además se actualizarán las sucursales seleccionadas${updActualizarPrecios ? ' con sus precios de venta' : ' sin tocar precios de venta'}.` : 'No se tocarán costos ni precios por sucursal.'} ${updForzarCostos ? 'Se forzarán los costos protegidos.' : 'Los costos con historial real o inventario quedarán protegidos.'} ${updPreview && updPreview.ambiguedadesOmitidas > 0 ? `${updPreview.ambiguedadesOmitidas} filas ambiguas se omitirán y quedarán con los datos actuales.` : ''}`}
         confirmText="Aplicar actualización"
         confirmColor="primary"
         loading={isUpdating}
