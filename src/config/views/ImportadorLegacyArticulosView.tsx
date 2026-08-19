@@ -51,21 +51,6 @@ import { TablePager } from '../../shared/components/TablePager';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { formatMoney } from '../../utils/money';
 
-interface ImportarCatalogoResult {
-  totalLeidos: number;
-  insertados: number;
-  actualizados: number;
-  reactivados: number;
-  descontinuados: number;
-  costosActualizados: number;
-  costosProtegidos: number;
-  dunInsertados: number;
-  dunActualizados: number;
-  errores: string[];
-  duracionMs: number;
-  simulacion: boolean;
-}
-
 interface CsvArchivoSeleccionado {
   filePath: string;
   fileName: string;
@@ -205,15 +190,7 @@ export function ImportadorLegacyArticulosView() {
   const { user } = useAuth();
   const { sucursales, refreshCatalogos } = useCatalogos();
   const { showFeedback } = useFeedback();
-  const [sucursalId, setSucursalId] = useState(user?.sucursalId ?? '');
-  const [truperFileCatalog, setTruperFileCatalog] = useState<{ path: string; name: string } | null>(null);
-  const [truperFileDun, setTruperFileDun] = useState<{ path: string; name: string } | null>(null);
-  const [truperResult, setTruperResult] = useState<ImportarCatalogoResult | null>(null);
-  const [isParsing, setIsParsing] = useState(false);
-  const [isSimulating, setIsSimulating] = useState(false);
-  const [isImporting, setIsImporting] = useState(false);
-  const [confirmImportOpen, setConfirmImportOpen] = useState(false);
-  const [alignmentRows, setAlignmentRows] = useState<CostoTruperInventarioPreview[]>([]);
+const [alignmentRows, setAlignmentRows] = useState<CostoTruperInventarioPreview[]>([]);
   const [alignmentResult, setAlignmentResult] = useState<AlinearCostosTruperResult | null>(null);
   const [alignmentSearch, setAlignmentSearch] = useState('');
   const [alignmentSucursalId, setAlignmentSucursalId] = useState('');
@@ -237,7 +214,6 @@ const [confirmAlignmentOpen, setConfirmAlignmentOpen] = useState(false);
   const [confirmUpdateOpen, setConfirmUpdateOpen] = useState(false);
   const [updActiveStep, setUpdActiveStep] = useState(0);
 
-  const canImport = truperFileCatalog !== null && sucursalId.trim().length > 0 && !isParsing && !isSimulating && !isImporting;
   const isSuperAdmin = user?.role === 'SUPERADMIN';
   const canApplyUpdate = updPreview !== null && (updPreview.ambiguedades.length === 0 || updAmbiguedadesRevisadas) && !isPreviewing && !isUpdating;
   const updAmbiguityPager = useLocalPagination(updPreview?.ambiguedades ?? []);
@@ -442,180 +418,37 @@ const [confirmAlignmentOpen, setConfirmAlignmentOpen] = useState(false);
         `Catálogo Truper actualizado. Catálogo: ${result.insertados} nuevos, ${result.actualizados} actualizados, ${result.descontinuados} descontinuados. Costos: ${result.costosActualizados} actualizados, ${result.costosProtegidos} protegidos. Ambigüedades omitidas: ${result.ambiguedadesOmitidas}.`,
         result.ambiguedadesOmitidas > 0 || result.errores.length > 0 ? 'warning' : 'success',
       );
-    } catch (updateError) {
+} catch (updateError) {
       showFeedback(String(updateError), 'error');
     } finally {
       setIsUpdating(false);
     }
   };
 
-  const handleSelectTruperFile = async (type: 'catalog' | 'dun') => {
-    setIsParsing(true);
-    try {
-      const selected = await invoke<CsvArchivoSeleccionado | null>('seleccionar_archivo_csv_importacion');
-      if (!selected) return;
-      const info = { path: selected.filePath, name: selected.fileName };
-      if (type === 'catalog') setTruperFileCatalog(info);
-      else if (type === 'dun') setTruperFileDun(info);
-      setTruperResult(null);
-    } catch (selectError) {
-      showFeedback(String(selectError), 'error');
-    } finally {
-      setIsParsing(false);
-    }
-  };
-
-  const executeSimulation = async () => {
-    if (!canImport) return;
-    setIsSimulating(true);
-    setTruperResult(null);
-    try {
-      const result = await invoke<ImportarCatalogoResult>('simular_importacion_catalogo_truper', {
-        rutaCatalogo: truperFileCatalog!.path,
-        rutaCatalogoDun: truperFileDun?.path ?? null,
-        sucursalId: sucursalId.trim(),
-      });
-      setTruperResult(result);
-      showFeedback(
-        `Simulación Truper lista. Costos actualizables: ${result.costosActualizados}. Protegidos por historial: ${result.costosProtegidos}.`,
-        result.errores.length > 0 ? 'warning' : 'info',
-      );
-    } catch (simulationError) {
-      showFeedback(String(simulationError), 'error');
-    } finally {
-      setIsSimulating(false);
-    }
-  };
-
-  const executeImport = async () => {
-    if (!canImport) return;
-    setIsImporting(true);
-    setConfirmImportOpen(false);
-    setTruperResult(null);
-    try {
-      const result = await invoke<ImportarCatalogoResult>('importar_catalogo_truper', {
-        rutaCatalogo: truperFileCatalog!.path,
-        rutaCatalogoDun: truperFileDun?.path ?? null,
-        sucursalId: sucursalId.trim(),
-      });
-      setTruperResult(result);
-      await refreshCatalogos();
-      showFeedback(
-        `Catálogo Truper importado. Leídos: ${result.totalLeidos}. Catálogo: ${result.insertados} nuevos, ${result.actualizados} actualizados. Costos: ${result.costosActualizados} actualizados, ${result.costosProtegidos} protegidos.${result.dunInsertados !== undefined ? ` DUN: ${result.dunInsertados} nuevos, ${result.dunActualizados} actualizados.` : ''} ${result.errores.length > 0 ? `${result.errores.length} errores.` : ''} (${result.duracionMs}ms)`,
-        result.errores.length > 0 ? 'warning' : 'success',
-      );
-    } catch (importError) {
-      showFeedback(String(importError), 'error');
-    } finally {
-      setIsImporting(false);
-    }
-  };
-
-  const handleImport = () => {
-    if (!canImport) return;
-    setConfirmImportOpen(true);
-  };
-
   return (
     <Box sx={{ width: '100%', mt: 3 }}>
       <Card elevation={0} sx={{ border: '1px solid', borderColor: 'divider', borderRadius: 2 }}>
         <CardContent sx={{ p: 3 }}>
-          <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: { xs: 'flex-start', md: 'center' }, gap: 2, mb: 2.5 }}>
+<Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: { xs: 'flex-start', md: 'center' }, gap: 2, mb: 2 }}>
             <Box>
               <Typography variant="h6" sx={{ fontWeight: 800, mb: 0.5 }}>
-                Importador Catálogo Universal Truper
+                Actualización de catálogo Truper
               </Typography>
               <Typography variant="body2" color="text.secondary">
-                Importa `catalogo.csv` y `catalogoDun.csv` al catálogo general de productos. Los cambios se reflejan en productos, DUN, proveedor Truper, marcas, categorías y unidades del POS.
+                Mantén el catálogo de productos Truper al día usando los archivos `catalogo.csv` y `catalogoDun.csv`.
               </Typography>
             </Box>
             <ModuleHelpButton moduleId="importador_legacy" />
           </Box>
 
-          <TextField
-            select
-            label="Sucursal destino"
-            value={sucursalId}
-            onChange={(event) => setSucursalId(event.target.value)}
-            required
-            sx={{ mb: 2, minWidth: 280 }}
-          >
-            {sucursales.map((sucursal) => (
-              <MenuItem key={sucursal.id} value={sucursal.id}>
-                {sucursal.nombre}
-              </MenuItem>
-            ))}
-          </TextField>
-
-          <Paper sx={{ p: 2, mb: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider' }}>
-            <Typography variant="subtitle2" sx={{ fontWeight: 800, mb: 2 }}>
-              Archivos del Catálogo Universal Truper
+          <Alert severity="info" sx={{ mb: 2 }}>
+            <Typography variant="body2" sx={{ fontWeight: 700 }}>
+              El importador "Catálogo Universal Truper" quedó integrado en el asistente "Actualizar Catálogo Truper" (abajo).
             </Typography>
-            <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1.5 }}>
-              <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, flexWrap: 'wrap' }}>
-                <Button variant="outlined" startIcon={<FileOpenIcon />} disabled={isParsing || isSimulating || isImporting} onClick={() => handleSelectTruperFile('catalog')}>
-                  catalogo.csv *
-                </Button>
-                {truperFileCatalog && <Chip size="small" color="primary" label={truperFileCatalog.name} onDelete={() => { setTruperFileCatalog(null); setTruperResult(null); }} />}
-              </Box>
-              <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, flexWrap: 'wrap' }}>
-                <Button variant="outlined" startIcon={<FileOpenIcon />} disabled={isParsing || isSimulating || isImporting} onClick={() => handleSelectTruperFile('dun')}>
-                  catalogoDun.csv (opcional)
-                </Button>
-                {truperFileDun && <Chip size="small" color="info" label={truperFileDun.name} onDelete={() => { setTruperFileDun(null); setTruperResult(null); }} />}
-              </Box>
-            </Box>
-
-            {!truperFileCatalog && (
-              <Alert severity="info" sx={{ mt: 2, mb: 2 }}>
-                Selecciona el archivo catalogo.csv (obligatorio) para habilitar la importación.
-              </Alert>
-            )}
-
-            {truperResult && (
-              <Box sx={{ mt: 2 }}>
-                <Alert severity={truperResult.errores.length > 0 ? 'warning' : 'success'}>
-                  <Typography variant="body2"><strong>{truperResult.simulacion ? 'Simulación' : 'Importación real'}:</strong> no se modifican datos cuando es simulación.</Typography>
-                  <Typography variant="body2"><strong>Catálogo:</strong> {truperResult.totalLeidos} leídos, {truperResult.insertados} insertados, {truperResult.actualizados} actualizados.</Typography>
-                  <Typography variant="body2"><strong>Estado de catálogo:</strong> {truperResult.reactivados} reactivados y {truperResult.descontinuados} marcados como fuera de catálogo.</Typography>
-                  <Typography variant="body2"><strong>Costos operativos:</strong> {truperResult.costosActualizados} actualizables y {truperResult.costosProtegidos} protegidos por historial/inventario.</Typography>
-                  {truperResult.dunInsertados !== undefined && (
-                    <Typography variant="body2"><strong>DUN:</strong> {truperResult.dunInsertados} insertados, {truperResult.dunActualizados} actualizados.</Typography>
-                  )}
-                  <Typography variant="body2"><strong>Duración:</strong> {truperResult.duracionMs}ms</Typography>
-                  {truperResult.errores.length > 0 && (
-                    <Box sx={{ mt: 1, maxHeight: 200, overflow: 'auto' }}>
-                      {truperResult.errores.map((e, i) => <Typography key={i} variant="caption" sx={{ display: 'block' }}>{e}</Typography>)}
-                    </Box>
-                  )}
-                </Alert>
-              </Box>
-            )}
-
-            <Box sx={{ display: 'flex', justifyContent: 'flex-end', gap: 1, mt: 2 }}>
-              <AsyncButton
-                variant="outlined"
-                color="primary"
-                onClick={executeSimulation}
-                disabled={!canImport}
-                loading={isSimulating}
-                loadingText="Simulando..."
-              >
-                Simular impacto
-              </AsyncButton>
-              <AsyncButton
-                variant="contained"
-                color="primary"
-                startIcon={<ImportIcon />}
-                onClick={handleImport}
-                disabled={!canImport}
-                loading={isImporting}
-                loadingText="Importando..."
-              >
-                Importar Catálogo Truper
-              </AsyncButton>
-            </Box>
-          </Paper>
+            <Typography variant="body2">
+              Úsalo para importar y actualizar el catálogo: además de lo que hacía el flujo anterior, revisa ambigüedades, actualiza varias sucursales a la vez y registra auditoría de los cambios.
+            </Typography>
+          </Alert>
 
           {isSuperAdmin && (
             <Paper sx={{ p: 2, mb: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider' }}>
@@ -624,8 +457,8 @@ const [confirmAlignmentOpen, setConfirmAlignmentOpen] = useState(false);
                   <Typography variant="subtitle2" sx={{ fontWeight: 800 }}>
                     Alinear costo de inventario con catálogo Truper
                   </Typography>
-                  <Typography variant="body2" color="text.secondary">
-                    Revisa filas producto+sucursal con costo local distinto al costo de catálogo con IVA. Esta acción no modifica ventas ni compras históricas.
+<Typography variant="body2" color="text.secondary">
+                    Cuando un producto tiene costo distinto al del catálogo Truper, puedes ajustarlo aquí. La acción solo cambia el costo hacia adelante y no modifica ventas ni compras pasadas.
                   </Typography>
                 </Box>
                 <Button
@@ -703,16 +536,15 @@ const [confirmAlignmentOpen, setConfirmAlignmentOpen] = useState(false);
                 </Button>
               </Box>
 
-              {alignmentResult && (
-                <Alert severity={alignmentResult.filasRechazadas > 0 ? 'warning' : 'success'} sx={{ mb: 2 }}>
-                  <Typography variant="body2">
-                    <strong>Resultado real:</strong> {alignmentResult.filasActualizadas} filas producto+sucursal actualizadas y {alignmentResult.filasRechazadas} rechazadas.
-                  </Typography>
-                  <Typography variant="body2">
-                    <strong>Impacto de valuación aplicado:</strong> {formatMoney(alignmentResult.impactoValuacion)}
-                  </Typography>
+{alignmentResult && (
+                <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1, alignItems: 'center', mb: 2 }}>
+                  <KpiChip label="Costos ajustados" value={alignmentResult.filasActualizadas} tone="success" />
+                  {alignmentResult.filasRechazadas > 0 && (
+                    <KpiChip label="Filas omitidas" value={alignmentResult.filasRechazadas} tone="warning" />
+                  )}
+                  <KpiChip label="Impacto de valuación" value={formatMoney(alignmentResult.impactoValuacion)} tone="info" />
                   {alignmentResult.rechazos.length > 0 && (
-                    <Box sx={{ mt: 1, maxHeight: 160, overflow: 'auto' }}>
+                    <Box sx={{ width: '100%', maxHeight: 160, overflow: 'auto', border: '1px solid', borderColor: 'divider', borderRadius: 1, p: 1, mt: 0.5 }}>
                       {alignmentResult.rechazos.slice(0, 20).map((rechazo) => (
                         <Typography key={`${rechazo.productoId}-${rechazo.sucursalId}`} variant="caption" sx={{ display: 'block' }}>
                           {rechazo.codigoProveedor || rechazo.productoId}: {rechazo.motivo}
@@ -720,7 +552,7 @@ const [confirmAlignmentOpen, setConfirmAlignmentOpen] = useState(false);
                       ))}
                     </Box>
                   )}
-                </Alert>
+                </Box>
               )}
 
               <BusinessTable
@@ -743,10 +575,10 @@ const [confirmAlignmentOpen, setConfirmAlignmentOpen] = useState(false);
                   { label: 'Producto' },
                   { label: 'Sucursal', align: 'center' },
                   { label: 'Stock', align: 'right' },
-                  { label: 'Costo actual', align: 'right' },
-                  { label: 'Actual + IVA', align: 'right' },
-                  { label: 'Catálogo s/IVA', align: 'right' },
-                  { label: 'Costo catálogo c/IVA', align: 'right' },
+{ label: 'Costo actual', align: 'right' },
+                  { label: 'Costo actual c/IVA', align: 'right' },
+                  { label: 'Catálogo sin IVA', align: 'right' },
+                  { label: 'Catálogo con IVA', align: 'right' },
                   { label: 'Diferencia', align: 'right' },
                   { label: 'Impacto valuación', align: 'right' },
                 ]}
@@ -1195,34 +1027,15 @@ const [confirmAlignmentOpen, setConfirmAlignmentOpen] = useState(false);
                     Comenzar de nuevo
                   </Button>
                 )}
-              </Box>
-            </Paper>
-          )}
-
-          {isParsing && (
-            <Paper sx={{ p: 2, mb: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider' }}>
-              <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5 }}>
-                <CircularProgress size={18} />
-                <Typography variant="body2">Seleccionando archivo...</Typography>
-              </Box>
+</Box>
             </Paper>
           )}
         </CardContent>
       </Card>
       <ConfirmActionDialog
-        open={confirmImportOpen}
-        title="Confirmar importación"
-        message="Se importarán los archivos seleccionados al catálogo general de productos. Las columnas de catálogo y precios de lista se actualizarán para todos los productos Truper. El precio_costo y costo_promedio solo se actualizarán en productos sin historial real; los productos con compras, ventas, stock o costo ajustado quedarán protegidos."
-        confirmText="Importar"
-        confirmColor="primary"
-        loading={isImporting}
-        onCancel={() => setConfirmImportOpen(false)}
-        onConfirm={executeImport}
-      />
-      <ConfirmActionDialog
         open={confirmAlignmentOpen}
         title="Alinear costos de inventario"
-        message={`Vas a actualizar ${selectedAlignmentRows.length} filas producto+sucursal seleccionadas. Esto NO modifica ventas ni compras históricas; solo cambia inventario_sucursal.costo_promedio hacia adelante. Impacto estimado de valuación: ${formatMoney(selectedImpact)}. Antes de actualizar, el backend releerá cada fila producto+sucursal y rechazará las que hayan cambiado desde el preview.`}
+        message={`Ajustarás ${selectedAlignmentRows.length} producto(s) en su sucursal para que su costo de inventario coincida con el del catálogo Truper. Impacto estimado: ${formatMoney(selectedImpact)}. No se tocan ventas ni compras pasadas: solo cambia el costo hacia adelante. Al confirmar, el sistema vuelve a leer cada fila y omitirá las que hayan cambiado desde esta revisión.`}
         confirmText="Alinear costos"
         confirmColor="warning"
         loading={isAligningCosts}
