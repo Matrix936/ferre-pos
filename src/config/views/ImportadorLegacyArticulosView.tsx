@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
   Alert,
@@ -28,16 +28,13 @@ import {
   Typography,
 } from '@mui/material';
 import {
-  Add as AddIcon,
   FileOpen as FileOpenIcon,
   CategoryOutlined,
   InfoOutlined,
   PriceCheck as PriceCheckIcon,
   Refresh as RefreshIcon,
-  RemoveCircleOutlined as RemoveCircleIcon,
   Replay as ReplayIcon,
   Save as ImportIcon,
-  SyncAlt as SyncAltIcon,
 } from '@mui/icons-material';
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { EmptyState } from '../../shared/components/EmptyState';
@@ -165,21 +162,20 @@ interface AplicarActualizarCatalogoTruperResult {
 const alignmentKey = (row: Pick<CostoTruperInventarioPreview, 'productoId' | 'sucursalId'>) => `${row.productoId}|${row.sucursalId}`;
 
 type KpiTone = 'success' | 'info' | 'warning' | 'error' | 'default';
-const kpiToneColor: Record<KpiTone, { border: string; bg: string; text: string }> = {
-  success: { border: 'success.main', bg: 'success.light', text: 'success.dark' },
-  info: { border: 'info.main', bg: 'info.light', text: 'info.dark' },
-  warning: { border: 'warning.main', bg: 'warning.light', text: 'warning.dark' },
-  error: { border: 'error.main', bg: 'error.light', text: 'error.dark' },
-  default: { border: 'divider', bg: 'action.hover', text: 'text.primary' },
+const kpiDotColor: Record<KpiTone, string> = {
+  success: 'success.main',
+  info: 'info.main',
+  warning: 'warning.main',
+  error: 'error.main',
+  default: 'grey.400',
 };
 
-function KpiChip({ label, value, tone = 'default', icon }: { label: string; value: string | number; tone?: KpiTone; icon?: ReactNode }) {
-  const colors = kpiToneColor[tone];
+function KpiChip({ label, value, tone = 'default' }: { label: string; value: string | number; tone?: KpiTone }) {
   return (
-    <Paper variant="outlined" sx={{ borderColor: colors.border, bgcolor: colors.bg, p: 1.25, minWidth: 150, display: 'flex', alignItems: 'center', gap: 1 }}>
-      {icon}
+    <Paper variant="outlined" sx={{ borderColor: 'divider', p: 1.25, minWidth: 150, display: 'flex', alignItems: 'center', gap: 1.5 }}>
+      <Box sx={{ width: 8, height: 8, borderRadius: '50%', flexShrink: 0, bgcolor: kpiDotColor[tone] }} />
       <Box sx={{ minWidth: 0 }}>
-        <Typography variant="h6" sx={{ lineHeight: 1.1, color: colors.text }}>{value}</Typography>
+        <Typography variant="h6" sx={{ lineHeight: 1.1 }}>{value}</Typography>
         <Typography variant="caption" color="text.secondary" sx={{ lineHeight: 1.2, display: 'block' }}>{label}</Typography>
       </Box>
     </Paper>
@@ -785,10 +781,10 @@ const [confirmAlignmentOpen, setConfirmAlignmentOpen] = useState(false);
                   {updPreview && (
                     <>
                       <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1.5, mb: 1 }}>
-                        <KpiChip label="Productos nuevos (se crearán)" value={updPreview.nuevos} tone="success" icon={<AddIcon />} />
-                        <KpiChip label="Se actualizarán" value={updPreview.conCambio} tone="info" icon={<SyncAltIcon />} />
+                        <KpiChip label="Productos nuevos (se crearán)" value={updPreview.nuevos} tone="success" />
+                        <KpiChip label="Se actualizarán" value={updPreview.conCambio} tone="info" />
                         <KpiChip label="Sin cambios" value={updPreview.sinCambio} tone="default" />
-                        <KpiChip label="Dejarán de estar en catálogo" value={updPreview.descontinuadosEstimados} tone="warning" icon={<RemoveCircleIcon />} />
+                        <KpiChip label="Dejarán de estar en catálogo" value={updPreview.descontinuadosEstimados} tone="warning" />
                       </Box>
                       <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1.5, mb: 2 }}>
                         <KpiChip label="Costos a actualizar" value={updPreview.costosActualizables} tone="info" />
@@ -941,10 +937,10 @@ const [confirmAlignmentOpen, setConfirmAlignmentOpen] = useState(false);
                         </Typography>
                       </Alert>
                       <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1.5, mb: 1 }}>
-                        <KpiChip label="Productos creados" value={updResult.insertados} tone="success" icon={<AddIcon />} />
-                        <KpiChip label="Productos actualizados" value={updResult.actualizados} tone="info" icon={<SyncAltIcon />} />
+                        <KpiChip label="Productos creados" value={updResult.insertados} tone="success" />
+                        <KpiChip label="Productos actualizados" value={updResult.actualizados} tone="info" />
                         <KpiChip label="Reactivados" value={updResult.reactivados} tone="default" />
-                        <KpiChip label="Dejaron de estar en catálogo" value={updResult.descontinuados} tone="warning" icon={<RemoveCircleIcon />} />
+                        <KpiChip label="Dejaron de estar en catálogo" value={updResult.descontinuados} tone="warning" />
                         <KpiChip label="Ambigüedades omitidas" value={updResult.ambiguedadesOmitidas} tone="warning" />
                       </Box>
                       <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1.5, mb: 2 }}>
