@@ -65,7 +65,7 @@ use cash::{
 };
 use db::{create_sqlite_pool, ferrepos_db_path, get_conn, DbPool, DbState};
 use errors::{map_write_error, to_command_error, AppError, AppResult};
-use ids::{current_timestamp_string, generate_uuid_like, unix_millis};
+use ids::{current_timestamp_string, generate_uuid_like, unix_millis, unix_seconds};
 use inventory::insertar_movimiento_inventario;
 use legacy_import::{
     catalog_id, csv_value, ensure_import_catalog, import_legacy_articles, import_universal,
@@ -93,7 +93,8 @@ use products::{
 use runtime::run_blocking_task;
 use sales::{
     cancel_sale as cancel_sale_transaction, is_admin_role, register_sale as register_sale_transaction,
-    validate_authorizer_password, CancelSaleInput, RegisterSaleInput as RegistrarVentaInput, SaleActor,
+    validate_authorizer_password, validate_cancellation_authorizer, CancelSaleInput,
+    RegisterSaleInput as RegistrarVentaInput, SaleActor,
 };
 use schema::{add_column_if_missing, table_columns, table_exists, table_has_column};
 use sqlite_json::{is_safe_identifier, json_to_sql_value, query_json_rows_with_local_ids};
@@ -113,7 +114,7 @@ use sync_status::{
 use validation::{
     build_full_name, is_bcrypt_hash, is_valid_role,
     normalize_email_trim, normalize_filter, normalize_page_args,
-    normalize_plain_trim, normalize_title_trim, normalize_upper_trim,
+    normalize_business_datetime_input, normalize_plain_trim, normalize_title_trim, normalize_upper_trim,
     round_quantity,
     validate_codigo_postal_sat, validate_digits_exact, validate_exact_len,
     validate_regimen_fiscal_sat, validate_rfc_sat, validate_uuid_sat_like,
@@ -127,6 +128,7 @@ const SYNC_HTTP_IDLE_POOL_TIMEOUT_SECS: u64 = 15;
 const SYNC_NETWORK_RETRY_ATTEMPTS: usize = 3;
 const SYNC_SQLITE_BUSY_RETRY_ATTEMPTS: usize = 3;
 const DEFAULT_STOCK_MINIMO_INICIAL: f64 = 5.0;
+pub(crate) const DEFAULT_IVA_PORCENTAJE: f64 = 16.0;
 
 const SYNC_TABLES: &[&str] = &[
     "sucursales",
@@ -278,6 +280,9 @@ const SOFT_DELETE_TABLES: &[&str] = &[
 
 const AUTO_SYNC_BATCH_SIZE: usize = 50;
 const FULL_UPLOAD_BATCH_SIZE: usize = 10;
+// Garantía dura del pull híbrido de tablas sin columna de cursor: nunca pasan más de
+// este intervalo sin un full pull real, aunque el chequeo ligero de conteo falle.
+const FULL_PULL_INTERVAL_SECS: i64 = 15 * 60;
 
 static IS_SYNCING: AtomicBool = AtomicBool::new(false);
 static CLOCK_OFFSET_MS: AtomicI64 = AtomicI64::new(0);
@@ -529,6 +534,8 @@ struct CsvCompraTruperPreview {
     cantidad: f64,
     precio_unitario: f64,
     subtotal: f64,
+    precio_unitario_con_iva: Option<f64>,
+    subtotal_con_iva: Option<f64>,
     encontrado: bool,
 }
 
@@ -1075,6 +1082,8 @@ pub struct HistorialVentaDetalle {
     producto_id: String,
     descripcion: String,
     marca: String,
+    #[serde(default)]
+    unidad: String,
     cantidad: f64,
     #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     precio_venta_pactado: f64,
@@ -1157,6 +1166,7 @@ pub struct ApartadoDetalleInput {
     precio_venta_pactado: f64,
     tipo_precio_vendido: Option<String>,
     origen_precio_base: Option<String>,
+    producto_descripcion: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1204,6 +1214,8 @@ pub struct CancelarApartadoInput {
     fecha: String,
     motivo: String,
     devolver_anticipo: bool,
+    authorized_user_id: String,
+    authorization_secret: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -1246,6 +1258,8 @@ pub struct ApartadoDetalleResumen {
     producto_codigo: String,
     descripcion: String,
     marca: String,
+    #[serde(default)]
+    unidad: String,
     cantidad: f64,
     #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     precio_venta_pactado: f64,
@@ -1394,6 +1408,7 @@ pub struct ConfiguracionGeneral {
     sucursal_id: String,
     mayoreo_global: i64,
     stock_minimo_default: f64,
+    iva_porcentaje: f64,
     articulo_diverso_tope_linea: f64,
     articulo_diverso_tope_venta: f64,
     promociones_acumulables: bool,
@@ -1417,6 +1432,7 @@ pub struct ConfiguracionGeneralInput {
     sucursal_id: String,
     mayoreo_global: Option<i64>,
     stock_minimo_default: Option<f64>,
+    iva_porcentaje: Option<f64>,
     articulo_diverso_tope_linea: Option<f64>,
     articulo_diverso_tope_venta: Option<f64>,
     promociones_acumulables: Option<bool>,
@@ -1473,9 +1489,169 @@ pub struct ImportarCatalogoResult {
     actualizados: usize,
     reactivados: usize,
     descontinuados: usize,
+    costos_actualizados: usize,
+    costos_protegidos: usize,
     dun_insertados: usize,
     dun_actualizados: usize,
     errores: Vec<String>,
+    duracion_ms: u64,
+    simulacion: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct CostoTruperInventarioPreview {
+    producto_id: String,
+    codigo_proveedor: String,
+    descripcion: String,
+    sucursal_id: String,
+    sucursal_nombre: String,
+    stock: f64,
+    costo_actual: f64,
+    costo_actual_con_iva: f64,
+    costo_catalogo_sin_iva: f64,
+    costo_catalogo_con_iva: f64,
+    diferencia_unitaria: f64,
+    impacto_valuacion: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct AlinearCostoTruperTarget {
+    producto_id: String,
+    sucursal_id: String,
+    stock_esperado: f64,
+    costo_actual_esperado: f64,
+    costo_catalogo_esperado: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct AlinearCostosTruperInput {
+    filas: Vec<AlinearCostoTruperTarget>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct AlinearCostoTruperRechazo {
+    producto_id: String,
+    sucursal_id: String,
+    codigo_proveedor: String,
+    descripcion: String,
+    motivo: String,
+    stock_esperado: f64,
+    stock_encontrado: f64,
+    costo_actual_esperado: f64,
+    costo_actual_encontrado: f64,
+    costo_catalogo_esperado: f64,
+    costo_catalogo_encontrado: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct AlinearCostosTruperResult {
+    filas_actualizadas: usize,
+    filas_rechazadas: usize,
+    impacto_valuacion: f64,
+    rechazos: Vec<AlinearCostoTruperRechazo>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct TruperAmbiguidadFila {
+    codigo: String,
+    descripcion: String,
+    ean: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct TruperConflictoExistente {
+    producto_id: String,
+    ean: String,
+    descripcion: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct TruperAmbiguidad {
+    codigo: String,
+    filas: Vec<TruperAmbiguidadFila>,
+    conflictos_existentes: Vec<TruperConflictoExistente>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewActualizarCatalogoTruperInput {
+    ruta_catalogo: String,
+    sucursal_ids: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct SucursalPreviewTruper {
+    sucursal_id: String,
+    nombre: String,
+    filas_con_cambio: usize,
+    costo_actualizables: usize,
+    costo_protegidas: usize,
+    precios_a_actualizar: usize,
+    impacto_valuacion: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewActualizarCatalogoTruperResult {
+    total_leidos: usize,
+    nuevos: usize,
+    con_cambio: usize,
+    sin_cambio: usize,
+    descontinuados_estimados: usize,
+    costos_actualizables: usize,
+    costos_protegidos: usize,
+    ambiguedades: Vec<TruperAmbiguidad>,
+    ambiguedades_omitidas: usize,
+    errores: Vec<String>,
+    sucursales: Vec<SucursalPreviewTruper>,
+    duracion_ms: u64,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct AplicarActualizarCatalogoTruperInput {
+    ruta_catalogo: String,
+    ruta_catalogo_dun: Option<String>,
+    sucursal_ids: Vec<String>,
+    actualizar_precios_venta: bool,
+    forzar_costos: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct SucursalAplicacionTruper {
+    sucursal_id: String,
+    nombre: String,
+    filas_actualizadas: usize,
+    costo_protegidas: usize,
+    precios_actualizados: usize,
+    impacto_valuacion: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct AplicarActualizarCatalogoTruperResult {
+    total_leidos: usize,
+    insertados: usize,
+    actualizados: usize,
+    reactivados: usize,
+    descontinuados: usize,
+    costos_actualizados: usize,
+    costos_protegidos: usize,
+    dun_insertados: usize,
+    dun_actualizados: usize,
+    ambiguedades_omitidas: usize,
+    errores: Vec<String>,
+    sucursales: Vec<SucursalAplicacionTruper>,
     duracion_ms: u64,
 }
 
@@ -1792,6 +1968,7 @@ fn query_productos_bajo_stock(
           AND p.eliminado = 0
           AND i.eliminado = 0
           AND s.eliminado = 0
+          AND COALESCE(p.no_en_catalogo, 0) = 0
         ",
     );
     let mut params_vec: Vec<String> = Vec::new();
@@ -1998,6 +2175,7 @@ fn query_reabasto_sugerido(
           AND p.eliminado = 0
           AND i.eliminado = 0
           AND s.eliminado = 0
+          AND COALESCE(p.no_en_catalogo, 0) = 0
         ",
     );
     let mut params_vec: Vec<String> = Vec::new();
@@ -2405,13 +2583,15 @@ fn ensure_sync_uuids(conn: &Connection) -> Result<(), AppError> {
         }
         drop(stmt);
 
-        for id in ids {
+    for id in ids {
             conn.execute(
                 &format!("UPDATE {table} SET sync_uuid = ?1 WHERE id = ?2 AND (sync_uuid IS NULL OR sync_uuid = '')"),
                 params![generate_uuid_like(), id],
             )?;
         }
     }
+
+    migrate_malformed_sync_uuids(conn)?;
 
     Ok(())
 }
@@ -3013,6 +3193,8 @@ pub(crate) fn revalidate_active_session(conn: &Connection, state_sesion: &tauri:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use r2d2::Pool;
+    use r2d2_sqlite::SqliteConnectionManager;
     use rusqlite::Connection;
 
     #[test]
@@ -3041,8 +3223,543 @@ mod tests {
             Err(failures.join("\n"))
         }
     }
-}
 
+    #[test]
+    fn cursorless_tables_use_full_pull_routing() -> Result<(), String> {
+        // Tablas con PK compuesta sin columna de cursor única: el delta por
+        // updated_at=gt.since puede dejar huérfanas filas con updated_at anterior
+        // al cursor local ya sincronizado, por lo que pasan por el routing híbrido.
+        let cursorless: Vec<&str> = PULL_TABLES
+            .iter()
+            .copied()
+            .filter(|table| pull_cursor_column(table).is_none())
+            .collect();
+
+        assert_eq!(
+            cursorless,
+            vec![
+                "inventario_sucursal",
+                "promocion_sucursales",
+                "promociones_perdida_permitida"
+            ],
+            "Cambiar el routing de estas tablas a delta puro reintroduce el bug de filas huérfanas"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cursorless_tables_are_tracked_in_full_pull_state() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        init_db(&conn).map_err(|e| e.to_string())?;
+
+        assert!(
+            table_exists(&conn, "sync_full_pull_state").map_err(|e| e.to_string())?,
+            "inicialización de la BD debe crear sync_full_pull_state"
+        );
+        for table in PULL_TABLES {
+            if pull_cursor_column(table).is_none() {
+                let epoch = last_full_pull_epoch(&conn, table).map_err(|e| e.to_string())?;
+                assert_eq!(epoch, 0, "{table} debe empezar sin full pull registrado");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn record_and_upsert_full_pull_state() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        init_db(&conn).map_err(|e| e.to_string())?;
+
+        record_full_pull_done(&conn, "inventario_sucursal", 100).map_err(|e| e.to_string())?;
+        let first = last_full_pull_epoch(&conn, "inventario_sucursal").map_err(|e| e.to_string())?;
+        assert_eq!(first, 100);
+
+        record_full_pull_done(&conn, "inventario_sucursal", 200).map_err(|e| e.to_string())?;
+        let second = last_full_pull_epoch(&conn, "inventario_sucursal").map_err(|e| e.to_string())?;
+        assert_eq!(second, 200, "el segundo full pull debe actualizar (upsert) el epoch");
+
+        let other = last_full_pull_epoch(&conn, "promocion_sucursales").map_err(|e| e.to_string())?;
+        assert_eq!(other, 0, "cada tabla guarda su propio epoch");
+        Ok(())
+    }
+
+    #[test]
+    fn decide_cursorless_pull_forces_full_on_first_or_interval() {
+        assert_eq!(
+            decide_cursorless_pull(0, 500, Some(3), 3, 900),
+            PullMode::Full,
+            "sin full pull previo manda la garantía dura"
+        );
+        assert_eq!(
+            decide_cursorless_pull(100, 1000, Some(3), 3, 900),
+            PullMode::Full,
+            "intervalo de garantía vencido aunque el conteo no muestre diferencia"
+        );
+        assert_eq!(
+            decide_cursorless_pull(100, 1000, None, 3, 900),
+            PullMode::Full,
+            "chequeo de conteo fallido + intervalo vencido => full pull"
+        );
+    }
+
+    #[test]
+    fn decide_cursorless_pull_compares_counts() {
+        assert_eq!(
+            decide_cursorless_pull(100, 500, Some(50), 40, 900),
+            PullMode::Full,
+            "remoto con más filas rompe la paridad de updated_at"
+        );
+        assert_eq!(
+            decide_cursorless_pull(100, 500, Some(40), 40, 900),
+            PullMode::Delta,
+            "paridad de conteos mantiene el delta"
+        );
+        assert_eq!(
+            decide_cursorless_pull(100, 500, Some(30), 40, 900),
+            PullMode::Delta,
+            "remoto con menos filas (pendientes de subir / hard-delete remoto) no debe crear bucle"
+        );
+    }
+
+    #[test]
+    fn count_pull_endpoint_is_lightweight_and_parsed() -> Result<(), String> {
+        let config = SupabaseConfig {
+            url: "https://example.supabase.co".to_string(),
+            anon_key: "anon-key".to_string(),
+            is_connected: true,
+        };
+        let ids = vec!["5021a204".to_string()];
+
+        let endpoint = build_count_pull_endpoint(&config, "inventario_sucursal", &ids);
+        if endpoint.contains("updated_at=gt.") {
+            return Err(format!("el chequeo de conteo no debe usar filtros delta: {endpoint}"));
+        }
+        if !endpoint.contains("limit=1") || !endpoint.contains("select=id") {
+            return Err(format!(
+                "el chequeo de conteo debe pedir 1 fila mínima (select=id&limit=1): {endpoint}"
+            ));
+        }
+        if !endpoint.contains("sucursal_id=") {
+            return Err(format!(
+                "el chequeo de conteo debe filtrar por sucursal: {endpoint}"
+            ));
+        }
+
+        assert_eq!(parse_content_range_count("0-0/42"), Some(42));
+        assert_eq!(parse_content_range_count("0-0/*"), None);
+        assert_eq!(parse_content_range_count("0-0/"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn full_pull_endpoint_includes_sucursal_filter() -> Result<(), String> {
+        let config = SupabaseConfig {
+            url: "https://example.supabase.co".to_string(),
+            anon_key: "anon-key".to_string(),
+            is_connected: true,
+        };
+        let ids = vec!["5021a204".to_string(), "9021a204".to_string()];
+
+        let endpoint = build_full_pull_endpoint(&config, "inventario_sucursal", &ids, 1000, 0);
+        if !endpoint.contains("sucursal_id=")
+            || !endpoint.contains("in.%285021a204%2C9021a204%29")
+        {
+            return Err(format!(
+                "el endpoint de full pull de inventario_sucursal debe filtrar por sucursal: {endpoint}"
+            ));
+        }
+        if endpoint.contains("updated_at=gt.") {
+            return Err(format!(
+                "el full pull no debe incluir el filtro delta updated_at=gt.: {endpoint}"
+            ));
+        }
+        Ok(())
+    }
+
+    // --- Rentabilidad (cálculos) ---
+    //
+    // El módulo usa un esquema mínimo inline sobre una BD temporal (misma
+    // convención que los tests de inventory.rs) para aislar el cálculo sin el
+    // ruido de NOT NULL/FKs del esquema completo.
+
+    const RENTABILIDAD_SCHEMA: &str = "
+        CREATE TABLE marcas (id TEXT PRIMARY KEY, nombre TEXT);
+        CREATE TABLE productos (
+            id TEXT PRIMARY KEY,
+            codigo_proveedor TEXT,
+            descripcion TEXT,
+            marca_id TEXT,
+            categoria_id TEXT,
+            proveedor_id TEXT,
+            precio_costo REAL,
+            costo_promedio REAL,
+            eliminado INTEGER
+        );
+        CREATE TABLE ventas (
+            id TEXT PRIMARY KEY,
+            estado TEXT,
+            sucursal_id TEXT,
+            usuario_id TEXT,
+            metodo_pago TEXT,
+            fecha TEXT
+        );
+        CREATE TABLE detalle_ventas (
+            id TEXT PRIMARY KEY,
+            venta_id TEXT,
+            producto_id TEXT,
+            cantidad REAL NOT NULL,
+            precio_venta_pactado REAL NOT NULL,
+            costo_unitario_pactado REAL NOT NULL
+        );
+        CREATE TABLE devoluciones (
+            id TEXT PRIMARY KEY,
+            estado TEXT,
+            eliminado INTEGER
+        );
+        CREATE TABLE detalle_devoluciones (
+            id TEXT PRIMARY KEY,
+            devolucion_id TEXT,
+            detalle_venta_id TEXT,
+            cantidad REAL NOT NULL,
+            eliminado INTEGER
+        );
+    ";
+
+    fn rentabilidad_pool() -> DbPool {
+        let path = std::env::temp_dir().join(format!(
+            "ferre_pos_rentabilidad_test_{}.db",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let manager = SqliteConnectionManager::file(&path);
+        let pool = Pool::builder()
+            .max_size(2)
+            .build(manager)
+            .expect("pool temporal");
+        let conn = pool.get().expect("conn");
+        conn.execute_batch(RENTABILIDAD_SCHEMA).expect("schema");
+        pool
+    }
+
+    fn rentabilidad_seed(pool: &DbPool, sql: &str) {
+        let conn = pool.get().expect("conn");
+        conn.execute_batch(sql).expect("seed");
+    }
+
+    fn rentabilidad_all(
+        pool: DbPool,
+        sid: Option<&str>,
+        metodo: Option<&str>,
+    ) -> RentabilidadResumen {
+        get_rentabilidad_blocking(
+            pool,
+            sid.map(str::to_string),
+            "0001-01-01".to_string(),
+            "9999-12-31".to_string(),
+            None,
+            None,
+            None,
+            metodo.map(str::to_string),
+            None,
+        )
+        .expect("resumen")
+    }
+
+    fn close(actual: f64, expected: f64) -> bool {
+        (actual - expected).abs() < 0.01
+    }
+
+    #[test]
+    fn rentabilidad_descuenta_devoluciones_y_usa_fallback_de_costo() -> Result<(), String> {
+        let pool = rentabilidad_pool();
+        rentabilidad_seed(
+            &pool,
+            "
+            INSERT INTO marcas VALUES ('M1', 'MARCA A');
+            INSERT INTO productos VALUES
+                ('P1', 'CD-01', 'TALADRO', 'M1', NULL, NULL, 40, 50, 0),
+                ('P2', 'CD-02', 'CLAVO', 'M1', NULL, NULL, 15, 0, 0),
+                ('P3', 'DV-01', 'ARTICULO DIVERSO', 'M1', NULL, NULL, 0, 0, 0);
+            INSERT INTO ventas VALUES
+                ('V1', 'COMPLETADA', 'S1', 'U1', 'EFECTIVO', '2024-06-01'),
+                ('V2', 'CANCELADA', 'S1', 'U1', 'EFECTIVO', '2024-06-02'),
+                ('V3', 'COMPLETADA', 'S1', 'U1', 'EFECTIVO', '2024-06-03');
+            INSERT INTO detalle_ventas VALUES
+                ('D1', 'V1', 'P1', 10, 100, 50),
+                ('D2', 'V1', 'P2', 3, 40, 0),
+                ('D3', 'V2', 'P1', 99, 100, 50),
+                ('D4', 'V3', 'P3', 1, 999, 0);
+            INSERT INTO devoluciones VALUES
+                ('DEV1', 'REGISTRADA', 0),
+                ('DEV2', 'ANULADA', 0),
+                ('DEV3', 'REGISTRADA', 1);
+            INSERT INTO detalle_devoluciones VALUES
+                ('DD1', 'DEV1', 'D1', 2, 0),
+                ('DD2', 'DEV2', 'D2', 3, 0),
+                ('DD3', 'DEV3', 'D4', 1, 1);
+            ",
+        );
+
+        let r = rentabilidad_all(pool, None, None);
+        if !close(r.venta_total, 1919.0) {
+            return Err(format!("venta_total esperada 1919, fue {}", r.venta_total));
+        }
+        if !close(r.costo_total, 445.0) {
+            return Err(format!("costo_total esperado 445, fue {}", r.costo_total));
+        }
+        if !close(r.utilidad_bruta, 1474.0) {
+            return Err(format!(
+                "utilidad_bruta esperada 1474, fue {}",
+                r.utilidad_bruta
+            ));
+        }
+        if !close(r.margen_porcentaje, 76.81) {
+            return Err(format!(
+                "margen_porcentaje esperado 76.81, fue {}",
+                r.margen_porcentaje
+            ));
+        }
+
+        if r.productos.len() != 3 {
+            return Err(format!("esperados 3 productos, fueron {}", r.productos.len()));
+        }
+        let diverso = &r.productos[0];
+        if diverso.descripcion != "ARTICULO DIVERSO"
+            || !close(diverso.unidades, 1.0)
+            || !close(diverso.venta_total, 999.0)
+            || !close(diverso.costo_total, 0.0)
+            || !close(diverso.utilidad, 999.0)
+            || !close(diverso.margen_porcentaje, 100.0)
+        {
+            return Err(format!(
+                "ARTICULO DIVERSO mal calculado: {diverso:?}"
+            ));
+        }
+        let taladro = &r.productos[1];
+        if taladro.descripcion != "TALADRO"
+            || !close(taladro.unidades, 8.0)
+            || !close(taladro.venta_total, 800.0)
+            || !close(taladro.costo_total, 400.0)
+            || !close(taladro.utilidad, 400.0)
+            || !close(taladro.margen_porcentaje, 50.0)
+        {
+            return Err(format!("TALADRO mal calculado: {taladro:?}"));
+        }
+        let clavo = &r.productos[2];
+        if clavo.descripcion != "CLAVO"
+            || !close(clavo.unidades, 3.0)
+            || !close(clavo.venta_total, 120.0)
+            || !close(clavo.costo_total, 45.0)
+            || !close(clavo.utilidad, 75.0)
+            || !close(clavo.margen_porcentaje, 62.5)
+        {
+            return Err(format!("CLAVO (costo 0 + fallback) mal calculado: {clavo:?}"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rentabilidad_vacia_devuelve_ceros_y_sin_productos() -> Result<(), String> {
+        let pool = rentabilidad_pool();
+        rentabilidad_seed(&pool, "INSERT INTO marcas VALUES ('M1', 'MARCA A');");
+
+        let r = rentabilidad_all(pool, None, None);
+        if !close(r.venta_total, 0.0)
+            || !close(r.costo_total, 0.0)
+            || !close(r.utilidad_bruta, 0.0)
+            || !close(r.margen_porcentaje, 0.0)
+        {
+            return Err(format!("conjunto vacío no devolvió ceros: {r:?}"));
+        }
+        if !r.productos.is_empty() {
+            return Err(format!(
+                "conjunto vacío no debería listar productos, fueron {:?}",
+                r.productos
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rentabilidad_respeta_filtros_de_sucursal_metodo_y_fecha() -> Result<(), String> {
+        let pool = rentabilidad_pool();
+        rentabilidad_seed(
+            &pool,
+            "
+            INSERT INTO productos VALUES ('P1', 'CD-01', 'TALADRO', NULL, NULL, NULL, 40, 50, 0);
+            INSERT INTO ventas VALUES
+                ('V4', 'COMPLETADA', 'S1', 'U1', 'EFECTIVO', '2024-01-05'),
+                ('V5', 'COMPLETADA', 'S2', 'U1', 'CREDITO', '2024-02-10');
+            INSERT INTO detalle_ventas VALUES
+                ('D5', 'V4', 'P1', 5, 200, 100),
+                ('D6', 'V5', 'P1', 7, 300, 150);
+            ",
+        );
+
+        let all = rentabilidad_all(pool.clone(), None, None);
+        if !close(all.venta_total, 3100.0) || !close(all.costo_total, 1550.0) {
+            return Err(format!(
+                "sin filtros: esperado venta 3100 / costo 1550, fue {} / {}",
+                all.venta_total, all.costo_total
+            ));
+        }
+        if all.productos.len() != 1 || !close(all.productos[0].unidades, 12.0) {
+            return Err(format!(
+                "sin filtros: esperado 1 producto con 12 unidades, fue {:?}",
+                all.productos
+            ));
+        }
+
+        let s2 = rentabilidad_all(pool.clone(), Some("S2"), None);
+        if !close(s2.venta_total, 2100.0) || !close(s2.costo_total, 1050.0) {
+            return Err(format!(
+                "filtro sucursal S2: esperado venta 2100 / costo 1050, fue {} / {}",
+                s2.venta_total, s2.costo_total
+            ));
+        }
+        if s2.productos.len() != 1 || !close(s2.productos[0].unidades, 7.0) {
+            return Err(format!(
+                "filtro sucursal S2: esperado 7 unidades, fue {:?}",
+                s2.productos
+            ));
+        }
+
+        let cred = rentabilidad_all(pool.clone(), None, Some("CREDITO"));
+        if !close(cred.venta_total, 2100.0) || !close(cred.costo_total, 1050.0) {
+            return Err(format!(
+                "filtro metodo CREDITO: esperado venta 2100 / costo 1050, fue {} / {}",
+                cred.venta_total, cred.costo_total
+            ));
+        }
+
+        let rango = get_rentabilidad_blocking(
+            pool,
+            None,
+            "2024-02-01".to_string(),
+            "2024-02-28".to_string(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("rango de fechas");
+if !close(rango.venta_total, 2100.0) || !close(rango.costo_total, 1050.0) {
+            return Err(format!(
+                "rango feb-2024: esperado venta 2100 / costo 1050, fue {} / {}",
+                rango.venta_total, rango.costo_total
+            ));
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn truper_ambiguedades_por_clave_multiean() {
+        let fila = |codigo: &str, clave: &str, ean: &str| TruperCatalogoRow {
+            codigo: codigo.to_string(),
+            clave: clave.to_string(),
+            descripcion: "test".to_string(),
+            margen_mercado: String::new(),
+            caja: 0.0,
+            master: 0.0,
+            precio: 0.0,
+            unidad_name: String::new(),
+            ean: ean.to_string(),
+            precio_minimo_venta: 0.0,
+            alta_rotacion: 0,
+            precio_mayoreo_con_iva: 0.0,
+            precio_distribuidor_con_iva: 0.0,
+            precio_publico_con_iva: 0.0,
+            precio_mayoreo_sin_iva: 0.0,
+            precio_distribuidor_sin_iva: 0.0,
+            precio_publico_sin_iva: 0.0,
+            marca_name: String::new(),
+            precio_medio_mayoreo_sin_iva: 0.0,
+            precio_medio_mayoreo_con_iva: 0.0,
+            codigo_sat: String::new(),
+            descripcion_sat: String::new(),
+            familia: String::new(),
+            familia_descripcion: String::new(),
+            peso_kg: 0.0,
+            volumen_cm3: 0.0,
+        };
+        let rows = vec![
+            fila("103938", "BOR-PULA-P", "7506610223226"),
+            fila("26401", "BOR-PULA-P", "7501206650189"),
+            fila("100048", "PET-15X", "7501206653217"),
+        ];
+        let actual_vacio = CatalogoTruperActual {
+            productos: std::collections::HashMap::new(),
+            por_ean: std::collections::HashMap::new(),
+            por_codigo: std::collections::HashMap::new(),
+            por_clave: std::collections::HashMap::new(),
+        };
+        let amb = analizar_ambiguedades_truper(&rows, &actual_vacio);
+        assert_eq!(amb.omitidas, 2, "solo las 2 filas de BOR-PULA-P se omiten");
+        assert!(
+            amb.detalle.contains_key("COD|BOR-PULA-P"),
+            "la clave compartida debe detectarse como ambigüedad"
+        );
+        assert_eq!(amb.detalle["COD|BOR-PULA-P"].filas.len(), 2);
+        assert!(
+            !amb.es_ambigua(&rows[2], &resolver_fila_truper(&rows[2], &actual_vacio)),
+            "la fila normal no debe omitirse"
+        );
+    }
+
+    #[test]
+    fn truper_carga_tolera_codigo_barras_nulo() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        conn.execute_batch(
+            "
+            CREATE TABLE proveedores (
+                id TEXT PRIMARY KEY, nombre TEXT NOT NULL DEFAULT '',
+                sincronizado INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                eliminado INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE productos (
+                id TEXT PRIMARY KEY,
+                codigo_barras TEXT UNIQUE,
+                codigo_proveedor TEXT NOT NULL DEFAULT '',
+                proveedor_id TEXT NOT NULL,
+                clave_producto TEXT NOT NULL DEFAULT '',
+                descripcion TEXT NOT NULL,
+                precio_base REAL NOT NULL DEFAULT 0,
+                precio_minimo_venta REAL NOT NULL DEFAULT 0,
+                precio_distribuidor_con_iva REAL NOT NULL DEFAULT 0,
+                precio_mayoreo_con_iva REAL NOT NULL DEFAULT 0,
+                precio_publico_con_iva REAL NOT NULL DEFAULT 0,
+                precio_medio_mayoreo_con_iva REAL NOT NULL DEFAULT 0,
+                precio_distribuidor_sin_iva REAL NOT NULL DEFAULT 0,
+                precio_mayoreo_sin_iva REAL NOT NULL DEFAULT 0,
+                precio_publico_sin_iva REAL NOT NULL DEFAULT 0,
+                precio_medio_mayoreo_sin_iva REAL NOT NULL DEFAULT 0,
+                no_en_catalogo INTEGER NOT NULL DEFAULT 0,
+                eliminado INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO proveedores (id, nombre) VALUES ('PROV-TRUPER', 'Truper');
+            INSERT INTO productos (id, codigo_proveedor, proveedor_id, clave_producto, descripcion)
+                VALUES ('P1', 'COD-1', 'PROV-TRUPER', 'CLAVE-1', 'sin ean');
+            INSERT INTO productos (id, codigo_barras, codigo_proveedor, proveedor_id, clave_producto, descripcion)
+                VALUES ('P2', '7500000000000', 'COD-2', 'PROV-TRUPER', 'CLAVE-2', 'con ean');
+            ",
+        )
+        .map_err(|e| e.to_string())?;
+        let actual = cargar_productos_truper_actuales(&conn, "PROV-TRUPER").map_err(|e| e.to_string())?;
+        assert_eq!(actual.productos.len(), 2, "ambos productos se cargan");
+        assert_eq!(
+            actual.por_ean.len(),
+            1,
+            "solo el producto con EAN se indexa por código de barras"
+        );
+        assert!(actual.por_ean.contains_key("7500000000000"));
+        Ok(())
+    }
+}
 fn require_superadmin_or_initial_setup_user(
     conn: &Connection,
     session_user: Option<&Usuario>,
@@ -3089,12 +3806,8 @@ fn scoped_usuario_for_sales_read(
     }
 }
 
-fn scoped_usuario_for_apartados_read(user: &Usuario) -> Option<String> {
-    if is_admin_or_superadmin_role(&user.role) {
-        None
-    } else {
-        Some(user.id.clone())
-    }
+fn scoped_usuario_for_apartados_read(_user: &Usuario) -> Option<String> {
+    None
 }
 
 fn ensure_can_read_sucursal(user: &Usuario, sucursal_id: &str) -> AppResult<()> {
@@ -3119,18 +3832,14 @@ fn ensure_can_read_venta(user: &Usuario, sucursal_id: &str, usuario_id: &str) ->
     }
 }
 
-fn ensure_can_read_apartado(user: &Usuario, sucursal_id: &str, usuario_id: &str) -> AppResult<()> {
+fn ensure_can_read_apartado(user: &Usuario, sucursal_id: &str, _usuario_id: &str) -> AppResult<()> {
     if is_superadmin(user) {
         return Ok(());
     }
     if user.sucursal_id != sucursal_id {
         return Err("No tienes permisos para consultar información de otra sucursal.".to_string());
     }
-    if is_admin_or_superadmin_role(&user.role) || user.id == usuario_id {
-        Ok(())
-    } else {
-        Err("No tienes permisos para consultar apartados de otros usuarios.".to_string())
-    }
+    Ok(())
 }
 
 fn get_active_usuario_by_id(conn: &Connection, id: &str) -> AppResult<Usuario> {
@@ -3273,6 +3982,11 @@ fn init_db(conn: &Connection) -> Result<(), AppError> {
             ultimo_exito_at TEXT NULL,
             ultimo_error_at TEXT NULL,
             ultimo_error TEXT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_full_pull_state (
+            tabla TEXT PRIMARY KEY,
+            ultimo_full_pull_epoch INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS perifericos_config (
@@ -3436,6 +4150,10 @@ fn init_db(conn: &Connection) -> Result<(), AppError> {
             proveedor_id TEXT NOT NULL,
             sucursal_id TEXT NOT NULL,
             fecha TEXT NOT NULL,
+            subtotal_sin_iva REAL NOT NULL DEFAULT 0,
+            iva_total REAL NOT NULL DEFAULT 0,
+            total_con_iva REAL NOT NULL DEFAULT 0,
+            iva_porcentaje REAL NOT NULL DEFAULT 16,
             total REAL NOT NULL DEFAULT 0,
             condicion_pago TEXT NOT NULL DEFAULT 'CONTADO',
             fecha_vencimiento TEXT NULL,
@@ -3675,6 +4393,7 @@ fn init_db(conn: &Connection) -> Result<(), AppError> {
             producto_id TEXT NOT NULL,
             sucursal_id TEXT NOT NULL,
             cantidad REAL NOT NULL DEFAULT 0,
+            producto_descripcion TEXT NOT NULL DEFAULT '',
             precio_venta_pactado REAL NOT NULL DEFAULT 0,
             costo_unitario_pactado REAL NOT NULL DEFAULT 0,
             sync_uuid TEXT NOT NULL UNIQUE,
@@ -3989,6 +4708,7 @@ fn init_db(conn: &Connection) -> Result<(), AppError> {
     migrate_reset_factor_conversion(conn)?;
     migrate_normalize_legacy_packaging_units(conn)?;
     migrate_pagos_compras(conn)?;
+    migrate_compras_tax_totals(conn)?;
     migrate_email_verificacion(conn)?;
     migrate_devolucion_motivo(conn)?;
     migrate_precios_mayoreo_inventario(conn)?;
@@ -3999,86 +4719,159 @@ fn init_db(conn: &Connection) -> Result<(), AppError> {
     migrate_empresa_config_fiscal_sync_columns(conn)?;
     migrate_caja_movimientos_origen(conn)?;
     migrate_empresa_config_fiscal_actualizado_at_default(conn)?;
+migrate_fix_cotizaciones_fechas_invalidas(conn)?;
+    migrate_fix_apartados_fechas_invalidas(conn)?;
+    migrate_venta_diversa_stock_minimo(conn)?;
     Ok(())
 }
 
 
-
-fn migrate_fix_truper_import_costs(conn: &Connection) -> Result<(), AppError> {
-    if !table_exists(conn, "productos")? || !table_exists(conn, "proveedores")? {
+fn migrate_fix_cotizaciones_fechas_invalidas(conn: &Connection) -> Result<(), AppError> {
+    if !table_exists(conn, "cotizaciones")? {
         return Ok(());
     }
 
-    conn.execute(
+    conn.execute_batch(
         "
-        UPDATE productos
-        SET precio_costo = CASE
-                WHEN COALESCE(precio_distribuidor_sin_iva, 0) > 0 THEN ROUND(precio_distribuidor_sin_iva, 2)
-                WHEN COALESCE(precio_distribuidor_con_iva, 0) > 0 THEN ROUND(precio_distribuidor_con_iva / 1.16, 2)
-                ELSE precio_costo
-            END,
-            costo_promedio = CASE
-                WHEN COALESCE(precio_distribuidor_sin_iva, 0) > 0 THEN ROUND(precio_distribuidor_sin_iva, 2)
-                WHEN COALESCE(precio_distribuidor_con_iva, 0) > 0 THEN ROUND(precio_distribuidor_con_iva / 1.16, 2)
-                ELSE costo_promedio
-            END,
-            sincronizado = 0,
-            updated_at = datetime('now')
-        WHERE eliminado = 0
-          AND proveedor_id IN (
-              SELECT id FROM proveedores
-              WHERE nombre = 'TRUPER' COLLATE NOCASE
-                AND eliminado = 0
-          )
-          AND (
-              ABS(COALESCE(costo_promedio, 0) - COALESCE(precio_distribuidor_con_iva, 0)) < 0.01
-              OR ABS(COALESCE(precio_costo, 0) - COALESCE(precio_distribuidor_con_iva, 0)) < 0.01
-              OR COALESCE(costo_promedio, 0) = 0
-              OR COALESCE(precio_costo, 0) = 0
-          )
+        UPDATE cotizaciones
+        SET
+            fecha = strftime('%Y-%m-%dT%H:%M:%SZ', COALESCE(NULLIF(created_at, ''), NULLIF(updated_at, ''), datetime('now'))),
+            updated_at = datetime('now'),
+            sincronizado = 0
+        WHERE fecha IS NULL
+           OR trim(fecha) = ''
+           OR (
+                julianday(
+                    CASE
+                        WHEN trim(fecha) NOT GLOB '*[^0-9]*'
+                            THEN datetime(CAST(trim(fecha) AS INTEGER), 'unixepoch')
+                        ELSE datetime(fecha)
+                    END
+                ) IS NULL
+                OR julianday(
+                    CASE
+                        WHEN trim(fecha) NOT GLOB '*[^0-9]*'
+                            THEN datetime(CAST(trim(fecha) AS INTEGER), 'unixepoch')
+                        ELSE datetime(fecha)
+                    END
+                ) < julianday('2000-01-01')
+           );
+
+        UPDATE cotizaciones
+        SET
+            fecha_vencimiento = strftime(
+                '%Y-%m-%dT%H:%M:%SZ',
+                datetime(fecha, '+' || CAST(COALESCE(NULLIF(vigencia_dias, 0), 15) AS INTEGER) || ' days')
+            ),
+            updated_at = datetime('now'),
+            sincronizado = 0
+        WHERE fecha_vencimiento IS NULL
+           OR trim(fecha_vencimiento) = ''
+           OR (
+                julianday(
+                    CASE
+                        WHEN trim(fecha_vencimiento) NOT GLOB '*[^0-9]*'
+                            THEN datetime(CAST(trim(fecha_vencimiento) AS INTEGER), 'unixepoch')
+                        ELSE datetime(fecha_vencimiento)
+                    END
+                ) IS NULL
+                OR julianday(
+                    CASE
+                        WHEN trim(fecha_vencimiento) NOT GLOB '*[^0-9]*'
+                            THEN datetime(CAST(trim(fecha_vencimiento) AS INTEGER), 'unixepoch')
+                        ELSE datetime(fecha_vencimiento)
+                    END
+                ) < julianday('2000-01-01')
+           );
         ",
-        [],
     )?;
 
-    if table_exists(conn, "inventario_sucursal")? {
-        conn.execute(
-            "
-            UPDATE inventario_sucursal
-            SET costo_promedio = (
-                    SELECT CASE
-                        WHEN COALESCE(p.precio_distribuidor_sin_iva, 0) > 0 THEN ROUND(p.precio_distribuidor_sin_iva, 2)
-                        WHEN COALESCE(p.precio_distribuidor_con_iva, 0) > 0 THEN ROUND(p.precio_distribuidor_con_iva / 1.16, 2)
-                        ELSE inventario_sucursal.costo_promedio
-                    END
-                    FROM productos p
-                    WHERE p.id = inventario_sucursal.producto_id
-                ),
-                sincronizado = 0,
-                updated_at = datetime('now')
-            WHERE eliminado = 0
-              AND producto_id IN (
-                  SELECT p.id
-                  FROM productos p
-                  INNER JOIN proveedores pr ON pr.id = p.proveedor_id
-                  WHERE pr.nombre = 'TRUPER' COLLATE NOCASE
-                    AND pr.eliminado = 0
-                    AND p.eliminado = 0
-              )
-              AND (
-                  ABS(
-                    COALESCE(costo_promedio, 0) - COALESCE((
-                        SELECT p2.precio_distribuidor_con_iva
-                        FROM productos p2
-                        WHERE p2.id = inventario_sucursal.producto_id
-                    ), 0)
-                  ) < 0.01
-                  OR COALESCE(costo_promedio, 0) = 0
-              )
-            ",
-            [],
-        )?;
+    Ok(())
+}
+
+fn migrate_fix_apartados_fechas_invalidas(conn: &Connection) -> Result<(), AppError> {
+    if !table_exists(conn, "apartados")? {
+        return Ok(());
     }
 
+    conn.execute_batch(
+        "
+        UPDATE apartados
+        SET
+            fecha = strftime('%Y-%m-%dT%H:%M:%SZ', COALESCE(NULLIF(updated_at, ''), datetime('now'))),
+            updated_at = datetime('now'),
+            sincronizado = 0
+        WHERE fecha IS NULL
+           OR trim(fecha) = ''
+           OR (
+                julianday(
+                    CASE
+                        WHEN trim(fecha) NOT GLOB '*[^0-9]*'
+                            THEN datetime(CAST(trim(fecha) AS INTEGER), 'unixepoch')
+                        ELSE datetime(fecha)
+                    END
+                ) IS NULL
+                OR julianday(
+                    CASE
+                        WHEN trim(fecha) NOT GLOB '*[^0-9]*'
+                            THEN datetime(CAST(trim(fecha) AS INTEGER), 'unixepoch')
+                        ELSE datetime(fecha)
+                    END
+                ) < julianday('2000-01-01')
+           );
+
+        UPDATE apartados
+        SET
+            fecha_vencimiento = strftime('%Y-%m-%dT%H:%M:%SZ', datetime(fecha, '+15 days')),
+            updated_at = datetime('now'),
+            sincronizado = 0
+        WHERE fecha_vencimiento IS NOT NULL
+          AND trim(fecha_vencimiento) != ''
+          AND (
+                julianday(
+                    CASE
+                        WHEN trim(fecha_vencimiento) NOT GLOB '*[^0-9]*'
+                            THEN datetime(CAST(trim(fecha_vencimiento) AS INTEGER), 'unixepoch')
+                        ELSE datetime(fecha_vencimiento)
+                    END
+                ) IS NULL
+                OR julianday(
+                    CASE
+                        WHEN trim(fecha_vencimiento) NOT GLOB '*[^0-9]*'
+                            THEN datetime(CAST(trim(fecha_vencimiento) AS INTEGER), 'unixepoch')
+                        ELSE datetime(fecha_vencimiento)
+                    END
+                ) < julianday('2000-01-01')
+           );
+        ",
+    )?;
+
+Ok(())
+}
+
+
+fn migrate_venta_diversa_stock_minimo(conn: &Connection) -> Result<(), AppError> {
+    if !table_exists(conn, "inventario_sucursal")? {
+        return Ok(());
+    }
+
+    conn.execute_batch(
+        "
+        UPDATE inventario_sucursal
+        SET
+            stock = 1,
+            stock_minimo = 0,
+            sincronizado = 0,
+            updated_at = datetime('now')
+        WHERE producto_id = 'VENTA-DIVERSA';
+        ",
+    )?;
+
+    Ok(())
+}
+
+fn migrate_fix_truper_import_costs(conn: &Connection) -> Result<(), AppError> {
+    let _ = table_exists(conn, "productos")?;
     Ok(())
 }
 
@@ -4254,6 +5047,7 @@ fn migrate_modulos_alto_valor(conn: &Connection) -> Result<(), AppError> {
             producto_id TEXT NOT NULL,
             sucursal_id TEXT NOT NULL,
             cantidad REAL NOT NULL DEFAULT 0,
+            producto_descripcion TEXT NOT NULL DEFAULT '',
             precio_venta_pactado REAL NOT NULL DEFAULT 0,
             costo_unitario_pactado REAL NOT NULL DEFAULT 0,
             sync_uuid TEXT NOT NULL UNIQUE,
@@ -4654,6 +5448,7 @@ fn migrate_add_sincronizacion_fields(conn: &Connection) -> Result<(), AppError> 
         }
     }
     ensure_sync_uuids(conn)?;
+    migrate_malformed_sync_uuids(conn)?;
 
     for table in SYNC_TABLES {
         if !table_exists(conn, table)? {
@@ -5001,6 +5796,9 @@ fn migrate_ferremateriales_phase4(conn: &Connection) -> Result<(), AppError> {
     if !table_has_column(conn, "cotizacion_detalles", "producto_descripcion")? {
         conn.execute("ALTER TABLE cotizacion_detalles ADD COLUMN producto_descripcion TEXT NOT NULL DEFAULT ''", [])?;
     }
+    if !table_has_column(conn, "detalle_apartados", "producto_descripcion")? {
+        conn.execute("ALTER TABLE detalle_apartados ADD COLUMN producto_descripcion TEXT NOT NULL DEFAULT ''", [])?;
+    }
     if !table_has_column(conn, "cotizacion_detalles", "producto_marca")? {
         conn.execute("ALTER TABLE cotizacion_detalles ADD COLUMN producto_marca TEXT NOT NULL DEFAULT ''", [])?;
     }
@@ -5159,6 +5957,11 @@ fn migrate_sync_runtime_status(conn: &Connection) -> Result<(), AppError> {
             ultimo_error TEXT NULL
         );
         INSERT OR IGNORE INTO sync_runtime_status (id) VALUES (1);
+
+        CREATE TABLE IF NOT EXISTS sync_full_pull_state (
+            tabla TEXT PRIMARY KEY,
+            ultimo_full_pull_epoch INTEGER NOT NULL DEFAULT 0
+        );
         ",
     )?;
     Ok(())
@@ -5605,6 +6408,7 @@ fn migrate_configuracion_general(conn: &Connection) -> Result<(), AppError> {
             sucursal_id TEXT PRIMARY KEY REFERENCES sucursales(id),
             mayoreo_global INTEGER NOT NULL DEFAULT 0,
             stock_minimo_default REAL NOT NULL DEFAULT 5,
+            iva_porcentaje REAL NOT NULL DEFAULT 16,
             articulo_diverso_tope_linea REAL NOT NULL DEFAULT 0,
             articulo_diverso_tope_venta REAL NOT NULL DEFAULT 0,
             promociones_acumulables INTEGER NOT NULL DEFAULT 0 CHECK(promociones_acumulables IN (0, 1)),
@@ -5624,6 +6428,12 @@ fn migrate_configuracion_general(conn: &Connection) -> Result<(), AppError> {
         "configuracion_general",
         "stock_minimo_default",
         "REAL NOT NULL DEFAULT 5",
+    )?;
+    add_column_if_missing(
+        conn,
+        "configuracion_general",
+        "iva_porcentaje",
+        "REAL NOT NULL DEFAULT 16",
     )?;
     add_column_if_missing(
         conn,
@@ -5782,6 +6592,34 @@ fn get_stock_minimo_default(conn: &Connection, sucursal_id: &str) -> Result<f64,
     Ok(value.unwrap_or(DEFAULT_STOCK_MINIMO_INICIAL).max(0.0))
 }
 
+pub(crate) fn normalize_iva_porcentaje(value: f64) -> f64 {
+    if !value.is_finite() {
+        return DEFAULT_IVA_PORCENTAJE;
+    }
+    value.clamp(0.0, 30.0)
+}
+
+pub(crate) fn iva_rate_from_porcentaje(iva_porcentaje: f64) -> f64 {
+    normalize_iva_porcentaje(iva_porcentaje) / 100.0
+}
+
+fn get_iva_porcentaje_config(conn: &Connection, sucursal_id: &str) -> Result<f64, AppError> {
+    let value = conn
+        .query_row(
+            "
+            SELECT COALESCE(iva_porcentaje, ?2)
+            FROM configuracion_general
+            WHERE sucursal_id = ?1
+            ",
+            params![sucursal_id, DEFAULT_IVA_PORCENTAJE],
+            |row| row.get::<_, f64>(0),
+        )
+        .optional()?;
+    Ok(normalize_iva_porcentaje(
+        value.unwrap_or(DEFAULT_IVA_PORCENTAJE),
+    ))
+}
+
 fn migrate_normalize_legacy_packaging_units(conn: &Connection) -> Result<(), AppError> {
     conn.execute_batch(
         "
@@ -5843,6 +6681,81 @@ fn migrate_pagos_compras(conn: &Connection) -> Result<(), AppError> {
         conn.execute("ALTER TABLE pagos_compras ADD COLUMN updated_at TEXT NOT NULL DEFAULT datetime('now')", [])
             .map_err(AppError::from)?;
     }
+    if !table_has_column(conn, "pagos_compras", "created_at")? {
+        conn.execute("ALTER TABLE pagos_compras ADD COLUMN created_at TEXT NOT NULL DEFAULT datetime('now')", [])
+            .map_err(AppError::from)?;
+    }
+    if !table_has_column(conn, "pagos_compras", "afecta_caja")? {
+        conn.execute("ALTER TABLE pagos_compras ADD COLUMN afecta_caja INTEGER NOT NULL DEFAULT 1", [])
+            .map_err(AppError::from)?;
+    }
+    if !table_has_column(conn, "pagos_compras", "eliminado")? {
+        conn.execute("ALTER TABLE pagos_compras ADD COLUMN eliminado INTEGER NOT NULL DEFAULT 0", [])
+            .map_err(AppError::from)?;
+    }
+    Ok(())
+}
+
+fn is_valid_uuid_text(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+
+    for (index, byte) in bytes.iter().enumerate() {
+        if matches!(index, 8 | 13 | 18 | 23) {
+            if *byte != b'-' {
+                return false;
+            }
+            continue;
+        }
+
+        if !byte.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn migrate_malformed_sync_uuids(conn: &Connection) -> Result<(), AppError> {
+    for table in UUID_SYNC_TABLES {
+        if !table_exists(conn, table)? || !table_has_column(conn, table, "sync_uuid")? {
+            continue;
+        }
+
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, COALESCE(sync_uuid, '') FROM {table} WHERE sync_uuid IS NOT NULL AND sync_uuid <> ''"
+        ))?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+
+        let mut malformed = Vec::new();
+        for row in rows {
+            let (id, sync_uuid) = row?;
+            if !is_valid_uuid_text(sync_uuid.trim()) {
+                malformed.push(id);
+            }
+        }
+        drop(stmt);
+
+        for id in malformed {
+            conn.execute(
+                &format!(
+                    "
+                    UPDATE {table}
+                    SET sync_uuid = ?1,
+                        sincronizado = 0,
+                        updated_at = datetime('now')
+                    WHERE id = ?2
+                    "
+                ),
+                params![generate_uuid_like(), id],
+            )?;
+        }
+    }
+
     Ok(())
 }
 
@@ -6789,6 +7702,87 @@ fn update_usuario_blocking(
         )
         .map_err(AppError::from)
         .map_err(to_command_error)?;
+    }
+
+    Ok(())
+}
+
+fn migrate_compras_tax_totals(conn: &Connection) -> Result<(), AppError> {
+    if !table_exists(conn, "compras")? {
+        return Ok(());
+    }
+
+    add_column_if_missing(conn, "compras", "subtotal_sin_iva", "REAL NOT NULL DEFAULT 0")?;
+    add_column_if_missing(conn, "compras", "iva_total", "REAL NOT NULL DEFAULT 0")?;
+    add_column_if_missing(conn, "compras", "total_con_iva", "REAL NOT NULL DEFAULT 0")?;
+    add_column_if_missing(conn, "compras", "iva_porcentaje", "REAL NOT NULL DEFAULT 16")?;
+
+    conn.execute(
+        "
+        UPDATE compras
+        SET
+            subtotal_sin_iva = CASE
+                WHEN COALESCE(subtotal_sin_iva, 0) > 0 THEN ROUND(subtotal_sin_iva, 2)
+                ELSE ROUND(COALESCE(total, 0), 2)
+            END,
+            iva_total = CASE
+                WHEN COALESCE(iva_total, 0) > 0 THEN ROUND(iva_total, 2)
+                WHEN COALESCE(total_con_iva, 0) > 0 THEN ROUND(COALESCE(total_con_iva, 0) - COALESCE(subtotal_sin_iva, total, 0), 2)
+                ELSE ROUND(COALESCE(total, 0) * (COALESCE(NULLIF(iva_porcentaje, 0), 16) / 100.0), 2)
+            END,
+            total_con_iva = CASE
+                WHEN COALESCE(total_con_iva, 0) > 0 THEN ROUND(total_con_iva, 2)
+                ELSE ROUND(COALESCE(total, 0) * (1.0 + (COALESCE(NULLIF(iva_porcentaje, 0), 16) / 100.0)), 2)
+            END
+        WHERE COALESCE(subtotal_sin_iva, 0) = 0
+           OR COALESCE(total_con_iva, 0) = 0
+        ",
+        [],
+    )?;
+
+    conn.execute(
+        "
+        UPDATE compras
+        SET total = ROUND(total_con_iva, 2)
+        WHERE COALESCE(total_con_iva, 0) > 0
+          AND ABS(COALESCE(total, 0) - COALESCE(total_con_iva, 0)) > 0.01
+        ",
+        [],
+    )?;
+
+    if table_exists(conn, "pagos_compras")? {
+        conn.execute(
+            "
+            UPDATE pagos_compras
+            SET
+                monto = COALESCE((
+                    SELECT ROUND(c.total, 2)
+                    FROM compras c
+                    WHERE c.id = pagos_compras.compra_id
+                      AND c.condicion_pago = 'CONTADO'
+                      AND c.estado_pago = 'PAGADO'
+                ), monto),
+                sincronizado = 0,
+                updated_at = datetime('now')
+            WHERE COALESCE(eliminado, 0) = 0
+              AND UPPER(COALESCE(metodo_pago, '')) = 'CONTADO'
+              AND (
+                SELECT COUNT(*)
+                FROM pagos_compras pc2
+                WHERE pc2.compra_id = pagos_compras.compra_id
+                  AND COALESCE(pc2.eliminado, 0) = 0
+              ) = 1
+              AND EXISTS (
+                SELECT 1
+                FROM compras c
+                WHERE c.id = pagos_compras.compra_id
+                  AND c.condicion_pago = 'CONTADO'
+                  AND c.estado_pago = 'PAGADO'
+                  AND ABS(COALESCE(pagos_compras.monto, 0) - COALESCE(c.total, 0)) > 0.01
+              )
+            ",
+            [],
+        )?;
     }
 
     Ok(())
@@ -8422,6 +9416,7 @@ fn buscar_productos_por_sucursal_blocking(
         WHERE i.sucursal_id = ?1
           AND p.eliminado = 0
           AND i.eliminado = 0
+          AND COALESCE(p.no_en_catalogo, 0) = 0
           AND (
                 p.codigo_barras = ?2
                 OR p.codigo_proveedor = ?2
@@ -8516,6 +9511,7 @@ fn get_productos_por_sucursal_page_blocking(
             WHERE i.sucursal_id = ?1
               AND p.eliminado = 0
               AND i.eliminado = 0
+              AND COALESCE(p.no_en_catalogo, 0) = 0
             ",
             [&sucursal_id],
             |row| row.get(0),
@@ -8534,6 +9530,7 @@ fn get_productos_por_sucursal_page_blocking(
             WHERE i.sucursal_id = ?1
               AND p.eliminado = 0
               AND i.eliminado = 0
+              AND COALESCE(p.no_en_catalogo, 0) = 0
               AND (
                 p.codigo_barras = ?2
                 OR p.id = ?2
@@ -8622,6 +9619,7 @@ fn get_productos_por_sucursal_page_blocking(
         WHERE i.sucursal_id = ?1
           AND p.eliminado = 0
           AND i.eliminado = 0
+          AND COALESCE(p.no_en_catalogo, 0) = 0
         ORDER BY p.descripcion COLLATE NOCASE
         LIMIT ?2 OFFSET ?3
         "
@@ -8690,6 +9688,7 @@ fn get_productos_por_sucursal_page_blocking(
         WHERE i.sucursal_id = ?1
           AND p.eliminado = 0
           AND i.eliminado = 0
+          AND COALESCE(p.no_en_catalogo, 0) = 0
           AND (
             p.codigo_barras = ?2
             OR p.codigo_proveedor = ?2
@@ -8702,8 +9701,9 @@ fn get_productos_por_sucursal_page_blocking(
             OR m.nombre LIKE ?3 COLLATE NOCASE
             OR c.nombre LIKE ?3 COLLATE NOCASE
             OR u.nombre LIKE ?3 COLLATE NOCASE
-            OR p.descripcion LIKE ?4 COLLATE NOCASE
-          )
+                OR p.descripcion LIKE ?4 COLLATE NOCASE
+                OR p.id = ?2
+              )
         ORDER BY
             CASE
                     WHEN p.codigo_barras = ?2 THEN 0
@@ -8902,8 +9902,6 @@ fn asegurar_producto_venta_diversa_blocking(
     )
     .map_err(|error| map_write_error(error, "producto de venta diversa"))
     .map_err(to_command_error)?;
-    let stock_minimo_default =
-        get_stock_minimo_default(&tx, &sucursal_id).map_err(to_command_error)?;
 
     tx.execute(
         "
@@ -8912,15 +9910,16 @@ fn asegurar_producto_venta_diversa_blocking(
             precio_distribuidor, precio_mayoreo, precio_medio_mayoreo,
             eliminado, sincronizado, updated_at
         ) VALUES (
-            'VENTA-DIVERSA', ?1, 1000000, ?2, 0, 0, 0.0, 0.0, 0.0, 0, 0, datetime('now')
+            'VENTA-DIVERSA', ?1, 1, 0, 0, 0, 0.0, 0.0, 0.0, 0, 0, datetime('now')
         )
         ON CONFLICT(producto_id, sucursal_id) DO UPDATE SET
-            stock = CASE WHEN inventario_sucursal.stock < 100000 THEN 1000000 ELSE inventario_sucursal.stock END,
+            stock = 1,
+            stock_minimo = 0,
             eliminado = 0,
             sincronizado = 0,
             updated_at = datetime('now')
         ",
-        params![&sucursal_id, stock_minimo_default],
+        params![&sucursal_id],
     )
     .map_err(|error| map_write_error(error, "inventario de venta diversa"))
     .map_err(to_command_error)?;
@@ -8947,8 +9946,8 @@ fn asegurar_producto_venta_diversa_blocking(
         sat_clave_prod_serv: "01010101".to_string(),
         sat_clave_unidad: "H87".to_string(),
         sucursal_id,
-        stock: 1000000.0,
-        stock_minimo: stock_minimo_default,
+        stock: 1.0,
+        stock_minimo: 0.0,
         requiere_trazabilidad: false,
         precio_original: None,
         precio_descontado: None,
@@ -9026,7 +10025,7 @@ struct CrearProductoRapidoInput {
     descripcion: String,
     precio_venta: f64,
     stock: f64,
-    proveedor_id: String,
+    proveedor_id: Option<String>,
     costo_sin_iva: Option<f64>,
     categoria_id: Option<String>,
     marca_id: Option<String>,
@@ -9080,8 +10079,24 @@ fn crear_producto_rapido_pos_blocking(pool: DbPool, input: CrearProductoRapidoIn
         generate_uuid_like()
     };
 
-    let proveedor_id = resolve_valid_producto_proveedor_id(&conn, &input.proveedor_id)
-        .map_err(to_command_error)?;
+    let proveedor_id = match &input.proveedor_id {
+        Some(pid) => resolve_valid_producto_proveedor_id(&conn, pid)
+            .map_err(to_command_error)?,
+        None => {
+            if input.id.is_none() {
+                return Err(to_command_error(AppError::Validation(
+                    "Debes seleccionar un proveedor para productos nuevos.".to_string(),
+                )));
+            }
+            conn.query_row(
+                "SELECT COALESCE(proveedor_id, '') FROM productos WHERE id = ?1 AND eliminado = 0",
+                [&producto_id],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(AppError::from)
+            .map_err(to_command_error)?
+        }
+    };
 
     let tx = conn
         .transaction()
@@ -9201,7 +10216,6 @@ fn crear_producto_rapido_pos_blocking(pool: DbPool, input: CrearProductoRapidoIn
                 precio_distribuidor_sin_iva, precio_mayoreo_sin_iva, precio_publico_sin_iva,
                 precio_medio_mayoreo_sin_iva,
                 familia_codigo, familia_descripcion, peso_kg, volumen_cm3,
-                tiene_caducidad, ultima_fecha_ingreso, fecha_caducidad,
                 sincronizado, updated_at, eliminado
             ) VALUES (
                 ?1, ?2, '', ?3, '', ?4,
@@ -9215,7 +10229,6 @@ fn crear_producto_rapido_pos_blocking(pool: DbPool, input: CrearProductoRapidoIn
                 0, 0, ?9, 0,
                 0, 0, 0, 0,
                 '', '', 0, 0,
-                0, NULL, NULL,
                 0, datetime('now'), 0
             )
             ",
@@ -10163,7 +11176,24 @@ async fn importar_catalogo_truper(
     ensure_can_read_sucursal(&actor, &sucursal_id)?;
     let pool = state_db.0.clone();
     run_blocking_task("La importación del catálogo Truper", move || {
-        importar_catalogo_truper_blocking(pool, ruta_catalogo, ruta_catalogo_dun, sucursal_id)
+        importar_catalogo_truper_blocking(pool, ruta_catalogo, ruta_catalogo_dun, sucursal_id, false)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn simular_importacion_catalogo_truper(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    ruta_catalogo: String,
+    ruta_catalogo_dun: Option<String>,
+    sucursal_id: String,
+) -> AppResult<ImportarCatalogoResult> {
+    let actor = require_admin_or_superadmin(&state_sesion)?;
+    ensure_can_read_sucursal(&actor, &sucursal_id)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La simulación de importación del catálogo Truper", move || {
+        importar_catalogo_truper_blocking(pool, ruta_catalogo, ruta_catalogo_dun, sucursal_id, true)
     })
     .await
 }
@@ -10173,6 +11203,7 @@ fn importar_catalogo_truper_blocking(
     ruta_catalogo: String,
     ruta_catalogo_dun: Option<String>,
     sucursal_id: String,
+    dry_run: bool,
 ) -> AppResult<ImportarCatalogoResult> {
     use std::collections::HashMap;
     let inicio = std::time::Instant::now();
@@ -10181,6 +11212,9 @@ fn importar_catalogo_truper_blocking(
         .get()
         .map_err(AppError::from)
         .map_err(to_command_error)?;
+    let iva_porcentaje = get_iva_porcentaje_config(&conn, &sucursal_id)
+        .map_err(to_command_error)?;
+    let iva_factor = 1.0 + iva_rate_from_porcentaje(iva_porcentaje);
 
     let catalogo_content = read_csv_file_to_utf8(&ruta_catalogo)
         .map_err(|e| format!("{e}"))?;
@@ -10235,7 +11269,82 @@ fn importar_catalogo_truper_blocking(
     let truper_provider_id = ensure_import_catalog(&tx, "proveedores", "PROV", "Truper")
         .map_err(|e| format!("No se pudo asegurar el proveedor Truper: {e}"))?;
 
-    let mut prod_stmt = tx.prepare(
+    let detalle_compras_active_filter = if table_has_column(&tx, "detalle_compras", "eliminado")
+        .map_err(to_command_error)?
+    {
+        "AND COALESCE(dc.eliminado, 0) = 0"
+    } else {
+        ""
+    };
+    let detalle_ventas_active_filter = if table_has_column(&tx, "detalle_ventas", "eliminado")
+        .map_err(to_command_error)?
+    {
+        "AND COALESCE(dv.eliminado, 0) = 0"
+    } else {
+        ""
+    };
+    let inventario_active_filter = if table_has_column(&tx, "inventario_sucursal", "eliminado")
+        .map_err(to_command_error)?
+    {
+        "AND COALESCE(i.eliminado, 0) = 0"
+    } else {
+        ""
+    };
+    let costo_seguro_sql = format!(
+        "
+        NOT EXISTS (
+            SELECT 1
+            FROM detalle_compras dc
+            WHERE dc.producto_id = productos.id
+              {detalle_compras_active_filter}
+        )
+        AND NOT EXISTS (
+            SELECT 1
+            FROM detalle_ventas dv
+            WHERE dv.producto_id = productos.id
+              {detalle_ventas_active_filter}
+        )
+        AND NOT EXISTS (
+            SELECT 1
+            FROM inventario_sucursal i
+            WHERE i.producto_id = productos.id
+              {inventario_active_filter}
+              AND (
+                COALESCE(i.stock, 0) > 0
+                OR ABS(COALESCE(i.costo_promedio, 0) - COALESCE(productos.precio_distribuidor_con_iva, 0)) > 0.01
+              )
+        )
+        "
+    );
+    let costo_protegido_check_sql = format!(
+        "
+        SELECT EXISTS (
+            SELECT 1
+            FROM detalle_compras dc
+            WHERE dc.producto_id = ?1
+              {detalle_compras_active_filter}
+        )
+        OR EXISTS (
+            SELECT 1
+            FROM detalle_ventas dv
+            WHERE dv.producto_id = ?1
+              {detalle_ventas_active_filter}
+        )
+        OR EXISTS (
+            SELECT 1
+            FROM inventario_sucursal i
+            INNER JOIN productos p ON p.id = i.producto_id
+            WHERE i.producto_id = ?1
+              {inventario_active_filter}
+              AND (
+                COALESCE(i.stock, 0) > 0
+                OR ABS(COALESCE(i.costo_promedio, 0) - COALESCE(p.precio_distribuidor_con_iva, 0)) > 0.01
+              )
+        )
+        "
+    );
+
+    let mut prod_stmt = tx.prepare(&format!(
         "INSERT INTO productos (
             id, codigo_barras, codigo_proveedor, proveedor_id, clave_producto,
             descripcion, marca_id, categoria_id, unidad_id, precio_costo, costo_promedio,
@@ -10260,8 +11369,8 @@ fn importar_catalogo_truper_blocking(
             marca_id = excluded.marca_id,
             categoria_id = excluded.categoria_id,
             unidad_id = excluded.unidad_id,
-            precio_costo = excluded.precio_costo,
-            costo_promedio = excluded.costo_promedio,
+            precio_costo = CASE WHEN {costo_seguro_sql} THEN excluded.precio_costo ELSE productos.precio_costo END,
+            costo_promedio = CASE WHEN {costo_seguro_sql} THEN excluded.costo_promedio ELSE productos.costo_promedio END,
             precio_venta = excluded.precio_venta,
             margen_mercado = excluded.margen_mercado,
             caja_inner = excluded.caja_inner,
@@ -10284,7 +11393,7 @@ fn importar_catalogo_truper_blocking(
             no_en_catalogo = excluded.no_en_catalogo,
             descripcion_catalogo = excluded.descripcion_catalogo,
             eliminado = 0, sincronizado = 0, updated_at = datetime('now')"
-    ).map_err(AppError::from).map_err(to_command_error)?;
+    )).map_err(AppError::from).map_err(to_command_error)?;
     let mut seen_code_stmt = tx
         .prepare(
             "
@@ -10316,6 +11425,8 @@ fn importar_catalogo_truper_blocking(
     let mut insertados = 0usize;
     let mut actualizados = 0usize;
     let mut reactivados = 0usize;
+    let mut costos_actualizados = 0usize;
+    let mut costos_protegidos = 0usize;
     let mut errores: Vec<String> = Vec::new();
 
     for result in reader.records() {
@@ -10426,12 +11537,22 @@ fn importar_catalogo_truper_blocking(
         let precio_dci = round_money(c_val("precio distribuidor con IVA"));
         let precio_dsi = round_money(c_val("precio distribuidor sin IVA"));
         let precio_pci = c_val("precio público con IVA");
-        let precio_costo_referencia = if precio_dsi > 0.0 {
-            precio_dsi
-        } else if precio_dci > 0.0 {
-            round_money(precio_dci / 1.16)
+        let precio_costo_referencia = if precio_dci > 0.0 {
+            precio_dci
+        } else if precio_dsi > 0.0 {
+            round_money(precio_dsi * iva_factor)
         } else {
             0.0
+        };
+        let costo_protegido = if existing_product_id.is_some() {
+            tx.query_row(&costo_protegido_check_sql, [producto_id.as_str()], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(AppError::from)
+            .map_err(to_command_error)?
+                == 1
+        } else {
+            false
         };
         let mayoreo_apartir_val = 0.0;
         let unidad_compra_val = unidad_name.clone();
@@ -10486,6 +11607,11 @@ fn importar_catalogo_truper_blocking(
                     }
                 } else {
                     insertados += 1;
+                }
+                if costo_protegido {
+                    costos_protegidos += 1;
+                } else {
+                    costos_actualizados += 1;
                 }
             }
             Err(_) => {}
@@ -10583,9 +11709,15 @@ fn importar_catalogo_truper_blocking(
         }
     }
 
-    tx.commit()
-        .map_err(AppError::from)
-        .map_err(to_command_error)?;
+    if dry_run {
+        tx.rollback()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+    } else {
+        tx.commit()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+    }
 
     let duracion_ms = inicio.elapsed().as_millis() as u64;
 
@@ -10595,10 +11727,1734 @@ fn importar_catalogo_truper_blocking(
         actualizados,
         reactivados,
         descontinuados,
+        costos_actualizados,
+        costos_protegidos,
         dun_insertados,
         dun_actualizados,
         errores,
         duracion_ms,
+simulacion: dry_run,
+    })
+}
+
+// ===== Módulo: Actualizar Catálogo Truper (preview + aplicar) =====
+
+struct TruperCatalogoRow {
+    codigo: String,
+    clave: String,
+    descripcion: String,
+    margen_mercado: String,
+    caja: f64,
+    master: f64,
+    precio: f64,
+    unidad_name: String,
+    ean: String,
+    precio_minimo_venta: f64,
+    alta_rotacion: i64,
+    precio_mayoreo_con_iva: f64,
+    precio_distribuidor_con_iva: f64,
+    precio_publico_con_iva: f64,
+    precio_mayoreo_sin_iva: f64,
+    precio_distribuidor_sin_iva: f64,
+    precio_publico_sin_iva: f64,
+    marca_name: String,
+    precio_medio_mayoreo_sin_iva: f64,
+    precio_medio_mayoreo_con_iva: f64,
+    codigo_sat: String,
+    descripcion_sat: String,
+    familia: String,
+    familia_descripcion: String,
+    peso_kg: f64,
+    volumen_cm3: f64,
+}
+
+impl TruperCatalogoRow {
+    fn codigo_agrupacion(&self) -> String {
+        let clave = self.clave.trim().to_uppercase();
+        if clave.is_empty() {
+            self.codigo.trim().to_uppercase()
+        } else {
+            clave
+        }
+    }
+
+    fn codigo_visible(&self) -> String {
+        let clave = self.clave.trim();
+        if clave.is_empty() {
+            self.codigo.trim().to_string()
+        } else {
+            clave.to_string()
+        }
+    }
+}
+
+struct ProductoTruperActual {
+    id: String,
+    codigo_barras: String,
+    codigo_proveedor: String,
+    clave_producto: String,
+    descripcion: String,
+    precio_base: f64,
+    precio_minimo_venta: f64,
+    precio_distribuidor_con_iva: f64,
+    precio_mayoreo_con_iva: f64,
+    precio_publico_con_iva: f64,
+    precio_medio_mayoreo_con_iva: f64,
+    precio_distribuidor_sin_iva: f64,
+    precio_mayoreo_sin_iva: f64,
+    precio_publico_sin_iva: f64,
+    precio_medio_mayoreo_sin_iva: f64,
+    no_en_catalogo: i64,
+}
+
+struct CatalogoTruperActual {
+    productos: HashMap<String, ProductoTruperActual>,
+    por_ean: HashMap<String, Vec<String>>,
+    por_codigo: HashMap<String, Vec<String>>,
+    por_clave: HashMap<String, Vec<String>>,
+}
+
+struct ResolucionTruper {
+    producto_id: Option<String>,
+    ambigua: bool,
+    id_propuesto: String,
+}
+
+struct AmbiguedadesTruper {
+    grupos_ambiguos: HashSet<String>,
+    eans_ambiguos: HashSet<String>,
+    detalle: HashMap<String, TruperAmbiguidad>,
+    omitidas: usize,
+}
+
+impl AmbiguedadesTruper {
+    fn es_ambigua(&self, row: &TruperCatalogoRow, resolucion: &ResolucionTruper) -> bool {
+        let codigo_key = row.codigo_agrupacion();
+        let ean = row.ean.trim();
+        let ean_ambigua = !ean.is_empty() && self.eans_ambiguos.contains(&ean.to_uppercase());
+        self.grupos_ambiguos.contains(&codigo_key) || ean_ambigua || resolucion.ambigua
+    }
+}
+
+fn parsear_catalogo_truper_rows(ruta: &str) -> AppResult<(Vec<TruperCatalogoRow>, Vec<String>)> {
+    use std::collections::HashMap;
+    let catalogo_content = read_csv_file_to_utf8(ruta).map_err(|e| format!("{e}"))?;
+    let mut reader = csv::ReaderBuilder::new()
+        .flexible(true)
+        .delimiter(b',')
+        .from_reader(catalogo_content.as_bytes());
+    let headers: Vec<String> = reader
+        .headers()
+        .map_err(|e| format!("No se pudieron leer encabezados: {e}"))?
+        .iter()
+        .map(|h| h.trim().to_string())
+        .collect();
+    let col: HashMap<String, usize> = headers.iter().enumerate().map(|(i, h)| (h.clone(), i)).collect();
+    for required in &["código", "descripción"] {
+        if !col.contains_key(*required) {
+            return Err(format!(
+                "Columna requerida '{}' no encontrada en catalogo.csv. Encabezados: {:?}",
+                required, headers
+            ));
+        }
+    }
+    let mut rows: Vec<TruperCatalogoRow> = Vec::new();
+    let mut errores: Vec<String> = Vec::new();
+    for result in reader.records() {
+        let record = match result {
+            Ok(r) => r,
+            Err(e) => {
+                errores.push(format!("Fila {}: error de lectura: {e}", rows.len() + 2));
+                continue;
+            }
+        };
+        let codigo = csv_value(&record, &col, "código");
+        if codigo.is_empty() {
+            errores.push(format!("Fila {}: código vacío", rows.len() + 2));
+            continue;
+        }
+        let descripcion = csv_value(&record, &col, "descripción");
+        if descripcion.is_empty() {
+            errores.push(format!("Fila {} ({}): descripción vacía", rows.len() + 2, codigo));
+            continue;
+        }
+        let c_val = |field: &str| -> f64 {
+            col.get(field)
+                .and_then(|&i| record.get(i))
+                .and_then(|v| {
+                    let t = v.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        crate::money::parse_money_text(t)
+                    }
+                })
+                .unwrap_or(0.0)
+        };
+        let s_val = |field: &str| -> String {
+            col.get(field)
+                .and_then(|&i| record.get(i))
+                .map(|v| v.trim().to_string())
+                .unwrap_or_default()
+        };
+        let i_val = |field: &str| -> i64 {
+            s_val(field).parse::<i64>().unwrap_or(0)
+        };
+        rows.push(TruperCatalogoRow {
+            codigo,
+            clave: s_val("clave"),
+            descripcion,
+            margen_mercado: s_val("margen de mercado"),
+            caja: c_val("caja"),
+            master: c_val("master"),
+            precio: c_val("precio"),
+            unidad_name: s_val("unidad"),
+            ean: s_val("ean"),
+            precio_minimo_venta: c_val("precio mínimo de venta"),
+            alta_rotacion: i_val("alta rotación"),
+            precio_mayoreo_con_iva: c_val("precio mayoreo con IVA"),
+            precio_distribuidor_con_iva: c_val("precio distribuidor con IVA"),
+            precio_publico_con_iva: c_val("precio público con IVA"),
+            precio_mayoreo_sin_iva: c_val("precio mayoreo sin IVA"),
+            precio_distribuidor_sin_iva: c_val("precio distribuidor sin IVA"),
+            precio_publico_sin_iva: c_val("precio público sin IVA"),
+            marca_name: s_val("Marca"),
+            precio_medio_mayoreo_sin_iva: c_val("Precio Medio Mayoreo sin IVA"),
+            precio_medio_mayoreo_con_iva: c_val("Precio Medio Mayoreo con IVA"),
+            codigo_sat: s_val("Codigo SAT"),
+            descripcion_sat: s_val("Descripcion SAT"),
+            familia: s_val("Familia"),
+            familia_descripcion: s_val("Descripción Familia"),
+            peso_kg: c_val("Peso[Kg]"),
+            volumen_cm3: c_val("Volumen[cm3]"),
+        });
+    }
+    Ok((rows, errores))
+}
+
+fn cargar_productos_truper_actuales(
+    tx: &Connection,
+    truper_provider_id: &str,
+) -> AppResult<CatalogoTruperActual> {
+    let mut stmt = tx
+        .prepare(
+            "SELECT id, codigo_barras, codigo_proveedor, clave_producto, descripcion, precio_base, precio_minimo_venta,
+                    precio_distribuidor_con_iva, precio_mayoreo_con_iva, precio_publico_con_iva, precio_medio_mayoreo_con_iva,
+                    precio_distribuidor_sin_iva, precio_mayoreo_sin_iva, precio_publico_sin_iva, precio_medio_mayoreo_sin_iva,
+                    COALESCE(no_en_catalogo, 0)
+             FROM productos
+             WHERE proveedor_id = ?1 AND COALESCE(eliminado, 0) = 0",
+        )
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let rows = stmt
+        .query_map([truper_provider_id], |row| {
+            Ok(ProductoTruperActual {
+                id: row.get(0)?,
+                codigo_barras: row
+                    .get::<_, Option<String>>(1)?
+                    .unwrap_or_default()
+                    .trim()
+                    .to_uppercase(),
+                codigo_proveedor: row
+                    .get::<_, Option<String>>(2)?
+                    .unwrap_or_default()
+                    .trim()
+                    .to_uppercase(),
+                clave_producto: row
+                    .get::<_, Option<String>>(3)?
+                    .unwrap_or_default()
+                    .trim()
+                    .to_uppercase(),
+                descripcion: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                precio_base: row.get(5)?,
+                precio_minimo_venta: row.get(6)?,
+                precio_distribuidor_con_iva: row.get(7)?,
+                precio_mayoreo_con_iva: row.get(8)?,
+                precio_publico_con_iva: row.get(9)?,
+                precio_medio_mayoreo_con_iva: row.get(10)?,
+                precio_distribuidor_sin_iva: row.get(11)?,
+                precio_mayoreo_sin_iva: row.get(12)?,
+                precio_publico_sin_iva: row.get(13)?,
+                precio_medio_mayoreo_sin_iva: row.get(14)?,
+                no_en_catalogo: row.get(15)?,
+            })
+        })
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let mut productos: HashMap<String, ProductoTruperActual> = HashMap::new();
+    let mut por_ean: HashMap<String, Vec<String>> = HashMap::new();
+    let mut por_codigo: HashMap<String, Vec<String>> = HashMap::new();
+    let mut por_clave: HashMap<String, Vec<String>> = HashMap::new();
+    for row in rows {
+        let p = row.map_err(AppError::from).map_err(to_command_error)?;
+        if !p.codigo_barras.is_empty() {
+            por_ean.entry(p.codigo_barras.clone()).or_default().push(p.id.clone());
+        }
+        if !p.codigo_proveedor.is_empty() {
+            por_codigo.entry(p.codigo_proveedor.clone()).or_default().push(p.id.clone());
+        }
+        if !p.clave_producto.is_empty() {
+            por_clave.entry(p.clave_producto.clone()).or_default().push(p.id.clone());
+        }
+        productos.insert(p.id.clone(), p);
+    }
+    Ok(CatalogoTruperActual {
+        productos,
+        por_ean,
+        por_codigo,
+        por_clave,
+    })
+}
+
+fn cargar_costos_protegidos_general(
+    tx: &Connection,
+    truper_provider_id: &str,
+) -> AppResult<HashSet<String>> {
+    let detalle_compras_active_filter = if table_has_column(tx, "detalle_compras", "eliminado")
+        .map_err(to_command_error)?
+    {
+        "AND COALESCE(dc.eliminado, 0) = 0"
+    } else {
+        ""
+    };
+    let detalle_ventas_active_filter = if table_has_column(tx, "detalle_ventas", "eliminado")
+        .map_err(to_command_error)?
+    {
+        "AND COALESCE(dv.eliminado, 0) = 0"
+    } else {
+        ""
+    };
+    let inventario_active_filter = if table_has_column(tx, "inventario_sucursal", "eliminado")
+        .map_err(to_command_error)?
+    {
+        "AND COALESCE(i.eliminado, 0) = 0"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "
+        SELECT DISTINCT p.id FROM productos p
+        WHERE p.proveedor_id = ?1 AND COALESCE(p.eliminado, 0) = 0
+          AND (
+            EXISTS (
+                SELECT 1 FROM detalle_compras dc
+                WHERE dc.producto_id = p.id {detalle_compras_active_filter}
+            )
+            OR EXISTS (
+                SELECT 1 FROM detalle_ventas dv
+                WHERE dv.producto_id = p.id {detalle_ventas_active_filter}
+            )
+            OR EXISTS (
+                SELECT 1 FROM inventario_sucursal i
+                INNER JOIN productos p2 ON p2.id = i.producto_id
+                WHERE i.producto_id = p.id {inventario_active_filter}
+                  AND (
+                    COALESCE(i.stock, 0) > 0
+                    OR ABS(COALESCE(i.costo_promedio, 0) - COALESCE(p2.precio_distribuidor_con_iva, 0)) > 0.01
+                  )
+            )
+          )
+        "
+    );
+    let mut stmt = tx
+        .prepare(&sql)
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let rows = stmt
+        .query_map([truper_provider_id], |row| row.get::<_, String>(0))
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let mut result: HashSet<String> = HashSet::new();
+    for row in rows {
+        result.insert(row.map_err(AppError::from).map_err(to_command_error)?);
+    }
+    Ok(result)
+}
+
+fn crear_temp_codigos_importados(tx: &Transaction<'_>, rows: &[TruperCatalogoRow]) -> AppResult<()> {
+    tx.execute(
+        "CREATE TEMP TABLE IF NOT EXISTS tmp_truper_codigos_importados (
+            codigo TEXT PRIMARY KEY
+        )",
+        [],
+    )
+    .map_err(AppError::from)
+    .map_err(to_command_error)?;
+    tx.execute("DELETE FROM tmp_truper_codigos_importados", [])
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let mut stmt = tx
+        .prepare(
+            "
+            INSERT INTO tmp_truper_codigos_importados (codigo)
+            VALUES (UPPER(TRIM(?1)))
+            ON CONFLICT(codigo) DO NOTHING
+            ",
+        )
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    for row in rows {
+        stmt.execute([row.codigo.as_str()])
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+    }
+    Ok(())
+}
+
+fn crear_temp_costos_protegidos(tx: &Transaction<'_>, truper_provider_id: &str) -> AppResult<()> {
+    let detalle_compras_active_filter = if table_has_column(tx, "detalle_compras", "eliminado")
+        .map_err(to_command_error)?
+    {
+        "AND COALESCE(dc.eliminado, 0) = 0"
+    } else {
+        ""
+    };
+    let detalle_ventas_active_filter = if table_has_column(tx, "detalle_ventas", "eliminado")
+        .map_err(to_command_error)?
+    {
+        "AND COALESCE(dv.eliminado, 0) = 0"
+    } else {
+        ""
+    };
+    tx.execute(
+        "CREATE TEMP TABLE IF NOT EXISTS tmp_truper_costos_protegidos (
+            producto_id TEXT PRIMARY KEY
+        )",
+        [],
+    )
+    .map_err(AppError::from)
+    .map_err(to_command_error)?;
+    tx.execute("DELETE FROM tmp_truper_costos_protegidos", [])
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let sql = format!(
+        "
+        INSERT INTO tmp_truper_costos_protegidos (producto_id)
+        SELECT DISTINCT p.id FROM productos p
+        WHERE p.proveedor_id = ?1 AND COALESCE(p.eliminado, 0) = 0
+          AND (
+            EXISTS (
+                SELECT 1 FROM detalle_compras dc
+                WHERE dc.producto_id = p.id {detalle_compras_active_filter}
+            )
+            OR EXISTS (
+                SELECT 1 FROM detalle_ventas dv
+                WHERE dv.producto_id = p.id {detalle_ventas_active_filter}
+            )
+          )
+        "
+    );
+    tx.execute(&sql, [truper_provider_id])
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    Ok(())
+}
+
+fn resolver_fila_truper(row: &TruperCatalogoRow, actual: &CatalogoTruperActual) -> ResolucionTruper {
+    let ean = row.ean.trim();
+    let ean_key = ean.to_uppercase();
+    if !ean.is_empty() {
+        if let Some(ids) = actual.por_ean.get(&ean_key) {
+            if ids.len() == 1 {
+                return ResolucionTruper {
+                    producto_id: Some(ids[0].clone()),
+                    ambigua: false,
+                    id_propuesto: String::new(),
+                };
+            }
+            return ResolucionTruper {
+                producto_id: None,
+                ambigua: true,
+                id_propuesto: String::new(),
+            };
+        }
+    }
+    let codigo_key = row.codigo.trim().to_uppercase();
+    if let Some(ids) = actual.por_codigo.get(&codigo_key) {
+        if ids.len() == 1 {
+            return ResolucionTruper {
+                producto_id: Some(ids[0].clone()),
+                ambigua: false,
+                id_propuesto: String::new(),
+            };
+        }
+        if !ean.is_empty() {
+            if let Some(id) = ids.iter().find(|id| {
+                actual
+                    .productos
+                    .get(*id)
+                    .map(|p| p.codigo_barras == ean_key)
+                    .unwrap_or(false)
+            }) {
+                return ResolucionTruper {
+                    producto_id: Some(id.clone()),
+                    ambigua: false,
+                    id_propuesto: String::new(),
+                };
+            }
+        }
+        return ResolucionTruper {
+            producto_id: None,
+            ambigua: true,
+            id_propuesto: String::new(),
+        };
+    }
+    let id_propuesto = if ean.is_empty() {
+        catalog_id("CSV-PROD", &row.codigo)
+    } else {
+        catalog_id("CSV-PROD", ean)
+    };
+    ResolucionTruper {
+        producto_id: None,
+        ambigua: false,
+        id_propuesto,
+    }
+}
+
+fn fila_truper_con_cambio(row: &TruperCatalogoRow, actual: &ProductoTruperActual) -> bool {
+    let diff = |a: f64, b: f64| (round_money(a) - round_money(b)).abs() > 0.01;
+    row.descripcion != actual.descripcion
+        || diff(row.precio_distribuidor_con_iva, actual.precio_distribuidor_con_iva)
+        || diff(row.precio_mayoreo_con_iva, actual.precio_mayoreo_con_iva)
+        || diff(row.precio_publico_con_iva, actual.precio_publico_con_iva)
+        || diff(row.precio_medio_mayoreo_con_iva, actual.precio_medio_mayoreo_con_iva)
+        || diff(row.precio_distribuidor_sin_iva, actual.precio_distribuidor_sin_iva)
+        || diff(row.precio_mayoreo_sin_iva, actual.precio_mayoreo_sin_iva)
+        || diff(row.precio_publico_sin_iva, actual.precio_publico_sin_iva)
+        || diff(row.precio_medio_mayoreo_sin_iva, actual.precio_medio_mayoreo_sin_iva)
+        || diff(row.precio, actual.precio_base)
+        || diff(row.precio_minimo_venta, actual.precio_minimo_venta)
+}
+
+fn analizar_ambiguedades_truper(
+    rows: &[TruperCatalogoRow],
+    actual: &CatalogoTruperActual,
+) -> AmbiguedadesTruper {
+    let mut filas_por_codigo: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut filas_por_ean: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, row) in rows.iter().enumerate() {
+        let codigo_key = row.codigo_agrupacion();
+        filas_por_codigo.entry(codigo_key).or_default().push(i);
+        let ean = row.ean.trim();
+        if !ean.is_empty() {
+            filas_por_ean.entry(ean.to_uppercase()).or_default().push(i);
+        }
+    }
+    let mut grupos_ambiguos: HashSet<String> = HashSet::new();
+    for (codigo_key, indices) in filas_por_codigo.iter() {
+        let mut eans: HashSet<String> = HashSet::new();
+        for &i in indices {
+            let e = rows[i].ean.trim();
+            if !e.is_empty() {
+                eans.insert(e.to_uppercase());
+            }
+        }
+        if eans.len() >= 2 {
+            grupos_ambiguos.insert(codigo_key.clone());
+        }
+    }
+    let mut eans_ambiguos: HashSet<String> = HashSet::new();
+    for (ean_key, indices) in filas_por_ean.iter() {
+        if indices.len() >= 2 {
+            eans_ambiguos.insert(ean_key.clone());
+        }
+    }
+    let mut detalle: HashMap<String, TruperAmbiguidad> = HashMap::new();
+    let mut omitidas = 0usize;
+    for row in rows.iter() {
+        let codigo_key = row.codigo_agrupacion();
+        let codigo_visible = row.codigo_visible();
+        let ean = row.ean.trim();
+        let ean_key = ean.to_uppercase();
+        let resolucion = resolver_fila_truper(row, actual);
+        let grupo_ambigua = grupos_ambiguos.contains(&codigo_key);
+        let ean_ambigua = !ean.is_empty() && eans_ambiguos.contains(&ean_key);
+        if !grupo_ambigua && !ean_ambigua && !resolucion.ambigua {
+            continue;
+        }
+        omitidas += 1;
+        let fila_detalle = TruperAmbiguidadFila {
+            codigo: codigo_visible.clone(),
+            descripcion: row.descripcion.clone(),
+            ean: row.ean.clone(),
+        };
+        if grupo_ambigua || resolucion.ambigua {
+            let key = format!("COD|{codigo_key}");
+            let entry = detalle.entry(key).or_insert_with(|| TruperAmbiguidad {
+                codigo: codigo_visible,
+                filas: Vec::new(),
+                conflictos_existentes: actual
+                    .por_clave
+                    .get(&codigo_key)
+                    .or_else(|| actual.por_codigo.get(&codigo_key))
+                    .map(|ids| {
+                        ids.iter()
+                            .filter_map(|id| actual.productos.get(id))
+                            .map(|p| TruperConflictoExistente {
+                                producto_id: p.id.clone(),
+                                ean: p.codigo_barras.clone(),
+                                descripcion: p.descripcion.clone(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            });
+            entry.filas.push(fila_detalle);
+        } else {
+            let key = format!("EAN|{ean_key}");
+            let entry = detalle.entry(key).or_insert_with(|| TruperAmbiguidad {
+                codigo: codigo_visible,
+                filas: Vec::new(),
+                conflictos_existentes: actual
+                    .por_ean
+                    .get(&ean_key)
+                    .map(|ids| {
+                        ids.iter()
+                            .filter_map(|id| actual.productos.get(id))
+                            .map(|p| TruperConflictoExistente {
+                                producto_id: p.id.clone(),
+                                ean: p.codigo_barras.clone(),
+                                descripcion: p.descripcion.clone(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            });
+            entry.filas.push(fila_detalle);
+        }
+    }
+    AmbiguedadesTruper {
+        grupos_ambiguos,
+        eans_ambiguos,
+        detalle,
+        omitidas,
+    }
+}
+
+fn consultar_impacto_sucursal_truper(
+    tx: &Connection,
+    sucursal_id: &str,
+    forzar: i64,
+    upd_prices: i64,
+) -> AppResult<(usize, usize, usize, usize, f64)> {
+    let sql = format!(
+        "
+        SELECT
+          COALESCE(SUM(CASE WHEN (costo_diff) OR (precio_diff AND {{upd}} = 1) THEN 1 ELSE 0 END), 0),
+          COALESCE(SUM(CASE WHEN (costo_diff) AND ({{forzar}} = 1 OR NOT (protegido)) THEN 1 ELSE 0 END), 0),
+          COALESCE(SUM(CASE WHEN (costo_diff) AND ({{forzar}} = 0) AND (protegido) THEN 1 ELSE 0 END), 0),
+          COALESCE(SUM(CASE WHEN (precio_diff) AND {{upd}} = 1 THEN 1 ELSE 0 END), 0),
+          COALESCE(SUM(CASE WHEN (costo_diff) THEN (COALESCE(p.precio_distribuidor_con_iva, 0) - COALESCE(i.costo_promedio, 0)) * COALESCE(i.stock, 0) ELSE 0 END), 0)
+        FROM inventario_sucursal i
+        INNER JOIN productos p ON p.id = i.producto_id
+        INNER JOIN proveedores pr ON pr.id = p.proveedor_id
+        INNER JOIN sucursales s ON s.id = i.sucursal_id
+        WHERE i.sucursal_id = ?1
+          AND COALESCE(i.eliminado, 0) = 0
+          AND COALESCE(p.eliminado, 0) = 0
+          AND COALESCE(pr.eliminado, 0) = 0
+          AND COALESCE(s.eliminado, 0) = 0
+          AND UPPER(COALESCE(pr.nombre, '')) LIKE '%TRUPER%'
+          AND COALESCE(p.precio_distribuidor_con_iva, 0) > 0
+        "
+    )
+    .replace(
+        "costo_diff",
+        "ABS(COALESCE(i.costo_promedio, 0) - COALESCE(p.precio_distribuidor_con_iva, 0)) > 0.01",
+    )
+    .replace(
+        "precio_diff",
+        "(ABS(COALESCE(i.precio_venta, 0) - COALESCE(p.precio_publico_con_iva, 0)) > 0.01 OR ABS(COALESCE(i.precio_distribuidor, 0) - COALESCE(p.precio_distribuidor_con_iva, 0)) > 0.01 OR ABS(COALESCE(i.precio_mayoreo, 0) - COALESCE(p.precio_mayoreo_con_iva, 0)) > 0.01 OR ABS(COALESCE(i.precio_medio_mayoreo, 0) - COALESCE(p.precio_medio_mayoreo_con_iva, 0)) > 0.01)",
+    )
+    .replace(
+        "protegido",
+        "EXISTS (SELECT 1 FROM tmp_truper_costos_protegidos tp WHERE tp.producto_id = i.producto_id)",
+    )
+    .replace("{upd}", &upd_prices.to_string())
+    .replace("{forzar}", &forzar.to_string());
+    let row = tx
+        .query_row(&sql, [sucursal_id], |row| {
+            Ok((
+                row.get::<_, f64>(0)?,
+                row.get::<_, f64>(1)?,
+                row.get::<_, f64>(2)?,
+                row.get::<_, f64>(3)?,
+                row.get::<_, f64>(4)?,
+            ))
+        })
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    Ok((
+        row.0 as usize,
+        row.1 as usize,
+        row.2 as usize,
+        row.3 as usize,
+        round_money(row.4),
+    ))
+}
+
+fn aplicar_sucursal_truper(
+    tx: &Transaction<'_>,
+    actor: &Usuario,
+    sucursal_id: &str,
+    nombre: &str,
+    forzar: bool,
+    upd_prices: bool,
+) -> AppResult<SucursalAplicacionTruper> {
+    let forzar_i = if forzar { 1 } else { 0 };
+    let upd_i = if upd_prices { 1 } else { 0 };
+    let (filas, _costo_act, costo_prot, precios, impacto) =
+        consultar_impacto_sucursal_truper(tx, sucursal_id, forzar_i, upd_i)?;
+    let sql = format!(
+        "
+        UPDATE inventario_sucursal
+        SET
+          costo_promedio = CASE
+            WHEN ({{forzar}} = 1 OR NOT (protegido))
+              THEN (SELECT COALESCE(p.precio_distribuidor_con_iva, 0) FROM productos p WHERE p.id = inventario_sucursal.producto_id)
+            ELSE costo_promedio
+          END,
+          precio_venta = CASE WHEN {{upd}} = 1 THEN (SELECT COALESCE(p.precio_publico_con_iva, 0) FROM productos p WHERE p.id = inventario_sucursal.producto_id) ELSE precio_venta END,
+          precio_distribuidor = CASE WHEN {{upd}} = 1 THEN (SELECT COALESCE(p.precio_distribuidor_con_iva, 0) FROM productos p WHERE p.id = inventario_sucursal.producto_id) ELSE precio_distribuidor END,
+          precio_mayoreo = CASE WHEN {{upd}} = 1 THEN (SELECT COALESCE(p.precio_mayoreo_con_iva, 0) FROM productos p WHERE p.id = inventario_sucursal.producto_id) ELSE precio_mayoreo END,
+          precio_medio_mayoreo = CASE WHEN {{upd}} = 1 THEN (SELECT COALESCE(p.precio_medio_mayoreo_con_iva, 0) FROM productos p WHERE p.id = inventario_sucursal.producto_id) ELSE precio_medio_mayoreo END,
+          sincronizado = 0,
+          updated_at = datetime('now')
+        WHERE inventario_sucursal.sucursal_id = ?1
+          AND COALESCE(inventario_sucursal.eliminado, 0) = 0
+          AND inventario_sucursal.producto_id IN (
+            SELECT p.id FROM productos p
+            INNER JOIN proveedores pr ON pr.id = p.proveedor_id
+            INNER JOIN sucursales s ON s.id = inventario_sucursal.sucursal_id
+            WHERE p.id = inventario_sucursal.producto_id
+              AND COALESCE(p.eliminado, 0) = 0
+              AND COALESCE(pr.eliminado, 0) = 0
+              AND COALESCE(s.eliminado, 0) = 0
+              AND UPPER(COALESCE(pr.nombre, '')) LIKE '%TRUPER%'
+              AND COALESCE(p.precio_distribuidor_con_iva, 0) > 0
+              AND ((costo_diff) OR ((precio_diff) AND {{upd}} = 1))
+          )
+        "
+    )
+    .replace(
+        "costo_diff",
+        "ABS(COALESCE(inventario_sucursal.costo_promedio, 0) - COALESCE(p.precio_distribuidor_con_iva, 0)) > 0.01",
+    )
+    .replace(
+        "precio_diff",
+        "(ABS(COALESCE(inventario_sucursal.precio_venta, 0) - COALESCE(p.precio_publico_con_iva, 0)) > 0.01 OR ABS(COALESCE(inventario_sucursal.precio_distribuidor, 0) - COALESCE(p.precio_distribuidor_con_iva, 0)) > 0.01 OR ABS(COALESCE(inventario_sucursal.precio_mayoreo, 0) - COALESCE(p.precio_mayoreo_con_iva, 0)) > 0.01 OR ABS(COALESCE(inventario_sucursal.precio_medio_mayoreo, 0) - COALESCE(p.precio_medio_mayoreo_con_iva, 0)) > 0.01)",
+    )
+    .replace(
+        "protegido",
+        "EXISTS (SELECT 1 FROM tmp_truper_costos_protegidos tp WHERE tp.producto_id = inventario_sucursal.producto_id)",
+    )
+    .replace("{upd}", &upd_i.to_string())
+    .replace("{forzar}", &forzar_i.to_string());
+    tx.execute(&sql, [sucursal_id])
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+
+    let metadata = serde_json::json!({
+        "sucursal_id": sucursal_id,
+        "filas_actualizadas": filas,
+        "costo_protegidas": costo_prot,
+        "precios_actualizados": precios,
+        "impacto_valuacion": impacto,
+        "forzar_costos": forzar,
+        "actualizar_precios_venta": upd_prices,
+        "origen": "MODULO_CATALOGO_TRUPER"
+    });
+    audit::record(
+        tx,
+        "INVENTARIO_COSTO",
+        sucursal_id,
+        "ACTUALIZAR_CATALOGO_TRUPER_SUCURSAL",
+        &format!(
+            "Actualización de catálogo Truper en sucursal '{nombre}': {filas} filas actualizadas, {costo_prot} costos protegidos por historial, {precios} precios de venta actualizados."
+        ),
+        &actor.id,
+        Some(sucursal_id),
+        &metadata.to_string(),
+    )
+    .map_err(to_command_error)?;
+
+    Ok(SucursalAplicacionTruper {
+        sucursal_id: sucursal_id.to_string(),
+        nombre: nombre.to_string(),
+        filas_actualizadas: filas,
+        costo_protegidas: costo_prot,
+        precios_actualizados: precios,
+        impacto_valuacion: impacto,
+    })
+}
+
+fn importar_dun_truper(
+    tx: &Transaction<'_>,
+    ruta_catalogo_dun: Option<&str>,
+) -> AppResult<(usize, usize)> {
+    use std::collections::HashMap;
+    let Some(dun_path) = ruta_catalogo_dun else {
+        return Ok((0, 0));
+    };
+    if dun_path.trim().is_empty() {
+        return Ok((0, 0));
+    }
+    let dun_content = read_csv_file_to_utf8(dun_path).map_err(|e| format!("{e}"))?;
+    let mut dun_reader = csv::ReaderBuilder::new()
+        .flexible(true)
+        .delimiter(b',')
+        .from_reader(dun_content.as_bytes());
+    let dun_headers: Vec<String> = dun_reader
+        .headers()
+        .map_err(|e| format!("Error leyendo encabezados catalogoDun.csv: {e}"))?
+        .iter()
+        .map(|h| h.trim().to_string())
+        .collect();
+    let dun_cols: HashMap<String, usize> = dun_headers.iter().enumerate().map(|(i, h)| (h.clone(), i)).collect();
+    let mut dun_insertados = 0usize;
+    let mut dun_actualizados = 0usize;
+    if dun_cols.contains_key("codigo") || dun_cols.contains_key("Código") {
+        let mut dun_stmt = tx
+            .prepare(
+                "INSERT INTO catalogo_dun (codigo, dun14_inner, dun14_master,
+                    sincronizado, updated_at, eliminado
+                ) VALUES (?1, ?2, ?3, 0, datetime('now'), 0)
+                ON CONFLICT(codigo) DO UPDATE SET
+                    dun14_inner = excluded.dun14_inner,
+                    dun14_master = excluded.dun14_master,
+                    eliminado = 0, sincronizado = 0, updated_at = datetime('now')",
+            )
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        let mut check_stmt = tx
+            .prepare("SELECT 1 FROM catalogo_dun WHERE codigo = ?1")
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        for result in dun_reader.records() {
+            let record = match result {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+            let codigo = csv_value(&record, &dun_cols, "codigo");
+            let (code, inner, master) = if codigo.is_empty() {
+                let codigo_alt = csv_value(&record, &dun_cols, "Código");
+                if codigo_alt.is_empty() {
+                    continue;
+                }
+                (
+                    codigo_alt,
+                    csv_value(&record, &dun_cols, "DUN-14 Inner"),
+                    csv_value(&record, &dun_cols, "DUN-14 Master"),
+                )
+            } else {
+                (
+                    codigo,
+                    csv_value(&record, &dun_cols, "DUN-14 Inner"),
+                    csv_value(&record, &dun_cols, "DUN-14 Master"),
+                )
+            };
+            let exists = check_stmt.query_row(params![&code], |_| Ok(())).is_ok();
+            if let Err(e) = dun_stmt.execute(params![&code, inner, master]) {
+                println!("[sync-worker] error guardando DUN: {e}");
+            }
+            if exists {
+                dun_actualizados += 1;
+            } else {
+                dun_insertados += 1;
+            }
+        }
+    }
+    Ok((dun_insertados, dun_actualizados))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn aplicar_catalogo_general_truper(
+    tx: &Transaction<'_>,
+    rows: &[TruperCatalogoRow],
+    actual: &CatalogoTruperActual,
+    protegidos_general: &HashSet<String>,
+    truper_provider_id: &str,
+    iva_factor: f64,
+    forzar_costos: bool,
+    ambiguedades_info: &AmbiguedadesTruper,
+    errores: &mut Vec<String>,
+) -> AppResult<(usize, usize, usize, usize, usize)> {
+    let detalle_compras_active_filter = if table_has_column(tx, "detalle_compras", "eliminado")
+        .map_err(to_command_error)?
+    {
+        "AND COALESCE(dc.eliminado, 0) = 0"
+    } else {
+        ""
+    };
+    let detalle_ventas_active_filter = if table_has_column(tx, "detalle_ventas", "eliminado")
+        .map_err(to_command_error)?
+    {
+        "AND COALESCE(dv.eliminado, 0) = 0"
+    } else {
+        ""
+    };
+    let inventario_active_filter = if table_has_column(tx, "inventario_sucursal", "eliminado")
+        .map_err(to_command_error)?
+    {
+        "AND COALESCE(i.eliminado, 0) = 0"
+    } else {
+        ""
+    };
+    let costo_seguro_sql = format!(
+        "
+        NOT EXISTS (
+            SELECT 1 FROM detalle_compras dc
+            WHERE dc.producto_id = productos.id {detalle_compras_active_filter}
+        )
+        AND NOT EXISTS (
+            SELECT 1 FROM detalle_ventas dv
+            WHERE dv.producto_id = productos.id {detalle_ventas_active_filter}
+        )
+        AND NOT EXISTS (
+            SELECT 1 FROM inventario_sucursal i
+            WHERE i.producto_id = productos.id {inventario_active_filter}
+              AND (
+                COALESCE(i.stock, 0) > 0
+                OR ABS(COALESCE(i.costo_promedio, 0) - COALESCE(productos.precio_distribuidor_con_iva, 0)) > 0.01
+              )
+        )
+        "
+    );
+    let precio_costo_update = if forzar_costos {
+        "excluded.precio_costo".to_string()
+    } else {
+        format!("CASE WHEN {costo_seguro_sql} THEN excluded.precio_costo ELSE productos.precio_costo END")
+    };
+    let costo_promedio_update = if forzar_costos {
+        "excluded.costo_promedio".to_string()
+    } else {
+        format!("CASE WHEN {costo_seguro_sql} THEN excluded.costo_promedio ELSE productos.costo_promedio END")
+    };
+    let prod_sql = format!(
+        "INSERT INTO productos (
+            id, codigo_barras, codigo_proveedor, proveedor_id, clave_producto,
+            descripcion, marca_id, categoria_id, unidad_id, precio_costo, costo_promedio,
+            precio_venta, mayoreo_apartir,
+            unidad_compra, unidad_venta, factor_conversion,
+            margen_mercado, caja_inner, caja_master, precio_base, precio_minimo_venta, es_alta_rotacion,
+            precio_distribuidor_con_iva, precio_mayoreo_con_iva, precio_publico_con_iva, precio_medio_mayoreo_con_iva,
+            precio_distribuidor_sin_iva, precio_mayoreo_sin_iva, precio_publico_sin_iva, precio_medio_mayoreo_sin_iva,
+            familia_codigo, familia_descripcion, peso_kg, volumen_cm3,
+            sat_clave_prod_serv, sat_clave_unidad, no_en_catalogo,
+            requiere_trazabilidad, descripcion_catalogo, sincronizado, updated_at, eliminado
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
+            ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29,
+            ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, 0, ?38, 0, datetime('now'), 0
+        ) ON CONFLICT(id) DO UPDATE SET
+            codigo_barras = excluded.codigo_barras,
+            codigo_proveedor = excluded.codigo_proveedor,
+            proveedor_id = excluded.proveedor_id,
+            clave_producto = excluded.clave_producto,
+            descripcion = excluded.descripcion,
+            marca_id = excluded.marca_id,
+            categoria_id = excluded.categoria_id,
+            unidad_id = excluded.unidad_id,
+            precio_costo = {precio_costo_update},
+            costo_promedio = {costo_promedio_update},
+            precio_venta = excluded.precio_venta,
+            margen_mercado = excluded.margen_mercado,
+            caja_inner = excluded.caja_inner,
+            caja_master = excluded.caja_master,
+            precio_base = excluded.precio_base,
+            precio_distribuidor_con_iva = excluded.precio_distribuidor_con_iva,
+            precio_mayoreo_con_iva = excluded.precio_mayoreo_con_iva,
+            precio_publico_con_iva = excluded.precio_publico_con_iva,
+            precio_medio_mayoreo_con_iva = excluded.precio_medio_mayoreo_con_iva,
+            precio_distribuidor_sin_iva = excluded.precio_distribuidor_sin_iva,
+            precio_mayoreo_sin_iva = excluded.precio_mayoreo_sin_iva,
+            precio_publico_sin_iva = excluded.precio_publico_sin_iva,
+            precio_medio_mayoreo_sin_iva = excluded.precio_medio_mayoreo_sin_iva,
+            familia_codigo = excluded.familia_codigo,
+            familia_descripcion = excluded.familia_descripcion,
+            peso_kg = excluded.peso_kg,
+            volumen_cm3 = excluded.volumen_cm3,
+            sat_clave_prod_serv = excluded.sat_clave_prod_serv,
+            sat_clave_unidad = excluded.sat_clave_unidad,
+            no_en_catalogo = excluded.no_en_catalogo,
+            descripcion_catalogo = excluded.descripcion_catalogo,
+            eliminado = 0, sincronizado = 0, updated_at = datetime('now')"
+    );
+    let mut prod_stmt = tx
+        .prepare(&prod_sql)
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+
+    let mut insertados = 0usize;
+    let mut actualizados = 0usize;
+    let mut reactivados = 0usize;
+    let mut costos_actualizados = 0usize;
+    let mut costos_protegidos = 0usize;
+
+    for row in rows {
+        let resolucion = resolver_fila_truper(row, actual);
+        if ambiguedades_info.es_ambigua(row, &resolucion) {
+            continue;
+        }
+        let existing_id = resolucion.producto_id.clone();
+        let marca_name = row.marca_name.clone();
+        let categoria_name = row.familia_descripcion.clone();
+        let unidad_name = row.unidad_name.clone();
+        let marca_id = ensure_import_catalog(tx, "marcas", "IMPORT-MARCA", &marca_name)
+            .map_err(|e| errores.push(format!("Marca ({marca_name}): {e}")))
+            .unwrap_or_default();
+        let categoria_id = ensure_import_catalog(tx, "categorias", "IMPORT-CAT", &categoria_name)
+            .map_err(|e| errores.push(format!("Categoría ({categoria_name}): {e}")))
+            .unwrap_or_default();
+        let unidad_id = ensure_import_catalog(tx, "unidades", "IMPORT-UNI", &unidad_name)
+            .map_err(|e| errores.push(format!("Unidad ({unidad_name}): {e}")))
+            .unwrap_or_default();
+        let unidad_sat = if unidad_id.is_empty() {
+            "H87".to_string()
+        } else {
+            tx.query_row(
+                "SELECT clave_sat FROM unidades WHERE id = ?1 AND eliminado = 0",
+                [&unidad_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?
+            .filter(|v| v.len() == 3)
+            .unwrap_or_else(|| "H87".to_string())
+        };
+
+        let producto_id = existing_id
+            .clone()
+            .unwrap_or_else(|| resolucion.id_propuesto.clone());
+        let precio_dci = round_money(row.precio_distribuidor_con_iva);
+        let precio_dsi = round_money(row.precio_distribuidor_sin_iva);
+        let precio_costo_referencia = if precio_dci > 0.0 {
+            precio_dci
+        } else if precio_dsi > 0.0 {
+            round_money(precio_dsi * iva_factor)
+        } else {
+            0.0
+        };
+        let existing_was_marked = existing_id
+            .as_ref()
+            .and_then(|id| actual.productos.get(id))
+            .map(|p| p.no_en_catalogo == 1)
+            .unwrap_or(false);
+        let costo_protegido = existing_id
+            .as_ref()
+            .map(|id| protegidos_general.contains(id))
+            .unwrap_or(false);
+
+        let prod_res = prod_stmt.execute(params![
+            producto_id,
+            if row.ean.is_empty() { None::<String> } else { Some(row.ean.clone()) },
+            row.codigo.as_str(),
+            truper_provider_id,
+            row.clave.as_str(),
+            row.descripcion.as_str(),
+            marca_id,
+            categoria_id,
+            unidad_id,
+            precio_costo_referencia,
+            precio_costo_referencia,
+            row.precio_publico_con_iva,
+            0.0,
+            unidad_name.clone(),
+            row.unidad_name.clone(),
+            1.0,
+            row.margen_mercado.as_str(),
+            row.caja,
+            row.master,
+            row.precio,
+            row.precio_minimo_venta,
+            row.alta_rotacion,
+            row.precio_distribuidor_con_iva,
+            row.precio_mayoreo_con_iva,
+            row.precio_publico_con_iva,
+            row.precio_medio_mayoreo_con_iva,
+            row.precio_distribuidor_sin_iva,
+            row.precio_mayoreo_sin_iva,
+            row.precio_publico_sin_iva,
+            row.precio_medio_mayoreo_sin_iva,
+            row.familia.as_str(),
+            row.familia_descripcion.as_str(),
+            row.peso_kg,
+            row.volumen_cm3,
+            row.codigo_sat.as_str(),
+            unidad_sat,
+            0,
+            row.descripcion_sat.as_str(),
+        ]);
+        match prod_res {
+            Ok(_) => {
+                if existing_id.is_some() {
+                    actualizados += 1;
+                    if existing_was_marked {
+                        reactivados += 1;
+                    }
+                } else {
+                    insertados += 1;
+                }
+                if costo_protegido {
+                    costos_protegidos += 1;
+                } else {
+                    costos_actualizados += 1;
+                }
+            }
+            Err(e) => {
+                errores.push(format!("Producto {}: error BD: {e}", row.codigo));
+            }
+        }
+    }
+
+    Ok((insertados, actualizados, reactivados, costos_actualizados, costos_protegidos))
+}
+
+#[tauri::command]
+async fn preview_actualizar_catalogo_truper(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    input: PreviewActualizarCatalogoTruperInput,
+) -> AppResult<PreviewActualizarCatalogoTruperResult> {
+    let _actor = require_superadmin(&state_sesion)?;
+    if input.ruta_catalogo.trim().is_empty() {
+        return Err("Selecciona el archivo catalogo.csv.".to_string());
+    }
+    let pool = state_db.0.clone();
+    run_blocking_task("El preview de actualización del catálogo Truper", move || {
+        preview_actualizar_catalogo_truper_blocking(pool, input)
+    })
+    .await
+}
+
+fn preview_actualizar_catalogo_truper_blocking(
+    pool: DbPool,
+    input: PreviewActualizarCatalogoTruperInput,
+) -> AppResult<PreviewActualizarCatalogoTruperResult> {
+    let inicio = std::time::Instant::now();
+    let mut conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let tx = conn
+        .transaction()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+
+    let (rows, parse_errores) = parsear_catalogo_truper_rows(&input.ruta_catalogo)?;
+    let total_leidos = rows.len() + parse_errores.len();
+    let mut errores = parse_errores;
+
+    let truper_provider_id: Option<String> = tx
+        .query_row(
+            "SELECT id FROM proveedores WHERE nombre = ?1 COLLATE NOCASE AND eliminado = 0",
+            ["Truper"],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+
+    let actual = if let Some(pid) = truper_provider_id.as_ref() {
+        cargar_productos_truper_actuales(&tx, pid)?
+    } else {
+        CatalogoTruperActual {
+            productos: HashMap::new(),
+            por_ean: HashMap::new(),
+            por_codigo: HashMap::new(),
+            por_clave: HashMap::new(),
+        }
+    };
+    let protegidos_general: HashSet<String> = if let Some(pid) = truper_provider_id.as_ref() {
+        cargar_costos_protegidos_general(&tx, pid)?
+    } else {
+        HashSet::new()
+    };
+
+    crear_temp_codigos_importados(&tx, &rows)?;
+    if !input.sucursal_ids.is_empty() {
+        if let Some(pid) = truper_provider_id.as_ref() {
+            crear_temp_costos_protegidos(&tx, pid)?;
+        }
+    }
+
+    let ambiguedades_info = analizar_ambiguedades_truper(&rows, &actual);
+    let ambiguedades_omitidas = ambiguedades_info.omitidas;
+
+    let mut nuevos = 0usize;
+    let mut con_cambio = 0usize;
+    let mut sin_cambio = 0usize;
+    let mut costos_actualizables = 0usize;
+    let mut costos_protegidos = 0usize;
+    for row in &rows {
+        let resolucion = resolver_fila_truper(row, &actual);
+        if ambiguedades_info.es_ambigua(row, &resolucion) {
+            continue;
+        }
+        match resolucion.producto_id {
+            Some(pid) => {
+                if let Some(actual_p) = actual.productos.get(&pid) {
+                    if fila_truper_con_cambio(row, actual_p) {
+                        con_cambio += 1;
+                    } else {
+                        sin_cambio += 1;
+                    }
+                    if protegidos_general.contains(&pid) {
+                        costos_protegidos += 1;
+                    } else {
+                        costos_actualizables += 1;
+                    }
+                }
+            }
+            None => {
+                nuevos += 1;
+                costos_actualizables += 1;
+            }
+        }
+    }
+
+    let ambiguedades: Vec<TruperAmbiguidad> = ambiguedades_info.detalle.into_values().collect();
+
+    let descontinuados_estimados = if let Some(pid) = truper_provider_id.as_ref() {
+        let count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM productos
+                 WHERE proveedor_id = ?1
+                   AND COALESCE(eliminado, 0) = 0
+                   AND TRIM(COALESCE(codigo_proveedor, '')) <> ''
+                   AND COALESCE(no_en_catalogo, 0) = 0
+                   AND UPPER(TRIM(codigo_proveedor)) NOT IN (SELECT codigo FROM tmp_truper_codigos_importados)",
+                [pid],
+                |row| row.get(0),
+            )
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        count as usize
+    } else {
+        0
+    };
+
+    let mut sucursales: Vec<SucursalPreviewTruper> = Vec::new();
+    for sucursal_id in &input.sucursal_ids {
+        let nombre = tx
+            .query_row(
+                "SELECT nombre FROM sucursales WHERE id = ?1 AND eliminado = 0",
+                [sucursal_id.as_str()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        let Some(nombre) = nombre else {
+            errores.push(format!("La sucursal {sucursal_id} no existe o está eliminada."));
+            continue;
+        };
+        if truper_provider_id.is_none() {
+            sucursales.push(SucursalPreviewTruper {
+                sucursal_id: sucursal_id.clone(),
+                nombre,
+                filas_con_cambio: 0,
+                costo_actualizables: 0,
+                costo_protegidas: 0,
+                precios_a_actualizar: 0,
+                impacto_valuacion: 0.0,
+            });
+            continue;
+        }
+        let (filas, costo_act, costo_prot, precios, impacto) =
+            consultar_impacto_sucursal_truper(&tx, sucursal_id, 0, 1)?;
+        sucursales.push(SucursalPreviewTruper {
+            sucursal_id: sucursal_id.clone(),
+            nombre,
+            filas_con_cambio: filas,
+            costo_actualizables: costo_act,
+            costo_protegidas: costo_prot,
+            precios_a_actualizar: precios,
+            impacto_valuacion: impacto,
+        });
+    }
+
+    tx.rollback()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+
+    let duracion_ms = inicio.elapsed().as_millis() as u64;
+    Ok(PreviewActualizarCatalogoTruperResult {
+        total_leidos,
+        nuevos,
+        con_cambio,
+        sin_cambio,
+        descontinuados_estimados,
+        costos_actualizables,
+        costos_protegidos,
+        ambiguedades,
+        ambiguedades_omitidas,
+        errores,
+        sucursales,
+        duracion_ms,
+    })
+}
+
+#[tauri::command]
+async fn aplicar_actualizar_catalogo_truper(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    input: AplicarActualizarCatalogoTruperInput,
+) -> AppResult<AplicarActualizarCatalogoTruperResult> {
+    let actor = require_superadmin(&state_sesion)?;
+    if input.ruta_catalogo.trim().is_empty() {
+        return Err("Selecciona el archivo catalogo.csv.".to_string());
+    }
+    let pool = state_db.0.clone();
+    run_blocking_task("La aplicación de actualización del catálogo Truper", move || {
+        aplicar_actualizar_catalogo_truper_blocking(pool, actor, input)
+    })
+    .await
+}
+
+fn aplicar_actualizar_catalogo_truper_blocking(
+    pool: DbPool,
+    actor: Usuario,
+    input: AplicarActualizarCatalogoTruperInput,
+) -> AppResult<AplicarActualizarCatalogoTruperResult> {
+    let inicio = std::time::Instant::now();
+    let mut conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let tx = conn
+        .transaction()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    ensure_active_user_tx(&tx, &actor.id)?;
+
+    let (rows, parse_errores) = parsear_catalogo_truper_rows(&input.ruta_catalogo)?;
+    let total_leidos = rows.len() + parse_errores.len();
+    let mut errores = parse_errores;
+
+    let mut sucursales_validas: Vec<(String, String)> = Vec::new();
+    for sucursal_id in &input.sucursal_ids {
+        let nombre = tx
+            .query_row(
+                "SELECT nombre FROM sucursales WHERE id = ?1 AND eliminado = 0",
+                [sucursal_id.as_str()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        match nombre {
+            Some(nombre) => sucursales_validas.push((sucursal_id.clone(), nombre)),
+            None => errores.push(format!("La sucursal {sucursal_id} no existe o está eliminada.")),
+        }
+    }
+
+    let iva_porcentaje = if let Some(sid) = sucursales_validas.first() {
+        get_iva_porcentaje_config(&tx, &sid.0).map_err(to_command_error)?
+    } else {
+        DEFAULT_IVA_PORCENTAJE
+    };
+    let iva_factor = 1.0 + iva_rate_from_porcentaje(iva_porcentaje);
+
+    let truper_provider_id = ensure_import_catalog(&tx, "proveedores", "PROV", "Truper")
+        .map_err(|e| format!("No se pudo asegurar el proveedor Truper: {e}"))?;
+    let actual = cargar_productos_truper_actuales(&tx, &truper_provider_id)?;
+    let protegidos_general = cargar_costos_protegidos_general(&tx, &truper_provider_id)?;
+
+    crear_temp_codigos_importados(&tx, &rows)?;
+    if !sucursales_validas.is_empty() {
+        crear_temp_costos_protegidos(&tx, &truper_provider_id)?;
+    }
+
+    let ambiguedades_info = analizar_ambiguedades_truper(&rows, &actual);
+    let ambiguedades_omitidas = ambiguedades_info.omitidas;
+
+    let (insertados, actualizados, reactivados, costos_actualizados, costos_protegidos) =
+        aplicar_catalogo_general_truper(
+            &tx,
+            &rows,
+            &actual,
+            &protegidos_general,
+            &truper_provider_id,
+            iva_factor,
+            input.forzar_costos,
+            &ambiguedades_info,
+            &mut errores,
+        )?;
+
+    let descontinuados = tx
+        .execute(
+            "UPDATE productos
+               SET no_en_catalogo = 1,
+                   sincronizado = 0,
+                   updated_at = datetime('now')
+             WHERE proveedor_id = ?1
+               AND eliminado = 0
+               AND TRIM(COALESCE(codigo_proveedor, '')) <> ''
+               AND COALESCE(no_en_catalogo, 0) = 0
+               AND UPPER(TRIM(codigo_proveedor)) NOT IN (
+                   SELECT codigo FROM tmp_truper_codigos_importados
+               )",
+            [&truper_provider_id],
+        )
+        .map_err(AppError::from)
+        .map_err(to_command_error)? as usize;
+
+    let (dun_insertados, dun_actualizados) =
+        importar_dun_truper(&tx, input.ruta_catalogo_dun.as_deref())?;
+
+    let metadata_general = serde_json::json!({
+        "insertados": insertados,
+        "actualizados": actualizados,
+        "reactivados": reactivados,
+        "descontinuados": descontinuados,
+        "costos_actualizados": costos_actualizados,
+        "costos_protegidos": costos_protegidos,
+        "dun_insertados": dun_insertados,
+        "dun_actualizados": dun_actualizados,
+        "ambiguedades_omitidas": ambiguedades_omitidas,
+        "forzar_costos": input.forzar_costos,
+        "actualizar_precios_venta": input.actualizar_precios_venta,
+        "origen": "MODULO_CATALOGO_TRUPER"
+    });
+    audit::record(
+        &tx,
+        "CATALOGO_TRUPER",
+        &truper_provider_id,
+        "ACTUALIZAR_CATALOGO_TRUPER_GENERAL",
+        &format!(
+            "Actualización de catálogo Truper: {insertados} productos nuevos, {actualizados} actualizados, {reactivados} reactivados, {descontinuados} marcados como descontinuados, {dun_insertados} DUN insertados, {dun_actualizados} DUN actualizados."
+        ),
+        &actor.id,
+        None,
+        &metadata_general.to_string(),
+    )
+    .map_err(to_command_error)?;
+
+    let mut sucursales: Vec<SucursalAplicacionTruper> = Vec::new();
+    for (sucursal_id, nombre) in &sucursales_validas {
+        let res = aplicar_sucursal_truper(
+            &tx,
+            &actor,
+            sucursal_id,
+            nombre,
+            input.forzar_costos,
+            input.actualizar_precios_venta,
+        )?;
+        sucursales.push(res);
+    }
+
+    tx.commit()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+
+    let duracion_ms = inicio.elapsed().as_millis() as u64;
+    Ok(AplicarActualizarCatalogoTruperResult {
+        total_leidos,
+        insertados,
+        actualizados,
+        reactivados,
+        descontinuados,
+        costos_actualizados,
+        costos_protegidos,
+        dun_insertados,
+        dun_actualizados,
+        ambiguedades_omitidas,
+        errores,
+        sucursales,
+        duracion_ms,
+    })
+}
+
+#[tauri::command]
+async fn get_costos_truper_desalineados(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+) -> AppResult<Vec<CostoTruperInventarioPreview>> {
+    let actor = require_superadmin(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de costos Truper desalineados", move || {
+        get_costos_truper_desalineados_blocking(pool, actor)
+    })
+    .await
+}
+
+fn get_costos_truper_desalineados_blocking(
+    pool: DbPool,
+    _actor: Usuario,
+) -> AppResult<Vec<CostoTruperInventarioPreview>> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let inventario_filter = if table_has_column(&conn, "inventario_sucursal", "eliminado")
+        .map_err(to_command_error)?
+    {
+        "AND COALESCE(i.eliminado, 0) = 0"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "
+        SELECT
+            i.producto_id,
+            COALESCE(p.codigo_proveedor, ''),
+            COALESCE(p.descripcion, ''),
+            i.sucursal_id,
+            COALESCE(s.nombre, ''),
+            COALESCE(i.stock, 0),
+            COALESCE(i.costo_promedio, 0),
+            ROUND(COALESCE(i.costo_promedio, 0) * (1.0 + (COALESCE(cg.iva_porcentaje, {DEFAULT_IVA_PORCENTAJE}) / 100.0)), 2),
+            COALESCE(p.precio_distribuidor_sin_iva, 0),
+            COALESCE(p.precio_distribuidor_con_iva, 0),
+            ROUND(COALESCE(p.precio_distribuidor_con_iva, 0) - COALESCE(i.costo_promedio, 0), 2),
+            ROUND((COALESCE(p.precio_distribuidor_con_iva, 0) - COALESCE(i.costo_promedio, 0)) * COALESCE(i.stock, 0), 2)
+        FROM inventario_sucursal i
+        INNER JOIN productos p ON p.id = i.producto_id
+        INNER JOIN proveedores pr ON pr.id = p.proveedor_id
+        INNER JOIN sucursales s ON s.id = i.sucursal_id
+        LEFT JOIN configuracion_general cg ON cg.sucursal_id = i.sucursal_id
+        WHERE COALESCE(p.eliminado, 0) = 0
+          AND COALESCE(pr.eliminado, 0) = 0
+          AND COALESCE(s.eliminado, 0) = 0
+          {inventario_filter}
+          AND UPPER(COALESCE(pr.nombre, '')) LIKE '%TRUPER%'
+          AND COALESCE(p.precio_distribuidor_con_iva, 0) > 0
+          AND ABS(COALESCE(i.costo_promedio, 0) - COALESCE(p.precio_distribuidor_con_iva, 0)) > 0.01
+        ORDER BY ABS((COALESCE(p.precio_distribuidor_con_iva, 0) - COALESCE(i.costo_promedio, 0)) * COALESCE(i.stock, 0)) DESC,
+                 COALESCE(i.stock, 0) DESC,
+                 p.descripcion ASC
+        "
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(CostoTruperInventarioPreview {
+                producto_id: row.get(0)?,
+                codigo_proveedor: row.get(1)?,
+                descripcion: row.get(2)?,
+                sucursal_id: row.get(3)?,
+                sucursal_nombre: row.get(4)?,
+                stock: round_quantity(row.get::<_, f64>(5)?),
+                costo_actual: round_money(row.get::<_, f64>(6)?),
+                costo_actual_con_iva: round_money(row.get::<_, f64>(7)?),
+                costo_catalogo_sin_iva: round_money(row.get::<_, f64>(8)?),
+                costo_catalogo_con_iva: round_money(row.get::<_, f64>(9)?),
+                diferencia_unitaria: round_money(row.get::<_, f64>(10)?),
+                impacto_valuacion: round_money(row.get::<_, f64>(11)?),
+            })
+        })
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let mut result = Vec::new();
+    for row in rows {
+        result.push(row.map_err(AppError::from).map_err(to_command_error)?);
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+async fn alinear_costos_truper_inventario(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    input: AlinearCostosTruperInput,
+) -> AppResult<AlinearCostosTruperResult> {
+    let actor = require_superadmin(&state_sesion)?;
+    if input.filas.is_empty() {
+        return Err("Selecciona al menos una fila producto+sucursal para alinear.".to_string());
+    }
+    if input.filas.len() > 1000 {
+        return Err("La alineación está limitada a 1000 filas producto+sucursal por operación.".to_string());
+    }
+    let pool = state_db.0.clone();
+    run_blocking_task("La alineación de costos Truper", move || {
+        alinear_costos_truper_inventario_blocking(pool, actor, input)
+    })
+    .await
+}
+
+fn alinear_costos_truper_inventario_blocking(
+    pool: DbPool,
+    actor: Usuario,
+    input: AlinearCostosTruperInput,
+) -> AppResult<AlinearCostosTruperResult> {
+    let mut conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let tx = conn
+        .transaction()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    ensure_active_user_tx(&tx, &actor.id)?;
+
+    let mut filas_actualizadas = 0usize;
+    let mut impacto_valuacion = 0.0;
+    let mut rechazos: Vec<AlinearCostoTruperRechazo> = Vec::new();
+
+    for target in input.filas {
+        let producto_id = target.producto_id.trim().to_string();
+        let sucursal_id = target.sucursal_id.trim().to_string();
+        if producto_id.is_empty() || sucursal_id.is_empty() {
+            rechazos.push(AlinearCostoTruperRechazo {
+                producto_id,
+                sucursal_id,
+                codigo_proveedor: String::new(),
+                descripcion: String::new(),
+                motivo: "Fila inválida: falta producto o sucursal.".to_string(),
+                stock_esperado: target.stock_esperado,
+                stock_encontrado: 0.0,
+                costo_actual_esperado: target.costo_actual_esperado,
+                costo_actual_encontrado: 0.0,
+                costo_catalogo_esperado: target.costo_catalogo_esperado,
+                costo_catalogo_encontrado: 0.0,
+            });
+            continue;
+        }
+
+        let current = tx
+            .query_row(
+                "
+                SELECT
+                    COALESCE(i.stock, 0),
+                    COALESCE(i.costo_promedio, 0),
+                    COALESCE(p.precio_distribuidor_con_iva, 0),
+                    COALESCE(p.codigo_proveedor, ''),
+                    COALESCE(p.descripcion, '')
+                FROM inventario_sucursal i
+                INNER JOIN productos p ON p.id = i.producto_id
+                INNER JOIN proveedores pr ON pr.id = p.proveedor_id
+                WHERE i.producto_id = ?1
+                  AND i.sucursal_id = ?2
+                  AND COALESCE(i.eliminado, 0) = 0
+                  AND COALESCE(p.eliminado, 0) = 0
+                  AND COALESCE(pr.eliminado, 0) = 0
+                  AND UPPER(COALESCE(pr.nombre, '')) LIKE '%TRUPER%'
+                ",
+                params![producto_id.as_str(), sucursal_id.as_str()],
+                |row| {
+                    Ok((
+                        row.get::<_, f64>(0)?,
+                        row.get::<_, f64>(1)?,
+                        row.get::<_, f64>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+
+        let Some((stock_encontrado, costo_actual_encontrado, costo_catalogo_encontrado, codigo_proveedor, descripcion)) = current else {
+            rechazos.push(AlinearCostoTruperRechazo {
+                producto_id,
+                sucursal_id,
+                codigo_proveedor: String::new(),
+                descripcion: String::new(),
+                motivo: "La fila producto+sucursal ya no existe o no pertenece a Truper.".to_string(),
+                stock_esperado: target.stock_esperado,
+                stock_encontrado: 0.0,
+                costo_actual_esperado: target.costo_actual_esperado,
+                costo_actual_encontrado: 0.0,
+                costo_catalogo_esperado: target.costo_catalogo_esperado,
+                costo_catalogo_encontrado: 0.0,
+            });
+            continue;
+        };
+
+        let mut motivo_rechazo = None;
+        if costo_catalogo_encontrado <= 0.0 {
+            motivo_rechazo = Some("El costo de catálogo con IVA ya no es válido.".to_string());
+        } else if (round_quantity(stock_encontrado) - round_quantity(target.stock_esperado)).abs() > 0.0001 {
+            motivo_rechazo = Some("El stock cambió después del preview.".to_string());
+        } else if (round_money(costo_actual_encontrado) - round_money(target.costo_actual_esperado)).abs() > 0.01 {
+            motivo_rechazo = Some("El costo actual cambió después del preview.".to_string());
+        } else if (round_money(costo_catalogo_encontrado) - round_money(target.costo_catalogo_esperado)).abs() > 0.01 {
+            motivo_rechazo = Some("El costo de catálogo cambió después del preview.".to_string());
+        } else if (round_money(costo_actual_encontrado) - round_money(costo_catalogo_encontrado)).abs() <= 0.01 {
+            motivo_rechazo = Some("La fila producto+sucursal ya estaba alineada.".to_string());
+        }
+
+        if let Some(motivo) = motivo_rechazo {
+            rechazos.push(AlinearCostoTruperRechazo {
+                producto_id,
+                sucursal_id,
+                codigo_proveedor,
+                descripcion,
+                motivo,
+                stock_esperado: target.stock_esperado,
+                stock_encontrado: round_quantity(stock_encontrado),
+                costo_actual_esperado: round_money(target.costo_actual_esperado),
+                costo_actual_encontrado: round_money(costo_actual_encontrado),
+                costo_catalogo_esperado: round_money(target.costo_catalogo_esperado),
+                costo_catalogo_encontrado: round_money(costo_catalogo_encontrado),
+            });
+            continue;
+        }
+
+        let costo_anterior = round_money(costo_actual_encontrado);
+        let costo_nuevo = round_money(costo_catalogo_encontrado);
+        tx.execute(
+            "
+            UPDATE inventario_sucursal
+            SET costo_promedio = ?1,
+                sincronizado = 0,
+                updated_at = datetime('now')
+            WHERE producto_id = ?2
+              AND sucursal_id = ?3
+              AND COALESCE(eliminado, 0) = 0
+            ",
+            params![costo_nuevo, producto_id.as_str(), sucursal_id.as_str()],
+        )
+        .map_err(|error| map_write_error(error, "costo de inventario"))
+        .map_err(to_command_error)?;
+
+        let impacto = round_money((costo_nuevo - costo_anterior) * stock_encontrado);
+        impacto_valuacion = round_money(impacto_valuacion + impacto);
+        filas_actualizadas += 1;
+
+        let metadata = serde_json::json!({
+            "producto_id": producto_id,
+            "codigo_proveedor": codigo_proveedor,
+            "sucursal_id": sucursal_id,
+            "stock": round_quantity(stock_encontrado),
+            "costo_anterior": costo_anterior,
+            "costo_nuevo": costo_nuevo,
+            "impacto_valuacion": impacto,
+            "origen": "CATALOGO_TRUPER",
+            "tipo_fila": "producto+sucursal"
+        });
+        audit::record(
+            &tx,
+            "INVENTARIO_COSTO",
+            &format!("{}|{}", producto_id, sucursal_id),
+            "ALINEAR_COSTO_CATALOGO_TRUPER",
+            &format!(
+                "Costo promedio de inventario alineado con catálogo Truper: {} de ${:.2} a ${:.2}",
+                codigo_proveedor, costo_anterior, costo_nuevo
+            ),
+            &actor.id,
+            Some(&sucursal_id),
+            &metadata.to_string(),
+        )
+        .map_err(to_command_error)?;
+    }
+
+    tx.commit()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+
+    Ok(AlinearCostosTruperResult {
+        filas_actualizadas,
+        filas_rechazadas: rechazos.len(),
+        impacto_valuacion: round_money(impacto_valuacion),
+        rechazos,
     })
 }
 
@@ -10688,11 +13544,12 @@ async fn parse_csv_compra_truper(
     state_db: tauri::State<'_, DbState>,
     state_sesion: tauri::State<'_, SesionActual>,
     path: String,
+    sucursal_id: Option<String>,
 ) -> AppResult<Vec<CsvCompraTruperPreview>> {
     require_admin_or_superadmin(&state_sesion)?;
     let pool = state_db.0.clone();
     run_blocking_task("El análisis del pedido CSV de Truper", move || {
-        parse_csv_compra_truper_blocking(pool, path)
+        parse_csv_compra_truper_blocking(pool, path, sucursal_id)
     })
     .await
 }
@@ -10700,6 +13557,7 @@ async fn parse_csv_compra_truper(
 fn parse_csv_compra_truper_blocking(
     pool: DbPool,
     path: String,
+    _sucursal_id: Option<String>,
 ) -> AppResult<Vec<CsvCompraTruperPreview>> {
     let file_path = path.trim().to_string();
     if file_path.is_empty() {
@@ -10747,7 +13605,6 @@ fn parse_csv_compra_truper_blocking(
         .get()
         .map_err(AppError::from)
         .map_err(to_command_error)?;
-
     let mut previews = Vec::new();
     let mut stmt = conn
         .prepare(
@@ -10806,17 +13663,23 @@ fn parse_csv_compra_truper_blocking(
         let cantidad = crate::money::parse_money_text(&csv_value("cantidad"))
             .unwrap_or(0.0)
             .max(0.0);
-        let precio_unitario = round_money(
+        let precio_unitario_con_iva = round_money(
             crate::money::parse_money_text(&csv_value("preciounitario"))
                 .unwrap_or(0.0)
                 .max(0.0),
         );
-        let subtotal = round_money(
+        let subtotal_con_iva = round_money(
             subtotal_index
                 .and_then(|index| record.get(index))
                 .and_then(crate::money::parse_money_text)
-                .unwrap_or(cantidad * precio_unitario),
+                .unwrap_or(cantidad * precio_unitario_con_iva),
         );
+        let subtotal = subtotal_con_iva;
+        let precio_unitario = if cantidad > 0.0 {
+            round_money(subtotal / cantidad)
+        } else {
+            precio_unitario_con_iva
+        };
 
         let match_row = stmt
             .query_row([codigo_proveedor.as_str()], |row| {
@@ -10842,6 +13705,8 @@ fn parse_csv_compra_truper_blocking(
                     cantidad,
                     precio_unitario,
                     subtotal,
+                    precio_unitario_con_iva: Some(precio_unitario_con_iva),
+                    subtotal_con_iva: Some(subtotal_con_iva),
                     encontrado: true,
                 })
             })
@@ -10873,6 +13738,8 @@ fn parse_csv_compra_truper_blocking(
                 cantidad,
                 precio_unitario,
                 subtotal,
+                precio_unitario_con_iva: Some(precio_unitario_con_iva),
+                subtotal_con_iva: Some(subtotal_con_iva),
                 encontrado: false,
             },
         });
@@ -11097,6 +13964,8 @@ fn parse_xml_compra_truper_blocking(
                     cantidad: concepto.cantidad,
                     precio_unitario: round_money(concepto.valor_unitario),
                     subtotal: round_money(concepto.importe),
+                    precio_unitario_con_iva: None,
+                    subtotal_con_iva: None,
                     encontrado: true,
                 })
             })
@@ -11128,6 +13997,8 @@ fn parse_xml_compra_truper_blocking(
                 cantidad: concepto.cantidad,
                 precio_unitario: round_money(concepto.valor_unitario),
                 subtotal: round_money(concepto.importe),
+                precio_unitario_con_iva: None,
+                subtotal_con_iva: None,
                 encontrado: false,
             },
         });
@@ -12976,6 +15847,21 @@ fn registrar_cotizacion_compra_blocking(
         total = round_money(total + line_total);
     }
     let condicion = compra.condicion_pago.trim().to_uppercase();
+    let subtotal_sin_iva = round_money(total);
+    let iva_porcentaje_config: Option<f64> = tx
+        .query_row(
+            "SELECT COALESCE(iva_porcentaje, ?2) FROM configuracion_general WHERE sucursal_id = ?1",
+            params![compra.sucursal_id.trim(), DEFAULT_IVA_PORCENTAJE],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let iva_porcentaje =
+        normalize_iva_porcentaje(iva_porcentaje_config.unwrap_or(DEFAULT_IVA_PORCENTAJE));
+    let iva_rate = iva_rate_from_porcentaje(iva_porcentaje);
+    let iva_total = round_money(subtotal_sin_iva * iva_rate);
+    let total_con_iva = round_money(subtotal_sin_iva + iva_total);
     let vencimiento_custom = compra
         .fecha_vencimiento_personalizada
         .as_deref()
@@ -12984,27 +15870,31 @@ fn registrar_cotizacion_compra_blocking(
     tx.execute(
         "
         INSERT INTO compras (
-            id, proveedor_id, sucursal_id, fecha, total,
+            id, proveedor_id, sucursal_id, fecha,
+            subtotal_sin_iva, iva_total, total_con_iva, total, iva_porcentaje,
             condicion_pago, fecha_vencimiento, estado_pago,
             proyecto_id, sync_uuid, sincronizado, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6,
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9,
           CASE
-            WHEN ?6 = 'CREDITO_15' THEN datetime(?4, '+15 days')
-            WHEN ?6 = 'CREDITO_30' THEN datetime(?4, '+30 days')
-            WHEN ?6 = 'CREDITO_60' THEN datetime(?4, '+60 days')
-            WHEN ?6 = 'CREDITO_90' THEN datetime(?4, '+90 days')
-            WHEN ?6 = 'CREDITO_PERSONALIZADO' AND ?9 != '' THEN ?9
+            WHEN ?9 = 'CREDITO_15' THEN datetime(?4, '+15 days')
+            WHEN ?9 = 'CREDITO_30' THEN datetime(?4, '+30 days')
+            WHEN ?9 = 'CREDITO_60' THEN datetime(?4, '+60 days')
+            WHEN ?9 = 'CREDITO_90' THEN datetime(?4, '+90 days')
+            WHEN ?9 = 'CREDITO_PERSONALIZADO' AND ?12 != '' THEN ?12
             ELSE NULL
           END,
           'COTIZACION',
-          ?7, ?8, 0, datetime('now'))
+          ?10, ?11, 0, datetime('now'))
         ",
         params![
             compra.id.trim(),
             compra.proveedor_id.trim(),
             compra.sucursal_id.trim(),
             compra.fecha.trim(),
-            total,
+            subtotal_sin_iva,
+            iva_total,
+            total_con_iva,
+            iva_porcentaje,
             condicion,
             compra.proyecto_id.as_deref(),
             generate_uuid_like(),
@@ -13068,7 +15958,9 @@ struct CompraPendiente {
     condicion_pago: String,
     estado_pago: String,
     fecha_vencimiento: Option<String>,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     total: f64,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     total_pagado: f64,
     #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     saldo_pendiente: f64,
@@ -14187,6 +17079,7 @@ async fn get_configuracion_general(
                  "
                   SELECT sucursal_id, mayoreo_global,
                          COALESCE(stock_minimo_default, 5),
+                         COALESCE(iva_porcentaje, 16),
                          COALESCE(articulo_diverso_tope_linea, 0),
                          COALESCE(articulo_diverso_tope_venta, 0),
                          COALESCE(promociones_acumulables, 0),
@@ -14205,21 +17098,22 @@ async fn get_configuracion_general(
                         sucursal_id: row.get(0)?,
                         mayoreo_global: row.get(1)?,
                         stock_minimo_default: row.get(2)?,
-                        articulo_diverso_tope_linea: row.get(3)?,
-                        articulo_diverso_tope_venta: row.get(4)?,
-                        promociones_acumulables: row.get::<_, i64>(5)? == 1,
-                        permitir_precio_manual_todos: row.get::<_, i64>(6)? == 1,
-                        permitir_devolucion_usuario: row.get::<_, i64>(7)? == 1,
-                        monto_max_devolucion_usuario: row.get(8)?,
-                        permitir_cancelacion_usuario: row.get::<_, i64>(9)? == 1,
-                        monto_max_cancelacion_usuario: row.get(10)?,
-                        smtp_host: row.get(11)?,
-                        smtp_port: row.get(12)?,
-                        smtp_usuario: row.get(13)?,
-                        smtp_password: row.get(14)?,
-                        email_origen: row.get(15)?,
-                        email_nombre_remitente: row.get(16)?,
-                        updated_at: row.get(17)?,
+                        iva_porcentaje: normalize_iva_porcentaje(row.get(3)?),
+                        articulo_diverso_tope_linea: row.get(4)?,
+                        articulo_diverso_tope_venta: row.get(5)?,
+                        promociones_acumulables: row.get::<_, i64>(6)? == 1,
+                        permitir_precio_manual_todos: row.get::<_, i64>(7)? == 1,
+                        permitir_devolucion_usuario: row.get::<_, i64>(8)? == 1,
+                        monto_max_devolucion_usuario: row.get(9)?,
+                        permitir_cancelacion_usuario: row.get::<_, i64>(10)? == 1,
+                        monto_max_cancelacion_usuario: row.get(11)?,
+                        smtp_host: row.get(12)?,
+                        smtp_port: row.get(13)?,
+                        smtp_usuario: row.get(14)?,
+                        smtp_password: row.get(15)?,
+                        email_origen: row.get(16)?,
+                        email_nombre_remitente: row.get(17)?,
+                        updated_at: row.get(18)?,
                     })
                 },
             )
@@ -14230,6 +17124,7 @@ async fn get_configuracion_general(
             sucursal_id: sucursal_id.clone(),
             mayoreo_global: 0,
             stock_minimo_default: DEFAULT_STOCK_MINIMO_INICIAL,
+            iva_porcentaje: DEFAULT_IVA_PORCENTAJE,
             articulo_diverso_tope_linea: 0.0,
             articulo_diverso_tope_venta: 0.0,
             promociones_acumulables: false,
@@ -14280,6 +17175,8 @@ async fn guardar_configuracion_general(
         .stock_minimo_default
         .unwrap_or(DEFAULT_STOCK_MINIMO_INICIAL)
         .max(0.0);
+    let iva_porcentaje =
+        normalize_iva_porcentaje(config.iva_porcentaje.unwrap_or(DEFAULT_IVA_PORCENTAJE));
     let articulo_diverso_tope_linea = config.articulo_diverso_tope_linea.unwrap_or(0.0).max(0.0);
     let articulo_diverso_tope_venta = config.articulo_diverso_tope_venta.unwrap_or(0.0).max(0.0);
     let promociones_acumulables = config.promociones_acumulables.unwrap_or(false);
@@ -14304,6 +17201,7 @@ async fn guardar_configuracion_general(
             "
             INSERT INTO configuracion_general (
                 sucursal_id, mayoreo_global, stock_minimo_default,
+                iva_porcentaje,
                 articulo_diverso_tope_linea, articulo_diverso_tope_venta,
                 promociones_acumulables, permitir_precio_manual_todos,
                 permitir_devolucion_usuario, monto_max_devolucion_usuario,
@@ -14311,10 +17209,11 @@ async fn guardar_configuracion_general(
                 smtp_host, smtp_port, smtp_usuario, smtp_password,
                 email_origen, email_nombre_remitente, sincronizado, updated_at
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 0, datetime('now'))
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 0, datetime('now'))
             ON CONFLICT(sucursal_id) DO UPDATE SET
                 mayoreo_global = excluded.mayoreo_global,
                 stock_minimo_default = excluded.stock_minimo_default,
+                iva_porcentaje = excluded.iva_porcentaje,
                 articulo_diverso_tope_linea = excluded.articulo_diverso_tope_linea,
                 articulo_diverso_tope_venta = excluded.articulo_diverso_tope_venta,
                 promociones_acumulables = excluded.promociones_acumulables,
@@ -14336,6 +17235,7 @@ async fn guardar_configuracion_general(
                 config.sucursal_id,
                 mayoreo_global,
                 stock_minimo_default,
+                iva_porcentaje,
                 articulo_diverso_tope_linea,
                 articulo_diverso_tope_venta,
                 if promociones_acumulables { 1 } else { 0 },
@@ -14356,28 +17256,29 @@ async fn guardar_configuracion_general(
         .map_err(to_command_error)?;
         let updated = conn
             .query_row(
-            "SELECT sucursal_id, mayoreo_global, COALESCE(stock_minimo_default, 5), COALESCE(articulo_diverso_tope_linea, 0), COALESCE(articulo_diverso_tope_venta, 0), COALESCE(promociones_acumulables, 0), COALESCE(permitir_precio_manual_todos, 1), COALESCE(permitir_devolucion_usuario, 0), COALESCE(monto_max_devolucion_usuario, 0), COALESCE(permitir_cancelacion_usuario, 0), COALESCE(monto_max_cancelacion_usuario, 0), COALESCE(smtp_host, 'smtp.gmail.com'), COALESCE(smtp_port, ''), COALESCE(smtp_usuario, ''), COALESCE(smtp_password, ''), COALESCE(email_origen, ''), COALESCE(email_nombre_remitente, ''), updated_at FROM configuracion_general WHERE sucursal_id = ?1",
+            "SELECT sucursal_id, mayoreo_global, COALESCE(stock_minimo_default, 5), COALESCE(iva_porcentaje, 16), COALESCE(articulo_diverso_tope_linea, 0), COALESCE(articulo_diverso_tope_venta, 0), COALESCE(promociones_acumulables, 0), COALESCE(permitir_precio_manual_todos, 1), COALESCE(permitir_devolucion_usuario, 0), COALESCE(monto_max_devolucion_usuario, 0), COALESCE(permitir_cancelacion_usuario, 0), COALESCE(monto_max_cancelacion_usuario, 0), COALESCE(smtp_host, 'smtp.gmail.com'), COALESCE(smtp_port, ''), COALESCE(smtp_usuario, ''), COALESCE(smtp_password, ''), COALESCE(email_origen, ''), COALESCE(email_nombre_remitente, ''), updated_at FROM configuracion_general WHERE sucursal_id = ?1",
             [&config.sucursal_id],
             |row| {
                 Ok(ConfiguracionGeneral {
                     sucursal_id: row.get(0)?,
                     mayoreo_global: row.get(1)?,
                     stock_minimo_default: row.get(2)?,
-                    articulo_diverso_tope_linea: row.get(3)?,
-                    articulo_diverso_tope_venta: row.get(4)?,
-                    promociones_acumulables: row.get::<_, i64>(5)? == 1,
-                    permitir_precio_manual_todos: row.get::<_, i64>(6)? == 1,
-                    permitir_devolucion_usuario: row.get::<_, i64>(7)? == 1,
-                    monto_max_devolucion_usuario: row.get(8)?,
-                    permitir_cancelacion_usuario: row.get::<_, i64>(9)? == 1,
-                    monto_max_cancelacion_usuario: row.get(10)?,
-                    smtp_host: row.get(11)?,
-                    smtp_port: row.get(12)?,
-                    smtp_usuario: row.get(13)?,
-                    smtp_password: row.get(14)?,
-                    email_origen: row.get(15)?,
-                    email_nombre_remitente: row.get(16)?,
-                    updated_at: row.get(17)?,
+                    iva_porcentaje: normalize_iva_porcentaje(row.get(3)?),
+                    articulo_diverso_tope_linea: row.get(4)?,
+                    articulo_diverso_tope_venta: row.get(5)?,
+                    promociones_acumulables: row.get::<_, i64>(6)? == 1,
+                    permitir_precio_manual_todos: row.get::<_, i64>(7)? == 1,
+                    permitir_devolucion_usuario: row.get::<_, i64>(8)? == 1,
+                    monto_max_devolucion_usuario: row.get(9)?,
+                    permitir_cancelacion_usuario: row.get::<_, i64>(10)? == 1,
+                    monto_max_cancelacion_usuario: row.get(11)?,
+                    smtp_host: row.get(12)?,
+                    smtp_port: row.get(13)?,
+                    smtp_usuario: row.get(14)?,
+                    smtp_password: row.get(15)?,
+                    email_origen: row.get(16)?,
+                    email_nombre_remitente: row.get(17)?,
+                    updated_at: row.get(18)?,
                 })
             },
             )
@@ -14894,10 +17795,12 @@ async fn imprimir_ticket_prueba(
         telefono: Some("000 000 0000".to_string()),
         metodo_pago: "EFECTIVO".to_string(),
         estado: Some("PRUEBA".to_string()),
+        cliente: None,
         productos: vec![
             TicketProductoInput {
                 descripcion: "Prueba acentos: tornillo, pinza, nino".to_string(),
                 marca: Some("ESC/POS CP850".to_string()),
+                unidad: Some("pieza".to_string()),
                 cantidad: 1.0,
                 precio_unitario: 12.50,
                 importe: 12.50,
@@ -14905,6 +17808,7 @@ async fn imprimir_ticket_prueba(
             TicketProductoInput {
                 descripcion: "Prueba ancho de papel y densidad".to_string(),
                 marca: None,
+                unidad: Some("pieza".to_string()),
                 cantidad: 2.0,
                 precio_unitario: 8.25,
                 importe: 16.50,
@@ -14920,6 +17824,7 @@ async fn imprimir_ticket_prueba(
         fecha_vencimiento: None,
         mensaje: Some("Ticket de prueba".to_string()),
         mostrar_subtotal_iva: None,
+        iva_porcentaje: Some(DEFAULT_IVA_PORCENTAJE),
     };
 
     let pool = state_db.0.clone();
@@ -15675,6 +18580,10 @@ fn actualizar_estado_orden_compra_blocking(
             proyecto_id: None,
             fecha_vencimiento_personalizada: None,
             orden_compra_id: Some(orden.id.clone()),
+            subtotal_sin_iva: None,
+            iva_total: None,
+            total_con_iva: None,
+            iva_porcentaje: None,
         };
         post_purchase(
             &tx,
@@ -16816,11 +19725,18 @@ fn get_rentabilidad_blocking(
     let (venta_total, costo_total): (f64, f64) = if let Some(sid) = sucursal_id.clone() {
         conn.query_row(
             "
-            SELECT COALESCE(SUM(dv.cantidad * dv.precio_venta_pactado), 0),
-                   COALESCE(SUM(dv.cantidad * dv.costo_unitario_pactado), 0)
+            SELECT COALESCE(SUM(MAX(dv.cantidad - COALESCE(dr.cantidad_devuelta, 0), 0) * dv.precio_venta_pactado), 0),
+                   COALESCE(SUM(MAX(dv.cantidad - COALESCE(dr.cantidad_devuelta, 0), 0) * COALESCE(NULLIF(dv.costo_unitario_pactado, 0), p.precio_costo, 0)), 0)
             FROM detalle_ventas dv
             INNER JOIN ventas v ON v.id = dv.venta_id
             INNER JOIN productos p ON p.id = dv.producto_id
+            LEFT JOIN (
+                SELECT dd.detalle_venta_id, COALESCE(SUM(dd.cantidad), 0) AS cantidad_devuelta
+                FROM detalle_devoluciones dd
+                INNER JOIN devoluciones d ON d.id = dd.devolucion_id
+                WHERE d.estado = 'REGISTRADA' AND COALESCE(dd.eliminado, 0) = 0
+                GROUP BY dd.detalle_venta_id
+            ) dr ON dr.detalle_venta_id = dv.id
             WHERE v.estado = 'COMPLETADA' AND v.sucursal_id = ?1 AND v.fecha >= ?2 AND v.fecha <= ?3
               AND (?4 IS NULL OR p.marca_id = ?4)
               AND (?5 IS NULL OR p.categoria_id = ?5)
@@ -16843,11 +19759,18 @@ fn get_rentabilidad_blocking(
     } else {
         conn.query_row(
             "
-            SELECT COALESCE(SUM(dv.cantidad * dv.precio_venta_pactado), 0),
-                   COALESCE(SUM(dv.cantidad * dv.costo_unitario_pactado), 0)
+            SELECT COALESCE(SUM(MAX(dv.cantidad - COALESCE(dr.cantidad_devuelta, 0), 0) * dv.precio_venta_pactado), 0),
+                   COALESCE(SUM(MAX(dv.cantidad - COALESCE(dr.cantidad_devuelta, 0), 0) * COALESCE(NULLIF(dv.costo_unitario_pactado, 0), p.precio_costo, 0)), 0)
             FROM detalle_ventas dv
             INNER JOIN ventas v ON v.id = dv.venta_id
             INNER JOIN productos p ON p.id = dv.producto_id
+            LEFT JOIN (
+                SELECT dd.detalle_venta_id, COALESCE(SUM(dd.cantidad), 0) AS cantidad_devuelta
+                FROM detalle_devoluciones dd
+                INNER JOIN devoluciones d ON d.id = dd.devolucion_id
+                WHERE d.estado = 'REGISTRADA' AND COALESCE(dd.eliminado, 0) = 0
+                GROUP BY dd.detalle_venta_id
+            ) dr ON dr.detalle_venta_id = dv.id
             WHERE v.estado = 'COMPLETADA' AND v.fecha >= ?1 AND v.fecha <= ?2
               AND (?3 IS NULL OR p.marca_id = ?3)
               AND (?4 IS NULL OR p.categoria_id = ?4)
@@ -16883,13 +19806,20 @@ fn get_rentabilidad_blocking(
             .prepare(
                 "
                 SELECT p.id, COALESCE(p.codigo_proveedor, ''), p.descripcion, COALESCE(m.nombre, ''),
-                       COALESCE(SUM(dv.cantidad), 0) AS unidades,
-                       COALESCE(SUM(dv.cantidad * dv.precio_venta_pactado), 0) AS venta,
-                       COALESCE(SUM(dv.cantidad * dv.costo_unitario_pactado), 0) AS costo
+                       COALESCE(SUM(MAX(dv.cantidad - COALESCE(dr.cantidad_devuelta, 0), 0)), 0) AS unidades,
+                       COALESCE(SUM(MAX(dv.cantidad - COALESCE(dr.cantidad_devuelta, 0), 0) * dv.precio_venta_pactado), 0) AS venta,
+                       COALESCE(SUM(MAX(dv.cantidad - COALESCE(dr.cantidad_devuelta, 0), 0) * COALESCE(NULLIF(dv.costo_unitario_pactado, 0), p.precio_costo, 0)), 0) AS costo
                 FROM detalle_ventas dv
                 INNER JOIN ventas v ON v.id = dv.venta_id
                 INNER JOIN productos p ON p.id = dv.producto_id
                 LEFT JOIN marcas m ON m.id = p.marca_id
+                LEFT JOIN (
+                    SELECT dd.detalle_venta_id, COALESCE(SUM(dd.cantidad), 0) AS cantidad_devuelta
+                    FROM detalle_devoluciones dd
+                    INNER JOIN devoluciones d ON d.id = dd.devolucion_id
+                    WHERE d.estado = 'REGISTRADA' AND COALESCE(dd.eliminado, 0) = 0
+                    GROUP BY dd.detalle_venta_id
+                ) dr ON dr.detalle_venta_id = dv.id
                 WHERE v.estado = 'COMPLETADA' AND v.sucursal_id = ?1 AND v.fecha >= ?2 AND v.fecha <= ?3
                   AND (?4 IS NULL OR p.marca_id = ?4)
                   AND (?5 IS NULL OR p.categoria_id = ?5)
@@ -16927,13 +19857,20 @@ fn get_rentabilidad_blocking(
             .prepare(
                 "
                 SELECT p.id, COALESCE(p.codigo_proveedor, ''), p.descripcion, COALESCE(m.nombre, ''),
-                       COALESCE(SUM(dv.cantidad), 0) AS unidades,
-                       COALESCE(SUM(dv.cantidad * dv.precio_venta_pactado), 0) AS venta,
-                       COALESCE(SUM(dv.cantidad * dv.costo_unitario_pactado), 0) AS costo
+                       COALESCE(SUM(MAX(dv.cantidad - COALESCE(dr.cantidad_devuelta, 0), 0)), 0) AS unidades,
+                       COALESCE(SUM(MAX(dv.cantidad - COALESCE(dr.cantidad_devuelta, 0), 0) * dv.precio_venta_pactado), 0) AS venta,
+                       COALESCE(SUM(MAX(dv.cantidad - COALESCE(dr.cantidad_devuelta, 0), 0) * COALESCE(NULLIF(dv.costo_unitario_pactado, 0), p.precio_costo, 0)), 0) AS costo
                 FROM detalle_ventas dv
                 INNER JOIN ventas v ON v.id = dv.venta_id
                 INNER JOIN productos p ON p.id = dv.producto_id
                 LEFT JOIN marcas m ON m.id = p.marca_id
+                LEFT JOIN (
+                    SELECT dd.detalle_venta_id, COALESCE(SUM(dd.cantidad), 0) AS cantidad_devuelta
+                    FROM detalle_devoluciones dd
+                    INNER JOIN devoluciones d ON d.id = dd.devolucion_id
+                    WHERE d.estado = 'REGISTRADA' AND COALESCE(dd.eliminado, 0) = 0
+                    GROUP BY dd.detalle_venta_id
+                ) dr ON dr.detalle_venta_id = dv.id
                 WHERE v.estado = 'COMPLETADA' AND v.fecha >= ?1 AND v.fecha <= ?2
                   AND (?3 IS NULL OR p.marca_id = ?3)
                   AND (?4 IS NULL OR p.categoria_id = ?4)
@@ -17176,6 +20113,7 @@ fn get_indicador_inventario_blocking(
             FROM inventario_sucursal i
             INNER JOIN productos p ON p.id = i.producto_id
             WHERE i.eliminado = 0 AND p.eliminado = 0 AND i.sucursal_id = ?1
+              AND COALESCE(p.no_en_catalogo, 0) = 0
               AND (?2 IS NULL OR p.marca_id = ?2)
               AND (?3 IS NULL OR p.categoria_id = ?3)
               AND (?4 IS NULL OR p.proveedor_id = ?4)
@@ -17195,6 +20133,7 @@ fn get_indicador_inventario_blocking(
             FROM inventario_sucursal i
             INNER JOIN productos p ON p.id = i.producto_id
             WHERE i.eliminado = 0 AND p.eliminado = 0
+              AND COALESCE(p.no_en_catalogo, 0) = 0
               AND (?1 IS NULL OR p.marca_id = ?1)
               AND (?2 IS NULL OR p.categoria_id = ?2)
               AND (?3 IS NULL OR p.proveedor_id = ?3)
@@ -17389,13 +20328,13 @@ fn get_indicador_financiero_blocking(
 
     let cuentas_por_pagar: f64 = if let Some(sid) = sucursal_id.clone() {
         conn.query_row(
-            "SELECT COALESCE(SUM(total), 0) FROM compras WHERE estado_pago = 'PENDIENTE' AND sucursal_id = ?1",
+            "SELECT COALESCE(SUM(MAX(ROUND(c.total - COALESCE((SELECT SUM(pg.monto) FROM pagos_compras pg WHERE pg.compra_id = c.id AND pg.eliminado = 0), 0), 2), 0)), 0) FROM compras c WHERE c.estado_pago IN ('PENDIENTE', 'PARCIAL') AND COALESCE(c.eliminado, 0) = 0 AND c.sucursal_id = ?1",
             [&sid],
             |row| row.get(0),
         )
     } else {
         conn.query_row(
-            "SELECT COALESCE(SUM(total), 0) FROM compras WHERE estado_pago = 'PENDIENTE'",
+            "SELECT COALESCE(SUM(MAX(ROUND(c.total - COALESCE((SELECT SUM(pg.monto) FROM pagos_compras pg WHERE pg.compra_id = c.id AND pg.eliminado = 0), 0), 2), 0)), 0) FROM compras c WHERE c.estado_pago IN ('PENDIENTE', 'PARCIAL') AND COALESCE(c.eliminado, 0) = 0",
             [],
             |row| row.get(0),
         )
@@ -17507,26 +20446,35 @@ async fn get_cxp_aging(
 
 fn get_cxp_aging_blocking(pool: DbPool, sucursal_id: Option<String>) -> AppResult<Vec<CxPAgingRow>> {
     let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+    let saldo_expr = "
+        MAX(ROUND(c.total - COALESCE(
+            (SELECT SUM(pg.monto) FROM pagos_compras pg WHERE pg.compra_id = c.id AND pg.eliminado = 0),
+            0
+        ), 2), 0)
+    ";
     let mut stmt = conn
         .prepare(
-            "
+            &format!(
+                "
             SELECT
                 p.id,
                 p.nombre,
-                COALESCE(SUM(c.total), 0) AS total_deuda,
-                COALESCE(SUM(CASE WHEN c.fecha_vencimiento IS NULL OR c.fecha_vencimiento >= datetime('now') THEN c.total ELSE 0 END), 0) AS deuda_0_30,
-                COALESCE(SUM(CASE WHEN c.fecha_vencimiento < datetime('now') AND c.fecha_vencimiento >= datetime('now', '-30 days') THEN c.total ELSE 0 END), 0) AS deuda_31_60,
-                COALESCE(SUM(CASE WHEN c.fecha_vencimiento < datetime('now', '-30 days') AND c.fecha_vencimiento >= datetime('now', '-60 days') THEN c.total ELSE 0 END), 0) AS deuda_61_90,
-                COALESCE(SUM(CASE WHEN c.fecha_vencimiento < datetime('now', '-60 days') THEN c.total ELSE 0 END), 0) AS deuda_90_plus,
+                COALESCE(SUM({saldo_expr}), 0) AS total_deuda,
+                COALESCE(SUM(CASE WHEN c.fecha_vencimiento IS NULL OR c.fecha_vencimiento >= datetime('now') THEN {saldo_expr} ELSE 0 END), 0) AS deuda_0_30,
+                COALESCE(SUM(CASE WHEN c.fecha_vencimiento < datetime('now') AND c.fecha_vencimiento >= datetime('now', '-30 days') THEN {saldo_expr} ELSE 0 END), 0) AS deuda_31_60,
+                COALESCE(SUM(CASE WHEN c.fecha_vencimiento < datetime('now', '-30 days') AND c.fecha_vencimiento >= datetime('now', '-60 days') THEN {saldo_expr} ELSE 0 END), 0) AS deuda_61_90,
+                COALESCE(SUM(CASE WHEN c.fecha_vencimiento < datetime('now', '-60 days') THEN {saldo_expr} ELSE 0 END), 0) AS deuda_90_plus,
                 COUNT(DISTINCT c.id) AS compras_pendientes
             FROM proveedores p
             INNER JOIN compras c ON c.proveedor_id = p.id
-            WHERE c.estado_pago = 'PENDIENTE'
+            WHERE c.estado_pago IN ('PENDIENTE', 'PARCIAL')
               AND p.eliminado = 0
+              AND COALESCE(c.eliminado, 0) = 0
               AND (?1 IS NULL OR c.sucursal_id = ?1)
             GROUP BY p.id, p.nombre
             ORDER BY total_deuda DESC
-            ",
+            "
+            ),
         )
         .map_err(AppError::from)
         .map_err(to_command_error)?;
@@ -18653,7 +21601,7 @@ fn get_inventario_consolidado_blocking(pool: DbPool, search: Option<String>) -> 
     let like = format!("%{}%", query_term);
 
     let mut stmt = conn.prepare(
-        "SELECT i.producto_id, p.descripcion, COALESCE(m.nombre, ''), COALESCE(c.nombre, ''), COALESCE(u.nombre, ''), SUM(i.stock) AS stock_total, SUM(i.stock_minimo) AS stock_minimo_total, AVG(i.costo_promedio) AS precio_costo FROM inventario_sucursal i INNER JOIN productos p ON i.producto_id = p.id LEFT JOIN marcas m ON m.id = p.marca_id LEFT JOIN categorias c ON c.id = p.categoria_id LEFT JOIN unidades u ON u.id = p.unidad_id WHERE p.eliminado = 0 AND i.eliminado = 0 AND (p.descripcion LIKE ?1 OR p.codigo_barras LIKE ?1 OR p.clave_producto LIKE ?1) GROUP BY i.producto_id ORDER BY stock_total ASC LIMIT 100"
+        "SELECT i.producto_id, p.descripcion, COALESCE(m.nombre, ''), COALESCE(c.nombre, ''), COALESCE(u.nombre, ''), SUM(i.stock) AS stock_total, SUM(i.stock_minimo) AS stock_minimo_total, AVG(i.costo_promedio) AS precio_costo FROM inventario_sucursal i INNER JOIN productos p ON i.producto_id = p.id LEFT JOIN marcas m ON m.id = p.marca_id LEFT JOIN categorias c ON c.id = p.categoria_id LEFT JOIN unidades u ON u.id = p.unidad_id WHERE p.eliminado = 0 AND i.eliminado = 0 AND COALESCE(p.no_en_catalogo, 0) = 0 AND (p.descripcion LIKE ?1 OR p.codigo_barras LIKE ?1 OR p.clave_producto LIKE ?1) GROUP BY i.producto_id ORDER BY stock_total ASC LIMIT 100"
     ).map_err(AppError::from).map_err(to_command_error)?;
     let iter = stmt.query_map(params![like], |row| {
         let producto_id: String = row.get(0)?;
@@ -18716,7 +21664,7 @@ async fn get_stock_critico_sucursales(
 fn get_stock_critico_blocking(pool: DbPool, sucursal_id: String) -> AppResult<Vec<ProductoBajoStock>> {
     let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
     let mut stmt = conn.prepare(
-        "SELECT i.producto_id, COALESCE(p.codigo_proveedor, ''), p.descripcion, COALESCE(m.nombre, ''), i.sucursal_id, s.nombre, i.stock, i.stock_minimo, COALESCE(u.nombre, '') FROM inventario_sucursal i INNER JOIN productos p ON i.producto_id = p.id INNER JOIN sucursales s ON i.sucursal_id = s.id LEFT JOIN marcas m ON m.id = p.marca_id LEFT JOIN unidades u ON u.id = p.unidad_id WHERE i.sucursal_id = ?1 AND i.stock_minimo > 0 AND i.stock <= i.stock_minimo AND i.eliminado = 0 AND p.eliminado = 0 ORDER BY (i.stock - i.stock_minimo) ASC LIMIT 50",
+        "SELECT i.producto_id, COALESCE(p.codigo_proveedor, ''), p.descripcion, COALESCE(m.nombre, ''), i.sucursal_id, s.nombre, i.stock, i.stock_minimo, COALESCE(u.nombre, '') FROM inventario_sucursal i INNER JOIN productos p ON i.producto_id = p.id INNER JOIN sucursales s ON i.sucursal_id = s.id LEFT JOIN marcas m ON m.id = p.marca_id LEFT JOIN unidades u ON u.id = p.unidad_id WHERE i.sucursal_id = ?1 AND i.stock_minimo > 0 AND i.stock <= i.stock_minimo AND i.eliminado = 0 AND p.eliminado = 0 AND COALESCE(p.no_en_catalogo, 0) = 0 ORDER BY (i.stock - i.stock_minimo) ASC LIMIT 50",
     ).map_err(AppError::from).map_err(to_command_error)?;
 
     let iter = stmt.query_map([&sucursal_id], |row| {
@@ -19196,6 +22144,8 @@ fn create_cotizacion_blocking(pool: DbPool, input: CotizacionInput, user: Usuari
     let vigencia = if input.vigencia_dias > 0 { input.vigencia_dias } else { 15 };
     let sucursal_id = user.sucursal_id.trim().to_string();
     let observaciones = input.observaciones.unwrap_or_default().trim().to_string();
+    let fecha = normalize_business_datetime_input(&input.fecha, "fecha de cotización")
+        .map_err(to_command_error)?;
 
     insert_cotizacion_with_details(
         &tx,
@@ -19203,7 +22153,7 @@ fn create_cotizacion_blocking(pool: DbPool, input: CotizacionInput, user: Usuari
         input.cliente_id.trim(),
         &sucursal_id,
         user.id.trim(),
-        input.fecha.trim(),
+        &fecha,
         vigencia,
         &observaciones,
         &input.detalles,
@@ -19242,6 +22192,8 @@ fn registrar_cotizacion_venta_blocking(pool: DbPool, user: Usuario, input: PosCo
     let observaciones = input.observaciones.unwrap_or_default().replace(['\r', '\n'], " ").trim().to_string();
     let nombre_referencia = input.nombre_referencia.unwrap_or_default().replace(['\r', '\n'], " ").trim().to_string();
     let telefono_referencia = input.telefono_referencia.unwrap_or_default().replace(['\r', '\n'], " ").trim().to_string();
+    let fecha = normalize_business_datetime_input(&input.fecha, "fecha de cotización")
+        .map_err(to_command_error)?;
 
     insert_cotizacion_with_details(
         &tx,
@@ -19249,7 +22201,7 @@ fn registrar_cotizacion_venta_blocking(pool: DbPool, user: Usuario, input: PosCo
         &cliente_id,
         input.sucursal_id.trim(),
         user.id.trim(),
-        input.fecha.trim(),
+        &fecha,
         vigencia,
         &observaciones,
         &input.detalles,
@@ -19700,8 +22652,8 @@ fn get_historial_ventas_blocking(
           s.nombre AS sucursal_nombre,
           u.id AS usuario_id,
           u.nombre AS usuario_nombre,
-          c.id AS cliente_id,
-          c.nombre AS cliente_nombre
+c.id AS cliente_id,
+          COALESCE(c.nombre, v.cliente_rapido_nombre, '') AS cliente_nombre
         FROM ventas v
         INNER JOIN sucursales s ON s.id = v.sucursal_id
         INNER JOIN usuarios u ON u.id = v.usuario_id
@@ -19725,8 +22677,8 @@ fn get_historial_ventas_blocking(
           s.nombre AS sucursal_nombre,
           u.id AS usuario_id,
           u.nombre AS usuario_nombre,
-          a.cliente_id AS cliente_id,
-          COALESCE(c.nombre, a.cliente_nombre_rapido, '') AS cliente_nombre
+a.cliente_id AS cliente_id,
+          COALESCE(c.nombre, a.nombre_referencia, '') AS cliente_nombre
         FROM apartados a
         INNER JOIN sucursales s ON s.id = a.sucursal_id
         INNER JOIN usuarios u ON u.id = a.usuario_id
@@ -19930,8 +22882,8 @@ fn get_historial_ventas_page_blocking(
           s.nombre AS sucursal_nombre,
           u.id AS usuario_id,
           u.nombre AS usuario_nombre,
-          c.id AS cliente_id,
-          c.nombre AS cliente_nombre
+c.id AS cliente_id,
+          COALESCE(c.nombre, v.cliente_rapido_nombre, '') AS cliente_nombre
         FROM ventas v
         INNER JOIN sucursales s ON s.id = v.sucursal_id
         INNER JOIN usuarios u ON u.id = v.usuario_id
@@ -19955,8 +22907,8 @@ fn get_historial_ventas_page_blocking(
           s.nombre AS sucursal_nombre,
           u.id AS usuario_id,
           u.nombre AS usuario_nombre,
-          a.cliente_id AS cliente_id,
-          COALESCE(c.nombre, a.cliente_nombre_rapido, '') AS cliente_nombre
+a.cliente_id AS cliente_id,
+          COALESCE(c.nombre, a.nombre_referencia, '') AS cliente_nombre
         FROM apartados a
         INNER JOIN sucursales s ON s.id = a.sucursal_id
         INNER JOIN usuarios u ON u.id = a.usuario_id
@@ -20238,6 +23190,7 @@ fn get_detalle_venta_blocking(
                 SELECT dv.id, dv.venta_id, dv.producto_id,
                        COALESCE(NULLIF(dv.producto_descripcion, ''), p.descripcion),
                        COALESCE(m.nombre, ''),
+                       COALESCE(NULLIF(dv.unidad_venta, ''), NULLIF(p.unidad_venta, ''), u.nombre, ''),
                        dv.cantidad, dv.precio_venta_pactado, COALESCE(dv.descuento_aplicado, 0), dv.costo_unitario_pactado,
                        COALESCE((SELECT SUM(dd.cantidad) FROM detalle_devoluciones dd
                                  INNER JOIN devoluciones d ON d.id = dd.devolucion_id
@@ -20245,6 +23198,7 @@ fn get_detalle_venta_blocking(
                 FROM detalle_ventas dv
                 INNER JOIN productos p ON p.id = dv.producto_id
                 LEFT JOIN marcas m ON m.id = p.marca_id
+                LEFT JOIN unidades u ON u.id = p.unidad_id
                 WHERE dv.venta_id = ?1
                 ",
             )
@@ -20259,11 +23213,12 @@ fn get_detalle_venta_blocking(
                     producto_id: row.get(2)?,
                     descripcion: row.get(3)?,
                     marca: row.get(4)?,
-                    cantidad: row.get(5)?,
-                    precio_venta_pactado: row.get(6)?,
-                    descuento_aplicado: row.get(7)?,
-                    costo_unitario_pactado: row.get(8)?,
-                    cantidad_devuelta: row.get::<_, f64>(9)?,
+                    unidad: row.get(5)?,
+                    cantidad: row.get(6)?,
+                    precio_venta_pactado: row.get(7)?,
+                    descuento_aplicado: row.get(8)?,
+                    costo_unitario_pactado: row.get(9)?,
+                    cantidad_devuelta: row.get::<_, f64>(10)?,
                 })
             })
             .map_err(AppError::from)
@@ -20293,14 +23248,16 @@ fn get_detalle_venta_blocking(
             .prepare(
                 "
                 SELECT da.id, da.apartado_id, da.producto_id,
-                       COALESCE(p.descripcion, ''),
+                       COALESCE(NULLIF(da.producto_descripcion, ''), p.descripcion, ''),
                        COALESCE(m.nombre, ''),
+                       COALESCE(NULLIF(p.unidad_venta, ''), u.nombre, ''),
                        da.cantidad, da.precio_venta_pactado, 0 AS descuento_aplicado, da.costo_unitario_pactado, 0 AS cantidad_devuelta
                 FROM detalle_apartados da
                 INNER JOIN productos p ON p.id = da.producto_id
                 LEFT JOIN marcas m ON m.id = p.marca_id
+                LEFT JOIN unidades u ON u.id = p.unidad_id
                 WHERE da.apartado_id = ?1 AND COALESCE(da.eliminado, 0) = 0
-                ORDER BY p.descripcion
+                ORDER BY COALESCE(NULLIF(da.producto_descripcion, ''), p.descripcion)
                 ",
             )
             .map_err(AppError::from)
@@ -20314,11 +23271,12 @@ fn get_detalle_venta_blocking(
                     producto_id: row.get(2)?,
                     descripcion: row.get(3)?,
                     marca: row.get(4)?,
-                    cantidad: row.get(5)?,
-                    precio_venta_pactado: row.get(6)?,
-                    descuento_aplicado: row.get(7)?,
-                    costo_unitario_pactado: row.get(8)?,
-                    cantidad_devuelta: row.get::<_, f64>(9)?,
+                    unidad: row.get(5)?,
+                    cantidad: row.get(6)?,
+                    precio_venta_pactado: row.get(7)?,
+                    descuento_aplicado: row.get(8)?,
+                    costo_unitario_pactado: row.get(9)?,
+                    cantidad_devuelta: row.get::<_, f64>(10)?,
                 })
             })
             .map_err(AppError::from)
@@ -20954,6 +23912,136 @@ fn max_synced_cursor(
     .map_err(AppError::from)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PullMode {
+    Full,
+    Delta,
+}
+
+fn full_pull_state_table_name() -> &'static str {
+    // Mantener el nombre en un solo lugar para los tests estructurales.
+    "sync_full_pull_state"
+}
+
+fn last_full_pull_epoch(conn: &Connection, table: &str) -> Result<i64, AppError> {
+    conn.query_row(
+        &format!(
+            "SELECT COALESCE(MAX(ultimo_full_pull_epoch), 0) FROM {} WHERE tabla = ?1",
+            full_pull_state_table_name()
+        ),
+        [table],
+        |row| row.get::<_, i64>(0),
+    )
+    .map_err(AppError::from)
+}
+
+fn record_full_pull_done(conn: &Connection, table: &str, epoch: i64) -> Result<(), AppError> {
+    conn.execute(
+        &format!(
+            "INSERT INTO {} (tabla, ultimo_full_pull_epoch) VALUES (?1, ?2) \
+             ON CONFLICT(tabla) DO UPDATE SET ultimo_full_pull_epoch = excluded.ultimo_full_pull_epoch",
+            full_pull_state_table_name()
+        ),
+        params![table, epoch],
+    )?;
+    Ok(())
+}
+
+fn decide_cursorless_pull(
+    last_full_pull_epoch: i64,
+    now_epoch: i64,
+    remote_count: Option<i64>,
+    local_count: i64,
+    interval_secs: i64,
+) -> PullMode {
+    // Garantía dura: nunca se ha hecho un full pull exitoso de esta tabla.
+    if last_full_pull_epoch <= 0 {
+        return PullMode::Full;
+    }
+    // Garantía dura temporal: el intervalo manda aunque el chequeo ligero haya fallado.
+    if now_epoch - last_full_pull_epoch >= interval_secs {
+        return PullMode::Full;
+    }
+    // Chequeo de cardinalidad ortogonal a updated_at: solo si el remoto tiene MÁS filas
+    // que el local. remote < local (pendientes de subir / hard-delete remoto que el upsert
+    // nunca puede borrar) no dispara full pull, para no crear un bucle perpetuo.
+    if let Some(remote) = remote_count {
+        if remote > local_count {
+            return PullMode::Full;
+        }
+    }
+    PullMode::Delta
+}
+
+fn local_count_for_table(
+    conn: &Connection,
+    table: &str,
+    sucursal_ids: &[String],
+) -> Result<i64, AppError> {
+    // Sin filtro de eliminado: el full pull baja select=* (incluye filas marcadas), por lo
+    // que el conteo local debe contar todas las filas para ser comparable con el remoto.
+    if sucursal_ids.is_empty() {
+        return conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM {table}"),
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(AppError::from);
+    }
+    let placeholders = vec!["?"; sucursal_ids.len()].join(",");
+    conn.query_row(
+        &format!("SELECT COUNT(*) FROM {table} WHERE sucursal_id IN ({placeholders})"),
+        rusqlite::params_from_iter(sucursal_ids.iter()),
+        |row| row.get::<_, i64>(0),
+    )
+    .map_err(AppError::from)
+}
+
+fn build_count_pull_endpoint(
+    config: &SupabaseConfig,
+    table: &str,
+    sucursal_ids: &[String],
+) -> String {
+    // Chequeo ligero de cardinalidad: pide un máximo de 1 fila (select=id, limit=1) y lee el
+    // total exacto desde el header Content-Range (Prefer: count=exact). Nunca baja filas reales.
+    let mut endpoint = format!(
+        "{}/rest/v1/{}?select=id&limit=1",
+        config.url.trim_end_matches('/'),
+        table,
+    );
+    if !sucursal_ids.is_empty() {
+        append_sucursal_filter(&mut endpoint, table, sucursal_ids);
+    }
+    endpoint
+}
+
+fn parse_content_range_count(content_range: &str) -> Option<i64> {
+    content_range.rsplit('/').next()?.trim().parse::<i64>().ok()
+}
+
+fn remote_count_for_table(
+    client: &reqwest::blocking::Client,
+    config: &SupabaseConfig,
+    table: &str,
+    sucursal_ids: &[String],
+) -> Option<i64> {
+    let endpoint = build_count_pull_endpoint(config, table, sucursal_ids);
+    let response = supabase_request_builder(client, &endpoint, &config.anon_key)
+        .header("Prefer", "count=exact")
+        .send()
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let content_range = response
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)?
+        .to_str()
+        .ok()?;
+    parse_content_range_count(content_range)
+}
+
 fn pull_cursor_column(table: &str) -> Option<&'static str> {
     // Retorna la columna única a usar como tiebreaker en cursor compuesto (updated_at, col).
     // Tablas sin columna única (PKs compuestas sin uuid) retornan None → sin paginación.
@@ -21311,7 +24399,6 @@ fn build_full_pull_endpoint(
         match table {
             "inventario_sucursal"
             | "configuracion_general"
-            | "usuarios"
             | "promocion_sucursales"
             | "promociones_perdida_permitida"
             | "compras"
@@ -22432,6 +25519,7 @@ fn sync_upload_plans(
                 SELECT sucursal_id AS __local_id, cg.sucursal_id,
                        mayoreo_global,
                        COALESCE(stock_minimo_default, 5) AS stock_minimo_default,
+                       COALESCE(iva_porcentaje, 16) AS iva_porcentaje,
                        COALESCE(articulo_diverso_tope_linea, 0) AS articulo_diverso_tope_linea,
                        COALESCE(articulo_diverso_tope_venta, 0) AS articulo_diverso_tope_venta,
                        COALESCE(promociones_acumulables, 0) AS promociones_acumulables,
@@ -22642,7 +25730,7 @@ fn sync_upload_plans(
                 "
                 SELECT id AS __local_id, sync_uuid AS uuid, id, proveedor_id, sucursal_id,
                        CASE WHEN fecha GLOB '[0-9]*' THEN datetime(CAST(fecha AS INTEGER), 'unixepoch') ELSE fecha END AS fecha,
-                        total, condicion_pago,
+                        subtotal_sin_iva, iva_total, total_con_iva, total, iva_porcentaje, condicion_pago,
                         CASE WHEN fecha_vencimiento GLOB '[0-9]*' THEN datetime(CAST(fecha_vencimiento AS INTEGER), 'unixepoch') ELSE fecha_vencimiento END AS fecha_vencimiento,
                         estado_pago, proyecto_id,
                         1 AS sincronizado, updated_at
@@ -23015,7 +26103,7 @@ fn sync_upload_plans(
                 "
                 SELECT da.id AS __local_id, da.sync_uuid AS uuid, da.id, da.apartado_id,
                         da.producto_id, da.sucursal_id, da.cantidad, da.precio_venta_pactado,
-                        da.costo_unitario_pactado,
+                        da.costo_unitario_pactado, da.producto_descripcion,
                         da.eliminado, 1 AS sincronizado, da.updated_at
                 FROM detalle_apartados da
                 INNER JOIN apartados a
@@ -23141,6 +26229,99 @@ fn sync_upload_plans(
     ]
 }
 
+fn full_pull_cursorless(
+    pool: &DbPool,
+    client: &reqwest::blocking::Client,
+    config: &SupabaseConfig,
+    table: &str,
+    sucursal_ids: &[String],
+) -> AppResult<usize> {
+    // Tablas con PK compuesta sin columna de cursor única (pull_cursor_column == None).
+    // El delta por updated_at=gt.since puede dejar huérfanas filas con updated_at anterior
+    // al cursor local ya sincronizado; el full pull paginado no pierde ninguna fila.
+    let rows = download_full_table_rows(client, config, table, sucursal_ids)?;
+    let applied = with_sqlite_busy_retry(&format!("La bajada completa de {table}"), || {
+        let mut conn = pool
+            .get()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        apply_remote_delta_rows_with_dependencies(
+            &mut conn,
+            client,
+            config,
+            table,
+            rows.clone(),
+            sucursal_ids,
+        )
+    })?;
+    Ok(applied)
+}
+
+fn pull_cursorless_table(
+    pool: &DbPool,
+    client: &reqwest::blocking::Client,
+    config: &SupabaseConfig,
+    table: &str,
+    sucursal_ids: &[String],
+) -> AppResult<usize> {
+    // Routing híbrido de tablas sin columna de cursor (pull_cursor_column == None):
+    //   - Chequeo ligero de cardinalidad (SELECT id 1 fila + header Content-Range).
+    //   - Garantía dura FULL_PULL_INTERVAL_SECS por si el chequeo ligero falla.
+    let now_epoch = unix_seconds();
+    let (last_full, local_count) = {
+        let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+        let last_full = last_full_pull_epoch(&conn, table).map_err(to_command_error)?;
+        let local_count = match local_count_for_table(&conn, table, sucursal_ids) {
+            Ok(count) => count,
+            Err(error) => {
+                log::warn!(
+                    "[sync-worker] conteo local de {table} falló ({error}); usando full pull por garantía"
+                );
+                drop(conn);
+                let applied =
+                    full_pull_cursorless(pool, client, config, table, sucursal_ids)?;
+                let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+                record_full_pull_done(&conn, table, now_epoch).map_err(to_command_error)?;
+                return Ok(applied);
+            }
+        };
+        (last_full, local_count)
+    };
+
+    let remote_count = remote_count_for_table(client, config, table, sucursal_ids);
+    if remote_count.is_none() {
+        log::warn!(
+            "[sync-worker] chequeo de conteo de {table} falló; se decidirá con el intervalo de garantía"
+        );
+    }
+    let mode =
+        decide_cursorless_pull(last_full, now_epoch, remote_count, local_count, FULL_PULL_INTERVAL_SECS);
+    match mode {
+        PullMode::Delta => {
+            log::info!(
+                "[sync-worker] {table}: modo delta (local={local_count}, remoto={remote_count:?})"
+            );
+            pull_delta_table(pool, client, config, table, sucursal_ids)
+        }
+        PullMode::Full => {
+            let reason = if last_full <= 0 {
+                "primer full pull"
+            } else if now_epoch - last_full >= FULL_PULL_INTERVAL_SECS {
+                "venció el intervalo de garantía"
+            } else {
+                "el remoto tiene más filas que el local"
+            };
+            log::info!(
+                "[sync-worker] {table}: full pull ({reason}; local={local_count}, remoto={remote_count:?})"
+            );
+            let applied = full_pull_cursorless(pool, client, config, table, sucursal_ids)?;
+            let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+            record_full_pull_done(&conn, table, now_epoch).map_err(to_command_error)?;
+            Ok(applied)
+        }
+    }
+}
+
 fn run_auto_pull_once(pool: &DbPool) -> AppResult<usize> {
     let conn = pool
         .get()
@@ -23155,13 +26336,26 @@ fn run_auto_pull_once(pool: &DbPool) -> AppResult<usize> {
     }
 
     let client = build_blocking_http_client(Duration::from_secs(20))?;
-    let sucursal_ids = get_local_sucursal_ids(&conn).map_err(to_command_error)?;
     drop(conn);
     let mut total = 0;
     let mut errors = Vec::new();
 
     for table in PULL_TABLES {
-        match pull_delta_table(pool, &client, &config, table, &sucursal_ids) {
+        // Recalcular por tabla: sucursales se baja primero en el mismo ciclo, así las
+        // tablas posteriores ven sucursales recién descargadas en lugar de un snapshot previo.
+        let sucursal_ids = {
+            let conn = pool
+                .get()
+                .map_err(AppError::from)
+                .map_err(to_command_error)?;
+            get_local_sucursal_ids(&conn).map_err(to_command_error)?
+        };
+        let result = if pull_cursor_column(table).is_some() {
+            pull_delta_table(pool, &client, &config, table, &sucursal_ids)
+        } else {
+            pull_cursorless_table(pool, &client, &config, table, &sucursal_ids)
+        };
+        match result {
             Ok(downloaded) => total += downloaded,
             Err(error) => {
                 log::error!("[sync-worker] bajada de {table} pospuesta: {error}");
@@ -23911,10 +27105,13 @@ fn sincronizar_desde_nube_blocking(pool: DbPool, session_user: Option<Usuario>) 
     }
 
     let client = build_blocking_http_client(Duration::from_secs(30))?;
-    let sucursal_ids = get_local_sucursal_ids(&conn).map_err(to_command_error)?;
     let mut tablas = HashMap::new();
 
     for table in BACKUP_TABLES {
+        // Recalcular por tabla en lugar de un snapshot único previo: mantiene la
+        // consistencia con run_auto_pull_once y garantiza que sucursales descargadas
+        // en el mismo ciclo alimenten el filtro de tablas posteriores.
+        let sucursal_ids = get_local_sucursal_ids(&conn).map_err(to_command_error)?;
         let rows = download_full_table_rows(&client, &config, table, &sucursal_ids)?;
         tablas.insert((*table).to_string(), rows);
     }
@@ -24737,7 +27934,7 @@ async fn listar_devoluciones_cambios(
     state_sesion: tauri::State<'_, SesionActual>,
     sucursal_id: Option<String>,
 ) -> AppResult<Vec<DevolucionCambioResumen>> {
-    let actor = require_admin_or_superadmin(&state_sesion)?;
+    let actor = current_session_user(&state_sesion)?;
     let scoped_sucursal_id = scoped_sucursal_for_read(&actor, sucursal_id);
     let pool = state_db.0.clone();
     run_blocking_task("El listado de devoluciones y cambios", move || {
@@ -24926,6 +28123,7 @@ async fn crear_apartado(
     state_sesion: tauri::State<'_, SesionActual>,
     apartado: CrearApartadoInput,
 ) -> AppResult<CrearApartadoResult> {
+    let mut apartado = apartado;
     validate_apartado_detalles(&apartado.detalles)?;
     if apartado.id.trim().is_empty()
         || apartado.sucursal_id.trim().is_empty()
@@ -24936,10 +28134,17 @@ async fn crear_apartado(
     }
     let anticipo =
         normalize_money(apartado.anticipo, "El anticipo", true).map_err(to_command_error)?;
+    apartado.fecha = normalize_business_datetime_input(&apartado.fecha, "fecha del apartado")
+        .map_err(to_command_error)?;
+    apartado.fecha_vencimiento = apartado
+        .fecha_vencimiento
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| normalize_business_datetime_input(value, "fecha de vencimiento del apartado"))
+        .transpose()
+        .map_err(to_command_error)?;
     let actor = current_session_user(&state_sesion)?;
-    if actor.id != apartado.usuario_id {
-        return Err("No puedes crear apartados a nombre de otro usuario.".to_string());
-    }
     ensure_can_read_sucursal(&actor, &apartado.sucursal_id)?;
 
     let pool = state_db.0.clone();
@@ -25002,7 +28207,7 @@ fn crear_apartado_blocking(
         .unwrap_or((0.0, true));
     let user_role = &actor.role;
 
-    let mut detalles_calculados: Vec<(String, String, f64, f64, f64)> = Vec::new();
+    let mut detalles_calculados: Vec<(String, String, String, f64, f64, f64)> = Vec::new();
     let mut total = 0.0_f64;
     for detalle in &apartado.detalles {
         let mut product: ProductoConStock = tx
@@ -25077,8 +28282,28 @@ fn crear_apartado_blocking(
 
         let costo = product.costo_promedio;
         let factor_conversion = product.factor_conversion;
+        let es_diverso = product.clave_producto.eq_ignore_ascii_case("VENTA_DIVERSA");
+        let captured_description = detalle
+            .producto_descripcion
+            .as_ref()
+            .map(|value| normalize_title_trim(value))
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| product.descripcion.clone());
 
-        let precio = if detalle.origen_precio_base.as_deref() == Some("MANUAL") {
+        let precio = if es_diverso {
+            if detalle.precio_venta_pactado <= 0.0 {
+                return Err("El artículo diverso requiere un precio mayor a cero.".to_string());
+            }
+            if captured_description.trim().is_empty()
+                || captured_description.eq_ignore_ascii_case("Artículo diverso")
+                || captured_description.eq_ignore_ascii_case("Articulo diverso")
+            {
+                return Err(
+                    "El artículo diverso requiere una descripción específica.".to_string(),
+                );
+            }
+            round_money(detalle.precio_venta_pactado)
+        } else if detalle.origen_precio_base.as_deref() == Some("MANUAL") {
             if detalle.precio_venta_pactado <= 0.0 {
                 return Err(
                     "El precio personalizado debe ser mayor a cero.".to_string(),
@@ -25097,6 +28322,11 @@ fn crear_apartado_blocking(
                 ));
             }
             manual_price
+        } else if detalle.origen_precio_base.as_deref() == Some("PRECARGADO") {
+            if detalle.precio_venta_pactado <= 0.0 {
+                return Err("El precio precargado debe ser mayor a cero.".to_string());
+            }
+            round_money(detalle.precio_venta_pactado)
         } else {
             let (base_price, _) = {
                 let tier_from_line = detalle.tipo_precio_vendido.as_deref().and_then(|tpv| {
@@ -25133,8 +28363,10 @@ fn crear_apartado_blocking(
         } else {
             round_quantity(detalle.cantidad)
         };
-        let affected = tx
-            .execute(
+        let affected = if es_diverso {
+            1
+        } else {
+            tx.execute(
                 "
                 UPDATE inventario_sucursal
                 SET stock = stock - ?1,
@@ -25145,7 +28377,8 @@ fn crear_apartado_blocking(
                 params![stock_qty, detalle.producto_id, apartado.sucursal_id],
             )
             .map_err(|error| map_write_error(error, "inventario"))
-            .map_err(to_command_error)?;
+            .map_err(to_command_error)?
+        };
         if affected != 1 {
             return Err(format!(
                 "Stock insuficiente para apartar el producto {}.",
@@ -25169,6 +28402,11 @@ fn crear_apartado_blocking(
         detalles_calculados.push((
             detalle.id.clone(),
             detalle.producto_id.clone(),
+            if es_diverso {
+                captured_description.clone()
+            } else {
+                product.descripcion.clone()
+            },
             detalle.cantidad,
             round_money(precio),
             round_money(costo),
@@ -25221,13 +28459,13 @@ fn crear_apartado_blocking(
     .map_err(|error| map_write_error(error, "apartado"))
     .map_err(to_command_error)?;
 
-    for (detalle_id, producto_id, cantidad, precio, costo) in detalles_calculados {
+    for (detalle_id, producto_id, descripcion, cantidad, precio, costo) in detalles_calculados {
         tx.execute(
             "
             INSERT INTO detalle_apartados (
-                id, apartado_id, producto_id, sucursal_id, cantidad, precio_venta_pactado,
-                costo_unitario_pactado, sync_uuid, sincronizado, updated_at, eliminado
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, datetime('now'), 0)
+                id, apartado_id, producto_id, sucursal_id, cantidad, producto_descripcion,
+                precio_venta_pactado, costo_unitario_pactado, sync_uuid, sincronizado, updated_at, eliminado
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, datetime('now'), 0)
             ",
             params![
                 detalle_id,
@@ -25235,6 +28473,7 @@ fn crear_apartado_blocking(
                 producto_id,
                 apartado.sucursal_id,
                 cantidad,
+                descripcion,
                 precio,
                 costo,
                 generate_uuid_like()
@@ -25242,19 +28481,21 @@ fn crear_apartado_blocking(
         )
         .map_err(|error| map_write_error(error, "detalle de apartado"))
         .map_err(to_command_error)?;
-        insertar_movimiento_inventario(
-            &tx,
-            &producto_id,
-            &apartado.sucursal_id,
-            "AJUSTE_SALIDA",
-            "APARTADO",
-            &apartado.id,
-            -cantidad,
-            Some(costo),
-            Some(&apartado.usuario_id),
-            &apartado.fecha,
-        )
-        .map_err(to_command_error)?;
+        if producto_id != "VENTA-DIVERSA" {
+            insertar_movimiento_inventario(
+                &tx,
+                &producto_id,
+                &apartado.sucursal_id,
+                "AJUSTE_SALIDA",
+                "APARTADO",
+                &apartado.id,
+                -cantidad,
+                Some(costo),
+                Some(&apartado.usuario_id),
+                &apartado.fecha,
+            )
+            .map_err(to_command_error)?;
+        }
     }
 
     if anticipo > 0.0 {
@@ -25325,6 +28566,7 @@ async fn registrar_pago_apartado(
     state_sesion: tauri::State<'_, SesionActual>,
     pago: PagoApartadoInput,
 ) -> AppResult<()> {
+    let mut pago = pago;
     if pago.id.trim().is_empty()
         || pago.apartado_id.trim().is_empty()
         || pago.usuario_id.trim().is_empty()
@@ -25333,14 +28575,13 @@ async fn registrar_pago_apartado(
         return Err("Datos incompletos para registrar el pago del apartado.".to_string());
     }
     let monto = normalize_money(pago.monto, "El pago", false).map_err(to_command_error)?;
+    pago.fecha = normalize_business_datetime_input(&pago.fecha, "fecha del pago de apartado")
+        .map_err(to_command_error)?;
     let metodo = normalize_upper_trim(&pago.metodo_pago);
     if !matches!(metodo.as_str(), "EFECTIVO" | "TARJETA" | "TRANSFERENCIA") {
         return Err("Método de pago inválido para apartado.".to_string());
     }
-    let actor = require_admin_or_superadmin(&state_sesion)?;
-    if actor.id != pago.usuario_id {
-        return Err("No puedes registrar pagos a nombre de otro usuario.".to_string());
-    }
+    let actor = current_session_user(&state_sesion)?;
 
     let pool = state_db.0.clone();
     run_blocking_task("El pago de apartado", move || {
@@ -25511,6 +28752,7 @@ async fn cancelar_apartado(
     state_sesion: tauri::State<'_, SesionActual>,
     input: CancelarApartadoInput,
 ) -> AppResult<()> {
+    let mut input = input;
     let motivo = normalize_plain_trim(&input.motivo);
     if input.apartado_id.trim().is_empty()
         || input.usuario_id.trim().is_empty()
@@ -25521,9 +28763,11 @@ async fn cancelar_apartado(
     if motivo.len() < 5 {
         return Err("Captura un motivo claro para cancelar el apartado.".to_string());
     }
-    let actor = require_admin_or_superadmin(&state_sesion)?;
-    if actor.id != input.usuario_id {
-        return Err("No puedes cancelar apartados a nombre de otro usuario.".to_string());
+    input.fecha = normalize_business_datetime_input(&input.fecha, "fecha de cancelación del apartado")
+        .map_err(to_command_error)?;
+    let actor = current_session_user(&state_sesion)?;
+    if input.authorized_user_id.trim().is_empty() || input.authorization_secret.trim().is_empty() {
+        return Err("Se requiere usuario autorizador y contraseña para cancelar el apartado.".to_string());
     }
 
     let pool = state_db.0.clone();
@@ -25548,17 +28792,23 @@ fn cancelar_apartado_blocking(
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     ensure_active_user_tx(&tx, &actor.id)?;
-    let (sucursal_id, anticipo_total, estado): (String, f64, String) = tx
+    let (sucursal_id, total, anticipo_total, estado): (String, f64, f64, String) = tx
         .query_row(
-            "SELECT sucursal_id, anticipo_total, estado FROM apartados WHERE id = ?1 AND eliminado = 0",
+            "SELECT sucursal_id, total, anticipo_total, estado FROM apartados WHERE id = ?1 AND eliminado = 0",
             [&input.apartado_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .map_err(|_| "No se encontró el apartado.".to_string())?;
     ensure_can_read_sucursal(&actor, &sucursal_id)?;
     if estado != "ABIERTO" {
         return Err("Solo puedes cancelar apartados abiertos.".to_string());
     }
+    validate_cancellation_authorizer(
+        &tx, &input.authorized_user_id, &input.authorization_secret,
+        &sucursal_id, total, &actor.id, &actor.role,
+    )
+    .map_err(to_command_error)?;
+    let auto_autorizado = !is_admin_role(&actor.role) && input.authorized_user_id == actor.id;
 
     let mut stmt = tx
         .prepare("SELECT da.producto_id, da.cantidad, da.costo_unitario_pactado, COALESCE(NULLIF(p.factor_conversion, 0), 1.0) FROM detalle_apartados da INNER JOIN productos p ON p.id = da.producto_id WHERE da.apartado_id = ?1 AND da.eliminado = 0")
@@ -25595,6 +28845,9 @@ fn cancelar_apartado_blocking(
             &input.usuario_id,
         )
         .map_err(to_command_error)?;
+        if producto_id == "VENTA-DIVERSA" {
+            continue;
+        }
         let affected = tx
             .execute(
                 "
@@ -25715,6 +28968,19 @@ fn cancelar_apartado_blocking(
         ),
     )
     .map_err(to_command_error)?;
+    if auto_autorizado {
+        audit::record(
+            &tx,
+            "APARTADO",
+            &input.apartado_id,
+            "CANCELACION_AUTO_AUTORIZADA",
+            &format!("Auto-autorizada por USUARIO {} con monto ${:.2}", actor.id, total),
+            &actor.id,
+            Some(&sucursal_id),
+            r#"{"auto_autorizado":true}"#,
+        )
+        .map_err(to_command_error)?;
+    }
     tx.commit()
         .map_err(AppError::from)
         .map_err(to_command_error)?;
@@ -25731,7 +28997,7 @@ async fn liquidar_apartado(
     if apartado_id.is_empty() {
         return Err("Selecciona un apartado válido para liquidar.".to_string());
     }
-    let actor = require_admin_or_superadmin(&state_sesion)?;
+    let actor = current_session_user(&state_sesion)?;
 
     let pool = state_db.0.clone();
     run_blocking_task("La liquidacion de apartado", move || {
@@ -25935,13 +29201,15 @@ fn get_detalle_apartado_blocking(
             SELECT da.id, da.apartado_id, da.producto_id,
                    COALESCE(p.codigo_proveedor, ''),
                    COALESCE(NULLIF(p.codigo_proveedor, ''), NULLIF(p.codigo_barras, ''), NULLIF(p.clave_producto, ''), p.id),
-                   p.descripcion, COALESCE(m.nombre, ''),
+                   COALESCE(NULLIF(da.producto_descripcion, ''), p.descripcion, ''), COALESCE(m.nombre, ''),
+                   COALESCE(NULLIF(p.unidad_venta, ''), u.nombre, ''),
                    da.cantidad, da.precio_venta_pactado, da.cantidad * da.precio_venta_pactado
             FROM detalle_apartados da
             INNER JOIN productos p ON p.id = da.producto_id
             LEFT JOIN marcas m ON m.id = p.marca_id
+            LEFT JOIN unidades u ON u.id = p.unidad_id
             WHERE da.apartado_id = ?1 AND da.eliminado = 0
-            ORDER BY p.descripcion
+            ORDER BY COALESCE(NULLIF(da.producto_descripcion, ''), p.descripcion)
             ",
         )
         .map_err(AppError::from)
@@ -26031,9 +29299,10 @@ fn map_apartado_detalle_resumen(
         producto_codigo: row.get(4)?,
         descripcion: row.get(5)?,
         marca: row.get(6)?,
-        cantidad: row.get(7)?,
-        precio_venta_pactado: row.get(8)?,
-        total: row.get(9)?,
+        unidad: row.get(7)?,
+        cantidad: row.get(8)?,
+        precio_venta_pactado: row.get(9)?,
+        total: row.get(10)?,
     })
 }
 
@@ -27333,6 +30602,11 @@ fn try_run() -> Result<(), String> {
             get_productos_catalogo,
             get_productos_catalogo_page,
             importar_catalogo_truper,
+            simular_importacion_catalogo_truper,
+            get_costos_truper_desalineados,
+            alinear_costos_truper_inventario,
+            preview_actualizar_catalogo_truper,
+            aplicar_actualizar_catalogo_truper,
             importar_datos_universal_visual,
             importar_articulos_legacy_visual,
             seleccionar_archivo_csv_importacion,
