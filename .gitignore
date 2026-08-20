@@ -29,3 +29,7 @@ dist-ssr
 src-tauri/target/
 src-tauri/.cargo/
 src-tauri/*.lock
+
+# === BASES DE DATOS LOCALES ===
+ferreteria_descifrada.db
+docs/ferreteria_descifrada.db
