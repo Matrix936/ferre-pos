@@ -230,6 +230,33 @@ export const moduleHelpContent: Record<string, ModuleHelpContent> = {
       'Los cambios aquí impactan a varios módulos, así que deben hacerse con cuidado.',
     ],
   },
+  operacion_general: {
+    title: 'Operación general',
+    summary: 'Define la sucursal del equipo y los parámetros comerciales globales por sucursal.',
+    points: [
+      '"Sucursal del equipo" es local de esta computadora: no se sincroniza y limita los usuarios del login.',
+      '"Sucursal a configurar" indica sobre qué sucursal se aplican estos parámetros.',
+      'El stock mínimo y el IVA solo aplican hacia adelante (inventario y compras nuevas).',
+    ],
+  },
+  reglas_mostrador: {
+    title: 'Reglas de mostrador',
+    summary: 'Controla políticas de precio, autorizaciones automáticas de USUARIO y límites de artículo diverso.',
+    points: [
+      'Con 0 se desactivan los topes de artículo diverso (por línea y acumulado).',
+      'La auto-autorización de cancelaciones/devoluciones requiere el interruptor activo y un monto mayor a 0.',
+      'Si la auto-autorización no alcanza, el sistema pedirá autorización de ADMIN o SUPERADMIN.',
+    ],
+  },
+  correo_recuperacion: {
+    title: 'Correo y recuperación',
+    summary: 'Configura SMTP para verificación de cuenta, recuperación de contraseña y avisos automáticos.',
+    points: [
+      'Usa el puerto 587 (TLS) o 465 (SSL) según tu proveedor de correo.',
+      'Para Gmail se recomienda una contraseña de aplicación y evitar espacios en la clave.',
+      'Usa "Probar conexión" para validar el envío antes de guardar.',
+    ],
+  },
   importador_legacy: {
     title: 'Importador legacy',
     summary: 'Permite cargar catálogos o archivos heredados para poblar Ferre-POS sin recapturar todo manualmente.',

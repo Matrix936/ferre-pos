@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import {
-  Box, Paper, TextField, Alert, CircularProgress,
+  Box, Paper, TextField, Alert, CircularProgress, Divider,
   FormControl, InputLabel, Select, MenuItem,
   Typography, Chip, InputAdornment,
   Checkbox, FormControlLabel,
@@ -13,6 +13,7 @@ import {
 } from '@mui/icons-material';
 import { invoke } from '@tauri-apps/api/core';
 import { AsyncButton } from '../../shared/components/AsyncButton';
+import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { useAuth } from '../../auth/context/AuthContext';
 import { useFeedback } from '../../shared/hooks/useFeedback';
@@ -28,6 +29,7 @@ interface ConfigGeneral {
   sucursalId: string;
   mayoreoGlobal: number;
   stockMinimoDefault: number;
+  ivaPorcentaje: number;
   articuloDiversoTopeLinea: number;
   articuloDiversoTopeVenta: number;
   promocionesAcumulables: boolean;
@@ -54,6 +56,7 @@ export function GeneralConfigView() {
   const [sucursalId, setSucursalId] = useState(user?.sucursalId ?? '');
   const [mayoreoGlobal, setMayoreoGlobal] = useState(0);
   const [stockMinimoDefault, setStockMinimoDefault] = useState(5);
+  const [ivaPorcentaje, setIvaPorcentaje] = useState(16);
   const [articuloDiversoTopeLinea, setArticuloDiversoTopeLinea] = useState(0);
   const [articuloDiversoTopeVenta, setArticuloDiversoTopeVenta] = useState(0);
   const [promocionesAcumulables, setPromocionesAcumulables] = useState(false);
@@ -69,25 +72,36 @@ export function GeneralConfigView() {
   const [emailOrigen, setEmailOrigen] = useState('');
   const [emailNombreRemitente, setEmailNombreRemitente] = useState('');
   const [terminalSucursalId, setTerminalSucursalId] = useState(localStorage.getItem('defaultSucursalId') || '');
-  const [saving, setSaving] = useState(false);
+  const [savingOperacion, setSavingOperacion] = useState(false);
+  const [savingReglas, setSavingReglas] = useState(false);
+  const [savingCorreo, setSavingCorreo] = useState(false);
   const [loading, setLoading] = useState(false);
   const [testingEmail, setTestingEmail] = useState(false);
   const [savingTerminal, setSavingTerminal] = useState(false);
   const sucursalActiva = sucursales.find((item) => item.id === sucursalId);
   const terminalSucursal = sucursales.find((item) => item.id === terminalSucursalId);
 
-  const buildConfigPayload = () => ({
+  const buildOperacionPayload = () => ({
     sucursalId,
     mayoreoGlobal: parseMoneyInput(String(mayoreoGlobal || 0)),
     stockMinimoDefault: Math.max(0, Number(stockMinimoDefault || 0)),
-    articuloDiversoTopeLinea: Math.max(0, Number(articuloDiversoTopeLinea || 0)),
-    articuloDiversoTopeVenta: Math.max(0, Number(articuloDiversoTopeVenta || 0)),
+    ivaPorcentaje: Math.min(30, Math.max(0, Number(ivaPorcentaje || 0))),
+  });
+
+  const buildReglasPayload = () => ({
+    sucursalId,
     promocionesAcumulables,
     permitirPrecioManualTodos,
-    permitirDevolucionUsuario,
-    montoMaxDevolucionUsuario: Math.max(0, Number(montoMaxDevolucionUsuario || 0)),
     permitirCancelacionUsuario,
     montoMaxCancelacionUsuario: Math.max(0, Number(montoMaxCancelacionUsuario || 0)),
+    permitirDevolucionUsuario,
+    montoMaxDevolucionUsuario: Math.max(0, Number(montoMaxDevolucionUsuario || 0)),
+    articuloDiversoTopeLinea: Math.max(0, Number(articuloDiversoTopeLinea || 0)),
+    articuloDiversoTopeVenta: Math.max(0, Number(articuloDiversoTopeVenta || 0)),
+  });
+
+  const buildCorreoPayload = () => ({
+    sucursalId,
     smtpHost: smtpHost || null,
     smtpPort: smtpPort || null,
     smtpUsuario: smtpUsuario || null,
@@ -103,6 +117,7 @@ export function GeneralConfigView() {
       .then((config) => {
         setMayoreoGlobal(config.mayoreoGlobal);
         setStockMinimoDefault(Number(config.stockMinimoDefault || 5));
+        setIvaPorcentaje(Number(config.ivaPorcentaje ?? 16));
         setArticuloDiversoTopeLinea(Number(config.articuloDiversoTopeLinea || 0));
         setArticuloDiversoTopeVenta(Number(config.articuloDiversoTopeVenta || 0));
         setPromocionesAcumulables(Boolean(config.promocionesAcumulables));
@@ -140,17 +155,45 @@ export function GeneralConfigView() {
     }
   };
 
-  const handleSave = async () => {
-    setSaving(true);
+  const handleSaveOperacion = async () => {
+    setSavingOperacion(true);
     try {
       await invoke('guardar_configuracion_general', {
-        config: buildConfigPayload(),
+        config: buildOperacionPayload(),
       });
-      showFeedback('Configuración general guardada.', 'success');
+      showFeedback('Parámetros comerciales guardados.', 'success');
     } catch (error) {
       showFeedback(`Error al guardar: ${error}`, 'error');
     } finally {
-      setSaving(false);
+      setSavingOperacion(false);
+    }
+  };
+
+  const handleSaveReglas = async () => {
+    setSavingReglas(true);
+    try {
+      await invoke('guardar_configuracion_general', {
+        config: buildReglasPayload(),
+      });
+      showFeedback('Reglas de mostrador guardadas.', 'success');
+    } catch (error) {
+      showFeedback(`Error al guardar: ${error}`, 'error');
+    } finally {
+      setSavingReglas(false);
+    }
+  };
+
+  const handleSaveCorreo = async () => {
+    setSavingCorreo(true);
+    try {
+      await invoke('guardar_configuracion_general', {
+        config: buildCorreoPayload(),
+      });
+      showFeedback('Configuración de correo guardada.', 'success');
+    } catch (error) {
+      showFeedback(`Error al guardar: ${error}`, 'error');
+    } finally {
+      setSavingCorreo(false);
     }
   };
 
@@ -185,13 +228,17 @@ export function GeneralConfigView() {
               </Typography>
             </Box>
           </Box>
-          <Chip
-            label={terminalSucursal ? `Equipo: ${terminalSucursal.nombre}` : 'Equipo sin sucursal asignada'}
-            color={terminalSucursal ? 'primary' : 'default'}
-            variant={terminalSucursal ? 'filled' : 'outlined'}
-            sx={{ fontWeight: 700 }}
-          />
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+            <Chip
+              label={terminalSucursal ? `Equipo: ${terminalSucursal.nombre}` : 'Equipo sin sucursal asignada'}
+              color={terminalSucursal ? 'primary' : 'default'}
+              variant={terminalSucursal ? 'filled' : 'outlined'}
+              sx={{ fontWeight: 700 }}
+            />
+            <ModuleHelpButton moduleId="operacion_general" />
+          </Box>
         </Box>
+        <Divider sx={{ mb: 3 }} />
 
         <Box
           sx={{
@@ -218,7 +265,7 @@ export function GeneralConfigView() {
                 Sucursal del equipo
               </Typography>
               <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
-                Esta asignación se guarda localmente y limita qué usuarios aparecen en el login de esta computadora.
+                Se guarda solo en este equipo (no se sincroniza) y limita qué usuarios aparecen en el login de esta computadora.
               </Typography>
             </Box>
 
@@ -267,7 +314,7 @@ export function GeneralConfigView() {
                 Parámetros comerciales
               </Typography>
               <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
-                Ajusta la sucursal de trabajo y define los valores iniciales que usará el sistema al crear inventario nuevo en esa sucursal.
+                Elige la sucursal cuyos parámetros comerciales editas; los valores iniciales se usan al crear inventario nuevo en esa sucursal.
               </Typography>
             </Box>
 
@@ -293,11 +340,11 @@ export function GeneralConfigView() {
             )}
 
             <TextField
-              label="Cantidad mínima global de mayoreo"
+              label="Cantidad mínima de mayoreo"
               type="number"
               value={mayoreoGlobal}
               onChange={(e) => setMayoreoGlobal(Number(e.target.value || 0))}
-              helperText="Se usará como respaldo cuando el producto no tenga umbral propio."
+              helperText="Respaldo cuando el producto no tiene umbral propio."
               slotProps={{ htmlInput: { min: 0, step: '1' } }}
             />
 
@@ -310,11 +357,25 @@ export function GeneralConfigView() {
               slotProps={{ htmlInput: { min: 0, step: '1' } }}
             />
 
+            <TextField
+              label="IVA general (%)"
+              type="number"
+              value={ivaPorcentaje}
+              onChange={(e) => setIvaPorcentaje(Number(e.target.value || 0))}
+              helperText="Se usará para estimar compras y separar subtotal/IVA. Cada compra guarda la tasa aplicada."
+              slotProps={{
+                input: {
+                  endAdornment: <InputAdornment position="end">%</InputAdornment>,
+                },
+                htmlInput: { min: 0, max: 30, step: '0.01' },
+              }}
+            />
+
             <Box sx={{ display: 'flex', justifyContent: 'flex-end', mt: 'auto' }}>
               <AsyncButton
                 variant="contained"
-                onClick={handleSave}
-                loading={saving}
+                onClick={handleSaveOperacion}
+                loading={savingOperacion}
                 loadingText="Guardando..."
                 sx={configActionButtonSx}
               >
@@ -336,112 +397,190 @@ export function GeneralConfigView() {
                 Reglas de mostrador
               </Typography>
               <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
-                Controla los límites permitidos para artículo diverso antes de pedir autorización administrativa.
+                Configura políticas de promociones, precios manuales, autorizaciones automáticas y límites de artículo diverso.
               </Typography>
             </Box>
           </Box>
+          <ModuleHelpButton moduleId="reglas_mostrador" />
         </Box>
+        <Divider sx={{ mb: 3 }} />
 
         <Alert severity="info" sx={{ mb: 3 }}>
-          Si capturas <strong>0</strong>, el tope queda desactivado. Cuando un usuario con rol <strong>USUARIO</strong> rebasa el límite, el sistema pedirá autorización de ADMIN o SUPERADMIN de la sucursal.
+          Con <strong>0</strong> se desactivan los topes de artículo diverso. La auto-autorización de <strong>USUARIO</strong> solo tiene efecto con el interruptor activo y un monto mayor a 0.
         </Alert>
 
-        <Box
-          sx={{
-            display: 'grid',
-            gridTemplateColumns: { xs: '1fr', md: '1fr 1fr' },
-            gap: 2,
-            alignItems: 'start',
-          }}
-        >
-          <TextField
-            select
-            label="Política de promociones"
-            value={promocionesAcumulables ? 'ACUMULAR' : 'MEJOR'}
-            onChange={(e) => setPromocionesAcumulables(e.target.value === 'ACUMULAR')}
-            helperText="Define si el POS aplica solo la mejor promoción o combina varias compatibles."
-          >
-            <MenuItem value="MEJOR">Aplicar solo la mejor promoción</MenuItem>
-            <MenuItem value="ACUMULAR">Acumular promociones compatibles</MenuItem>
-          </TextField>
-          {esSuperadmin && (
-            <TextField
-              select
-              label="Política de precios manuales"
-              value={permitirPrecioManualTodos ? 'TODOS' : 'SOLO_ADMIN'}
-              onChange={(e) => setPermitirPrecioManualTodos(e.target.value === 'TODOS')}
-              helperText="Define si cualquier usuario puede editar manualmente el precio de venta, o solo ADMIN y SUPERADMIN."
+<Box sx={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+          <Box>
+            <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 1.5 }}>
+              Políticas de precio
+            </Typography>
+            <Box
+              sx={{
+                display: 'grid',
+                gridTemplateColumns: { xs: '1fr', md: '1fr 1fr' },
+                gap: 2,
+              }}
             >
-              <MenuItem value="TODOS">Todos los usuarios</MenuItem>
-              <MenuItem value="SOLO_ADMIN">Solo ADMIN y SUPERADMIN</MenuItem>
-            </TextField>
-          )}
+              <TextField
+                select
+                label="Política de promociones"
+                value={promocionesAcumulables ? 'ACUMULAR' : 'MEJOR'}
+                onChange={(e) => setPromocionesAcumulables(e.target.value === 'ACUMULAR')}
+                helperText="Define si el POS aplica solo la mejor promoción o combina varias compatibles."
+              >
+                <MenuItem value="MEJOR">Aplicar solo la mejor promoción</MenuItem>
+                <MenuItem value="ACUMULAR">Acumular promociones compatibles</MenuItem>
+              </TextField>
+              {esSuperadmin && (
+                <TextField
+                  select
+                  label="Política de precios manuales"
+                  value={permitirPrecioManualTodos ? 'TODOS' : 'SOLO_ADMIN'}
+                  onChange={(e) => setPermitirPrecioManualTodos(e.target.value === 'TODOS')}
+                  helperText="Define si cualquier usuario puede editar manualmente el precio de venta, o solo ADMIN y SUPERADMIN."
+                >
+                  <MenuItem value="TODOS">Todos los usuarios</MenuItem>
+                  <MenuItem value="SOLO_ADMIN">Solo ADMIN y SUPERADMIN</MenuItem>
+                </TextField>
+              )}
+            </Box>
+          </Box>
+
           {esSuperadmin && (
-            <>
-              <FormControlLabel
-                control={<Checkbox checked={permitirCancelacionUsuario} onChange={(e) => setPermitirCancelacionUsuario(e.target.checked)} />}
-                label="Permitir auto-autorización de cancelaciones por USUARIO"
-              />
-              {permitirCancelacionUsuario && (
+            <Box
+              sx={{
+                p: 2,
+                border: '1px solid',
+                borderColor: 'divider',
+                borderRadius: 2,
+                bgcolor: 'background.default',
+              }}
+            >
+              <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 1.5 }}>
+                Autorizaciones automáticas de USUARIO
+              </Typography>
+              <Box
+                sx={{
+                  display: 'grid',
+                  gridTemplateColumns: { xs: '1fr', md: '1fr 1fr' },
+                  gap: 2,
+                  alignItems: 'center',
+                }}
+              >
+                <FormControlLabel
+                  control={<Checkbox checked={permitirCancelacionUsuario} onChange={(e) => setPermitirCancelacionUsuario(e.target.checked)} />}
+                  label="Permitir auto-autorización de cancelaciones por USUARIO"
+                />
                 <TextField
                   label="Monto máximo para cancelación"
                   type="number"
                   value={montoMaxCancelacionUsuario}
                   onChange={(e) => setMontoMaxCancelacionUsuario(Number(e.target.value || 0))}
-                  helperText="Monto máximo que un cajero puede auto-autorizar. Usa 0 para no permitir ninguna."
-                  slotProps={{ htmlInput: { min: 0, step: '0.01' } }}
+                  disabled={!permitirCancelacionUsuario}
+                  helperText={
+                    !permitirCancelacionUsuario
+                      ? 'Se habilita al activar la auto-autorización.'
+                      : montoMaxCancelacionUsuario <= 0
+                        ? 'Sin un monto mayor a 0, la auto-autorización no tendrá efecto.'
+                        : 'Monto máximo que un cajero puede auto-autorizar por venta o apartado.'
+                  }
+                  slotProps={{
+                    input: {
+                      startAdornment: <InputAdornment position="start">$</InputAdornment>,
+                    },
+                    formHelperText: {
+                      sx: {
+                        color:
+                          permitirCancelacionUsuario && montoMaxCancelacionUsuario <= 0
+                            ? 'warning.dark'
+                            : undefined,
+                      },
+                    },
+                    htmlInput: { min: 0, step: '0.01' },
+                  }}
                 />
-              )}
-              <FormControlLabel
-                control={<Checkbox checked={permitirDevolucionUsuario} onChange={(e) => setPermitirDevolucionUsuario(e.target.checked)} />}
-                label="Permitir auto-autorización de devoluciones por USUARIO"
-              />
-              {permitirDevolucionUsuario && (
+                <FormControlLabel
+                  control={<Checkbox checked={permitirDevolucionUsuario} onChange={(e) => setPermitirDevolucionUsuario(e.target.checked)} />}
+                  label="Permitir auto-autorización de devoluciones por USUARIO"
+                />
                 <TextField
                   label="Monto máximo para devolución"
                   type="number"
                   value={montoMaxDevolucionUsuario}
                   onChange={(e) => setMontoMaxDevolucionUsuario(Number(e.target.value || 0))}
-                  helperText="Monto máximo que un cajero puede auto-autorizar en una devolución. Usa 0 para no permitir ninguna."
-                  slotProps={{ htmlInput: { min: 0, step: '0.01' } }}
+                  disabled={!permitirDevolucionUsuario}
+                  helperText={
+                    !permitirDevolucionUsuario
+                      ? 'Se habilita al activar la auto-autorización.'
+                      : montoMaxDevolucionUsuario <= 0
+                        ? 'Sin un monto mayor a 0, la auto-autorización no tendrá efecto.'
+                        : 'Monto máximo que un cajero puede auto-autorizar en una devolución.'
+                  }
+                  slotProps={{
+                    input: {
+                      startAdornment: <InputAdornment position="start">$</InputAdornment>,
+                    },
+                    formHelperText: {
+                      sx: {
+                        color:
+                          permitirDevolucionUsuario && montoMaxDevolucionUsuario <= 0
+                            ? 'warning.dark'
+                            : undefined,
+                      },
+                    },
+                    htmlInput: { min: 0, step: '0.01' },
+                  }}
                 />
-              )}
-            </>
+              </Box>
+            </Box>
           )}
-          <TextField
-            label="Tope por línea"
-            type="number"
-            value={articuloDiversoTopeLinea}
-            onChange={(e) => setArticuloDiversoTopeLinea(Number(e.target.value || 0))}
-            helperText="Monto máximo permitido por renglón. Usa 0 para dejarlo sin tope."
-            slotProps={{
-              input: {
-                startAdornment: <InputAdornment position="start">$</InputAdornment>,
-              },
-              htmlInput: { min: 0, step: '0.01' },
-            }}
-          />
-          <Box sx={{ display: { xs: 'none', md: 'block' } }} />
-          <TextField
-            label="Tope acumulado por venta"
-            type="number"
-            value={articuloDiversoTopeVenta}
-            onChange={(e) => setArticuloDiversoTopeVenta(Number(e.target.value || 0))}
-            helperText="Suma máxima de artículos diversos dentro del ticket. Usa 0 para dejarlo sin tope."
-            slotProps={{
-              input: {
-                startAdornment: <InputAdornment position="start">$</InputAdornment>,
-              },
-              htmlInput: { min: 0, step: '0.01' },
-            }}
-          />
+
+          <Box>
+            <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 1.5 }}>
+              Artículo diverso
+            </Typography>
+            <Box
+              sx={{
+                display: 'grid',
+                gridTemplateColumns: { xs: '1fr', md: '1fr 1fr' },
+                gap: 2,
+              }}
+            >
+              <TextField
+                label="Tope por línea"
+                type="number"
+                value={articuloDiversoTopeLinea}
+                onChange={(e) => setArticuloDiversoTopeLinea(Number(e.target.value || 0))}
+                helperText="Monto máximo permitido por renglón. Usa 0 para dejarlo sin tope."
+                slotProps={{
+                  input: {
+                    startAdornment: <InputAdornment position="start">$</InputAdornment>,
+                  },
+                  htmlInput: { min: 0, step: '0.01' },
+                }}
+              />
+              <TextField
+                label="Tope acumulado por venta"
+                type="number"
+                value={articuloDiversoTopeVenta}
+                onChange={(e) => setArticuloDiversoTopeVenta(Number(e.target.value || 0))}
+                helperText="Suma máxima de artículos diversos dentro del ticket. Usa 0 para dejarlo sin tope."
+                slotProps={{
+                  input: {
+                    startAdornment: <InputAdornment position="start">$</InputAdornment>,
+                  },
+                  htmlInput: { min: 0, step: '0.01' },
+                }}
+              />
+            </Box>
+          </Box>
         </Box>
 
         <Box sx={{ display: 'flex', justifyContent: 'flex-end', mt: 3 }}>
           <AsyncButton
             variant="contained"
-            onClick={handleSave}
-            loading={saving}
+            onClick={handleSaveReglas}
+            loading={savingReglas}
             loadingText="Guardando..."
             sx={configActionButtonSx}
           >
@@ -465,8 +604,12 @@ export function GeneralConfigView() {
               </Typography>
             </Box>
           </Box>
-          <Chip icon={<SettingsSuggestIcon />} label="SMTP" variant="outlined" sx={{ fontWeight: 700 }} />
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+            <Chip icon={<SettingsSuggestIcon />} label="SMTP" variant="outlined" sx={{ fontWeight: 700 }} />
+            <ModuleHelpButton moduleId="correo_recuperacion" />
+          </Box>
         </Box>
+        <Divider sx={{ mb: 3 }} />
 
         <Alert severity="info" sx={{ mb: 3 }}>
           Para Gmail usa puerto 587 y una contraseña de aplicación. Evita espacios en la contraseña SMTP.
@@ -531,8 +674,8 @@ export function GeneralConfigView() {
           </AsyncButton>
           <AsyncButton
             variant="contained"
-            onClick={handleSave}
-            loading={saving}
+            onClick={handleSaveCorreo}
+            loading={savingCorreo}
             loadingText="Guardando..."
             sx={configActionButtonSx}
           >

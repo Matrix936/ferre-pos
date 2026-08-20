@@ -17170,90 +17170,112 @@ async fn guardar_configuracion_general(
             "Solo SUPERADMIN puede modificar la configuración de auto-autorización de cancelaciones.".to_string(),
         );
     }
-    let mayoreo_global = config.mayoreo_global.unwrap_or(0).max(0);
-    let stock_minimo_default = config
-        .stock_minimo_default
-        .unwrap_or(DEFAULT_STOCK_MINIMO_INICIAL)
-        .max(0.0);
-    let iva_porcentaje =
-        normalize_iva_porcentaje(config.iva_porcentaje.unwrap_or(DEFAULT_IVA_PORCENTAJE));
-    let articulo_diverso_tope_linea = config.articulo_diverso_tope_linea.unwrap_or(0.0).max(0.0);
-    let articulo_diverso_tope_venta = config.articulo_diverso_tope_venta.unwrap_or(0.0).max(0.0);
-    let promociones_acumulables = config.promociones_acumulables.unwrap_or(false);
-    let permitir_precio_manual_todos = config.permitir_precio_manual_todos.unwrap_or(true);
-    let permitir_devolucion_usuario = config.permitir_devolucion_usuario.unwrap_or(false);
-    let monto_max_devolucion_usuario = config.monto_max_devolucion_usuario.unwrap_or(0.0).max(0.0);
-    let permitir_cancelacion_usuario = config.permitir_cancelacion_usuario.unwrap_or(false);
-    let monto_max_cancelacion_usuario = config.monto_max_cancelacion_usuario.unwrap_or(0.0).max(0.0);
-    let smtp_host = config.smtp_host.unwrap_or_default();
-    let smtp_port = config.smtp_port.unwrap_or_default();
-    let smtp_usuario = config.smtp_usuario.unwrap_or_default();
-    let smtp_password = config.smtp_password.unwrap_or_default();
-    let email_origen = config.email_origen.unwrap_or_default();
-    let email_nombre_remitente = config.email_nombre_remitente.unwrap_or_default();
+// Mapa fijo campo -> columna: los nombres de columna son literales de código,
+    // nunca se interpolan strings provenientes del payload del cliente.
+    let mut config_columns: Vec<&str> = Vec::new();
+    let mut config_values: Vec<Value> = Vec::new();
+    macro_rules! push_config_column {
+        ($column:expr, $value:expr) => {
+            config_columns.push($column);
+            config_values.push($value);
+        };
+    }
+    if let Some(v) = config.mayoreo_global {
+        push_config_column!("mayoreo_global", Value::Integer(v.max(0)));
+    }
+    if let Some(v) = config.stock_minimo_default {
+        push_config_column!("stock_minimo_default", Value::Real(v.max(0.0)));
+    }
+    if let Some(v) = config.iva_porcentaje {
+        push_config_column!("iva_porcentaje", Value::Real(normalize_iva_porcentaje(v)));
+    }
+    if let Some(v) = config.articulo_diverso_tope_linea {
+        push_config_column!("articulo_diverso_tope_linea", Value::Real(v.max(0.0)));
+    }
+    if let Some(v) = config.articulo_diverso_tope_venta {
+        push_config_column!("articulo_diverso_tope_venta", Value::Real(v.max(0.0)));
+    }
+    if let Some(v) = config.promociones_acumulables {
+        push_config_column!("promociones_acumulables", Value::Integer(if v { 1 } else { 0 }));
+    }
+    if let Some(v) = config.permitir_precio_manual_todos {
+        push_config_column!("permitir_precio_manual_todos", Value::Integer(if v { 1 } else { 0 }));
+    }
+    if let Some(v) = config.permitir_devolucion_usuario {
+        push_config_column!("permitir_devolucion_usuario", Value::Integer(if v { 1 } else { 0 }));
+    }
+    if let Some(v) = config.monto_max_devolucion_usuario {
+        push_config_column!("monto_max_devolucion_usuario", Value::Real(v.max(0.0)));
+    }
+    if let Some(v) = config.permitir_cancelacion_usuario {
+        push_config_column!("permitir_cancelacion_usuario", Value::Integer(if v { 1 } else { 0 }));
+    }
+    if let Some(v) = config.monto_max_cancelacion_usuario {
+        push_config_column!("monto_max_cancelacion_usuario", Value::Real(v.max(0.0)));
+    }
+    if let Some(v) = config.smtp_host {
+        push_config_column!("smtp_host", Value::Text(v));
+    }
+    if let Some(v) = config.smtp_port {
+        push_config_column!("smtp_port", Value::Text(v));
+    }
+    if let Some(v) = config.smtp_usuario {
+        push_config_column!("smtp_usuario", Value::Text(v));
+    }
+    if let Some(v) = config.smtp_password {
+        push_config_column!("smtp_password", Value::Text(v));
+    }
+    if let Some(v) = config.email_origen {
+        push_config_column!("email_origen", Value::Text(v));
+    }
+    if let Some(v) = config.email_nombre_remitente {
+        push_config_column!("email_nombre_remitente", Value::Text(v));
+    }
+
+    let (insert_columns_sql, insert_values_sql, update_set_sql) = if config_columns.is_empty() {
+        (String::new(), String::new(), String::new())
+    } else {
+        let placeholders = (2..=config_columns.len() + 1)
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        (
+            format!(", {}", config_columns.join(", ")),
+            format!(", {placeholders}"),
+            format!(
+                "{}, ",
+                config_columns
+                    .iter()
+                    .map(|c| format!("{c} = excluded.{c}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        )
+    };
+
     let pool = state_db.0.clone();
     run_blocking_task("El guardado de configuración general", move || {
         let conn = pool
             .get()
             .map_err(AppError::from)
             .map_err(to_command_error)?;
-        conn.execute(
+        let sql = format!(
             "
             INSERT INTO configuracion_general (
-                sucursal_id, mayoreo_global, stock_minimo_default,
-                iva_porcentaje,
-                articulo_diverso_tope_linea, articulo_diverso_tope_venta,
-                promociones_acumulables, permitir_precio_manual_todos,
-                permitir_devolucion_usuario, monto_max_devolucion_usuario,
-                permitir_cancelacion_usuario, monto_max_cancelacion_usuario,
-                smtp_host, smtp_port, smtp_usuario, smtp_password,
-                email_origen, email_nombre_remitente, sincronizado, updated_at
+                sucursal_id{insert_columns_sql}, sincronizado, updated_at
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 0, datetime('now'))
+            VALUES (?1{insert_values_sql}, 0, datetime('now'))
             ON CONFLICT(sucursal_id) DO UPDATE SET
-                mayoreo_global = excluded.mayoreo_global,
-                stock_minimo_default = excluded.stock_minimo_default,
-                iva_porcentaje = excluded.iva_porcentaje,
-                articulo_diverso_tope_linea = excluded.articulo_diverso_tope_linea,
-                articulo_diverso_tope_venta = excluded.articulo_diverso_tope_venta,
-                promociones_acumulables = excluded.promociones_acumulables,
-                permitir_precio_manual_todos = excluded.permitir_precio_manual_todos,
-                permitir_devolucion_usuario = excluded.permitir_devolucion_usuario,
-                monto_max_devolucion_usuario = excluded.monto_max_devolucion_usuario,
-                permitir_cancelacion_usuario = excluded.permitir_cancelacion_usuario,
-                monto_max_cancelacion_usuario = excluded.monto_max_cancelacion_usuario,
-                smtp_host = excluded.smtp_host,
-                smtp_port = excluded.smtp_port,
-                smtp_usuario = excluded.smtp_usuario,
-                smtp_password = excluded.smtp_password,
-                email_origen = excluded.email_origen,
-                email_nombre_remitente = excluded.email_nombre_remitente,
-                sincronizado = 0,
+                {update_set_sql}sincronizado = 0,
                 updated_at = datetime('now')
             ",
-            params![
-                config.sucursal_id,
-                mayoreo_global,
-                stock_minimo_default,
-                iva_porcentaje,
-                articulo_diverso_tope_linea,
-                articulo_diverso_tope_venta,
-                if promociones_acumulables { 1 } else { 0 },
-                if permitir_precio_manual_todos { 1 } else { 0 },
-                if permitir_devolucion_usuario { 1 } else { 0 },
-                monto_max_devolucion_usuario,
-                if permitir_cancelacion_usuario { 1 } else { 0 },
-                monto_max_cancelacion_usuario,
-                smtp_host,
-                smtp_port,
-                smtp_usuario,
-                smtp_password,
-                email_origen,
-                email_nombre_remitente
-            ],
-        )
-        .map_err(AppError::from)
-        .map_err(to_command_error)?;
+        );
+        let mut all_params: Vec<Value> = Vec::with_capacity(config_values.len() + 1);
+        all_params.push(Value::Text(config.sucursal_id.clone()));
+        all_params.extend(config_values);
+        conn.execute(&sql, params_from_iter(all_params.iter()))
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
         let updated = conn
             .query_row(
             "SELECT sucursal_id, mayoreo_global, COALESCE(stock_minimo_default, 5), COALESCE(iva_porcentaje, 16), COALESCE(articulo_diverso_tope_linea, 0), COALESCE(articulo_diverso_tope_venta, 0), COALESCE(promociones_acumulables, 0), COALESCE(permitir_precio_manual_todos, 1), COALESCE(permitir_devolucion_usuario, 0), COALESCE(monto_max_devolucion_usuario, 0), COALESCE(permitir_cancelacion_usuario, 0), COALESCE(monto_max_cancelacion_usuario, 0), COALESCE(smtp_host, 'smtp.gmail.com'), COALESCE(smtp_port, ''), COALESCE(smtp_usuario, ''), COALESCE(smtp_password, ''), COALESCE(email_origen, ''), COALESCE(email_nombre_remitente, ''), updated_at FROM configuracion_general WHERE sucursal_id = ?1",
