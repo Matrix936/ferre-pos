@@ -27184,7 +27184,7 @@ async fn validar_clave_autorizacion_cancelacion(
         let require_admin = if es_usuario_no_admin {
             let (total,): (f64,) = tx
                 .query_row(
-                    "SELECT total FROM ventas WHERE id = ?1",
+                    "SELECT COALESCE((SELECT total FROM ventas WHERE id = ?1), (SELECT total FROM apartados WHERE id = ?1))",
                     [&venta_id],
                     |row| Ok((row.get(0)?,)),
                 )

@@ -39,6 +39,7 @@ import { HistorialDevolucionesModal } from './HistorialDevolucionesModal';
 import { HistorialCotizacionesModal } from './HistorialCotizacionesModal';
 import { HistorialApartadosModal } from './HistorialApartadosModal';
 import { formatMoney } from '../../utils/money';
+import { splitIvaIncluded } from '../../utils/iva';
 
 interface HistorialVenta {
   id: string;
@@ -67,6 +68,7 @@ interface HistorialVentaDetalle {
   productoId: string;
   descripcion: string;
   marca: string;
+  unidad?: string;
   cantidad: number;
   precioVentaPactado: number;
   descuentoAplicado?: number;
@@ -103,6 +105,12 @@ interface PerifericosConfig {
   updatedAt: string;
 }
 
+interface HistorialConfigGeneral {
+  ivaPorcentaje?: number;
+  permitirCancelacionUsuario?: boolean;
+  permitirDevolucionUsuario?: boolean;
+}
+
 interface HistorialVentasPage {
   rows: HistorialVenta[];
   total: number;
@@ -116,6 +124,8 @@ export function HistorialVentasView() {
   const isSuperAdmin = user?.role === 'SUPERADMIN';
   const canFilterByUsuario = user?.role === 'SUPERADMIN' || user?.role === 'ADMIN';
   const canManageSale = user?.role === 'SUPERADMIN' || user?.role === 'ADMIN';
+  const [permitirCancelacionUsuario, setPermitirCancelacionUsuario] = useState(false);
+  const [permitirDevolucionUsuario, setPermitirDevolucionUsuario] = useState(false);
   const [ventas, setVentas] = useState<HistorialVenta[]>([]);
   const [fechaInicio, setFechaInicio] = useState('');
   const [fechaFin, setFechaFin] = useState('');
@@ -149,6 +159,7 @@ export function HistorialVentasView() {
   const [busquedaDevolucion, setBusquedaDevolucion] = useState('');
   const [empresaConfig, setEmpresaConfig] = useState<EmpresaConfigFiscal | null>(null);
   const [mostrarSubtotalIva, setMostrarSubtotalIva] = useState(true);
+  const [ivaPorcentaje, setIvaPorcentaje] = useState(16);
   const [page, setPage] = useState(0);
   const [pageSize, setPageSizeState] = useState(10);
   const [totalRows, setTotalRows] = useState(0);
@@ -192,6 +203,25 @@ export function HistorialVentasView() {
   }, []);
 
   useEffect(() => {
+    if (!user?.sucursalId) return;
+    let active = true;
+    invoke<HistorialConfigGeneral>('get_configuracion_general', { sucursalId: user.sucursalId })
+      .then((config) => {
+        if (active) {
+          setPermitirCancelacionUsuario(Boolean(config.permitirCancelacionUsuario));
+          setPermitirDevolucionUsuario(Boolean(config.permitirDevolucionUsuario));
+          setIvaPorcentaje(Math.min(30, Math.max(0, Number(config.ivaPorcentaje ?? 16))));
+        }
+      })
+      .catch(() => {
+        if (active) setIvaPorcentaje(16);
+      });
+    return () => {
+      active = false;
+    };
+  }, [user?.sucursalId]);
+
+  useEffect(() => {
     let active = true;
     invoke<PerifericosConfig>('get_perifericos_config')
       .then((config) => {
@@ -209,6 +239,15 @@ export function HistorialVentasView() {
     setSelectedVenta(venta);
     setDetalle([]);
     setDetailError('');
+    invoke<HistorialConfigGeneral>('get_configuracion_general', { sucursalId: venta.sucursalId })
+      .then((config) => {
+        if (detalleRequestRef.current === requestId) {
+          setIvaPorcentaje(Math.min(30, Math.max(0, Number(config.ivaPorcentaje ?? 16))));
+        }
+      })
+      .catch(() => {
+        if (detalleRequestRef.current === requestId) setIvaPorcentaje(16);
+      });
     try {
       const data = await invoke<HistorialVentaDetalle[]>('get_detalle_venta', { ventaId: venta.id });
       if (detalleRequestRef.current === requestId) setDetalle(data);
@@ -239,6 +278,7 @@ export function HistorialVentasView() {
       const sucursal = sucursales.find((item) => item.id === selectedVenta.sucursalId);
       const paperWidth = config.ticketPaperWidth || 42;
       const logoBytes = await buildEscposLogoRaster(logo, paperWidth, config.ticketLogoWidthDots || 384).catch(() => undefined);
+      const { subtotal } = splitIvaIncluded(selectedVenta.total, ivaPorcentaje);
       await invoke('imprimir_ticket_y_abrir_caja', {
         printerName,
         paperWidth,
@@ -259,14 +299,16 @@ export function HistorialVentasView() {
           telefono: sucursal?.telefono,
           metodoPago: selectedVenta.metodoPago,
           estado: selectedVenta.estado,
+          cliente: selectedVenta.clienteNombre || undefined,
           productos: detalle.map((item) => ({
             descripcion: item.descripcion,
             marca: item.marca,
+            unidad: item.unidad,
             cantidad: item.cantidad,
             precioUnitario: item.precioVentaPactado,
             importe: item.cantidad * item.precioVentaPactado,
           })),
-          subtotal: Math.round(selectedVenta.total / 1.16),
+          subtotal,
           descuento: descuentoDetalleTotal,
           total: selectedVenta.total,
           anticipo: selectedVenta.tipoOrigen === 'APARTADO' ? selectedVenta.anticipoTotal : undefined,
@@ -279,6 +321,7 @@ export function HistorialVentasView() {
               ? 'Gracias por su apartado'
               : '¡Gracias por su compra!',
           mostrarSubtotalIva,
+          ivaPorcentaje,
         },
       });
       showFeedback('Ticket reimpreso correctamente.');
@@ -302,6 +345,8 @@ export function HistorialVentasView() {
             fecha: new Date().toISOString(),
             motivo: motivoCancelacion.trim(),
             devolverAnticipo,
+            authorizedUserId: user.id,
+            authorizationSecret: usuarioAutorizoClave.trim(),
           },
         });
       } else {
@@ -316,7 +361,7 @@ export function HistorialVentasView() {
           metodoDevolucion: devolverDinero ? metodoDevolucion : null,
         });
       }
-      const ventaActualizada = { ...selectedVenta, estado: 'CANCELADA' };
+      const ventaActualizada = { ...selectedVenta, estado: selectedVenta.tipoOrigen === 'APARTADO' ? 'CANCELADO' : 'CANCELADA' };
       setSelectedVenta(ventaActualizada);
       setVentas((prev) => prev.map((v) => (v.id === ventaActualizada.id ? ventaActualizada : v)));
       setOpenCancelDialog(false);
@@ -583,9 +628,10 @@ export function HistorialVentasView() {
           )}
           {selectedVenta && (
             <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: 'minmax(320px, 380px) 1fr' }, gap: 3, alignItems: 'start' }}>
-              <TicketPreview
+<TicketPreview
                 venta={selectedVenta}
                 detalles={detalle}
+                cliente={selectedVenta.clienteNombre || undefined}
                 descuento={descuentoDetalleTotal}
                 empresaNombre={empresaConfig?.razonSocial}
                 rfc={empresaConfig?.rfc}
@@ -595,6 +641,7 @@ export function HistorialVentasView() {
                 direccion={sucursales.find((sucursal) => sucursal.id === selectedVenta.sucursalId)?.direccion}
                 logoSrc={logo || undefined}
                 mostrarSubtotalIva={mostrarSubtotalIva}
+                ivaPorcentaje={ivaPorcentaje}
                 anticipoTotal={selectedVenta.anticipoTotal}
                 saldoPendiente={selectedVenta.saldoPendiente}
                 fechaVencimiento={selectedVenta.fechaVencimiento}
@@ -621,8 +668,7 @@ export function HistorialVentasView() {
           )}
         </DialogContent>
         <DialogActions>
-          {canManageSale && (
-            <>
+          {(canManageSale || (user?.role === 'USUARIO' && permitirDevolucionUsuario)) && (
             <AsyncButton
               variant="outlined"
               onClick={openDevolucion}
@@ -632,18 +678,34 @@ export function HistorialVentasView() {
             >
               Devolver
             </AsyncButton>
+          )}
 
-            <AsyncButton
-              color="error"
-              variant="contained"
-              onClick={openCancelacion}
-              disabled={!selectedVenta || selectedVenta.estado === 'CANCELADA' || loadingCancel}
-              loading={loadingCancel}
-              loadingText="Cancelando..."
-            >
-              Cancelar Venta
-            </AsyncButton>
-            </>
+{(canManageSale || (user?.role === 'USUARIO' && permitirCancelacionUsuario)) && selectedVenta && (
+            selectedVenta.tipoOrigen === 'APARTADO'
+              ? selectedVenta.estado === 'ABIERTO' && (
+                  <AsyncButton
+                    color="error"
+                    variant="contained"
+                    onClick={openCancelacion}
+                    disabled={loadingCancel}
+                    loading={loadingCancel}
+                    loadingText="Cancelando..."
+                  >
+                    Cancelar Apartado
+                  </AsyncButton>
+                )
+              : selectedVenta.estado !== 'CANCELADA' && (
+                  <AsyncButton
+                    color="error"
+                    variant="contained"
+                    onClick={openCancelacion}
+                    disabled={loadingCancel}
+                    loading={loadingCancel}
+                    loadingText="Cancelando..."
+                  >
+                    Cancelar Venta
+                  </AsyncButton>
+                )
           )}
           <AsyncButton
             variant="outlined"
