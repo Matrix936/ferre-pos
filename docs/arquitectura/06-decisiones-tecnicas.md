@@ -1,5 +1,24 @@
 # 06 — Decisiones Técnicas Documentadas
 
+## 0. Fuente canónica monetaria: `*_centavos` la calcula el trigger de Supabase
+
+**Contexto**: El schema `supabase/schema_ferre_pos_completo.sql` declara columnas `numeric(12,2)` (ej: `ventas.total`) y su contraparte `*_centavos` `bigint` (ej: `ventas.total_centavos`), y documenta que "la fuente canónica para sincronización monetaria es `*_centavos`". Sin embargo, **el escritorio nunca lee ni escribe esas columnas**:
+
+- La SQLite local no tiene columnas `*_centavos` (`src-tauri/src/lib.rs` en `CREATE TABLE productos/inventario_sucursal/ventas`).
+- Los `SELECT` de upload de `sync_upload_plans` no incluyen `*_centavos` → Supabase las llena con `default 0`.
+- En el pull (`apply_remote_delta_rows` → `push_remote_row_value`), las columnas remotas se filtran contra las columnas locales: como local no tiene `_centavos`, se descartan al insertar (el escritorio usa solo los `numeric`).
+- Los helpers `src-tauri/src/money.rs` (`money_to_cents`/`cents_to_money`) solo hacen aritmética interna; el resultado se persiste como REAL. El frontend (`src/utils/money.ts` `toCents`/`fromCents`) es idem.
+- Ningún trigger, columna generada, vista o script de conversión existía que poblara `*_centavos` → en producción todas las `ventas.total_centavos` quedaron en 0.
+
+**Decisión (2026-08-08)**: El trigger `supabase/trigger_sync_centavos.sql` es **la fuente autoritativa de la conversión** `numeric → *_centavos`. Un `BEFORE INSERT OR UPDATE` por tabla monetaria recalcula `*_centavos = round(numeric*100)` del lado Supabase. El backfill único `supabase/backfill_centavos.sql` corrige la deuda histórica. Esto es una decisión **consciente**: no hace falta (ni se debe) migrar el escritorio a enteros de centavos, porque el absoluto consumidor de `*_centavos` es el ecosistema que lee de Supabase (dashboard web/reportes).
+
+**Regla de arquitectura**:
+- Cualquier columna `numeric.*_centavos` nueva en el schema debe venir acompañada de su asignación en `trigger_sync_centavos.sql` y de su par numeric en el backfill; si no, `npm run check:sync-schema` falla.
+- No cambiar nunca el contracto del escritorio para "escribir centavos": el trigger es el único escritor canónico.
+- Referencia de validación: `scripts/check-sync-schema.mjs` verifica que toda columna `*_centavos` del schema tenga `new.<col> :=` en el trigger correspondiente.
+
+> No migrar Ferre-POS (escritorio) a dinero en centavos enteros. La ausencia de `*_centavos` en la SQLite local no es un bug pendiente: es el diseño en el que el trigger de Supabase se encarga de la conversión.
+
 ## 1. Tauri vs Electron
 
 | Aspecto            | Tauri                                | Electron (hipotético)                |
@@ -10,7 +29,7 @@
 | Actualización      | Binario portable                     | Requiere empaquetado                  |
 | Webview            | Nativo del SO                        | Chromium embebido                     |
 
-**Decisión**: Tauri. El POS debe ejecutarse en PCs de mostrador con recursos limitados. El binario pequeño y el bajo consumo de RAM son críticos.
+**Decisión**: Tauri (actualmente v2 — `tauri = "2"` en `Cargo.toml`). El POS debe ejecutarse en PCs de mostrador con recursos limitados. El binario pequeño y el bajo consumo de RAM son críticos.
 
 *(Nota: no se encontró evidencia en el repositorio de que se haya evaluado Electron formalmente. La comparación es inferida de las características del proyecto y del binario compilado.)*
 
@@ -32,13 +51,13 @@
 
 **Decisión**: Todo el acceso a datos es SQL crudo construido en Rust.
 
-**Razón**: Control total sobre las queries, sin abstracciones que añadan overhead. El monolito de 27k líneas sugiere que se priorizó la velocidad de desarrollo sobre la modularidad.
+**Razón**: Control total sobre las queries, sin abstracciones que añadan overhead. `lib.rs` sigue siendo el módulo más grande (~30,700 líneas), pero buena parte de la lógica de dominio ya vive en módulos separados (`sales.rs`, `billing.rs`, `stock_operations.rs`, `traceability.rs`, `printing.rs`, `cash.rs`, `credit.rs`, etc. — ~43,900 líneas Rust en total), lo que sugiere una modularización parcial en curso más que un monolito puro.
 
-## 5. Sin Framework SPA en Frontend
+## 5. React + Vite + MUI en Frontend
 
-**Decisión**: HTML + CSS + JavaScript vanilla, sin React/Vue/Svelte.
+**Decisión**: El frontend usa React 19 + TypeScript, compilado con Vite, con MUI (Material UI) como sistema de componentes y Tailwind CSS de apoyo puntual.
 
-**Razón**: El frontend es relativamente simple (formularios, tablas, modales). Un framework SPA añadiría complejidad de build y bundle size sin beneficio significativo.
+*(Nota: la versión anterior de este documento afirmaba que el frontend era "HTML + CSS + JavaScript vanilla, sin framework SPA". Eso no refleja el código actual — `package.json` declara React, Vite, MUI, Tailwind, react-router-dom, recharts, jspdf y xlsx como dependencias activas, y el proyecto tiene decenas de vistas y componentes React bajo `src/`. No se encontró en el repositorio el registro de la decisión/migración a React ni la fecha en que ocurrió; ver [07-diseno-ui.md](07-diseno-ui.md) para el detalle del sistema de diseño resultante.)*
 
 ## 6. UUID v4 para Tablas Transaccionales
 
@@ -86,3 +105,34 @@
 Algunas tablas usan prefijos descriptivos: `detalle_` (detalle de documentos padre), `caja_` (movimientos de caja), `pagos_` (pagos asociados a compras).
 
 *(Nota: no se encontró una convención escrita o consistencia absoluta en el uso de prefijos. Parece una convención emergente más que una decisión formal.)*
+
+## 12. Base operativa de costo: CON IVA (precio del catálogo de Truper)
+
+**Contexto**: El catálogo `catalogo.csv` de Truper trae precios de distribuidor en dos variantes (`precio distribuidor con IVA` y `precio distribuidor sin IVA`). Evidencia real: Truper factura al comercio con el precio **incluyendo IVA**, por lo que la base operativa de costo (la que define márgenes, valuación de inventario y la compra real) es el precio CON IVA.
+
+**Decisión (2026-08-08)**: El importador de catálogo usa `precio_costo_referencia = precio_distribuidor_con_iva` como fuente primaria (`src-tauri/src/lib.rs`, `import_catalogo_truper_blocking`). Solo si el CSV no trae la columna con IVA cae al fallback `precio_distribuidor_sin_iva * 1.16`. No hay regresión ni otro path de import que use sin IVA.
+
+**Herramienta de reconciliación**: `alinear_costos_truper_inventario` + `get_costos_truper_desalineados_blocking` (`src-tauri/src/lib.rs`) comparan y alinean `inventario_sucursal.costo_promedio` contra `precio_distribuidor_con_iva`, marcando la alineación con auditoría `INVENTARIO_COSTO`. Es el mecanismo manual (SUPERADMIN) para corregir costos de inventario desfasados respecto al listado vigente de Truper.
+
+## 13. Inventario = "foto en el tiempo" (costo independiente del catálogo)
+
+**Contexto**: El costo operativo vive en `inventario_sucursal.costo_promedio`, que se captura al momento de cada operación — la venta lo fija desde inventario (`src-tauri/src/sales.rs`, `COALESCE(NULLIF(i.costo_promedio,0), NULLIF(p.costo_promedio,0), p.precio_costo)`) y la compra lo recalcula como promedio ponderado. `productos.precio_costo`/`costo_promedio` es la referencia de catálogo y **no** se sincroniza automáticamente al inventario.
+
+**Decisión (2026-08-08)**: El inventario es una foto en el tiempo: es normal que su costo difiera del precio vigente del catálogo (los productos comprados a otro precio o antes de una actualización de listado no se sobreescriben solos). La divergencia no es un bug. Si se sabe que el listado de Truper quedó desactualizado frente a inventario, se corrige manualmente con la herramienta "Alinear costos Truper" (sección 12).
+
+## 14. Deuda conocida: `check:rust-panics` en rojo
+
+**Estado**: `npm run check:rust-panics` falla desde al menos el 19-ago-2026. La auditoría de junio (`auditoria_forense_recuperacion_control_2026-06-10.md:4,62`) lo registró limpio el 14-jun; la deuda se introdujo entre ambas fechas.
+
+**Deuda de producción** (única, requiere fix):
+- `lib.rs:~25501-25503` — `cursor_ts.as_ref().unwrap()` / `cursor_id.as_ref().unwrap()` / `cursor_col.unwrap()` en `pull_delta_table`. Son unwraps seguros en la práctica (el cursor solo llega definido cuando la tabla tiene PK compuesto y el bloque `else` anterior ya validó), pero violan la regla explícita del check. Existe desde antes del commit `1763898` (19-ago).
+
+**Deuda de tests** (22 líneas nuevas, 0 riesgo):
+- `#[cfg(test)]` en `db_crypto.rs` (×7, pre-existente en HEAD), `sales.rs` (×2, pre-existente, solo corrieron de línea), `lib.rs` (×11 pre-existentes + ~14 agregados hoy), `authorization.rs` (×8, todos en su módulo `#[cfg(test)]`).
+- Las líneas nuevas de hoy son de las features de autorización multi-sucursal y tests de rentabilidad/login — todas en código de prueba.
+
+**Acción pendiente**:
+1. Reemplazar los 3 unwraps de `pull_delta_table` con `let-else` + `unwrap_or_default()` o similar, manteniendo la semántica. Esto solo requiere 3 líneas de código.
+2. Agrupar las limpiezas de test (expect → unwrap_err/unwrap con msg descriptivo, o better: assertions con `assert_eq!`/`is_err()`) en un commit dedicado.
+
+> Este ítem existe para que la próxima auditoría no "descubra" el fallo desde cero. No es deuda de ningún commit específico — es un bloqueo de verificación pre-existente que se documenta explícitamente aquí.

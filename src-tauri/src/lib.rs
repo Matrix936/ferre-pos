@@ -282,7 +282,41 @@ const AUTO_SYNC_BATCH_SIZE: usize = 50;
 const FULL_UPLOAD_BATCH_SIZE: usize = 10;
 // Garantía dura del pull híbrido de tablas sin columna de cursor: nunca pasan más de
 // este intervalo sin un full pull real, aunque el chequeo ligero de conteo falle.
-const FULL_PULL_INTERVAL_SECS: i64 = 15 * 60;
+// Garantía dura del pull híbrido de tablas sin columna de cursor: nunca pasan más de
+// este intervalo sin un full pull real, aunque el chequeo ligero de conteo falle.
+// 6 h (no 15 min): un full pull completo de inventario_sucursal baja ~15k x N sucursales
+// filas (~17 MB) por equipo; a 15 min eso consumía ~48 GB/mes de egress contra la cuota
+// de 5 GB del plan Free de Supabase. La detección primaria de filas remotas nuevas sigue
+// siendo el chequeo ligero de cardinalidad de cada ciclo; los 6 h son solo la red de
+// seguridad para huérfanas por updated_at retroactivo, acotada deliberadamente <12 h.
+// Línea de tiempo: decide_cursorless_pull llegó en el commit 1763898 (19-ago-2026) con
+// 15 min y ese build ya se redistribuyó; este ajuste es corrección, no cosmética.
+const FULL_PULL_INTERVAL_SECS: i64 = 6 * 60 * 60;
+// Backoff adaptativo del ciclo de sync: ciclos consecutivos sin subida ni bajada estiran
+// la espera; cualquier actividad real o error vuelve al paso base.
+const SYNC_IDLE_BACKOFF_SECS: [u64; 4] = [30, 60, 120, 300];
+
+fn compute_sync_worker_sleep_secs(
+    had_errors: bool,
+    had_activity: bool,
+    consecutive_failures: u32,
+    consecutive_idle_cycles: u32,
+) -> u64 {
+    if had_errors {
+        // Escalación por errores consecutivos (independiente del backoff por inactividad).
+        return match consecutive_failures {
+            0..=2 => 30,
+            3..=4 => 60,
+            _ => 120,
+        };
+    }
+    if had_activity || consecutive_idle_cycles == 0 {
+        return SYNC_IDLE_BACKOFF_SECS[0];
+    }
+    let index = ((consecutive_idle_cycles.saturating_sub(1)) as usize)
+        .min(SYNC_IDLE_BACKOFF_SECS.len() - 1);
+    SYNC_IDLE_BACKOFF_SECS[index]
+}
 
 static IS_SYNCING: AtomicBool = AtomicBool::new(false);
 static CLOCK_OFFSET_MS: AtomicI64 = AtomicI64::new(0);
@@ -3286,39 +3320,87 @@ mod tests {
     #[test]
     fn decide_cursorless_pull_forces_full_on_first_or_interval() {
         assert_eq!(
-            decide_cursorless_pull(0, 500, Some(3), 3, 900),
+            decide_cursorless_pull(0, 500, Some(3), 3, FULL_PULL_INTERVAL_SECS),
             PullMode::Full,
             "sin full pull previo manda la garantía dura"
         );
+        // Epochs relativos al intervalo real (los fijos de antes asumían la ventana de 15 min).
+        let last_full = 100_000;
+        let now = last_full + FULL_PULL_INTERVAL_SECS;
         assert_eq!(
-            decide_cursorless_pull(100, 1000, Some(3), 3, 900),
+            decide_cursorless_pull(last_full, now, Some(3), 3, FULL_PULL_INTERVAL_SECS),
             PullMode::Full,
             "intervalo de garantía vencido aunque el conteo no muestre diferencia"
         );
         assert_eq!(
-            decide_cursorless_pull(100, 1000, None, 3, 900),
+            decide_cursorless_pull(last_full, now, None, 3, FULL_PULL_INTERVAL_SECS),
             PullMode::Full,
             "chequeo de conteo fallido + intervalo vencido => full pull"
+        );
+        // Dentro del intervalo con paridad de conteos (y con chequeo fallido) sigue delta.
+        assert_eq!(
+            decide_cursorless_pull(
+                last_full,
+                now - 1,
+                Some(3),
+                3,
+                FULL_PULL_INTERVAL_SECS
+            ),
+            PullMode::Delta,
+            "dentro del intervalo de garantía con conteos iguales manda delta"
+        );
+        assert_eq!(
+            decide_cursorless_pull(last_full, now - 1, None, 3, FULL_PULL_INTERVAL_SECS),
+            PullMode::Delta,
+            "chequeo de conteo fallido dentro del intervalo manda delta (no full)"
         );
     }
 
     #[test]
     fn decide_cursorless_pull_compares_counts() {
         assert_eq!(
-            decide_cursorless_pull(100, 500, Some(50), 40, 900),
+            decide_cursorless_pull(100, 500, Some(50), 40, FULL_PULL_INTERVAL_SECS),
             PullMode::Full,
             "remoto con más filas rompe la paridad de updated_at"
         );
         assert_eq!(
-            decide_cursorless_pull(100, 500, Some(40), 40, 900),
+            decide_cursorless_pull(100, 500, Some(40), 40, FULL_PULL_INTERVAL_SECS),
             PullMode::Delta,
             "paridad de conteos mantiene el delta"
         );
         assert_eq!(
-            decide_cursorless_pull(100, 500, Some(30), 40, 900),
+            decide_cursorless_pull(100, 500, Some(30), 40, FULL_PULL_INTERVAL_SECS),
             PullMode::Delta,
             "remoto con menos filas (pendientes de subir / hard-delete remoto) no debe crear bucle"
         );
+    }
+
+    #[test]
+    fn full_pull_interval_is_six_hours() {
+        assert_eq!(FULL_PULL_INTERVAL_SECS, 6 * 60 * 60);
+        assert!(
+            FULL_PULL_INTERVAL_SECS < 12 * 60 * 60,
+            "la ventana máxima de una huérfana por updated_at retroactivo debe quedar < 12 h"
+        );
+    }
+
+    #[test]
+    fn sync_worker_backoff_escalates_on_idle_and_resets_on_activity() {
+        // Actividad real siempre vuelve al paso base.
+        assert_eq!(compute_sync_worker_sleep_secs(false, true, 0, 0), 30);
+        assert_eq!(compute_sync_worker_sleep_secs(false, true, 0, 9), 30);
+        // Primer ciclo idle mantiene 30 s; luego escala 60, 120 y topa en 300.
+        assert_eq!(compute_sync_worker_sleep_secs(false, false, 0, 0), 30);
+        assert_eq!(compute_sync_worker_sleep_secs(false, false, 0, 1), 30);
+        assert_eq!(compute_sync_worker_sleep_secs(false, false, 0, 2), 60);
+        assert_eq!(compute_sync_worker_sleep_secs(false, false, 0, 3), 120);
+        assert_eq!(compute_sync_worker_sleep_secs(false, false, 0, 4), 300);
+        assert_eq!(compute_sync_worker_sleep_secs(false, false, 0, 10), 300);
+        // Errores usan escalación independiente y no cuentan como idle.
+        assert_eq!(compute_sync_worker_sleep_secs(true, false, 1, 1), 30);
+        assert_eq!(compute_sync_worker_sleep_secs(true, false, 3, 1), 60);
+        assert_eq!(compute_sync_worker_sleep_secs(true, false, 5, 0), 120);
+        assert_eq!(compute_sync_worker_sleep_secs(true, true, 3, 0), 60);
     }
 
     #[test]
@@ -3334,14 +3416,40 @@ mod tests {
         if endpoint.contains("updated_at=gt.") {
             return Err(format!("el chequeo de conteo no debe usar filtros delta: {endpoint}"));
         }
-        if !endpoint.contains("limit=1") || !endpoint.contains("select=id") {
+        if !endpoint.contains("limit=1") || !endpoint.contains("select=producto_id") {
             return Err(format!(
-                "el chequeo de conteo debe pedir 1 fila mínima (select=id&limit=1): {endpoint}"
+                "el chequeo de conteo de inventario_sucursal debe pedir 1 fila mínima con la primera columna de su PK compuesta (select=producto_id&limit=1): {endpoint}"
+            ));
+        }
+        if endpoint.contains("select=id&") || endpoint.contains("?select=id") {
+            return Err(format!(
+                "el chequeo de conteo no debe asumir columna id en tablas con PK compuesta (causaba HTTP 400): {endpoint}"
             ));
         }
         if !endpoint.contains("sucursal_id=") {
             return Err(format!(
                 "el chequeo de conteo debe filtrar por sucursal: {endpoint}"
+            ));
+        }
+
+        // Las 3 tablas sin cursor del sync actual usan
+        // la primera columna de su PK compuesta; ninguna tiene columna `id`.
+        for (table, expected_col) in [
+            ("promocion_sucursales", "promocion_id"),
+            ("promociones_perdida_permitida", "promocion_id"),
+        ] {
+            let ep = build_count_pull_endpoint(&config, table, &[]);
+            if !ep.contains(&format!("select={expected_col}&limit=1")) {
+                return Err(format!(
+                    "el chequeo de conteo de {table} debe usar select={expected_col}: {ep}"
+                ));
+            }
+        }
+        // Tabla con `id` real sigue usando el fallback.
+        let ep_sucursales = build_count_pull_endpoint(&config, "sucursales", &[]);
+        if !ep_sucursales.contains("select=id&limit=1") {
+            return Err(format!(
+                "el chequeo de conteo de sucursales debe seguir usando select=id: {ep_sucursales}"
             ));
         }
 
@@ -24025,10 +24133,15 @@ fn build_count_pull_endpoint(
     table: &str,
     sucursal_ids: &[String],
 ) -> String {
-    // Chequeo ligero de cardinalidad: pide un máximo de 1 fila (select=id, limit=1) y lee el
+    // Chequeo ligero de cardinalidad: pide un máximo de 1 fila (limit=1) y lee el
     // total exacto desde el header Content-Range (Prefer: count=exact). Nunca baja filas reales.
+    // La columna del select debe existir en la tabla remota: las tablas sin cursor tienen PK
+    // compuesta sin columna `id` (p. ej. inventario_sucursal → producto_id+sucursal_id);
+    // pedir `id` ahí responde 400 (PGRST204). Se usa la primera columna de la PK real,
+    // consistente con pull_conflict_columns (fallback "id" para tablas con id).
+    let select_col = pull_conflict_columns(table)[0];
     let mut endpoint = format!(
-        "{}/rest/v1/{}?select=id&limit=1",
+        "{}/rest/v1/{}?select={select_col}&limit=1",
         config.url.trim_end_matches('/'),
         table,
     );
@@ -26618,6 +26731,7 @@ fn run_auto_sync_once_inner(pool: &DbPool) -> AppResult<usize> {
 fn start_sync_worker(pool: DbPool) {
     tauri::async_runtime::spawn(async move {
         let mut consecutive_failures: u32 = 0;
+        let mut consecutive_idle_cycles: u32 = 0;
 
         loop {
             let pool = pool.clone();
@@ -26670,13 +26784,14 @@ fn start_sync_worker(pool: DbPool) {
                         println!(
                             "[sync-worker] subida: {uploaded} registros, bajada: {downloaded} registros"
                         );
-                        Ok::<_, String>(())
+                        // Se propaga si hubo actividad real para el backoff adaptativo.
+                        Ok::<_, String>(true)
                     }
                     Ok(Ok(_)) => {
                         println!(
                             "[sync-worker] sin cambios pendientes (0/0)"
                         );
-                        Ok(())
+                        Ok(false)
                     },
                     Ok(Err(error)) => {
                         println!("[sync-worker] sincronización pospuesta: {error}");
@@ -26695,26 +26810,32 @@ fn start_sync_worker(pool: DbPool) {
             })
             .await;
 
-            let had_errors = match &result {
-                Ok(Ok(())) => false,
-                _ => true,
+            let (had_errors, had_activity) = match &result {
+                Ok(Ok(had_activity)) => (false, *had_activity),
+                _ => (true, false),
             };
 
-            let sleep_secs = if had_errors {
+            if had_errors {
+                // Un ciclo con error no cuenta como idle: conserva la escalación por fallos.
                 consecutive_failures = consecutive_failures.saturating_add(1);
-                match consecutive_failures {
-                    0..=2 => 30,
-                    3..=4 => 60,
-                    5..=9 => 120,
-                    _ => 120,
-                }
+                consecutive_idle_cycles = 0;
+            } else if had_activity {
+                consecutive_failures = 0;
+                consecutive_idle_cycles = 0;
             } else {
                 consecutive_failures = 0;
-                30
-            };
+                consecutive_idle_cycles = consecutive_idle_cycles.saturating_add(1);
+            }
+
+            let sleep_secs = compute_sync_worker_sleep_secs(
+                had_errors,
+                had_activity,
+                consecutive_failures,
+                consecutive_idle_cycles,
+            );
 
             println!(
-                "[sync-worker] fallos consecutivos: {consecutive_failures}, durmiendo: {sleep_secs}s"
+                "[sync-worker] fallos consecutivos: {consecutive_failures}, ciclos idle consecutivos: {consecutive_idle_cycles}, durmiendo: {sleep_secs}s"
             );
 
             tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
