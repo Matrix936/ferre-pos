@@ -33,3 +33,6 @@ src-tauri/*.lock
 # === BASES DE DATOS LOCALES ===
 ferreteria_descifrada.db
 docs/ferreteria_descifrada.db
+
+# === HERRAMIENTAS DE IA (estado local, no del producto) ===
+.opencode/
