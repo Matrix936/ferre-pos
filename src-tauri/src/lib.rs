@@ -135,6 +135,7 @@ const SYNC_TABLES: &[&str] = &[
     "empresa_config_fiscal",
     "configuracion_general",
     "usuarios",
+    "usuarios_sucursales_autorizadas",
     "proveedores",
     "marcas",
     "categorias",
@@ -181,6 +182,7 @@ const PULL_TABLES: &[&str] = &[
     "empresa_config_fiscal",
     "configuracion_general",
     "usuarios",
+    "usuarios_sucursales_autorizadas",
     "proveedores",
     "marcas",
     "categorias",
@@ -254,6 +256,7 @@ const UUID_SYNC_TABLES: &[&str] = &[
 const SOFT_DELETE_TABLES: &[&str] = &[
     "sucursales",
     "usuarios",
+    "usuarios_sucursales_autorizadas",
     "proveedores",
     "marcas",
     "categorias",
@@ -346,6 +349,17 @@ pub struct LoginUsuarioOption {
     nombre: String,
     sucursal_id: String,
     sucursal_nombre: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct AutorizacionSucursal {
+    usuario_id: String,
+    sucursal_id: String,
+    sucursal_nombre: String,
+    autorizado_por: String,
+    autorizado_por_nombre: String,
+    creado_en: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -3272,6 +3286,7 @@ mod tests {
         assert_eq!(
             cursorless,
             vec![
+                "usuarios_sucursales_autorizadas",
                 "inventario_sucursal",
                 "promocion_sucursales",
                 "promociones_perdida_permitida"
@@ -3404,6 +3419,235 @@ mod tests {
     }
 
     #[test]
+    fn login_por_usuario_respeta_autorizacion_y_sesion_de_terminal() -> Result<(), String> {
+        let path = std::env::temp_dir().join(format!(
+            "ferre_pos_login_test_{}.db",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let manager = SqliteConnectionManager::file(&path);
+        let pool = Pool::builder().max_size(2).build(manager).expect("pool temporal");
+        let conn = pool.get().expect("conn");
+        init_db(&conn).map_err(|e| e.to_string())?;
+        conn.execute_batch(
+            "
+            INSERT INTO sucursales (id, nombre, direccion) VALUES ('SUC-1', 'Uno', ''), ('SUC-2', 'Dos', '');
+            INSERT INTO usuarios (id, email, nombre, role, sucursal_id, password_hash, activo, eliminado)
+            VALUES
+                ('SUPER-1', 'super@x.com', 'Super', 'SUPERADMIN', 'SUC-1', 'clave', 1, 0),
+                ('ADMIN-1', 'admin1@x.com', 'Admin Uno', 'ADMIN', 'SUC-1', 'clave', 1, 0),
+                ('ADMIN-2', 'admin2@x.com', 'Admin Dos', 'ADMIN', 'SUC-2', 'clave', 1, 0);
+            INSERT INTO usuarios_sucursales_autorizadas (usuario_id, sucursal_id, autorizado_por)
+            VALUES ('ADMIN-1', 'SUC-2', 'SUPER-1');
+            ",
+        )
+        .map_err(|e| e.to_string())?;
+        drop(conn);
+
+        let sesion = iniciar_sesion_por_usuario_blocking(
+            pool.clone(),
+            "ADMIN-1".into(),
+            "clave".into(),
+            Some("SUC-2".into()),
+        )
+        .map_err(|e| format!("se esperaba login OK para usuario autorizado: {e}"))?;
+        assert_eq!(
+            sesion.sucursal_id, "SUC-2",
+            "la sesión se fija a la sucursal del terminal aunque no sea la sucursal asignada"
+        );
+
+        let super_sesion = iniciar_sesion_por_usuario_blocking(
+            pool.clone(),
+            "SUPER-1".into(),
+            "clave".into(),
+            Some("SUC-2".into()),
+        )
+        .map_err(|e| format!("superadmin debe poder entrar en otra sucursal: {e}"))?;
+        assert_eq!(
+            super_sesion.sucursal_id, "SUC-2",
+            "superadmin también queda scopeado a la sucursal del terminal"
+        );
+
+        let err = iniciar_sesion_por_usuario_blocking(
+            pool.clone(),
+            "ADMIN-2".into(),
+            "clave".into(),
+            Some("SUC-1".into()),
+        )
+        .err()
+        .expect("sin autorización no debe iniciar sesión en otra sucursal");
+        assert!(err.contains("no pertenece"), "mensaje esperado: {err}");
+
+        let err = iniciar_sesion_por_usuario_blocking(
+            pool,
+            "ADMIN-1".into(),
+            "mala".into(),
+            Some("SUC-2".into()),
+        )
+        .err()
+        .expect("clave incorrecta debe fallar");
+        assert!(err.contains("Credenciales"), "mensaje esperado: {err}");
+        Ok(())
+    }
+
+    #[test]
+    fn otorgar_acceso_sucursal_upsert_no_falla_por_columna_id_inexistente() -> Result<(), String> {
+        // Regresión: usuarios_sucursales_autorizadas tiene PK compuesta (usuario_id, sucursal_id)
+        // y no columna `id`. El trigger trg_..._mark_dirty generado por create_sync_dirty_triggers
+        // usaba el predicado por defecto "id = NEW.id", lo que rompía cualquier UPSERT sobre esta
+        // tabla con "no such column: id" (SQLite compila el trigger AFTER UPDATE al preparar el
+        // INSERT ... ON CONFLICT ... DO UPDATE, incluso sin fila en conflicto).
+        let path = std::env::temp_dir().join(format!(
+            "ferre_pos_acceso_sucursal_test_{}.db",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let manager = SqliteConnectionManager::file(&path);
+        let pool = Pool::builder().max_size(2).build(manager).expect("pool temporal");
+        let conn = pool.get().expect("conn");
+        init_db(&conn).map_err(|e| e.to_string())?;
+        conn.execute_batch(
+            "
+            INSERT INTO sucursales (id, nombre, direccion) VALUES ('SUC-1', 'Uno', ''), ('SUC-2', 'Dos', '');
+            INSERT INTO usuarios (id, email, nombre, role, sucursal_id, password_hash, activo, eliminado)
+            VALUES
+                ('SUPER-1', 'super2@x.com', 'Super', 'SUPERADMIN', 'SUC-1', 'clave', 1, 0),
+                ('ADMIN-1', 'admin3@x.com', 'Admin Uno', 'ADMIN', 'SUC-1', 'clave', 1, 0);
+            ",
+        )
+        .map_err(|e| e.to_string())?;
+        drop(conn);
+
+        let upsert_sql = "
+            INSERT INTO usuarios_sucursales_autorizadas
+                (usuario_id, sucursal_id, autorizado_por, creado_en, eliminado, sincronizado, updated_at)
+            VALUES (?1, ?2, ?3, datetime('now'), 0, 0, datetime('now'))
+            ON CONFLICT(usuario_id, sucursal_id) DO UPDATE SET
+                autorizado_por = excluded.autorizado_por,
+                eliminado = 0,
+                sincronizado = 0,
+                updated_at = datetime('now')
+            ";
+
+        let conn = pool.get().expect("conn");
+        conn.execute(upsert_sql, params!["ADMIN-1", "SUC-2", "SUPER-1"])
+            .map_err(|e| format!("primer otorgamiento no debe fallar: {e}"))?;
+
+        // Segunda vez: fuerza la rama ON CONFLICT DO UPDATE (revocar y re-otorgar usan este mismo camino).
+        conn.execute(upsert_sql, params!["ADMIN-1", "SUC-2", "SUPER-1"])
+            .map_err(|e| format!("re-otorgamiento (ON CONFLICT DO UPDATE) no debe fallar: {e}"))?;
+
+        let eliminado: i64 = conn
+            .query_row(
+                "SELECT eliminado FROM usuarios_sucursales_autorizadas WHERE usuario_id = 'ADMIN-1' AND sucursal_id = 'SUC-2'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(eliminado, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn crear_usuario_persiste_email_verificado_confirmado_antes_de_guardar() -> Result<(), String> {
+        // Regresión: si el SUPERADMIN verifica el correo en el diálogo de "Nuevo usuario" antes
+        // de hacer clic en "Crear" (la fila aún no existe, verificar_codigo actualiza 0 filas),
+        // el flag debe llegar hasta create_usuario_blocking vía Usuario.email_verificado y
+        // persistirse en el INSERT, en vez de perderse con el DEFAULT 0 de la columna.
+        let path = std::env::temp_dir().join(format!(
+            "ferre_pos_crear_usuario_verificado_test_{}.db",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let manager = SqliteConnectionManager::file(&path);
+        let pool = Pool::builder().max_size(2).build(manager).expect("pool temporal");
+        let conn = pool.get().expect("conn");
+        init_db(&conn).map_err(|e| e.to_string())?;
+        conn.execute_batch(
+            "
+            INSERT INTO sucursales (id, nombre, direccion) VALUES ('SUC-1', 'Uno', '');
+            INSERT INTO usuarios (id, email, nombre, role, sucursal_id, password_hash, activo, eliminado)
+            VALUES ('SUPER-1', 'super5@x.com', 'Super', 'SUPERADMIN', 'SUC-1', 'clave', 1, 0);
+            ",
+        )
+        .map_err(|e| e.to_string())?;
+
+        // "Verificar" antes de "Crear": la fila del nuevo usuario todavía no existe.
+        conn.execute(
+            "UPDATE usuarios SET email_verificado = 1, sincronizado = 0, updated_at = datetime('now') WHERE lower(trim(email)) = lower(trim(?1)) AND eliminado = 0",
+            ["nuevo2@x.com"],
+        )
+        .map_err(|e| e.to_string())?;
+        drop(conn);
+
+        let actor = Usuario {
+            id: "SUPER-1".to_string(),
+            email: "super5@x.com".to_string(),
+            nombre: "Super".to_string(),
+            role: "SUPERADMIN".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            activo: true,
+            email_verificado: true,
+        };
+        // Igual que handleSave en UsuariosView.tsx: envía emailVerificado tal como quedó en
+        // memoria tras validar el código, aunque el usuario todavía no exista en la base.
+        let nuevo_usuario = Usuario {
+            id: "NUEVO-2".to_string(),
+            email: "nuevo2@x.com".to_string(),
+            nombre: "Nuevo Dos".to_string(),
+            role: "USUARIO".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            activo: true,
+            email_verificado: true,
+        };
+        create_usuario_blocking(pool.clone(), actor.clone(), nuevo_usuario, "clave123".to_string())
+            .map_err(|e| format!("create_usuario no debe fallar: {e}"))?;
+
+        let conn = pool.get().expect("conn");
+        let verificado: i64 = conn
+            .query_row(
+                "SELECT email_verificado FROM usuarios WHERE id = 'NUEVO-2'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            verificado, 1,
+            "email_verificado confirmado antes de crear debe persistir en el INSERT, no perderse con el DEFAULT 0"
+        );
+        drop(conn);
+
+        // Caso control: si NO se verificó antes de crear, debe quedar en 0 (no forzar true siempre).
+        let usuario_no_verificado = Usuario {
+            id: "NUEVO-3".to_string(),
+            email: "otro@x.com".to_string(),
+            nombre: "Otro Tres".to_string(),
+            role: "USUARIO".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            activo: true,
+            email_verificado: false,
+        };
+        create_usuario_blocking(pool.clone(), actor, usuario_no_verificado, "clave123".to_string())
+            .map_err(|e| format!("create_usuario no debe fallar: {e}"))?;
+        let conn = pool.get().expect("conn");
+        let no_verificado: i64 = conn
+            .query_row(
+                "SELECT email_verificado FROM usuarios WHERE id = 'NUEVO-3'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(no_verificado, 0, "sin verificación previa, email_verificado debe quedar en 0");
+        Ok(())
+    }
+
+    #[test]
     fn count_pull_endpoint_is_lightweight_and_parsed() -> Result<(), String> {
         let config = SupabaseConfig {
             url: "https://example.supabase.co".to_string(),
@@ -3432,10 +3676,11 @@ mod tests {
             ));
         }
 
-        // Las 3 tablas sin cursor del sync actual usan
+        // Las 4 tablas sin cursor (únicas donde corre el chequeo de conteo) usan
         // la primera columna de su PK compuesta; ninguna tiene columna `id`.
         for (table, expected_col) in [
             ("promocion_sucursales", "promocion_id"),
+            ("usuarios_sucursales_autorizadas", "usuario_id"),
             ("promociones_perdida_permitida", "promocion_id"),
         ] {
             let ep = build_count_pull_endpoint(&config, table, &[]);
@@ -4136,6 +4381,19 @@ fn init_db(conn: &Connection) -> Result<(), AppError> {
             email_verificado INTEGER NOT NULL DEFAULT 0 CHECK(email_verificado IN (0, 1)),
             eliminado INTEGER NOT NULL DEFAULT 0 CHECK(eliminado IN (0, 1)),
             FOREIGN KEY (sucursal_id) REFERENCES sucursales(id) ON UPDATE CASCADE ON DELETE RESTRICT
+        );
+
+        CREATE TABLE IF NOT EXISTS usuarios_sucursales_autorizadas (
+            usuario_id TEXT NOT NULL,
+            sucursal_id TEXT NOT NULL,
+            autorizado_por TEXT NOT NULL,
+            creado_en TEXT NOT NULL DEFAULT (datetime('now')),
+            eliminado INTEGER NOT NULL DEFAULT 0 CHECK(eliminado IN (0, 1)),
+            sincronizado INTEGER NOT NULL DEFAULT 0 CHECK(sincronizado IN (0, 1)),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            PRIMARY KEY (usuario_id, sucursal_id),
+            FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON UPDATE CASCADE ON DELETE CASCADE,
+            FOREIGN KEY (sucursal_id) REFERENCES sucursales(id) ON UPDATE CASCADE ON DELETE CASCADE
         );
 
         CREATE TABLE IF NOT EXISTS proveedores (
@@ -5594,6 +5852,9 @@ fn sync_dirty_predicate(table: &str) -> Option<&'static str> {
         "promociones_perdida_permitida" => Some(
             "promocion_id = NEW.promocion_id AND producto_id = NEW.producto_id AND sucursal_id = NEW.sucursal_id",
         ),
+        "usuarios_sucursales_autorizadas" => {
+            Some("usuario_id = NEW.usuario_id AND sucursal_id = NEW.sucursal_id")
+        }
         "clientes_datos_fiscales" => Some("cliente_id = NEW.cliente_id"),
         "empresa_config_fiscal" => Some("id = NEW.id"),
         "configuracion_general" => Some("sucursal_id = NEW.sucursal_id"),
@@ -7137,7 +7398,7 @@ fn iniciar_sesion_por_usuario_blocking(
         return Err("Selecciona un usuario válido.".to_string());
     }
 
-    let (usuario, stored_password): (Usuario, String) = conn
+    let (mut usuario, stored_password): (Usuario, String) = conn
         .query_row(
             "SELECT id, email, nombre, role, sucursal_id, COALESCE(activo, 1), password_hash, COALESCE(email_verificado, 0) FROM usuarios WHERE id = ?1 AND eliminado = 0",
             [&usuario_id],
@@ -7169,13 +7430,15 @@ fn iniciar_sesion_por_usuario_blocking(
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
     if let Some(terminal_sucursal_id) = terminal_sucursal_id {
-        let is_superadmin_login = usuario.role.trim().eq_ignore_ascii_case("SUPERADMIN");
-        if !is_superadmin_login && usuario.sucursal_id != terminal_sucursal_id {
+        if !authorization::user_can_access_branch(&conn, &usuario.id, &terminal_sucursal_id)
+            .map_err(to_command_error)?
+        {
             return Err(to_command_error(AppError::Auth(
-                "Este usuario no pertenece a la sucursal configurada en este equipo."
+                "Este usuario no pertenece a la sucursal configurada en este equipo ni tiene acceso autorizado a ella."
                     .to_string(),
             )));
         }
+        usuario.sucursal_id = terminal_sucursal_id;
     }
 
     let password_ok = verify_password_and_migrate(&conn, &usuario.id, &clave, &stored_password)
@@ -7220,7 +7483,16 @@ fn buscar_usuarios_login_blocking(
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
     {
-        sql.push_str(" AND (u.sucursal_id = ? OR upper(trim(u.role)) = 'SUPERADMIN')");
+        sql.push_str(
+            " AND (u.sucursal_id = ? OR upper(trim(u.role)) = 'SUPERADMIN'
+                   OR EXISTS (
+                       SELECT 1 FROM usuarios_sucursales_autorizadas a
+                       WHERE a.usuario_id = u.id
+                         AND a.sucursal_id = ?
+                         AND COALESCE(a.eliminado, 0) = 0
+                   ))",
+        );
+        params_vec.push(Value::Text(value.clone()));
         params_vec.push(Value::Text(value));
     }
 
@@ -7585,6 +7857,205 @@ async fn get_usuarios(
 }
 
 #[tauri::command]
+async fn listar_usuarios_sucursales_autorizadas(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    usuario_id: String,
+) -> AppResult<Vec<AutorizacionSucursal>> {
+    let actor = current_session_user(&state_sesion)?;
+    if !is_superadmin(&actor) {
+        return Err("Solo el SUPERADMIN puede consultar accesos entre sucursales.".to_string());
+    }
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de sucursales autorizadas", move || {
+        let conn = pool
+            .get()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        let usuario_id = usuario_id.trim().to_string();
+        if usuario_id.is_empty() {
+            return Err("Selecciona un usuario válido.".to_string());
+        }
+        let mut stmt = conn
+            .prepare(
+                "
+                SELECT a.usuario_id, a.sucursal_id, COALESCE(s.nombre, ''),
+                       a.autorizado_por, COALESCE(u.nombre, ''),
+                       COALESCE(a.creado_en, '')
+                FROM usuarios_sucursales_autorizadas a
+                LEFT JOIN sucursales s ON s.id = a.sucursal_id
+                LEFT JOIN usuarios u ON u.id = a.autorizado_por
+                WHERE a.usuario_id = ?1
+                  AND COALESCE(a.eliminado, 0) = 0
+                ORDER BY s.nombre
+                ",
+            )
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        let rows = stmt
+            .query_map([&usuario_id], |row| {
+                Ok(AutorizacionSucursal {
+                    usuario_id: row.get(0)?,
+                    sucursal_id: row.get(1)?,
+                    sucursal_nombre: row.get(2)?,
+                    autorizado_por: row.get(3)?,
+                    autorizado_por_nombre: row.get(4)?,
+                    creado_en: row.get(5)?,
+                })
+            })
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(AppError::from)
+            .map_err(to_command_error)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn otorgar_acceso_sucursal(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    usuario_id: String,
+    sucursal_id: String,
+) -> AppResult<()> {
+    let actor = current_session_user(&state_sesion)?;
+    if !is_superadmin(&actor) {
+        return Err("Solo el SUPERADMIN puede otorgar accesos entre sucursales.".to_string());
+    }
+    let pool = state_db.0.clone();
+    run_blocking_task("El otorgamiento de acceso a sucursal", move || {
+        let mut conn = pool
+            .get()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        let tx = conn
+            .transaction()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        let usuario_id = usuario_id.trim().to_string();
+        let sucursal_id = sucursal_id.trim().to_string();
+        if usuario_id.is_empty() || sucursal_id.is_empty() {
+            return Err("Selecciona un usuario y una sucursal válidos.".to_string());
+        }
+        let user_branch: Option<String> = tx
+            .query_row(
+                "SELECT sucursal_id FROM usuarios WHERE id = ?1 AND eliminado = 0 AND COALESCE(activo, 1) = 1",
+                [&usuario_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        let Some(user_branch) = user_branch else {
+            return Err("El usuario no existe o está bloqueado.".to_string());
+        };
+        if user_branch == sucursal_id {
+            return Err("El usuario ya pertenece a esa sucursal.".to_string());
+        }
+        let sucursal_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM sucursales WHERE id = ?1",
+                [&sucursal_id],
+                |row| row.get(0),
+            )
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        if sucursal_count == 0 {
+            return Err("La sucursal seleccionada no existe.".to_string());
+        }
+        tx.execute(
+            "
+            INSERT INTO usuarios_sucursales_autorizadas
+                (usuario_id, sucursal_id, autorizado_por, creado_en, eliminado, sincronizado, updated_at)
+            VALUES (?1, ?2, ?3, datetime('now'), 0, 0, datetime('now'))
+            ON CONFLICT(usuario_id, sucursal_id) DO UPDATE SET
+                autorizado_por = excluded.autorizado_por,
+                eliminado = 0,
+                sincronizado = 0,
+                updated_at = datetime('now')
+            ",
+            params![usuario_id, sucursal_id, actor.id],
+        )
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+        registrar_bitacora_tx(
+            &tx,
+            "USUARIO_ACCESO_SUCURSAL",
+            &usuario_id,
+            "OTORGAR_ACCESO_SUCURSAL",
+            &format!("Acceso autorizado a la sucursal {sucursal_id}."),
+            &actor.id,
+            Some(&sucursal_id),
+            "",
+        )
+        .map_err(to_command_error)?;
+        tx.commit()
+            .map_err(AppError::from)
+            .map_err(to_command_error)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn revocar_acceso_sucursal(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    usuario_id: String,
+    sucursal_id: String,
+) -> AppResult<()> {
+    let actor = current_session_user(&state_sesion)?;
+    if !is_superadmin(&actor) {
+        return Err("Solo el SUPERADMIN puede revocar accesos entre sucursales.".to_string());
+    }
+    let pool = state_db.0.clone();
+    run_blocking_task("La revocación de acceso a sucursal", move || {
+        let mut conn = pool
+            .get()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        let tx = conn
+            .transaction()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        let usuario_id = usuario_id.trim().to_string();
+        let sucursal_id = sucursal_id.trim().to_string();
+        if usuario_id.is_empty() || sucursal_id.is_empty() {
+            return Err("Selecciona un usuario y una sucursal válidos.".to_string());
+        }
+        let affected = tx
+            .execute(
+                "
+                UPDATE usuarios_sucursales_autorizadas
+                SET eliminado = 1, sincronizado = 0, updated_at = datetime('now')
+                WHERE usuario_id = ?1 AND sucursal_id = ?2 AND COALESCE(eliminado, 0) = 0
+                ",
+                params![usuario_id, sucursal_id],
+            )
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        if affected == 0 {
+            return Err("No existe un acceso autorizado activo para esa sucursal.".to_string());
+        }
+        registrar_bitacora_tx(
+            &tx,
+            "USUARIO_ACCESO_SUCURSAL",
+            &usuario_id,
+            "REVOCAR_ACCESO_SUCURSAL",
+            &format!("Acceso revocado a la sucursal {sucursal_id}."),
+            &actor.id,
+            Some(&sucursal_id),
+            "",
+        )
+        .map_err(to_command_error)?;
+        tx.commit()
+            .map_err(AppError::from)
+            .map_err(to_command_error)
+    })
+    .await
+}
+
+#[tauri::command]
 async fn get_autorizadores_venta(
     state_db: tauri::State<'_, DbState>,
     state_sesion: tauri::State<'_, SesionActual>,
@@ -7721,8 +8192,8 @@ fn create_usuario_blocking(
         "
         INSERT INTO usuarios (
             id, email, nombre, role, sucursal_id, password_hash,
-            activo, sincronizado, updated_at, eliminado
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, datetime('now'), 0)
+            activo, email_verificado, sincronizado, updated_at, eliminado
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, datetime('now'), 0)
         ",
         params![
             usuario.id,
@@ -7731,7 +8202,8 @@ fn create_usuario_blocking(
             usuario.role,
             usuario.sucursal_id,
             password_hash,
-            if usuario.activo { 1 } else { 0 }
+            if usuario.activo { 1 } else { 0 },
+            if usuario.email_verificado { 1 } else { 0 }
         ],
     )
     .map_err(|error| map_write_error(error, "usuario"))
@@ -23914,7 +24386,7 @@ fn mark_table_ids_synced(
         }
         return Ok(());
     }
-    if table == "promocion_sucursales" {
+if table == "promocion_sucursales" {
         for id in ids {
             let Some((promocion_id, sucursal_id)) = id.split_once('|') else {
                 continue;
@@ -23927,6 +24399,23 @@ fn mark_table_ids_synced(
                 WHERE promocion_id = ?2 AND sucursal_id = ?3
                 ",
                 params![synced_at, promocion_id, sucursal_id],
+            )?;
+        }
+        return Ok(());
+    }
+    if table == "usuarios_sucursales_autorizadas" {
+        for id in ids {
+            let Some((usuario_id, sucursal_id)) = id.split_once('|') else {
+                continue;
+            };
+            conn.execute(
+                "
+                UPDATE usuarios_sucursales_autorizadas
+                SET sincronizado = 1,
+                    updated_at = ?1
+                WHERE usuario_id = ?2 AND sucursal_id = ?3
+                ",
+                params![synced_at, usuario_id, sucursal_id],
             )?;
         }
         return Ok(());
@@ -24183,7 +24672,8 @@ fn pull_cursor_column(table: &str) -> Option<&'static str> {
     match table {
         "inventario_sucursal"
         | "promocion_sucursales"
-        | "promociones_perdida_permitida" => None,
+        | "promociones_perdida_permitida"
+        | "usuarios_sucursales_autorizadas" => None,
         "configuracion_general" => Some("sucursal_id"),
         "clientes_datos_fiscales" => Some("cliente_id"),
         "catalogo_dun" => Some("codigo"),
@@ -24212,6 +24702,7 @@ fn pull_conflict_columns(table: &str) -> &'static [&'static str] {
     match table {
         "inventario_sucursal" => &["producto_id", "sucursal_id"],
         "promocion_sucursales" => &["promocion_id", "sucursal_id"],
+        "usuarios_sucursales_autorizadas" => &["usuario_id", "sucursal_id"],
         "promociones_perdida_permitida" => &["promocion_id", "producto_id", "sucursal_id"],
         "clientes_datos_fiscales" => &["cliente_id"],
         "movimientos_inventario" => &["uuid"],
@@ -24577,6 +25068,7 @@ fn sync_parent_dependencies(table: &str) -> &'static [&'static str] {
     match table {
         "configuracion_general" => &["sucursales"],
         "usuarios" => &["sucursales"],
+        "usuarios_sucursales_autorizadas" => &["usuarios", "sucursales"],
         "productos" => &["proveedores", "marcas", "categorias", "unidades"],
         "inventario_sucursal" => &["productos", "sucursales"],
         "promocion_sucursales" => &["promociones", "sucursales"],
@@ -25117,9 +25609,14 @@ fn remote_row_local_id(table: &str, row: &JsonValue) -> Option<String> {
             object.get("producto_id")?.as_str()?,
             object.get("sucursal_id")?.as_str()?
         )),
-        "promocion_sucursales" => Some(format!(
+"promocion_sucursales" => Some(format!(
             "{}|{}",
             object.get("promocion_id")?.as_str()?,
+            object.get("sucursal_id")?.as_str()?
+        )),
+        "usuarios_sucursales_autorizadas" => Some(format!(
+            "{}|{}",
+            object.get("usuario_id")?.as_str()?,
             object.get("sucursal_id")?.as_str()?
         )),
         "promociones_perdida_permitida" => Some(format!(
@@ -25351,6 +25848,13 @@ fn sync_upload_plans(
         "
         WHERE u.sincronizado = 0
           AND EXISTS (SELECT 1 FROM sucursales s WHERE s.id = u.sucursal_id AND s.sincronizado = 1)
+        "
+    } else { "" };
+    let usuarios_sucursales_autorizadas_pending = if only_pending {
+        "
+        WHERE usa.sincronizado = 0
+          AND EXISTS (SELECT 1 FROM usuarios u WHERE u.id = usa.usuario_id AND u.sincronizado = 1)
+          AND EXISTS (SELECT 1 FROM sucursales s WHERE s.id = usa.sucursal_id AND s.sincronizado = 1)
         "
     } else { "" };
     let clientes_datos_fiscales_pending = if only_pending {
@@ -25741,6 +26245,20 @@ fn sync_upload_plans(
                 FROM usuarios u
                 {usuarios_pending}
                 ORDER BY updated_at
+                {limit_clause}
+                "
+            ),
+        ),
+        (
+            "usuarios_sucursales_autorizadas",
+            "usuario_id,sucursal_id",
+            format!(
+                "
+                SELECT usuario_id || '|' || sucursal_id AS __local_id, usuario_id, sucursal_id,
+                       autorizado_por, creado_en, eliminado, 1 AS sincronizado, updated_at
+                FROM usuarios_sucursales_autorizadas usa
+                {usuarios_sucursales_autorizadas_pending}
+                ORDER BY usa.updated_at
                 {limit_clause}
                 "
             ),
@@ -30704,6 +31222,9 @@ fn try_run() -> Result<(), String> {
             buscar_usuarios_login,
             get_usuarios,
             get_autorizadores_venta,
+            listar_usuarios_sucursales_autorizadas,
+            otorgar_acceso_sucursal,
+            revocar_acceso_sucursal,
             create_usuario,
             update_usuario,
             delete_usuario,

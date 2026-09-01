@@ -114,6 +114,15 @@ const expectedColumns = {
     'sincronizado',
     'updated_at',
   ],
+  usuarios_sucursales_autorizadas: [
+    'usuario_id',
+    'sucursal_id',
+    'autorizado_por',
+    'creado_en',
+    'eliminado',
+    'sincronizado',
+    'updated_at',
+  ],
   promociones_perdida_permitida: [
     'promocion_id',
     'producto_id',
@@ -404,6 +413,7 @@ const syncOrderDependencies = {
   facturas_emitidas: ['ventas'],
   promociones: ['productos'],
   promocion_sucursales: ['promociones', 'sucursales'],
+  usuarios_sucursales_autorizadas: ['usuarios', 'sucursales'],
   promociones_perdida_permitida: ['promociones', 'productos', 'sucursales'],
   devoluciones: ['ventas', 'usuarios'],
   detalle_devoluciones: ['devoluciones', 'detalle_ventas', 'ventas', 'productos'],

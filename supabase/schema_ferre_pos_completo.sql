@@ -256,6 +256,17 @@ create table if not exists public.promocion_sucursales (
   primary key (promocion_id, sucursal_id)
 );
 
+create table if not exists public.usuarios_sucursales_autorizadas (
+  usuario_id text not null references public.usuarios(id) on update cascade on delete cascade,
+  sucursal_id text not null references public.sucursales(id) on update cascade on delete cascade,
+  autorizado_por text not null references public.usuarios(id) on update cascade on delete restrict,
+  creado_en timestamptz not null default now(),
+  eliminado boolean not null default false,
+  sincronizado boolean not null default true,
+  updated_at timestamptz not null default now(),
+  primary key (usuario_id, sucursal_id)
+);
+
 create table if not exists public.promociones_perdida_permitida (
   promocion_id text not null references public.promociones(id) on update cascade on delete cascade,
   producto_id text not null references public.productos(id) on update cascade on delete cascade,
@@ -952,7 +963,7 @@ declare
         'garantias','bitacora_auditoria','apartados','detalle_apartados',
         'apartados_pagos','ordenes_compra_sugeridas','detalle_ordenes_compra_sugeridas',
         'producto_trazabilidad','proyectos','presupuestos_obra','cotizaciones',
-        'cotizacion_detalles','catalogo_dun'
+        'cotizacion_detalles','catalogo_dun','usuarios_sucursales_autorizadas'
     ];
 begin
     foreach t in array tables loop
@@ -976,7 +987,7 @@ declare
         'garantias','bitacora_auditoria','apartados','detalle_apartados',
         'apartados_pagos','ordenes_compra_sugeridas','detalle_ordenes_compra_sugeridas',
         'producto_trazabilidad','proyectos','presupuestos_obra','cotizaciones',
-        'cotizacion_detalles','catalogo_dun'
+        'cotizacion_detalles','catalogo_dun','usuarios_sucursales_autorizadas'
     ];
 begin
     foreach t in array tables loop

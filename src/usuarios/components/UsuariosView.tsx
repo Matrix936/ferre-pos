@@ -24,6 +24,7 @@ import {
 } from '@mui/material';
 import {
   Add as AddIcon,
+  Apartment as ApartmentIcon,
   CheckCircleOutlined as CheckCircleOutlinedIcon,
   Delete as DeleteIcon,
   Edit as EditIcon,
@@ -34,7 +35,7 @@ import {
   WarningAmberOutlined as WarningAmberOutlinedIcon,
 } from '@mui/icons-material';
 import { invoke } from '@tauri-apps/api/core';
-import { Usuario } from '../types';
+import { AutorizacionSucursal, Usuario } from '../types';
 import { Role } from '../../auth/types';
 import { EmptyState } from '../../shared/components/EmptyState';
 import { AsyncButton } from '../../shared/components/AsyncButton';
@@ -103,6 +104,14 @@ export function UsuariosView() {
   const [deletingId, setDeletingId] = useState('');
   const [togglingId, setTogglingId] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<Usuario | null>(null);
+  const [accesosUsuario, setAccesosUsuario] = useState<Usuario | null>(null);
+  const [accesos, setAccesos] = useState<AutorizacionSucursal[]>([]);
+  const [cargandoAccesos, setCargandoAccesos] = useState(false);
+  const [sucursalAutorizar, setSucursalAutorizar] = useState('');
+  const [otorgando, setOtorgando] = useState(false);
+  const [revocandoId, setRevocandoId] = useState('');
+
+  const esSuperadmin = usuarioSesion?.role === 'SUPERADMIN';
 
   const getSucursalName = (id: string) => sucursales.find((sucursal) => sucursal.id === id)?.nombre ?? id;
 
@@ -206,6 +215,7 @@ export function UsuariosView() {
       role: effectiveRole,
       sucursalId: effectiveSucursalId,
       activo,
+      emailVerificado,
     };
 
     const confirmed = await confirmAction({
@@ -282,6 +292,68 @@ export function UsuariosView() {
       showFeedback(`Error al cambiar acceso: ${error}`, 'error');
     } finally {
       setTogglingId('');
+    }
+  };
+
+  const handleAbrirAccesos = async (usuario: Usuario) => {
+    setAccesosUsuario(usuario);
+    setAccesos([]);
+    setSucursalAutorizar('');
+    setCargandoAccesos(true);
+    try {
+      const resultado = await invoke<AutorizacionSucursal[]>('listar_usuarios_sucursales_autorizadas', {
+        usuarioId: usuario.id,
+      });
+      setAccesos(resultado);
+    } catch (error) {
+      console.error('Error al consultar accesos:', error);
+      showFeedback(`Error al consultar accesos: ${error}`, 'error');
+    } finally {
+      setCargandoAccesos(false);
+    }
+  };
+
+  const handleOtorgar = async () => {
+    if (!accesosUsuario || !sucursalAutorizar) return;
+    setOtorgando(true);
+    try {
+      await invoke('otorgar_acceso_sucursal', {
+        usuarioId: accesosUsuario.id,
+        sucursalId: sucursalAutorizar,
+      });
+      showFeedback('Acceso otorgado correctamente.', 'success');
+      setSucursalAutorizar('');
+      await handleAbrirAccesos(accesosUsuario);
+    } catch (error) {
+      console.error('Error al otorgar acceso:', error);
+      showFeedback(`Error al otorgar acceso: ${error}`, 'error');
+    } finally {
+      setOtorgando(false);
+    }
+  };
+
+  const handleRevocar = async (acceso: AutorizacionSucursal) => {
+    if (!accesosUsuario) return;
+    const confirmed = await confirmAction({
+      title: 'Revocar acceso a sucursal',
+      message: `¿Revocar el acceso de "${accesosUsuario.nombre}" a "${acceso.sucursalNombre}"? Podrá volver a autorizarse en cualquier momento.`,
+      confirmText: 'Revocar',
+      confirmColor: 'error',
+    });
+    if (!confirmed) return;
+    setRevocandoId(acceso.sucursalId);
+    try {
+      await invoke('revocar_acceso_sucursal', {
+        usuarioId: accesosUsuario.id,
+        sucursalId: acceso.sucursalId,
+      });
+      showFeedback('Acceso revocado.', 'success');
+      await handleAbrirAccesos(accesosUsuario);
+    } catch (error) {
+      console.error('Error al revocar acceso:', error);
+      showFeedback(`Error al revocar acceso: ${error}`, 'error');
+    } finally {
+      setRevocandoId('');
     }
   };
 
@@ -476,6 +548,21 @@ export function UsuariosView() {
                         </IconButton>
                       </span>
                     </Tooltip>
+                    {esSuperadmin && (
+                      <Tooltip title="Sucursales autorizadas">
+                        <span>
+                          <IconButton
+                            color="secondary"
+                            onClick={() => void handleAbrirAccesos(usuario)}
+                            size="small"
+                            disabled={Boolean(deletingId) || Boolean(togglingId) || Boolean(revocandoId)}
+                            sx={{ ml: 1 }}
+                          >
+                            <ApartmentIcon fontSize="small" />
+                          </IconButton>
+                        </span>
+                      </Tooltip>
+                    )}
                   </TableCell>
                 </TableRow>
               ))}
@@ -671,6 +758,97 @@ export function UsuariosView() {
           if (deleteTarget) return handleDelete(deleteTarget.id);
         }}
       />
+
+      <Dialog open={Boolean(accesosUsuario)} onClose={() => setAccesosUsuario(null)} maxWidth="sm" fullWidth>
+        <DialogTitle sx={{ fontWeight: 600, pb: 1 }}>
+          Sucursales autorizadas — {accesosUsuario?.nombre ?? ''}
+        </DialogTitle>
+        <Divider />
+        <DialogContent sx={{ display: 'flex', flexDirection: 'column', gap: 2, pt: 2 }}>
+          {cargandoAccesos ? (
+            <Box sx={{ display: 'flex', justifyContent: 'center', py: 3 }}>
+              <CircularProgress size={28} />
+            </Box>
+          ) : accesos.length === 0 ? (
+            <Typography color="text.secondary">
+              Este usuario no tiene sucursales adicionales autorizadas. Solo puede iniciar sesión en su sucursal asignada.
+            </Typography>
+          ) : (
+            <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
+              {accesos.map((acceso) => (
+                <Box
+                  key={acceso.sucursalId}
+                  sx={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 1,
+                    p: 1.5,
+                    borderRadius: 2,
+                    border: '1px solid',
+                    borderColor: 'divider',
+                  }}
+                >
+                  <Box sx={{ minWidth: 0 }}>
+                    <Typography variant="body2" sx={{ fontWeight: 700 }} noWrap>
+                      {acceso.sucursalNombre}
+                    </Typography>
+                    <Typography variant="caption" color="text.secondary">
+                      Autorizado por {acceso.autorizadoPorNombre || acceso.autorizadoPor} · {acceso.creadoEn}
+                    </Typography>
+                  </Box>
+                  <Tooltip title="Revocar acceso">
+                    <span>
+                      <IconButton
+                        color="error"
+                        size="small"
+                        onClick={() => void handleRevocar(acceso)}
+                        disabled={Boolean(revocandoId) || otorgando}
+                      >
+                        {revocandoId === acceso.sucursalId ? <CircularProgress size={18} /> : <DeleteIcon fontSize="small" />}
+                      </IconButton>
+                    </span>
+                  </Tooltip>
+                </Box>
+              ))}
+            </Box>
+          )}
+          <Divider />
+          <Box sx={{ display: 'flex', gap: 1, alignItems: 'flex-end' }}>
+            <TextField
+              select
+              label="Sucursal adicional"
+              value={sucursalAutorizar}
+              onChange={(event) => setSucursalAutorizar(event.target.value)}
+              fullWidth
+            >
+              {sucursales
+                .filter((sucursal) => sucursal.id !== accesosUsuario?.sucursalId)
+                .filter((sucursal) => !accesos.some((acceso) => acceso.sucursalId === sucursal.id))
+                .map((sucursal) => (
+                  <MenuItem key={sucursal.id} value={sucursal.id}>
+                    {sucursal.nombre}
+                  </MenuItem>
+                ))}
+            </TextField>
+            <AsyncButton
+              variant="contained"
+              disableElevation
+              onClick={handleOtorgar}
+              disabled={!sucursalAutorizar || otorgando}
+              loading={otorgando}
+              loadingText="Otorgando..."
+            >
+              Autorizar
+            </AsyncButton>
+          </Box>
+        </DialogContent>
+        <DialogActions sx={{ p: 3, pt: 1 }}>
+          <Button onClick={() => setAccesosUsuario(null)} disabled={otorgando} sx={{ borderRadius: '8px' }}>
+            Cerrar
+          </Button>
+        </DialogActions>
+      </Dialog>
     </Box>
   );
 }

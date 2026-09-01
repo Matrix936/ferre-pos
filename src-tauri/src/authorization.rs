@@ -12,16 +12,32 @@ impl UserScope {
     pub(crate) fn is_superadmin(&self) -> bool {
         self.role == "SUPERADMIN"
     }
+}
 
-    pub(crate) fn ensure_branch_access(&self, branch_id: &str) -> Result<(), AppError> {
-        if self.is_superadmin() || self.branch_id == branch_id {
-            Ok(())
-        } else {
-            Err(AppError::Auth(
-                "No tienes permisos para operar información de otra sucursal.".to_string(),
-            ))
-        }
+pub(crate) fn user_can_access_branch(
+    conn: &Connection,
+    user_id: &str,
+    branch_id: &str,
+) -> Result<bool, AppError> {
+    let scope = load_active_user_scope(conn, user_id)?;
+    if scope.is_superadmin() || scope.branch_id == branch_id {
+        return Ok(true);
     }
+    let authorized = conn
+        .query_row(
+            "
+            SELECT 1
+            FROM usuarios_sucursales_autorizadas
+            WHERE usuario_id = ?1
+              AND sucursal_id = ?2
+              AND COALESCE(eliminado, 0) = 0
+            ",
+            [user_id, branch_id],
+            |_| Ok(true),
+        )
+        .optional()?
+        .is_some();
+    Ok(authorized)
 }
 
 pub(crate) fn load_active_user_scope(
@@ -58,7 +74,7 @@ pub(crate) fn require_active_user_in_branch(
     branch_id: &str,
 ) -> Result<UserScope, AppError> {
     let scope = load_active_user_scope(conn, user_id)?;
-    if scope.branch_id != branch_id {
+    if !user_can_access_branch(conn, user_id, branch_id)? {
         return Err(AppError::Auth(
             "El usuario activo no pertenece a la sucursal indicada.".to_string(),
         ));
@@ -80,6 +96,20 @@ pub(crate) fn require_active_admin(
     }
 }
 
+pub(crate) fn require_active_admin_in_branch(
+    conn: &Connection,
+    user_id: &str,
+    branch_id: &str,
+) -> Result<UserScope, AppError> {
+    let scope = require_active_admin(conn, user_id)?;
+    if !user_can_access_branch(conn, user_id, branch_id)? {
+        return Err(AppError::Auth(
+            "No tienes permisos para operar información de otra sucursal.".to_string(),
+        ));
+    }
+    Ok(scope)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,12 +125,30 @@ mod tests {
                 activo INTEGER NOT NULL DEFAULT 1,
                 eliminado INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE sucursales (
+                id TEXT PRIMARY KEY,
+                nombre TEXT NOT NULL
+            );
+            CREATE TABLE usuarios_sucursales_autorizadas (
+                usuario_id TEXT NOT NULL,
+                sucursal_id TEXT NOT NULL,
+                autorizado_por TEXT NOT NULL,
+                creado_en TEXT NOT NULL DEFAULT (datetime('now')),
+                eliminado INTEGER NOT NULL DEFAULT 0,
+                sincronizado INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                PRIMARY KEY (usuario_id, sucursal_id)
+            );
             INSERT INTO usuarios VALUES
                 ('SUPER-1', 'SUPERADMIN', 'SUC-1', 1, 0),
                 ('ADMIN-1', 'ADMIN', 'SUC-1', 1, 0),
+                ('ADMIN-2', 'ADMIN', 'SUC-2', 1, 0),
                 ('USER-1', 'USUARIO', 'SUC-1', 1, 0),
                 ('BLOCKED-1', 'ADMIN', 'SUC-1', 0, 0),
                 ('DELETED-1', 'ADMIN', 'SUC-1', 1, 1);
+            INSERT INTO sucursales VALUES
+                ('SUC-1', 'Sucursal Uno'),
+                ('SUC-2', 'Sucursal Dos');
             ",
         )
         .map_err(|error| error.to_string())?;
@@ -130,8 +178,10 @@ mod tests {
         let superadmin =
             require_active_admin(&conn, "SUPER-1").map_err(|error| error.to_string())?;
 
-        assert!(admin.ensure_branch_access("SUC-2").is_err());
-        assert!(superadmin.ensure_branch_access("SUC-2").is_ok());
+        assert!(!admin.is_superadmin());
+        assert!(superadmin.is_superadmin());
+        assert!(user_can_access_branch(&conn, "ADMIN-1", "SUC-2").unwrap() == false);
+        assert!(user_can_access_branch(&conn, "SUPER-1", "SUC-2").unwrap());
         Ok(())
     }
 
@@ -139,7 +189,45 @@ mod tests {
     fn active_user_must_match_expected_branch() -> Result<(), String> {
         let conn = connection()?;
         assert!(require_active_user_in_branch(&conn, "ADMIN-1", "SUC-1").is_ok());
+        assert!(require_active_user_in_branch(&conn, "ADMIN-2", "SUC-1").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn authorized_additional_branch_passes_guards() -> Result<(), String> {
+        let conn = connection()?;
+        conn.execute(
+            "INSERT INTO usuarios_sucursales_autorizadas (usuario_id, sucursal_id, autorizado_por) VALUES ('ADMIN-1', 'SUC-2', 'SUPER-1')",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+        assert!(user_can_access_branch(&conn, "ADMIN-1", "SUC-1").unwrap());
+        assert!(user_can_access_branch(&conn, "ADMIN-1", "SUC-2").unwrap());
+        assert!(user_can_access_branch(&conn, "ADMIN-2", "SUC-1").unwrap() == false);
+        assert!(user_can_access_branch(&conn, "SUPER-1", "SUC-2").unwrap());
+        assert!(require_active_user_in_branch(&conn, "ADMIN-1", "SUC-2").is_ok());
+        assert!(require_active_user_in_branch(&conn, "ADMIN-2", "SUC-2").is_ok());
+        assert!(require_active_admin_in_branch(&conn, "ADMIN-1", "SUC-2").is_ok());
+        assert!(require_active_admin_in_branch(&conn, "USER-1", "SUC-2").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn revoked_authorization_loses_additional_branch_access() -> Result<(), String> {
+        let conn = connection()?;
+        conn.execute(
+            "INSERT INTO usuarios_sucursales_autorizadas (usuario_id, sucursal_id, autorizado_por) VALUES ('ADMIN-1', 'SUC-2', 'SUPER-1')",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+        conn.execute(
+            "UPDATE usuarios_sucursales_autorizadas SET eliminado = 1 WHERE usuario_id = 'ADMIN-1' AND sucursal_id = 'SUC-2'",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+        assert!(user_can_access_branch(&conn, "ADMIN-1", "SUC-2").unwrap() == false);
         assert!(require_active_user_in_branch(&conn, "ADMIN-1", "SUC-2").is_err());
+        assert!(user_can_access_branch(&conn, "ADMIN-1", "SUC-1").unwrap());
         Ok(())
     }
 }

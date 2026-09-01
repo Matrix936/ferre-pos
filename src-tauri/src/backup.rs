@@ -17,6 +17,7 @@ pub(crate) const BACKUP_TABLES: &[&str] = &[
     "empresa_config_fiscal",
     "configuracion_general",
     "usuarios",
+    "usuarios_sucursales_autorizadas",
     "proveedores",
     "marcas",
     "categorias",

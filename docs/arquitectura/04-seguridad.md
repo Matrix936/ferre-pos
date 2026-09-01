@@ -51,6 +51,13 @@ El backend valida del lado del servidor (Rust) que:
 
 En tablas `SOFT_DELETE_TABLES`: `deleted_at` evita pérdida accidental y permite sincronizar la eliminación a Supabase. En tablas sin soft delete, la eliminación es definitiva.
 
+## Cifrado de la Base de Datos Local
+
+- El archivo `ferre_pos.db` está cifrado con **SQLCipher** (`rusqlite` feature `bundled-sqlcipher-vendored-openssl`), no es un SQLite plano.
+- La llave de cifrado (`db_crypto.rs`) se genera con `rand`/`OsRng` y se guarda en el **gestor de credenciales nativo del SO** (Windows Credential Manager) vía el crate `keyring`, no en un archivo de configuración ni en el binario.
+- Existe también un mecanismo experimental anterior (`aes-gcm`, cifrado de campo) cuya llave se busca bajo una entrada de keyring separada (`db-key`); el mecanismo vigente es la llave de SQLCipher (`sqlcipher-key`).
+- Implicación operativa: si se pierde/reinstala el perfil de Windows sin migrar el Credential Manager, la base local queda irrecuperable sin la llave — el backup remoto en Supabase es la única vía de recuperación en ese escenario.
+
 ## Sincronización y Seguridad
 
 - La conexión a Supabase usa HTTPS.
