@@ -299,6 +299,28 @@ const FULL_PULL_INTERVAL_SECS: i64 = 6 * 60 * 60;
 // la espera; cualquier actividad real o error vuelve al paso base.
 const SYNC_IDLE_BACKOFF_SECS: [u64; 4] = [30, 60, 120, 300];
 
+// Tablas transaccionales con cursor de pull de alto valor. Reciben la red de
+// seguridad completa contra el envenenamiento del cursor:
+//   (a) cursor de pull SEPARADO (`sync_pull_cursor`), que solo avanza el path de
+//       bajada — nunca las subidas propias de la máquina (que reescriben el
+//       `updated_at` de la fila con el sello remoto de su propia subida).
+//   (c) chequeo de cardinalidad (remoto > local ⇒ full pull de respaldo), que
+//       auto-corrige cualquier desalineación aunque el cursor se contamine por
+//       una vía no prevista.
+// Alcance inicial deliberado (4 tablas de mayor impacto y las que causaron el
+// hueco del 1-sep-2026). `compras`/`apartados`/`devoluciones` quedan para una
+// ronda futura una vez confirmado el patrón en producción.
+const GUARDED_CURSOR_TABLES: &[&str] = &[
+    "ventas",
+    "detalle_ventas",
+    "movimientos_inventario",
+    "caja_movimientos",
+];
+
+fn uses_separate_pull_cursor(table: &str) -> bool {
+    GUARDED_CURSOR_TABLES.contains(&table)
+}
+
 fn compute_sync_worker_sleep_secs(
     had_errors: bool,
     had_activity: bool,
@@ -4574,6 +4596,241 @@ mod tests {
         );
     }
 
+    // --- Cursor de pull separado (arreglo del envenenamiento por auto-subida) ---
+
+    #[test]
+    fn guarded_cursor_tables_scope_is_the_four_high_value_tables() {
+        assert_eq!(
+            GUARDED_CURSOR_TABLES,
+            &["ventas", "detalle_ventas", "movimientos_inventario", "caja_movimientos"],
+            "alcance inicial deliberado; ampliar aquí en rondas futuras"
+        );
+        for table in GUARDED_CURSOR_TABLES {
+            assert!(
+                pull_cursor_column(table).is_some(),
+                "{table} debe tener columna de cursor (si no, va por pull_cursorless_table)"
+            );
+            assert!(uses_separate_pull_cursor(table));
+        }
+        // Tablas de catálogo con cursor NO reciben el tratamiento (blast radius acotado).
+        for table in ["productos", "clientes", "catalogo_dun", "compras", "apartados"] {
+            assert!(!uses_separate_pull_cursor(table), "{table} fuera de alcance por ahora");
+        }
+    }
+
+    #[test]
+    fn record_pull_cursor_never_regresses() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        init_db(&conn).map_err(|e| e.to_string())?;
+
+        record_pull_cursor(&conn, "ventas", "2026-09-02T00:00:00+00:00", "bbbb")
+            .map_err(|e| e.to_string())?;
+        // más viejo por updated_at → no avanza
+        record_pull_cursor(&conn, "ventas", "2026-09-01T00:00:00+00:00", "zzzz")
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            read_pull_cursor(&conn, "ventas").map_err(|e| e.to_string())?,
+            ("2026-09-02T00:00:00+00:00".to_string(), "bbbb".to_string())
+        );
+        // mismo updated_at, uuid mayor → avanza el tiebreaker
+        record_pull_cursor(&conn, "ventas", "2026-09-02T00:00:00+00:00", "cccc")
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            read_pull_cursor(&conn, "ventas").map_err(|e| e.to_string())?,
+            ("2026-09-02T00:00:00+00:00".to_string(), "cccc".to_string())
+        );
+        // mismo updated_at, uuid menor → no regresa
+        record_pull_cursor(&conn, "ventas", "2026-09-02T00:00:00+00:00", "aaaa")
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            read_pull_cursor(&conn, "ventas").map_err(|e| e.to_string())?,
+            ("2026-09-02T00:00:00+00:00".to_string(), "cccc".to_string())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn max_synced_cursor_returns_tuple_from_the_same_row() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        init_db(&conn).map_err(|e| e.to_string())?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO sucursales (id, nombre, direccion) VALUES ('S1','Uno','');
+             INSERT INTO usuarios (id,email,nombre,role,sucursal_id,password_hash) VALUES ('U1','u@x','U','ADMIN','S1','h');",
+        ).map_err(|e| e.to_string())?;
+        // Fila X: MAX(updated_at); Fila Y: MAX(sync_uuid). Distintas filas.
+        conn.execute(
+            "INSERT INTO ventas (id,usuario_id,sucursal_id,fecha,total,metodo_pago,estado,sincronizado,updated_at,sync_uuid)
+             VALUES ('X','U1','S1','2026-09-02T10:00:00+00:00',10,'EFECTIVO','COMPLETADA',1,'2026-09-02T10:00:00+00:00','0000aaaa')",
+            [],
+        ).map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO ventas (id,usuario_id,sucursal_id,fecha,total,metodo_pago,estado,sincronizado,updated_at,sync_uuid)
+             VALUES ('Y','U1','S1','2026-09-01T09:00:00+00:00',10,'EFECTIVO','COMPLETADA',1,'2026-09-01T09:00:00+00:00','ffffffff')",
+            [],
+        ).map_err(|e| e.to_string())?;
+
+        let (ts, id) = max_synced_cursor(&conn, "ventas", "uuid").map_err(|e| e.to_string())?;
+        assert_eq!(ts, "2026-09-02T10:00:00+00:00");
+        assert_eq!(id, "0000aaaa", "el uuid debe ser el de la fila con MAX(updated_at), no MAX(uuid) global");
+        Ok(())
+    }
+
+    #[test]
+    fn guarded_local_count_scopes_children_via_parent_sucursal() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        init_db(&conn).map_err(|e| e.to_string())?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO sucursales (id,nombre,direccion) VALUES ('S1','Uno',''),('S2','Dos','');
+             INSERT INTO usuarios (id,email,nombre,role,sucursal_id,password_hash) VALUES ('U1','u@x','U','ADMIN','S1','h');
+             INSERT INTO ventas (id,usuario_id,sucursal_id,fecha,total,metodo_pago,estado,sincronizado,updated_at,sync_uuid)
+               VALUES ('V1','U1','S1','2026-09-01','10','EFECTIVO','COMPLETADA',1,'2026-09-01T00:00:00+00:00','u1'),
+                      ('V2','U1','S2','2026-09-01','10','EFECTIVO','COMPLETADA',1,'2026-09-01T00:00:00+00:00','u2');
+             INSERT INTO detalle_ventas (id,venta_id,producto_id,cantidad,precio_venta_pactado,sincronizado,updated_at,sync_uuid)
+               VALUES ('D1','V1','P1',1,10,1,'2026-09-01T00:00:00+00:00','d1'),
+                      ('D2','V1','P2',1,10,1,'2026-09-01T00:00:00+00:00','d2'),
+                      ('D3','V2','P1',1,10,1,'2026-09-01T00:00:00+00:00','d3');
+             INSERT INTO cajas_sesiones (id,usuario_id,sucursal_id,fecha_apertura,monto_inicial,estado,sincronizado,updated_at,sync_uuid)
+               VALUES ('SE1','U1','S1','2026-09-01',0,'CERRADA',1,'2026-09-01T00:00:00+00:00','se1'),
+                      ('SE2','U1','S2','2026-09-01',0,'CERRADA',1,'2026-09-01T00:00:00+00:00','se2');
+             INSERT INTO caja_movimientos (id,sesion_id,tipo,monto,motivo,afecta_efectivo,sincronizado,updated_at,sync_uuid)
+               VALUES ('M1','SE1','INGRESO',5,'x',1,1,'2026-09-01T00:00:00+00:00','m1'),
+                      ('M2','SE2','INGRESO',5,'x',1,1,'2026-09-01T00:00:00+00:00','m2');",
+        ).map_err(|e| e.to_string())?;
+
+        let s1 = vec!["S1".to_string()];
+        assert_eq!(guarded_local_count(&conn, "ventas", &s1).map_err(|e| e.to_string())?, 1);
+        assert_eq!(
+            guarded_local_count(&conn, "detalle_ventas", &s1).map_err(|e| e.to_string())?,
+            2,
+            "detalle_ventas se cuenta vía ventas.sucursal_id (no tiene sucursal_id local)"
+        );
+        assert_eq!(
+            guarded_local_count(&conn, "caja_movimientos", &s1).map_err(|e| e.to_string())?,
+            1,
+            "caja_movimientos se cuenta vía cajas_sesiones.sucursal_id"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decide_guarded_cursor_pull_is_cardinality_only() {
+        // primer arranque
+        assert_eq!(decide_guarded_cursor_pull(0, Some(5), 5), PullMode::Full);
+        // remoto tiene más filas → full pull de respaldo
+        assert_eq!(decide_guarded_cursor_pull(1_000, Some(50), 40), PullMode::Full);
+        // paridad → delta
+        assert_eq!(decide_guarded_cursor_pull(1_000, Some(40), 40), PullMode::Delta);
+        // remoto con menos (pendientes de subir) → delta, sin bucle
+        assert_eq!(decide_guarded_cursor_pull(1_000, Some(30), 40), PullMode::Delta);
+        // chequeo de conteo caído → delta (no full a ciegas)
+        assert_eq!(decide_guarded_cursor_pull(1_000, None, 40), PullMode::Delta);
+        // sin componente temporal: aunque hayan pasado años, con paridad sigue delta
+        assert_eq!(decide_guarded_cursor_pull(1, Some(40), 40), PullMode::Delta);
+    }
+
+    #[test]
+    fn seed_guarded_pull_state_bounds_deploy_without_forcing_full_pull() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        init_db(&conn).map_err(|e| e.to_string())?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO sucursales (id,nombre,direccion) VALUES ('S1','Uno','');
+             INSERT INTO usuarios (id,email,nombre,role,sucursal_id,password_hash) VALUES ('U1','u@x','U','ADMIN','S1','h');
+             INSERT INTO ventas (id,usuario_id,sucursal_id,fecha,total,metodo_pago,estado,sincronizado,updated_at,sync_uuid)
+               VALUES ('V1','U1','S1','2026-09-02','10','EFECTIVO','COMPLETADA',1,'2026-09-02T15:35:35+00:00','vv1');",
+        ).map_err(|e| e.to_string())?;
+        // borrar lo que sembró la migración de init_db para simular un upgrade "en frío"
+        conn.execute("DELETE FROM sync_pull_cursor", []).map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM sync_full_pull_state", []).map_err(|e| e.to_string())?;
+
+        seed_guarded_pull_state(&conn).map_err(|e| e.to_string())?;
+
+        // cursor sembrado desde el MAX(updated_at) sincronizado actual → sin re-escaneo
+        assert_eq!(
+            read_pull_cursor(&conn, "ventas").map_err(|e| e.to_string())?,
+            ("2026-09-02T15:35:35+00:00".to_string(), "vv1".to_string())
+        );
+        // full-pull marcado como "ya hecho" → decide_guarded_cursor_pull NO fuerza el primer full pull;
+        // solo lo hará el chequeo de cardinalidad si remoto > local.
+        assert!(
+            last_full_pull_epoch(&conn, "ventas").map_err(|e| e.to_string())? > 0,
+            "el seed debe marcar sync_full_pull_state para evitar un full pull sorpresa al desplegar"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pull_cursor_not_poisoned_by_self_upload() -> Result<(), String> {
+        // Reproduce el escenario del 1-sep-2026: la máquina sube un batch de filas
+        // (que Supabase sella con un updated_at "futuro"), y luego debe seguir
+        // bajando por delta filas remotas MÁS VIEJAS que ese sello.
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        init_db(&conn).map_err(|e| e.to_string())?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO sucursales (id,nombre,direccion) VALUES ('S1','Uno','');
+             INSERT INTO usuarios (id,email,nombre,role,sucursal_id,password_hash) VALUES ('U1','u@x','U','ADMIN','S1','h');",
+        ).map_err(|e| e.to_string())?;
+
+        // Cursor de pull previo real (última bajada legítima).
+        let cursor_previo = ("2026-08-31T16:25:27.85363+00:00".to_string(), "0".to_string());
+        record_pull_cursor(&conn, "ventas", &cursor_previo.0, &cursor_previo.1)
+            .map_err(|e| e.to_string())?;
+
+        // Venta A creada localmente, aún sin subir.
+        conn.execute(
+            "INSERT INTO ventas (id,usuario_id,sucursal_id,fecha,total,metodo_pago,estado,sincronizado,updated_at,sync_uuid)
+             VALUES ('A','U1','S1','2026-08-31','10','EFECTIVO','COMPLETADA',0,'2026-08-31T12:00:00+00:00','uuid-A')",
+            [],
+        ).map_err(|e| e.to_string())?;
+
+        // --- Subida propia: Supabase devuelve un updated_at FUTURO para A ---
+        let sello_futuro = "2026-09-02T15:35:35.14364+00:00";
+        mark_table_ids_synced(&conn, "ventas", &["A".to_string()], sello_futuro)
+            .map_err(|e| e.to_string())?;
+
+        // (1) La subida NO tocó el cursor de pull.
+        assert_eq!(
+            read_pull_cursor(&conn, "ventas").map_err(|e| e.to_string())?,
+            cursor_previo,
+            "una subida propia no debe mover el cursor de pull"
+        );
+        // El mecanismo viejo SÍ se habría envenenado (prueba de que divergen):
+        let viejo = max_synced_cursor(&conn, "ventas", "uuid").map_err(|e| e.to_string())?;
+        assert_eq!(
+            viejo.0, sello_futuro,
+            "max_synced_cursor (mecanismo viejo) toma el sello de la propia subida = el bug"
+        );
+
+        // (2) Llega por delta una venta B remota, con updated_at ANTERIOR al sello
+        //     de la subida pero POSTERIOR al cursor previo → debe aplicarse y avanzar.
+        let venta_b = serde_json::json!({
+            "id": "B", "usuario_id": "U1", "sucursal_id": "S1", "fecha": "2026-09-01",
+            "total": 20, "metodo_pago": "EFECTIVO", "estado": "COMPLETADA",
+            "updated_at": "2026-09-01T18:00:00+00:00", "uuid": "uuid-B"
+        });
+        let mut conn_mut = conn;
+        apply_remote_delta_rows(&mut conn_mut, "ventas", vec![venta_b.clone()])
+            .map_err(|e| e.to_string())?;
+        // pull_delta_table haría esto tras aplicar la página:
+        record_pull_cursor(&conn_mut, "ventas", "2026-09-01T18:00:00+00:00", "uuid-B")
+            .map_err(|e| e.to_string())?;
+
+        let b_existe: i64 = conn_mut
+            .query_row("SELECT COUNT(*) FROM ventas WHERE id='B'", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        assert_eq!(b_existe, 1, "la venta remota más vieja que el sello de subida SÍ se aplica");
+
+        // (3) El cursor de pull avanzó a B — no se quedó atascado ni saltó al sello futuro.
+        assert_eq!(
+            read_pull_cursor(&conn_mut, "ventas").map_err(|e| e.to_string())?,
+            ("2026-09-01T18:00:00+00:00".to_string(), "uuid-B".to_string())
+        );
+        Ok(())
+    }
+
     #[test]
     fn sync_worker_backoff_escalates_on_idle_and_resets_on_activity() {
         // Actividad real siempre vuelve al paso base.
@@ -5903,6 +6160,12 @@ fn init_db(conn: &Connection) -> Result<(), AppError> {
         CREATE TABLE IF NOT EXISTS sync_full_pull_state (
             tabla TEXT PRIMARY KEY,
             ultimo_full_pull_epoch INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_pull_cursor (
+            tabla TEXT PRIMARY KEY,
+            last_updated_at TEXT NOT NULL DEFAULT '1970-01-01',
+            last_uuid TEXT NOT NULL DEFAULT '0'
         );
 
         CREATE TABLE IF NOT EXISTS perifericos_config (
@@ -7409,6 +7672,11 @@ fn migrate_add_sincronizacion_fields(conn: &Connection) -> Result<(), AppError> 
 
     create_sync_dirty_triggers(conn)?;
 
+    // Debe correr al final: depende de que updated_at / sincronizado / sync_uuid
+    // ya existan en las tablas guardadas (los agregan los loops de SYNC_TABLES /
+    // UUID_SYNC_TABLES de arriba).
+    seed_guarded_pull_state(conn)?;
+
     Ok(())
 }
 
@@ -7901,6 +8169,12 @@ fn migrate_sync_runtime_status(conn: &Connection) -> Result<(), AppError> {
         CREATE TABLE IF NOT EXISTS sync_full_pull_state (
             tabla TEXT PRIMARY KEY,
             ultimo_full_pull_epoch INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_pull_cursor (
+            tabla TEXT PRIMARY KEY,
+            last_updated_at TEXT NOT NULL DEFAULT '1970-01-01',
+            last_uuid TEXT NOT NULL DEFAULT '0'
         );
         ",
     )?;
@@ -26137,14 +26411,23 @@ fn max_synced_cursor(
     cursor_col: &str,
 ) -> Result<(String, String), AppError> {
     let local_col = local_column_for_cursor(table, cursor_col);
-    conn.query_row(
-        &format!(
-            "SELECT COALESCE(MAX(updated_at), '1970-01-01'), CAST(COALESCE(MAX({local_col}), '0') AS TEXT) FROM {table} WHERE sincronizado = 1",
-        ),
-        [],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-    )
-    .map_err(AppError::from)
+    // El par (updated_at, uuid) DEBE salir de la MISMA fila. `MAX(updated_at)` y
+    // `MAX(uuid)` por separado pueden pertenecer a filas distintas, produciendo un
+    // cursor compuesto (ts, id) que no corresponde a ninguna fila real y que puede
+    // saltarse filas legítimas en el filtro `or=(updated_at.gt.ts, and(updated_at.eq.ts, id.gt.id))`.
+    let found = conn
+        .query_row(
+            &format!(
+                "SELECT updated_at, CAST({local_col} AS TEXT) \
+                 FROM {table} WHERE sincronizado = 1 \
+                 ORDER BY updated_at DESC, {local_col} DESC LIMIT 1"
+            ),
+            [],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(AppError::from)?;
+    Ok(found.unwrap_or_else(|| ("1970-01-01".to_string(), "0".to_string())))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26182,6 +26465,130 @@ fn record_full_pull_done(conn: &Connection, table: &str, epoch: i64) -> Result<(
     Ok(())
 }
 
+fn pull_cursor_state_table_name() -> &'static str {
+    "sync_pull_cursor"
+}
+
+/// Cursor de pull SEPARADO de la columna `updated_at` de las filas.
+/// Registra exclusivamente "el último (updated_at, uuid) remoto que efectivamente
+/// bajé y apliqué". Lo actualiza SOLO el path de bajada (`pull_delta_table` /
+/// `full_pull_guarded_cursor_table`), nunca `mark_uploaded_rows_synced`. Así una
+/// subida propia — que reescribe el `updated_at` local de sus filas con el sello
+/// remoto de esa misma subida — ya no envenena el `since` del siguiente pull.
+fn read_pull_cursor(conn: &Connection, table: &str) -> Result<(String, String), AppError> {
+    let found = conn
+        .query_row(
+            &format!(
+                "SELECT last_updated_at, last_uuid FROM {} WHERE tabla = ?1",
+                pull_cursor_state_table_name()
+            ),
+            [table],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(AppError::from)?;
+    Ok(found.unwrap_or_else(|| ("1970-01-01".to_string(), "0".to_string())))
+}
+
+/// Avanza el cursor de pull. NUNCA retrocede: la guardia de monotonía va en el
+/// propio `ON CONFLICT ... DO UPDATE ... WHERE`, así reintentos o páginas fuera
+/// de orden no pueden hacer que el cursor pierda terreno.
+fn record_pull_cursor(
+    conn: &Connection,
+    table: &str,
+    updated_at: &str,
+    uuid: &str,
+) -> Result<(), AppError> {
+    conn.execute(
+        &format!(
+            "INSERT INTO {tbl} (tabla, last_updated_at, last_uuid) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(tabla) DO UPDATE SET \
+               last_updated_at = excluded.last_updated_at, \
+               last_uuid = excluded.last_uuid \
+             WHERE excluded.last_updated_at > {tbl}.last_updated_at \
+                OR (excluded.last_updated_at = {tbl}.last_updated_at \
+                    AND excluded.last_uuid > {tbl}.last_uuid)",
+            tbl = pull_cursor_state_table_name()
+        ),
+        params![table, updated_at, uuid],
+    )?;
+    Ok(())
+}
+
+/// Siembra `sync_pull_cursor` y `sync_full_pull_state` para las tablas guardadas,
+/// una sola vez, sin pisar filas ya presentes.
+///
+/// - `sync_pull_cursor`: se siembra desde `max_synced_cursor` (el par correcto de
+///   la misma fila, tras el fix de la pieza b). Es el comportamiento de hoy — NO
+///   dispara un re-escaneo del historial completo al desplegar.
+/// - `sync_full_pull_state`: se marca con el epoch actual para NO forzar un full
+///   pull "primer arranque". Un cursor ya envenenado NO se corrige aquí: lo
+///   corrige el chequeo de cardinalidad de `pull_guarded_cursor_table` en el
+///   primer ciclo (remoto > local ⇒ full pull de respaldo).
+fn seed_guarded_pull_state(conn: &Connection) -> Result<(), AppError> {
+    let now = unix_seconds();
+    for table in GUARDED_CURSOR_TABLES {
+        if !table_exists(conn, table)? {
+            continue;
+        }
+        let Some(cursor_col) = pull_cursor_column(table) else {
+            continue;
+        };
+        let local_cursor_col = local_column_for_cursor(table, cursor_col);
+        // Defensivo: solo sembrar si el esquema de sync ya está completo.
+        if !table_has_column(conn, table, "updated_at")?
+            || !table_has_column(conn, table, "sincronizado")?
+            || !table_has_column(conn, table, local_cursor_col)?
+        {
+            continue;
+        }
+
+        let has_cursor: bool = conn
+            .query_row(
+                &format!(
+                    "SELECT 1 FROM {} WHERE tabla = ?1",
+                    pull_cursor_state_table_name()
+                ),
+                [*table],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !has_cursor {
+            let (ts, id) = max_synced_cursor(conn, table, cursor_col)?;
+            conn.execute(
+                &format!(
+                    "INSERT OR IGNORE INTO {} (tabla, last_updated_at, last_uuid) VALUES (?1, ?2, ?3)",
+                    pull_cursor_state_table_name()
+                ),
+                params![table, ts, id],
+            )?;
+        }
+
+        let has_full: bool = conn
+            .query_row(
+                &format!(
+                    "SELECT 1 FROM {} WHERE tabla = ?1",
+                    full_pull_state_table_name()
+                ),
+                [*table],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !has_full {
+            conn.execute(
+                &format!(
+                    "INSERT OR IGNORE INTO {} (tabla, ultimo_full_pull_epoch) VALUES (?1, ?2)",
+                    full_pull_state_table_name()
+                ),
+                params![table, now],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn decide_cursorless_pull(
     last_full_pull_epoch: i64,
     now_epoch: i64,
@@ -26206,6 +26613,71 @@ fn decide_cursorless_pull(
         }
     }
     PullMode::Delta
+}
+
+/// Decisión para las `GUARDED_CURSOR_TABLES` (con cursor). A diferencia de
+/// `decide_cursorless_pull`, NO tiene garantía dura por intervalo de tiempo: el
+/// egress de un full pull periódico de tablas transaccionales grandes no se
+/// justifica cuando el cursor separado (pieza a) ya previene el envenenamiento.
+/// La red de seguridad es puramente el chequeo de cardinalidad (barato, ~200 B):
+///   - primer full pull nunca hecho ⇒ Full.
+///   - remoto tiene MÁS filas que el local ⇒ Full (cura una desalineación real).
+///   - remoto <= local (pendientes de subir / hard-delete remoto) ⇒ Delta.
+///   - chequeo de conteo caído (`None`) ⇒ Delta (no forzamos full a ciegas).
+fn decide_guarded_cursor_pull(
+    last_full_pull_epoch: i64,
+    remote_count: Option<i64>,
+    local_count: i64,
+) -> PullMode {
+    if last_full_pull_epoch <= 0 {
+        return PullMode::Full;
+    }
+    if let Some(remote) = remote_count {
+        if remote > local_count {
+            return PullMode::Full;
+        }
+    }
+    PullMode::Delta
+}
+
+/// Conteo local scopeado por sucursal para las `GUARDED_CURSOR_TABLES`.
+/// `detalle_ventas` y `caja_movimientos` NO tienen `sucursal_id` en el esquema
+/// local (sí en el remoto de Supabase, denormalizado); se cuentan vía el padre
+/// que sí lo tiene, para que el conteo sea comparable con el remoto (que filtra
+/// por su `sucursal_id` denormalizado).
+fn guarded_local_count(
+    conn: &Connection,
+    table: &str,
+    sucursal_ids: &[String],
+) -> Result<i64, AppError> {
+    if sucursal_ids.is_empty() {
+        return conn
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(AppError::from);
+    }
+    let placeholders = vec!["?"; sucursal_ids.len()].join(",");
+    let sql = match table {
+        "detalle_ventas" => format!(
+            "SELECT COUNT(*) FROM detalle_ventas d \
+             WHERE EXISTS (SELECT 1 FROM ventas v \
+                           WHERE v.id = d.venta_id AND v.sucursal_id IN ({placeholders}))"
+        ),
+        "caja_movimientos" => format!(
+            "SELECT COUNT(*) FROM caja_movimientos c \
+             WHERE EXISTS (SELECT 1 FROM cajas_sesiones s \
+                           WHERE s.id = c.sesion_id AND s.sucursal_id IN ({placeholders}))"
+        ),
+        // ventas, movimientos_inventario: tienen sucursal_id local propio.
+        _ => format!("SELECT COUNT(*) FROM {table} WHERE sucursal_id IN ({placeholders})"),
+    };
+    conn.query_row(
+        &sql,
+        rusqlite::params_from_iter(sucursal_ids.iter()),
+        |row| row.get::<_, i64>(0),
+    )
+    .map_err(AppError::from)
 }
 
 fn local_count_for_table(
@@ -26943,7 +27415,10 @@ fn pull_delta_table(
             .map_err(AppError::from)
             .map_err(to_command_error)?;
         let cursor_col = pull_cursor_column(table);
-        if let Some(col) = cursor_col {
+        if uses_separate_pull_cursor(table) {
+            // Cursor de pull SEPARADO: no lo contaminan las subidas propias.
+            read_pull_cursor(&conn, table).map_err(to_command_error)?
+        } else if let Some(col) = cursor_col {
             max_synced_cursor(&conn, table, col).map_err(to_command_error)?
         } else {
             (
@@ -27068,36 +27543,50 @@ fn pull_delta_table(
             )
         })?;
 
+        // Par (updated_at, uuid) remoto de la última fila realmente aplicada.
+        let cursor_col_name = cursor_col.unwrap_or("id");
+        let last_row_cursor: Option<(String, String)> = rows.last().and_then(|last_row| {
+            let ts = last_row.get("updated_at").and_then(|v| v.as_str())?.to_string();
+            let id = last_row.get(cursor_col_name).and_then(|v| v.as_str())?.to_string();
+            Some((ts, id))
+        });
+
+        // Persistir el avance del cursor de pull SEPARADO (solo tablas guardadas).
+        // Va fuera de la transacción del apply: si el apply commitea y esto falla,
+        // el siguiente ciclo re-baja la página (upsert idempotente).
+        if uses_separate_pull_cursor(table) {
+            if let Some((ts, id)) = &last_row_cursor {
+                let ts = ts.clone();
+                let id = id.clone();
+                with_sqlite_busy_retry(&format!("El avance de cursor de pull de {table}"), || {
+                    let conn = pool
+                        .get()
+                        .map_err(AppError::from)
+                        .map_err(to_command_error)?;
+                    record_pull_cursor(&conn, table, &ts, &id).map_err(to_command_error)
+                })?;
+            }
+        }
+
         // Menos de limit filas = última página
         if count < AUTO_SYNC_BATCH_SIZE {
             break;
         }
 
-        // Extraer cursor de la última fila para la siguiente página
-        if let Some(last_row) = rows.last() {
-            let new_cursor_ts = last_row
-                .get("updated_at")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let cursor_col_name = cursor_col.unwrap_or("id");
-            let new_cursor_id = last_row
-                .get(cursor_col_name)
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            if new_cursor_ts.is_some() && new_cursor_id.is_some() {
-                cursor_ts = new_cursor_ts;
-                cursor_id = new_cursor_id;
-            } else if cursor_col.is_some() {
-                eprintln!(
-                    "[sync-worker] tabla {table}: no se pudo extraer cursor de la última fila (updated_at o {cursor_col_name} ausentes)"
-                );
-                break;
-            } else {
-                // Sin columna de cursor disponible, no se puede paginar más allá
+        // Cursor en memoria para la siguiente página
+        match &last_row_cursor {
+            Some((ts, id)) => {
+                cursor_ts = Some(ts.clone());
+                cursor_id = Some(id.clone());
+            }
+            None => {
+                if cursor_col.is_some() {
+                    eprintln!(
+                        "[sync-worker] tabla {table}: no se pudo extraer cursor de la última fila (updated_at o {cursor_col_name} ausentes)"
+                    );
+                }
                 break;
             }
-        } else {
-            break;
         }
     }
 
@@ -28593,6 +29082,126 @@ fn pull_cursorless_table(
     }
 }
 
+/// Full pull de respaldo para una `GUARDED_CURSOR_TABLES`. Como `full_pull_cursorless`
+/// pero además avanza el cursor de pull SEPARADO al máximo (updated_at, uuid) visto
+/// en la descarga, para que el delta posterior reanude desde ahí y no re-escanee.
+fn full_pull_guarded_cursor_table(
+    pool: &DbPool,
+    client: &reqwest::blocking::Client,
+    config: &SupabaseConfig,
+    table: &str,
+    sucursal_ids: &[String],
+) -> AppResult<usize> {
+    let rows = download_full_table_rows(client, config, table, sucursal_ids)?;
+
+    let cursor_col_name = pull_cursor_column(table).unwrap_or("id");
+    let mut max_cursor: Option<(String, String)> = None;
+    for row in &rows {
+        if let (Some(ts), Some(id)) = (
+            row.get("updated_at").and_then(|v| v.as_str()),
+            row.get(cursor_col_name).and_then(|v| v.as_str()),
+        ) {
+            let candidate = (ts.to_string(), id.to_string());
+            if max_cursor.as_ref().map_or(true, |current| candidate > *current) {
+                max_cursor = Some(candidate);
+            }
+        }
+    }
+
+    let applied = with_sqlite_busy_retry(&format!("La bajada completa de {table}"), || {
+        let mut conn = pool
+            .get()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        apply_remote_delta_rows_with_dependencies(
+            &mut conn,
+            client,
+            config,
+            table,
+            rows.clone(),
+            sucursal_ids,
+        )
+    })?;
+
+    if let Some((ts, id)) = &max_cursor {
+        let ts = ts.clone();
+        let id = id.clone();
+        with_sqlite_busy_retry(&format!("El avance de cursor de pull de {table}"), || {
+            let conn = pool
+                .get()
+                .map_err(AppError::from)
+                .map_err(to_command_error)?;
+            record_pull_cursor(&conn, table, &ts, &id).map_err(to_command_error)
+        })?;
+    }
+
+    Ok(applied)
+}
+
+/// Routing para las `GUARDED_CURSOR_TABLES`: chequeo de cardinalidad (sin garantía
+/// dura por intervalo) sobre el cursor de pull separado. Espeja `pull_cursorless_table`
+/// reutilizando sus mismas primitivas (`last_full_pull_epoch`, `record_full_pull_done`,
+/// `remote_count_for_table`, `sync_full_pull_state`).
+fn pull_guarded_cursor_table(
+    pool: &DbPool,
+    client: &reqwest::blocking::Client,
+    config: &SupabaseConfig,
+    table: &str,
+    sucursal_ids: &[String],
+) -> AppResult<usize> {
+    let now_epoch = unix_seconds();
+    let (last_full, local_count) = {
+        let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+        let last_full = last_full_pull_epoch(&conn, table).map_err(to_command_error)?;
+        let local_count = match guarded_local_count(&conn, table, sucursal_ids) {
+            Ok(count) => count,
+            Err(error) => {
+                log::warn!(
+                    "[sync-worker] conteo local de {table} falló ({error}); full pull de respaldo"
+                );
+                drop(conn);
+                let applied =
+                    full_pull_guarded_cursor_table(pool, client, config, table, sucursal_ids)?;
+                let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+                record_full_pull_done(&conn, table, now_epoch).map_err(to_command_error)?;
+                return Ok(applied);
+            }
+        };
+        (last_full, local_count)
+    };
+
+    let remote_count = remote_count_for_table(client, config, table, sucursal_ids);
+    if remote_count.is_none() {
+        log::warn!(
+            "[sync-worker] chequeo de conteo de {table} falló; se mantiene modo delta"
+        );
+    }
+
+    match decide_guarded_cursor_pull(last_full, remote_count, local_count) {
+        PullMode::Delta => {
+            log::info!(
+                "[sync-worker] {table}: modo delta guardado (local={local_count}, remoto={remote_count:?})"
+            );
+            pull_delta_table(pool, client, config, table, sucursal_ids)
+        }
+        PullMode::Full => {
+            let reason = if last_full <= 0 {
+                "primer full pull"
+            } else {
+                "el remoto tiene más filas que el local"
+            };
+            log::info!(
+                "[sync-worker] {table}: full pull de respaldo ({reason}; local={local_count}, remoto={remote_count:?})"
+            );
+            let applied =
+                full_pull_guarded_cursor_table(pool, client, config, table, sucursal_ids)?;
+            let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+            record_full_pull_done(&conn, table, now_epoch).map_err(to_command_error)?;
+            Ok(applied)
+        }
+    }
+}
+
 fn run_auto_pull_once(pool: &DbPool) -> AppResult<usize> {
     let conn = pool
         .get()
@@ -28621,10 +29230,12 @@ fn run_auto_pull_once(pool: &DbPool) -> AppResult<usize> {
                 .map_err(to_command_error)?;
             get_local_sucursal_ids(&conn).map_err(to_command_error)?
         };
-        let result = if pull_cursor_column(table).is_some() {
-            pull_delta_table(pool, &client, &config, table, &sucursal_ids)
-        } else {
+        let result = if pull_cursor_column(table).is_none() {
             pull_cursorless_table(pool, &client, &config, table, &sucursal_ids)
+        } else if GUARDED_CURSOR_TABLES.contains(table) {
+            pull_guarded_cursor_table(pool, &client, &config, table, &sucursal_ids)
+        } else {
+            pull_delta_table(pool, &client, &config, table, &sucursal_ids)
         };
         match result {
             Ok(downloaded) => total += downloaded,
