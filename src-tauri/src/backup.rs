@@ -5,7 +5,7 @@ use crate::sqlite_json::{is_safe_identifier, json_to_sql_value, value_ref_to_jso
 use crate::UUID_SYNC_TABLES;
 use log::warn;
 use rusqlite::types::ValueRef;
-use rusqlite::{params_from_iter, Connection};
+use rusqlite::{params, params_from_iter, Connection, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use std::collections::HashMap;
@@ -56,7 +56,7 @@ pub(crate) const BACKUP_TABLES: &[&str] = &[
     "cotizacion_detalles",
 ];
 
-const LOCAL_ONLY_BACKUP_TABLES: &[&str] = &["notificaciones"];
+const LOCAL_ONLY_BACKUP_TABLES: &[&str] = &["notificaciones", "tickets_espera"];
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -263,13 +263,19 @@ pub(crate) fn apply_backup_to_conn(
             );
         }
 
-        let fk_violations: i64 =
-            tx.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
-                row.get(0)
-            })?;
+        if is_remote_backup {
+            cleanup_remote_scoped_orphans(&tx)?;
+        }
+
+        let (fk_violations, fk_details) = describe_foreign_key_violations(&tx, 20)?;
         if fk_violations > 0 {
+            let details = if fk_details.is_empty() {
+                String::new()
+            } else {
+                format!(" Detalle: {}.", fk_details.join(" | "))
+            };
             return Err(AppError::Validation(format!(
-                "El respaldo no se aplico porque contiene {fk_violations} referencias invalidas."
+                "El respaldo no se aplico porque contiene {fk_violations} referencias invalidas.{details}"
             )));
         }
 
@@ -290,4 +296,187 @@ pub(crate) fn apply_backup_to_conn(
     apply_result?;
     enable_result?;
     Ok(())
+}
+
+fn cleanup_remote_scoped_orphans(tx: &Transaction<'_>) -> Result<(), AppError> {
+    // En una restauracion desde nube para una sucursal/equipo, algunas tablas hijas pueden
+    // traer registros remotos cuyo encabezado no pertenece al alcance descargado.
+    // Esos registros no son utiles localmente y solo bloquean el FK check.
+    tx.execute(
+        "
+        DELETE FROM detalle_traspasos
+        WHERE traspaso_id NOT IN (SELECT id FROM traspasos)
+        ",
+        [],
+    )?;
+
+    tx.execute(
+        "
+        DELETE FROM detalle_ordenes_compra_sugeridas
+        WHERE producto_id NOT IN (SELECT id FROM productos)
+           OR sucursal_id NOT IN (SELECT id FROM sucursales)
+           OR orden_id NOT IN (SELECT id FROM ordenes_compra_sugeridas)
+        ",
+        [],
+    )?;
+
+    tx.execute(
+        "
+        DELETE FROM movimientos_inventario
+        WHERE producto_id NOT IN (SELECT id FROM productos)
+           OR sucursal_id NOT IN (SELECT id FROM sucursales)
+           OR (
+                usuario_id IS NOT NULL
+            AND usuario_id <> ''
+            AND usuario_id NOT IN (SELECT id FROM usuarios)
+           )
+        ",
+        [],
+    )?;
+
+    tx.execute(
+        "
+        DELETE FROM inventario_sucursal
+        WHERE producto_id NOT IN (SELECT id FROM productos)
+           OR sucursal_id NOT IN (SELECT id FROM sucursales)
+        ",
+        [],
+    )?;
+
+    tx.execute(
+        "
+        DELETE FROM detalle_compras
+        WHERE producto_id NOT IN (SELECT id FROM productos)
+           OR compra_id NOT IN (SELECT id FROM compras)
+        ",
+        [],
+    )?;
+
+    tx.execute(
+        "
+        DELETE FROM bitacora_auditoria
+        WHERE usuario_id NOT IN (SELECT id FROM usuarios)
+           OR (
+                sucursal_id IS NOT NULL
+            AND sucursal_id <> ''
+            AND sucursal_id NOT IN (SELECT id FROM sucursales)
+           )
+        ",
+        [],
+    )?;
+
+    Ok(())
+}
+
+fn table_columns_tx(tx: &Transaction<'_>, table: &str) -> Result<Vec<String>, AppError> {
+    if !is_safe_identifier(table) {
+        return Ok(Vec::new());
+    }
+
+    let mut stmt = tx.prepare(&format!("PRAGMA table_info({table})"))?;
+    let columns_iter = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    let mut columns = Vec::new();
+    for column in columns_iter {
+        columns.push(column?);
+    }
+    Ok(columns)
+}
+
+fn fk_row_label(
+    tx: &Transaction<'_>,
+    table: &str,
+    rowid: Option<i64>,
+) -> Result<String, AppError> {
+    let Some(rowid) = rowid else {
+        return Ok("rowid=?".to_string());
+    };
+    if !is_safe_identifier(table) {
+        return Ok(format!("rowid={rowid}"));
+    }
+
+    let columns = table_columns_tx(tx, table)?;
+    let candidates = [
+        "id",
+        "uuid",
+        "sync_uuid",
+        "codigo",
+        "producto_id",
+        "sucursal_id",
+        "venta_id",
+        "compra_id",
+        "traspaso_id",
+        "apartado_id",
+        "cotizacion_id",
+        "usuario_id",
+    ];
+    let present: Vec<&str> = candidates
+        .iter()
+        .copied()
+        .filter(|column| columns.iter().any(|local| local == column))
+        .take(4)
+        .collect();
+
+    if present.is_empty() {
+        return Ok(format!("rowid={rowid}"));
+    }
+
+    let sql = format!(
+        "SELECT {} FROM {table} WHERE rowid = ?1",
+        present.join(", ")
+    );
+    let mut stmt = tx.prepare(&sql)?;
+    let label = stmt
+        .query_row(params![rowid], |row| {
+            let mut parts = Vec::new();
+            for (index, column) in present.iter().enumerate() {
+                let value = value_ref_to_json(row.get_ref(index)?);
+                let rendered = value
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| value.to_string());
+                parts.push(format!("{column}={rendered}"));
+            }
+            Ok(parts.join(", "))
+        })
+        .unwrap_or_else(|_| format!("rowid={rowid}"));
+
+    Ok(label)
+}
+
+fn describe_foreign_key_violations(
+    tx: &Transaction<'_>,
+    limit: usize,
+) -> Result<(i64, Vec<String>), AppError> {
+    let total: i64 =
+        tx.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+            row.get(0)
+        })?;
+    if total == 0 {
+        return Ok((0, Vec::new()));
+    }
+
+    let sql = format!(
+        "SELECT \"table\", rowid, parent, fkid FROM pragma_foreign_key_check LIMIT {}",
+        limit.max(1)
+    );
+    let mut stmt = tx.prepare(&sql)?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<i64>>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+        ))
+    })?;
+
+    let mut details = Vec::new();
+    for row in rows {
+        let (table, rowid, parent, fkid) = row?;
+        let row_label = fk_row_label(tx, &table, rowid)?;
+        details.push(format!(
+            "{table}({row_label}) -> falta referencia en {parent} [fkid={fkid}]"
+        ));
+    }
+
+    Ok((total, details))
 }

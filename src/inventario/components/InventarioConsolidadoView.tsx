@@ -192,6 +192,10 @@ export function InventarioConsolidadoView() {
               onChange={(e) => setSearch(e.target.value)}
             />
           </Box>
+          <Typography variant="h6" sx={{ fontWeight: 700, mb: 0.5 }}>Resumen por producto</Typography>
+          <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
+            Existencias totales del producto en todas las sucursales. Expande una fila para ver el detalle por sucursal.
+          </Typography>
           <BusinessTable
             headers={[
               { label: 'Producto' },
@@ -199,7 +203,7 @@ export function InventarioConsolidadoView() {
               { label: 'Categoría' },
               { label: 'Stock total', align: 'right' },
               { label: 'Stock mín total', align: 'right' },
-              { label: 'Costo prom. (sin IVA)', align: 'right' },
+              { label: 'Costo prom. (con IVA)', align: 'right' },
               { label: '' },
             ]}
             showRowNumber
@@ -244,6 +248,10 @@ export function InventarioConsolidadoView() {
               onChange={(e) => setCriticoSearch(e.target.value)}
             />
           </Box>
+          <Typography variant="h6" sx={{ fontWeight: 700, mb: 0.5 }}>Stock crítico por sucursal</Typography>
+          <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
+            Productos con existencia por debajo de su stock mínimo en al menos una sucursal.
+          </Typography>
           <BusinessTable
             headers={[
               { label: 'Producto' },

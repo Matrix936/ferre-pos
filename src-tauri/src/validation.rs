@@ -44,6 +44,59 @@ pub(crate) fn normalize_plain_trim(value: &str) -> String {
     normalize_spaces(value)
 }
 
+pub(crate) fn normalize_business_datetime_input(
+    value: &str,
+    field_name: &str,
+) -> Result<String, AppError> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err(AppError::Validation(format!("La {} es obligatoria.", field_name)));
+    }
+    if value.chars().all(|ch| ch.is_ascii_digit()) {
+        return Err(AppError::Validation(format!(
+            "La {} debe enviarse en formato ISO 8601, no como número suelto.",
+            field_name
+        )));
+    }
+    if value.len() < 10
+        || value.as_bytes().get(4) != Some(&b'-')
+        || value.as_bytes().get(7) != Some(&b'-')
+    {
+        return Err(AppError::Validation(format!(
+            "La {} debe tener formato ISO 8601 válido.",
+            field_name
+        )));
+    }
+
+    let year = value
+        .get(0..4)
+        .and_then(|text| text.parse::<i32>().ok())
+        .ok_or_else(|| {
+            AppError::Validation(format!("La {} debe iniciar con un año válido.", field_name))
+        })?;
+    let month = value
+        .get(5..7)
+        .and_then(|text| text.parse::<u32>().ok())
+        .ok_or_else(|| {
+            AppError::Validation(format!("La {} debe incluir un mes válido.", field_name))
+        })?;
+    let day = value
+        .get(8..10)
+        .and_then(|text| text.parse::<u32>().ok())
+        .ok_or_else(|| {
+            AppError::Validation(format!("La {} debe incluir un día válido.", field_name))
+        })?;
+
+    if !(2000..=2200).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return Err(AppError::Validation(format!(
+            "La {} está fuera del rango válido para el sistema.",
+            field_name
+        )));
+    }
+
+    Ok(value.to_string())
+}
+
 pub(crate) fn validate_exact_len(
     value: &str,
     expected: usize,

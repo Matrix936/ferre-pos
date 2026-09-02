@@ -1,6 +1,7 @@
 use crate::errors::{map_write_error, AppError};
 use crate::ids::generate_uuid_like;
 use crate::money::{canonical_money, cents_to_money, try_money_to_cents, round_money, sum_money_cents};
+use crate::{iva_rate_from_porcentaje, normalize_iva_porcentaje, DEFAULT_IVA_PORCENTAJE};
 use crate::validation::{
     normalize_upper_trim,
     validate_codigo_postal_sat, validate_regimen_fiscal_sat, validate_rfc_sat,
@@ -338,6 +339,19 @@ pub fn build_invoice_payload(
     validate_regimen_fiscal_sat(receiver.regimen_fiscal.trim())?;
     validate_codigo_postal_sat(receiver.domicilio_fiscal_receptor.trim())?;
 
+    let iva_porcentaje: f64 = tx
+        .query_row(
+            "SELECT COALESCE(iva_porcentaje, ?2) FROM configuracion_general WHERE sucursal_id = ?1",
+            params![branch_id, DEFAULT_IVA_PORCENTAJE],
+            |row| row.get(0),
+        )
+        .optional()?
+        .map(normalize_iva_porcentaje)
+        .unwrap_or(DEFAULT_IVA_PORCENTAJE);
+    let iva_rate = iva_rate_from_porcentaje(iva_porcentaje);
+    let iva_factor = 1.0 + iva_rate;
+    let tasa_o_cuota = format!("{iva_rate:.6}");
+
     let concepts = {
         let mut stmt = tx.prepare(
             "
@@ -354,7 +368,7 @@ pub fn build_invoice_payload(
         let rows = stmt.query_map([sale_id], |row| {
             let quantity: f64 = row.get(6)?;
             let net_unit_price: f64 = row.get(7)?;
-            let unit_value = round_money(net_unit_price / 1.16);
+            let unit_value = round_money(net_unit_price / iva_factor);
             let amount = round_money(quantity * unit_value);
             let line_total = round_money(quantity * net_unit_price);
             Ok(CfdiConcept {
@@ -372,7 +386,7 @@ pub fn build_invoice_payload(
                     base: amount,
                     impuesto: "002".to_string(),
                     tipo_factor: "Tasa".to_string(),
-                    tasa_o_cuota: "0.160000".to_string(),
+                    tasa_o_cuota: tasa_o_cuota.clone(),
                     importe: round_money(line_total - amount),
                 }],
             })

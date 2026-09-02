@@ -24,6 +24,7 @@ import {
   keyframes
 } from "@mui/material";
 import { AsyncButton } from '../../shared/components/AsyncButton';
+import { PasswordField } from '../../shared/components/PasswordField';
 import { RecuperarPasswordDialog } from './RecuperarPasswordDialog';
 import logoDefecto from "../../images/logoDefecto.png";
 
@@ -362,13 +363,12 @@ export function LoginForm() {
                 />
               )}
             />
-            <TextField
+            <PasswordField
               margin="normal"
               required
               fullWidth
               name="password"
               label="Contraseña"
-              type="password"
               id="password"
               autoComplete="current-password"
               value={password}
@@ -476,12 +476,11 @@ export function LoginForm() {
                 fullWidth
                 required
               />
-              <TextField
+              <PasswordField
                 label="Service Role Key"
                 value={connectKey}
                 onChange={(event) => setConnectKey(event.target.value)}
                 disabled={connectBusy}
-                type="password"
                 fullWidth
                 required
               />

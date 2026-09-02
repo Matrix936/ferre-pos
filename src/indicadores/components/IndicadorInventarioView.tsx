@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Alert, Box, Button, TableBody, TableCell, TableRow } from '@mui/material';
+import { Alert, Box, Button, TableBody, TableCell, TableRow, Typography } from '@mui/material';
 import DownloadIcon from '@mui/icons-material/Download';
+import WarningAmberOutlined from '@mui/icons-material/WarningAmberOutlined';
 import { useAuth } from '../../auth/context/AuthContext';
 import { IndicadorFiltro, IndicadorFiltros, IndicadorLoadingBanner, IndicadorPage, MetricCard, MetricGrid, emptyIndicadorFiltro, money, numberText, toBackendFiltro } from './IndicadoresCommon';
 import { SimpleDonutChart } from '../../shared/components/LazySimpleCharts';
 import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
+import { EmptyState } from '../../shared/components/EmptyState';
 import { TablePager } from '../../shared/components/TablePager';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { downloadCsv } from '../../shared/utils/csv';
@@ -95,6 +97,12 @@ export function IndicadorInventarioView() {
           formatValue={numberText}
         />
       </Box>
+      <Box sx={{ mb: 1.5 }}>
+        <Typography variant="h6" sx={{ fontWeight: 700 }}>Productos con stock bajo</Typography>
+        <Typography variant="body2" color="text.secondary">
+          Solo aparecen los productos de la consulta con existencia igual o menor a su stock mínimo (alertas de reabastecimiento). Si necesitas el listado completo de la sede, usa Inventario por sucursal.
+        </Typography>
+      </Box>
       <Box sx={{ display: 'flex', justifyContent: 'flex-end', mb: 1.5 }}>
         <Button
           size="small"
@@ -144,6 +152,17 @@ export function IndicadorInventarioView() {
                   <TableCell>{item.stockMinimo}</TableCell>
                 </TableRow>
               ))}
+              {data && pager.paginatedRows.length === 0 && (
+                <TableRow>
+                  <TableCell colSpan={6} align="center">
+                    <EmptyState
+                      icon={<WarningAmberOutlined />}
+                      title="No hay productos con stock bajo"
+                      message="Todos los productos de la consulta están por encima de su stock mínimo."
+                    />
+                  </TableCell>
+                </TableRow>
+              )}
         </TableBody>
       </BusinessTable>
       <TablePager {...pagerProps(pager, 'alertas')}       />

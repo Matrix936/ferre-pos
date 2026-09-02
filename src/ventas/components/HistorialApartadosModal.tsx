@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
+  Alert,
   Box,
   Button,
   Chip,
@@ -16,20 +17,26 @@ import {
   Typography,
 } from '@mui/material';
 import {
+  Inventory2Outlined,
   Payments as PaymentsIcon,
+  PaymentsOutlined,
+  RequestQuoteOutlined,
   Visibility as ViewIcon,
 } from '@mui/icons-material';
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { useConfig } from '../../config/context/ConfigContext';
 import { AsyncButton } from '../../shared/components/AsyncButton';
+import { EmptyState } from '../../shared/components/EmptyState';
 import { SearchInput } from '../../shared/components/SearchInput';
 import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
 import { TablePager } from '../../shared/components/TablePager';
+import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { useConfirm } from '../../shared/context/ConfirmContext';
 import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
+import { PasswordField } from '../../shared/components/PasswordField';
 import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
 import { buildEscposLogoRaster } from '../utils/escposLogo';
 import { formatMoney, parseMoneyInput } from '../../utils/money';
@@ -63,6 +70,7 @@ interface ApartadoDetalleProducto {
   productoCodigo: string;
   descripcion: string;
   marca: string;
+  unidad?: string;
   cantidad: number;
   precioVentaPactado: number;
   total: number;
@@ -96,7 +104,19 @@ interface PerifericosConfig {
   mostrarSubtotalIva: boolean;
 }
 
+interface ApartadosConfigGeneral {
+  ivaPorcentaje?: number;
+}
+
 const money = (value: number) => formatMoney(value);
+
+const isBusinessDate = (value?: string | null) => {
+  if (!value || /^\d+$/.test(value.trim())) return false;
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) && date.getFullYear() >= 2000;
+};
+
+const formatDateSafe = (value?: string | null) => (isBusinessDate(value) ? new Date(value as string).toLocaleDateString() : '-');
 
 const statusChipColor = (estado: string): 'primary' | 'success' | 'default' | 'error' => {
   switch (estado) {
@@ -108,8 +128,8 @@ const statusChipColor = (estado: string): 'primary' | 'success' | 'default' | 'e
 };
 
 function diasParaVencer(fechaVencimiento: string | null | undefined): number | null {
-  if (!fechaVencimiento) return null;
-  const venc = new Date(fechaVencimiento);
+  if (!isBusinessDate(fechaVencimiento)) return null;
+  const venc = new Date(fechaVencimiento as string);
   const hoy = new Date();
   const diff = Math.ceil((venc.getTime() - hoy.getTime()) / (1000 * 60 * 60 * 24));
   return diff;
@@ -145,6 +165,10 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
   const [cancelMotivo, setCancelMotivo] = useState('');
   const [devolverAnticipo, setDevolverAnticipo] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [cancelAuthOpen, setCancelAuthOpen] = useState(false);
+  const [cancelPassword, setCancelPassword] = useState('');
+  const [permitirCancelacionUsuario, setPermitirCancelacionUsuario] = useState(false);
+  const [montoMaxCancelacionUsuario, setMontoMaxCancelacionUsuario] = useState(0);
   const [detailTarget, setDetailTarget] = useState<ApartadoResumen | null>(null);
   const [detailProductos, setDetailProductos] = useState<ApartadoDetalleProducto[]>([]);
   const [detailPagos, setDetailPagos] = useState<PagoApartado[]>([]);
@@ -152,6 +176,22 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
   const activeRef = useRef(true);
   const isSuperAdmin = user?.role === 'SUPERADMIN';
   const canCancelOrLiquidate = user?.role === 'SUPERADMIN' || user?.role === 'ADMIN';
+  const canSelfAuthCancel = user?.role === 'USUARIO' && permitirCancelacionUsuario;
+  const canShowCancelBtn = canCancelOrLiquidate || canSelfAuthCancel;
+  const isAdminUser = user?.role === 'SUPERADMIN' || user?.role === 'ADMIN';
+  const cancelNeedsAdminAuth = Boolean(
+    !isAdminUser &&
+    user?.role === 'USUARIO' &&
+    (cancelTarget?.total ?? 0) > montoMaxCancelacionUsuario,
+  );
+
+  const resetCancelDialog = () => {
+    setCancelTarget(null);
+    setCancelMotivo('');
+    setDevolverAnticipo(true);
+    setCancelAuthOpen(false);
+    setCancelPassword('');
+  };
 
   const imprimirComprobanteApartado = useCallback(
     async (
@@ -160,9 +200,10 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
       metodoPago: string,
       mensaje: string,
     ) => {
-      const [config, empresaConfig] = await Promise.all([
+      const [config, empresaConfig, generalConfig] = await Promise.all([
         invoke<PerifericosConfig>('get_perifericos_config'),
         invoke<EmpresaConfigFiscal>('get_empresa_config').catch(() => null),
+        invoke<ApartadosConfigGeneral>('get_configuracion_general', { sucursalId: apartado.sucursalId }).catch(() => null),
       ]);
       const printerName = config.impresoraTickets?.trim();
       if (!printerName) {
@@ -196,9 +237,13 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
           telefono: sucursal?.telefono,
           metodoPago,
           estado: apartado.estado,
+          cliente: apartado.clienteId
+            ? apartado.clienteNombre
+            : (apartado.nombreReferencia || undefined),
           productos: productos.map((item) => ({
             descripcion: item.descripcion,
             marca: item.marca,
+            unidad: item.unidad || 'Pieza',
             cantidad: item.cantidad,
             precioUnitario: item.precioVentaPactado,
             importe: item.total,
@@ -211,6 +256,7 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
           fechaVencimiento: apartado.fechaVencimiento || undefined,
           mensaje,
           mostrarSubtotalIva: config.mostrarSubtotalIva ?? true,
+          ivaPorcentaje: Math.min(30, Math.max(0, Number(generalConfig?.ivaPorcentaje ?? 16))),
         },
       });
 
@@ -239,9 +285,11 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
     setLoading(true);
     try {
       const data = await invoke<ApartadoResumen[]>('get_apartados');
+      console.log('[HAP] cargar payload:', JSON.stringify(data));
       if (!activeRef.current) return;
       setApartados(data);
     } catch (error) {
+      console.log('[HAP] cargar ERROR:', error);
       if (activeRef.current) {
         showFeedback(`Error al cargar apartados: ${error}`, 'error');
       }
@@ -265,6 +313,20 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
   useEffect(() => {
     pager.resetPage();
   }, [searchQuery]);
+
+  useEffect(() => {
+    if (!user?.sucursalId) return;
+    let active = true;
+    invoke<{ permitirCancelacionUsuario: boolean; montoMaxCancelacionUsuario: number }>('get_configuracion_general', { sucursalId: user.sucursalId })
+      .then((c) => {
+        if (active) {
+          setPermitirCancelacionUsuario(Boolean(c.permitirCancelacionUsuario));
+          setMontoMaxCancelacionUsuario(c.montoMaxCancelacionUsuario ?? 0);
+        }
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [user?.sucursalId]);
 
   useEffect(() => {
     detailProductosPager.resetPage();
@@ -382,10 +444,11 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
           fecha: new Date().toISOString(),
           motivo: cancelMotivo.trim(),
           devolverAnticipo,
+          authorizedUserId: user.id,
+          authorizationSecret: cancelPassword.trim(),
         },
       });
-      setCancelTarget(null);
-      setCancelMotivo('');
+      resetCancelDialog();
       fetchApartados();
       onVentaChange?.();
       if (detailTarget?.id === cancelTarget.id) {
@@ -398,6 +461,38 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
       setSaving(false);
     }
   };
+
+  const pagoDisabled = saving || Number(pagoMonto || 0) <= 0;
+  const cancelMotivoDisabled =
+    saving || cancelMotivo.trim().length < 5 || cancelNeedsAdminAuth;
+  const cancelAuthDisabled = saving || !cancelPassword.trim();
+
+  useDialogHotkeys({
+    open: Boolean(pagoTarget),
+    disabled: pagoDisabled,
+    cancelDisabled: saving,
+    onConfirm: () => void handleRegistrarPago(),
+    onCancel: () => setPagoTarget(null),
+  });
+
+  useDialogHotkeys({
+    open: Boolean(cancelTarget) && !cancelAuthOpen,
+    disabled: cancelMotivoDisabled,
+    cancelDisabled: saving,
+    onConfirm: () => setCancelAuthOpen(true),
+    onCancel: resetCancelDialog,
+  });
+
+  useDialogHotkeys({
+    open: Boolean(cancelTarget) && cancelAuthOpen,
+    disabled: cancelAuthDisabled,
+    cancelDisabled: saving,
+    onConfirm: () => void handleCancelar(),
+    onCancel: () => {
+      setCancelAuthOpen(false);
+      setCancelPassword('');
+    },
+  });
 
   return (
     <>
@@ -469,12 +564,12 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
                       >
                         Pago
                       </Button>
-                      {canCancelOrLiquidate && (
+                      {canShowCancelBtn && (
                         <Button
                           size="small"
                           color="error"
                           disabled={apartado.estado !== 'ABIERTO'}
-                          onClick={() => { setCancelTarget(apartado); setCancelMotivo(''); setDevolverAnticipo(true); }}
+                          onClick={() => { setCancelTarget(apartado); setCancelMotivo(''); setDevolverAnticipo(true); setCancelAuthOpen(false); setCancelPassword(''); }}
                         >
                           Cancelar
                         </Button>
@@ -485,8 +580,12 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
               ))}
               {!loading && pager.paginatedRows.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={isSuperAdmin ? 10 : 9} align="center" sx={{ py: 4, color: 'text.secondary' }}>
-                    No hay apartados que coincidan con la búsqueda.
+                  <TableCell colSpan={isSuperAdmin ? 10 : 9} align="center">
+                    <EmptyState
+                      icon={<RequestQuoteOutlined />}
+                      title="Sin apartados"
+                      message="No hay apartados que coincidan con la búsqueda."
+                    />
                   </TableCell>
                 </TableRow>
               )}
@@ -524,11 +623,11 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
                 <Typography variant="body2">Folio: {detailTarget.folio || detailTarget.id.slice(0, 8).toUpperCase()}</Typography>
                 <Typography variant="body2">Sucursal: {detailTarget.sucursalNombre}</Typography>
                 <Typography variant="body2">Usuario: {detailTarget.usuarioNombre}</Typography>
-                <Typography variant="body2">Fecha: {new Date(detailTarget.fecha).toLocaleDateString()}</Typography>
+                <Typography variant="body2">Fecha: {formatDateSafe(detailTarget.fecha)}</Typography>
                 <Typography variant="body2">Lista: {detailTarget.tipoPrecio}</Typography>
                 {detailTarget.fechaVencimiento && (
                   <Typography variant="body2">
-                    Vence: {new Date(detailTarget.fechaVencimiento).toLocaleDateString()}
+                    Vence: {formatDateSafe(detailTarget.fechaVencimiento)}
                   </Typography>
                 )}
                 <Chip size="small" label={detailTarget.estado} color={statusChipColor(detailTarget.estado)} />
@@ -575,6 +674,7 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
                   { label: 'Producto' },
                   { label: 'Marca' },
                   { label: 'Cantidad', align: 'right' },
+                  { label: 'Unidad', align: 'right' },
                   { label: 'Precio pactado', align: 'right' },
                   { label: 'Total', align: 'right' },
                 ]}
@@ -583,8 +683,12 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
                 <TableBody>
                   {detailProductos.length === 0 ? (
                     <TableRow>
-                      <TableCell colSpan={7} align="center" sx={{ py: 2, color: 'text.secondary' }}>
-                        Sin productos
+                      <TableCell colSpan={8} align="center">
+                        <EmptyState
+                          icon={<Inventory2Outlined />}
+                          title="Sin productos"
+                          message="El apartado no registra productos."
+                        />
                       </TableCell>
                     </TableRow>
                   ) : (
@@ -609,6 +713,7 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
                         </TableCell>
                         <TableCell>{producto.marca || '-'}</TableCell>
                         <TableCell align="right">{producto.cantidad}</TableCell>
+                        <TableCell align="right">{producto.unidad || '—'}</TableCell>
                         <TableCell align="right">{money(producto.precioVentaPactado)}</TableCell>
                         <TableCell align="right" sx={{ fontWeight: 600 }}>
                           {money(producto.total)}
@@ -647,15 +752,19 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
                 <TableBody>
                   {detailPagos.length === 0 ? (
                     <TableRow>
-                      <TableCell colSpan={4} align="center" sx={{ py: 2, color: 'text.secondary' }}>
-                        Sin pagos registrados
+                      <TableCell colSpan={4} align="center">
+                        <EmptyState
+                          icon={<PaymentsOutlined />}
+                          title="Sin pagos registrados"
+                          message="Aún no hay abonos registrados para este apartado."
+                        />
                       </TableCell>
                     </TableRow>
                   ) : (
                     detailPagos.map((pago, index) => (
                       <TableRow key={pago.id}>
                         <RowNumberCell index={index} />
-                        <TableCell>{new Date(pago.fecha).toLocaleDateString()}</TableCell>
+                        <TableCell>{formatDateSafe(pago.fecha)}</TableCell>
                         <TableCell align="right" sx={{ fontWeight: 600 }}>
                           {money(pago.monto)}
                         </TableCell>
@@ -729,13 +838,13 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
         </DialogContent>
         <DialogActions>
           <Button onClick={() => setPagoTarget(null)} disabled={saving} color="inherit">Cancelar</Button>
-          <AsyncButton variant="contained" onClick={handleRegistrarPago} disabled={saving || Number(pagoMonto || 0) <= 0} loading={saving} loadingText="Registrando...">
+          <AsyncButton variant="contained" onClick={handleRegistrarPago} disabled={pagoDisabled} loading={saving} loadingText="Registrando...">
             Registrar pago
           </AsyncButton>
         </DialogActions>
       </Dialog>
 
-      <Dialog open={Boolean(cancelTarget)} onClose={saving ? undefined : () => setCancelTarget(null)} maxWidth="xs" fullWidth>
+      <Dialog open={Boolean(cancelTarget) && !cancelAuthOpen} onClose={saving ? undefined : resetCancelDialog} maxWidth="xs" fullWidth>
         <DialogTitle>Cancelar apartado</DialogTitle>
         <DialogContent>
           <TextField label="Motivo" value={cancelMotivo} onChange={(event) => setCancelMotivo(event.target.value)} multiline minRows={3} fullWidth sx={{ mb: 2 }} />
@@ -743,11 +852,57 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
             <MenuItem value="SI">Devolver anticipo en caja</MenuItem>
             <MenuItem value="NO">No devolver anticipo ahora</MenuItem>
           </TextField>
+          {cancelNeedsAdminAuth && (
+            <Alert severity="warning" sx={{ mt: 2 }}>
+              Esta cancelación excede el monto permitido para auto-autorización. Se requiere que un ADMIN o SUPERADMIN inicie la cancelación desde su propia sesión.
+            </Alert>
+          )}
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => setCancelTarget(null)} disabled={saving} color="inherit">Cancelar</Button>
-          <AsyncButton color="error" variant="contained" onClick={handleCancelar} disabled={saving || cancelMotivo.trim().length < 5} loading={saving} loadingText="Cancelando...">
-            Cancelar apartado
+          <Button onClick={resetCancelDialog} disabled={saving} color="inherit">Cancelar</Button>
+          <AsyncButton
+            color="error"
+            variant="contained"
+            onClick={() => setCancelAuthOpen(true)}
+            disabled={cancelMotivoDisabled}
+            loading={false}
+          >
+            Continuar
+          </AsyncButton>
+        </DialogActions>
+      </Dialog>
+
+      <Dialog
+        open={Boolean(cancelTarget) && cancelAuthOpen}
+        onClose={saving ? undefined : () => { setCancelAuthOpen(false); setCancelPassword(''); }}
+        maxWidth="xs"
+        fullWidth
+      >
+        <DialogTitle>Autorizar cancelación</DialogTitle>
+        <DialogContent>
+          <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+            Confirma tu contraseña para cancelar el apartado
+            {cancelTarget ? ` ${cancelTarget.folio || cancelTarget.id.slice(0, 8).toUpperCase()}` : ''}.
+          </Typography>
+          <PasswordField
+            label={!isAdminUser && user?.role === 'USUARIO' ? 'Tu contraseña (auto-autorizar)' : 'Tu contraseña'}
+            value={cancelPassword}
+            onChange={(event) => setCancelPassword(event.target.value)}
+            fullWidth
+            autoFocus
+          />
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => { setCancelAuthOpen(false); setCancelPassword(''); }} disabled={saving} color="inherit">Regresar</Button>
+          <AsyncButton
+            color="error"
+            variant="contained"
+            onClick={handleCancelar}
+            disabled={cancelAuthDisabled}
+            loading={saving}
+            loadingText="Cancelando..."
+          >
+            {user?.role === 'USUARIO' ? 'Auto-autorizar y cancelar' : 'Cancelar apartado'}
           </AsyncButton>
         </DialogActions>
       </Dialog>

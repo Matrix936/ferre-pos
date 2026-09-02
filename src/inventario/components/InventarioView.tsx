@@ -379,7 +379,11 @@ export function InventarioView() {
             Habilitar en sucursal
           </Button>
         </Box>
-      </Box>
+</Box>
+
+      <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+        Existencias, mínimos, costos y precios locales de cada producto en esta sucursal.
+      </Typography>
 
       <Paper elevation={0} sx={{ p: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider', mb: 2 }}>
         <Box
@@ -435,7 +439,7 @@ export function InventarioView() {
                 { key: 'descripcion', label: 'Descripción' },
                 { key: 'marca', label: 'Marca' },
                 { key: 'precioVenta', label: 'Precio Venta (con IVA)' },
-                { key: 'costoPromedio', label: 'Costo Promedio (sin IVA)' },
+                { key: 'costoPromedio', label: 'Costo Promedio (con IVA)' },
                 { key: 'stock', label: 'Stock Actual' },
                 { key: 'stockMinimo', label: 'Stock Mínimo' },
               ]}
@@ -457,7 +461,7 @@ export function InventarioView() {
           { label: 'Producto' },
           { label: 'Marca' },
           { label: 'Precio venta (con IVA)' },
-          { label: 'Costo prom. (sin IVA)' },
+          { label: 'Costo prom. (con IVA)' },
           { label: 'Stock' },
           { label: 'Mínimo' },
           { label: 'Caduca', width: 80 },
@@ -599,7 +603,7 @@ export function InventarioView() {
               slotProps={{ htmlInput: { min: 0, step: '1', inputMode: 'decimal' } }}
             />
             <TextField
-              label="Costo promedio (sin IVA)"
+              label="Costo promedio (con IVA incluido)"
               type="number"
               value={costoPromedio}
               onChange={(e) => setCostoPromedio(e.target.value)}

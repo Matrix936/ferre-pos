@@ -814,7 +814,7 @@ export function ProductosView() {
 
           <ProductoTabPanel value={productoTab} index={1}>
             <TextField
-              label="Costo base (sin IVA)"
+              label="Costo base (con IVA incluido)"
               type="number"
               value={producto.precioCosto ?? 0}
               onChange={(e) => update('precioCosto', Number(e.target.value || 0))}

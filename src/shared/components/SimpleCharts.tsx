@@ -1,4 +1,5 @@
 import { Box, Paper, Stack, Typography, alpha, useTheme } from '@mui/material';
+import BarChartOutlined from '@mui/icons-material/BarChartOutlined';
 import { ReactNode, useEffect, useState } from 'react';
 import {
   Bar,
@@ -202,9 +203,12 @@ function ChartTooltip({ label, value }: { label: string; value: string }) {
 function EmptyChart({ height }: { height: number }) {
   return (
     <Box sx={{ minHeight: height, display: 'grid', placeItems: 'center' }}>
-      <Typography variant="body2" color="text.secondary">
-        Sin datos para graficar.
-      </Typography>
+      <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 1 }}>
+        <BarChartOutlined sx={{ fontSize: 48, opacity: 0.25, color: 'text.secondary' }} />
+        <Typography variant="body2" color="text.secondary">
+          Sin datos para graficar.
+        </Typography>
+      </Box>
     </Box>
   );
 }

@@ -15,10 +15,12 @@ import {
 } from '@mui/material';
 import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
 import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
+import { EmptyState } from '../../shared/components/EmptyState';
 import { TablePager } from '../../shared/components/TablePager';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
+import ReplayOutlined from '@mui/icons-material/ReplayOutlined';
 import { formatMoney } from '../../utils/money';
 
 interface DevolucionItem {
@@ -120,8 +122,14 @@ export function HistorialDevolucionesModal({ open, onClose, sucursalId }: Histor
               </TableRow>
             ) : filtered.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={10} align="center" sx={{ py: 4, color: 'text.secondary' }}>
-                  {search ? 'Sin resultados.' : 'No hay devoluciones registradas.'}
+                <TableCell colSpan={10} align="center">
+                  <EmptyState
+                    icon={<ReplayOutlined />}
+                    title={search ? 'Sin resultados' : 'Sin devoluciones registradas'}
+                    message={search
+                      ? 'Ninguna devolución coincide con la búsqueda.'
+                      : 'Las devoluciones creadas aparecerán aquí.'}
+                  />
                 </TableCell>
               </TableRow>
             ) : (

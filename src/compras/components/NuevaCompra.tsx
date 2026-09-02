@@ -193,6 +193,8 @@ interface CsvCompraTruperPreview {
   cantidad: number;
   precioUnitario: number;
   subtotal: number;
+  precioUnitarioConIva?: number | null;
+  subtotalConIva?: number | null;
   encontrado: boolean;
 }
 
@@ -200,6 +202,10 @@ interface TruperXmlImportResult {
   items: CsvCompraTruperPreview[];
   subtotalSinIva: number;
   totalConIva: number;
+}
+
+interface CompraConfigGeneral {
+  ivaPorcentaje?: number;
 }
 
 export function NuevaCompra() {
@@ -225,6 +231,7 @@ export function NuevaCompra() {
   const [csvTruperFileName, setCsvTruperFileName] = useState('');
   const [csvTruperSubtotalSinIva, setCsvTruperSubtotalSinIva] = useState(0);
   const [csvTruperTotalConIva, setCsvTruperTotalConIva] = useState(0);
+  const [ivaPorcentajeCompra, setIvaPorcentajeCompra] = useState(16);
   const [detalleSearch, setDetalleSearch] = useState('');
   const [openCsvTruperPreview, setOpenCsvTruperPreview] = useState(false);
   const [loadingCsvTruper, setLoadingCsvTruper] = useState(false);
@@ -302,6 +309,26 @@ export function NuevaCompra() {
     };
   }, [searchDebounced, sucursalCompraId, proveedorId, ordenReabastoCargada]);
 
+  useEffect(() => {
+    if (!sucursalCompraId) {
+      setIvaPorcentajeCompra(16);
+      return;
+    }
+    let active = true;
+    invoke<CompraConfigGeneral>('get_configuracion_general', { sucursalId: sucursalCompraId })
+      .then((config) => {
+        if (!active) return;
+        const next = Number(config.ivaPorcentaje ?? 16);
+        setIvaPorcentajeCompra(Number.isFinite(next) ? Math.min(30, Math.max(0, next)) : 16);
+      })
+      .catch(() => {
+        if (active) setIvaPorcentajeCompra(16);
+      });
+    return () => {
+      active = false;
+    };
+  }, [sucursalCompraId]);
+
   const total = useMemo(
     () =>
       detalle.reduce((acc, row) => {
@@ -310,6 +337,15 @@ export function NuevaCompra() {
         return acc + (row.subtotalCsv ?? (cantidad * costo));
       }, 0),
     [detalle],
+  );
+  const ivaFactorCompra = useMemo(() => 1 + (ivaPorcentajeCompra / 100), [ivaPorcentajeCompra]);
+  const totalConIvaCompra = useMemo(
+    () => csvTruperTotalConIva > 0 ? csvTruperTotalConIva : total * ivaFactorCompra,
+    [csvTruperTotalConIva, ivaFactorCompra, total],
+  );
+  const ivaTotalCompra = useMemo(
+    () => Math.max(totalConIvaCompra - total, 0),
+    [totalConIvaCompra, total],
   );
   const filteredDetalle = useMemo(() => {
     const q = detalleSearch.trim().toLowerCase();
@@ -459,6 +495,7 @@ export function NuevaCompra() {
       } else {
         const preview = await invoke<CsvCompraTruperPreview[]>('parse_csv_compra_truper', {
           path: selected.filePath,
+          sucursalId: sucursalCompraId,
         });
         if (!preview.length) {
           showFeedback('El archivo no contiene renglones útiles para importar.', 'warning');
@@ -466,9 +503,10 @@ export function NuevaCompra() {
         }
         setCsvTruperFileName(selected.fileName);
         setCsvTruperPreview(preview);
-        const sub = preview.reduce((s, r) => s + r.subtotal, 0);
-        setCsvTruperSubtotalSinIva(sub);
-        setCsvTruperTotalConIva(sub);
+        const subtotalSinIva = preview.reduce((s, r) => s + r.subtotal, 0);
+        const totalConIva = preview.reduce((s, r) => s + (r.subtotalConIva ?? r.subtotal * ivaFactorCompra), 0);
+        setCsvTruperSubtotalSinIva(subtotalSinIva);
+        setCsvTruperTotalConIva(totalConIva);
         csvTruperPager.resetPage();
         setOpenCsvTruperPreview(true);
       }
@@ -521,6 +559,11 @@ export function NuevaCompra() {
       cajaMaster: Number(row.cajaMaster ?? 0),
       presentacion: 'unidad',
     };
+  };
+
+  const invalidateImportedTaxTotals = () => {
+    setCsvTruperSubtotalSinIva(0);
+    setCsvTruperTotalConIva(0);
   };
 
   const confirmarImportacionCsvTruper = async () => {
@@ -610,6 +653,7 @@ export function NuevaCompra() {
     const exists = detalle.some((row) => row.productoId === producto.id);
     if (exists) return;
     const unidades = resolveCompraUnits(producto);
+    invalidateImportedTaxTotals();
     setDetalle((prev) => [
       ...prev,
       {
@@ -640,6 +684,7 @@ export function NuevaCompra() {
   };
 
   const updateRow = (productoId: string, field: 'cantidad' | 'precioCostoPactado', value: string) => {
+    invalidateImportedTaxTotals();
     setDetalle((prev) =>
       prev.map((row) =>
         row.productoId === productoId
@@ -650,6 +695,7 @@ export function NuevaCompra() {
   };
 
   const updatePresentacion = (productoId: string, presentacion: Presentacion) => {
+    invalidateImportedTaxTotals();
     setDetalle((prev) => prev.map((row) => (row.productoId === productoId ? { ...row, presentacion } : row)));
   };
 
@@ -688,6 +734,7 @@ export function NuevaCompra() {
   };
 
   const removeRow = (productoId: string) => {
+    invalidateImportedTaxTotals();
     setDetalle((prev) => prev.filter((row) => row.productoId !== productoId));
   };
 
@@ -740,6 +787,10 @@ export function NuevaCompra() {
     condicionPago,
     ordenCompraId: ordenReabastoCargada?.id,
     fechaVencimientoPersonalizada: fechaVencimientoPersonalizada || undefined,
+    subtotalSinIva: total,
+    ivaTotal: ivaTotalCompra,
+    totalConIva: totalConIvaCompra,
+    ivaPorcentaje: ivaPorcentajeCompra,
       detalles: detalle.map((row) => ({
       id: crypto.randomUUID(),
       productoId: row.productoId,
@@ -791,16 +842,18 @@ export function NuevaCompra() {
           return {
             descripcion: row.descripcion,
             marca: row.marca || undefined,
+            unidad: row.unidad || 'Pieza',
             cantidad,
             precioUnitario,
-            total: subtotal,
+            importe: subtotal,
           };
         }),
-        subtotal: Math.round(total / 1.16),
+        subtotal: Math.round(total),
         descuento: 0,
         total,
         mensaje: 'Documento informativo. No afecta inventario.',
         mostrarSubtotalIva: config.mostrarSubtotalIva ?? true,
+        ivaPorcentaje: ivaPorcentajeCompra,
       },
     });
   };
@@ -1196,7 +1249,7 @@ export function NuevaCompra() {
           { label: 'Descripción' },
           { label: 'Marca' },
           { label: 'Cantidad' },
-          { label: 'Costo pactado (sin IVA)' },
+          { label: 'Costo pactado (con IVA)' },
           { label: 'Caducidad' },
           { label: 'Subtotal' },
           { label: 'Acciones' },
@@ -1382,15 +1435,16 @@ export function NuevaCompra() {
               { label: 'Descripción CSV', width: 220, align: 'left' },
               { label: 'Descripción BD', width: 220, align: 'left' },
               { label: 'Cantidad', width: 110 },
-              { label: 'P/U', width: 120 },
-              { label: 'Subtotal', width: 130 },
+              { label: 'P/U con IVA', width: 130 },
+              { label: 'Subtotal con IVA', width: 150 },
+              { label: 'Total CSV c/IVA', width: 150 },
               { label: 'Estado', width: 130 },
             ]}
             showRowNumber
             rowNumberPage={csvTruperPager.page}
             rowNumberPageSize={csvTruperPager.pageSize}
             density="compact"
-            minWidth={980}
+            minWidth={1130}
           >
             <TableBody>
               {csvTruperPager.paginatedRows.map((row, index) => (
@@ -1402,6 +1456,7 @@ export function NuevaCompra() {
                   <TableCell>{formatQuantityInput(row.cantidad)}</TableCell>
                   <TableCell>{formatMoney(row.precioUnitario)}</TableCell>
                   <TableCell>{formatMoney(row.subtotal)}</TableCell>
+                  <TableCell>{row.subtotalConIva != null ? formatMoney(row.subtotalConIva) : '-'}</TableCell>
                   <TableCell>
                     <Chip
                       size="small"
@@ -1414,7 +1469,7 @@ export function NuevaCompra() {
               ))}
               {csvTruperPreview.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={8} align="center">
+                  <TableCell colSpan={9} align="center">
                     <EmptyState icon={<AddShoppingCartOutlined />} title="No hay renglones para importar." />
                   </TableCell>
                 </TableRow>
@@ -1564,9 +1619,9 @@ export function NuevaCompra() {
           <Typography variant="body2" color="text.secondary">Subtotal sin IVA:</Typography>
           <Typography variant="h6" sx={{ fontWeight: 700, mr: 1 }}>{formatMoney(csvTruperSubtotalSinIva || total)}</Typography>
           <Typography variant="body2" color="text.secondary">Total con IVA:</Typography>
-          <Typography variant="h6" sx={{ fontWeight: 700 }}>{formatMoney(csvTruperTotalConIva || total * 1.16)}</Typography>
+          <Typography variant="h6" sx={{ fontWeight: 700 }}>{formatMoney(totalConIvaCompra)}</Typography>
           {!csvTruperTotalConIva && (
-            <Tooltip title="Total estimado al 16% de IVA. El total real puede variar según la factura del proveedor.">
+            <Tooltip title={`Total estimado al ${ivaPorcentajeCompra}% de IVA. El total real puede variar según la factura del proveedor.`}>
               <HelpOutlineIcon fontSize="small" color="action" sx={{ cursor: 'help' }} />
             </Tooltip>
           )}

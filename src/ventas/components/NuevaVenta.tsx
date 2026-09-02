@@ -19,9 +19,7 @@ import {
   FormControlLabel,
   IconButton,
   InputAdornment,
-  List,
-  ListItemButton,
-  ListItemText,
+  Menu,
   MenuItem,
   Paper,
   Select,
@@ -42,12 +40,14 @@ import {
   CreditCard as CreditCardIcon,
   Delete as DeleteIcon,
   DescriptionOutlined as DescriptionOutlinedIcon,
+  HourglassEmpty as HourglassEmptyIcon,
   InfoOutlined as InfoOutlinedIcon,
+  Keyboard as KeyboardIcon,
   Money as MoneyIcon,
   PauseCircleOutlined as PauseCircleOutlineIcon,
   Payments as PaymentsIcon,
-  ReceiptLong as ReceiptLongIcon,
   Search as SearchIcon,
+  SearchOff as SearchOffIcon,
   ShoppingCartOutlined as ShoppingCartOutlinedIcon,
   Undo as UndoIcon,
   WarningAmber as WarningAmberIcon,
@@ -55,11 +55,12 @@ import {
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { useConfig } from '../../config/context/ConfigContext';
-import { Cliente, ProductoInventario, RegistrarVentaPayload } from '../../inventario/types';
+import { Cliente, ProductoInventario, RegistrarVentaPayload, UnidadMedida } from '../../inventario/types';
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
 import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
 import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
+import { PasswordField } from '../../shared/components/PasswordField';
 import { PresentacionSelector, calcularCantidadBase, type Presentacion } from '../../shared/components/PresentacionSelector';
 import { RegistrarProductoRapidoDialog } from './RegistrarProductoRapidoDialog';
 import { StockAgotadoModal } from './StockAgotadoModal';
@@ -122,6 +123,7 @@ interface VentaRow {
   factorConversion?: number;
   modoCaptura?: ModoCapturaDimensional;
   tipoPrecioSeleccionado?: CotizacionTipoPrecio;
+  precioYaResuelto?: boolean;
 }
 
 type ModoCapturaDimensional = 'venta' | 'base';
@@ -131,6 +133,7 @@ interface TicketEnEspera {
   referencia: string;
   productos: VentaRow[];
   total: number;
+  creadoEn: string;
 }
 
 interface CajaActualResumen {
@@ -142,10 +145,12 @@ interface CajaActualResumen {
 
 interface VentaConfigGeneral {
   mayoreoGlobal: number;
+  ivaPorcentaje: number;
   articuloDiversoTopeLinea: number;
   articuloDiversoTopeVenta: number;
   promocionesAcumulables: boolean;
   permitirPrecioManualTodos: boolean;
+  permitirVentaBajoCostoGeneral: boolean;
 }
 
 interface PerifericosConfig {
@@ -193,6 +198,11 @@ interface CotizacionVentaResult {
   id: string;
   fecha: string;
   folio?: string;
+}
+
+interface VincularCotizacionResult {
+  vinculada: boolean;
+  mensaje: string;
 }
 
 const COTIZACION_TIPO_PRECIO_OPTIONS: { value: CotizacionTipoPrecio; label: string }[] = [
@@ -462,6 +472,7 @@ const aplicarPromoPreview = (
   tipoBase: string,
   origenPrecioBase: VentaRow['origenPrecioBase'],
   promocionesAcumulables: boolean,
+  permitirVentaBajoCostoGeneral = false,
 ) => {
   const promosRaw =
     row.promocionesAplicadas?.length
@@ -487,7 +498,7 @@ const aplicarPromoPreview = (
   const validPromos = promosRaw.filter(p => {
     const d = precioConPromo(original, p.tipoDescuento, p.valor);
     if (d >= original) return false;
-    if (!p.permitePerdida && d + 0.0001 < costo) {
+    if (!p.permitePerdida && !permitirVentaBajoCostoGeneral && d + 0.0001 < costo) {
       promosDescartadas.push({ nombre: p.nombre, motivo: 'COSTO' });
       return false;
     }
@@ -514,7 +525,7 @@ const aplicarPromoPreview = (
     for (const p of validPromos) {
       const d = precioConPromo(current, p.tipoDescuento, p.valor);
       if (d >= current) continue;
-      if (!p.permitePerdida && d + 0.0001 < costo) continue;
+      if (!p.permitePerdida && !permitirVentaBajoCostoGeneral && d + 0.0001 < costo) continue;
       if (!p.permitePerdida && precioMinimo > 0 && d + 0.0001 < precioMinimo) continue;
       current = d;
       aplicadas.push(p);
@@ -545,7 +556,7 @@ const aplicarPromoPreview = (
     if (d + 0.0001 < bestD) { bestD = d; bestP = validPromos[i]; }
   }
   // Safety guard (mirrors products.rs:349-352)
-  if (bestD < original && (bestP.permitePerdida
+  if (bestD < original && (bestP.permitePerdida || permitirVentaBajoCostoGeneral
       || (bestD + 0.0001 >= costo && (precioMinimo <= 0 || bestD + 0.0001 >= precioMinimo)))) {
     return {
       precioVenta: bestD,
@@ -563,7 +574,7 @@ const aplicarPromoPreview = (
     promoDescartada: promosDescartadas,
   };
 };
-const resolvePrecioVentaRow = (row: VentaRow, cantidad: number, tipoCliente?: string | null, mayoreoGlobal = 0, promocionesAcumulables = false) => {
+const resolvePrecioVentaRow = (row: VentaRow, cantidad: number, tipoCliente?: string | null, mayoreoGlobal = 0, promocionesAcumulables = false, permitirVentaBajoCostoGeneral = false) => {
   if (row.origenPrecioBase === 'MANUAL') {
     return {
       precioVenta: Number(row.precioVenta || 0),
@@ -576,24 +587,34 @@ const resolvePrecioVentaRow = (row: VentaRow, cantidad: number, tipoCliente?: st
   const precioMostrador = row.precioMostrador ?? row.precioOriginal ?? Number(row.precioVenta || 0);
   const precioCliente = precioPorTipoCliente(row, tipoCliente);
   if (normalizeTipoCliente(tipoCliente) !== 'CONSUMIDOR' && precioCliente.tipo !== 'MOSTRADOR') {
-    return aplicarPromoPreview(row, precioCliente.precio, precioCliente.tipo, 'CLIENTE', promocionesAcumulables);
+    return aplicarPromoPreview(row, precioCliente.precio, precioCliente.tipo, 'CLIENTE', promocionesAcumulables, permitirVentaBajoCostoGeneral);
   }
   const mayoreo = Number(row.mayoreoApartir || 0) || mayoreoGlobal;
   if (mayoreo > 0 && cantidad >= mayoreo) {
     const precioMedioMayoreo = Number(row.precioMedioMayoreoConIva || 0);
     if (precioMedioMayoreo > 0 && precioMedioMayoreo < precioMostrador) {
-      return aplicarPromoPreview(row, precioMedioMayoreo, 'MEDIO_MAYOREO', 'CANTIDAD', promocionesAcumulables);
+      return aplicarPromoPreview(row, precioMedioMayoreo, 'MEDIO_MAYOREO', 'CANTIDAD', promocionesAcumulables, permitirVentaBajoCostoGeneral);
     }
   }
-  return aplicarPromoPreview(row, precioMostrador, 'MOSTRADOR', 'MOSTRADOR', promocionesAcumulables);
+  return aplicarPromoPreview(row, precioMostrador, 'MOSTRADOR', 'MOSTRADOR', promocionesAcumulables, permitirVentaBajoCostoGeneral);
 };
-const resolvePrecioCotizacionRow = (row: VentaRow, tipoPrecio: CotizacionTipoPrecio, promocionesAcumulables = false) => {
+const resolvePrecioCotizacionRow = (row: VentaRow, tipoPrecio: CotizacionTipoPrecio, promocionesAcumulables = false, permitirVentaBajoCostoGeneral = false) => {
   if (row.origenPrecioBase === 'MANUAL') {
     return {
       precioVenta: Number(row.precioVenta || 0),
       precioOriginal: Number(row.precioOriginal ?? row.precioVenta) || 0,
       tipoPrecioVendido: row.tipoPrecioVendido || 'MANUAL',
       origenPrecioBase: 'MANUAL' as const,
+      promoDescartada: [],
+    };
+  }
+
+  if (row.precioYaResuelto) {
+    return {
+      precioVenta: Number(row.precioVenta || 0),
+      precioOriginal: Number(row.precioOriginal ?? row.precioVenta) || 0,
+      tipoPrecioVendido: row.tipoPrecioVendido || 'MOSTRADOR',
+      origenPrecioBase: row.origenPrecioBase || 'MOSTRADOR',
       promoDescartada: [],
     };
   }
@@ -624,11 +645,11 @@ const resolvePrecioCotizacionRow = (row: VentaRow, tipoPrecio: CotizacionTipoPre
         tipoBase = 'DISTRIBUIDOR';
       }
       break;
-    default:
-      return aplicarPromoPreview(row, precioMostrador, 'MOSTRADOR', 'MOSTRADOR', promocionesAcumulables);
+default:
+      return aplicarPromoPreview(row, precioMostrador, 'MOSTRADOR', 'MOSTRADOR', promocionesAcumulables, permitirVentaBajoCostoGeneral);
   }
 
-  return aplicarPromoPreview(row, precioBase, tipoBase, 'CLIENTE', promocionesAcumulables);
+  return aplicarPromoPreview(row, precioBase, tipoBase, 'CLIENTE', promocionesAcumulables, permitirVentaBajoCostoGeneral);
 };
 const ventaRowFromProducto = (
   producto: ProductoInventario,
@@ -637,6 +658,7 @@ const ventaRowFromProducto = (
   mayoreoGlobal = 0,
   overrides?: Partial<Pick<VentaRow, 'lineId' | 'presentacion' | 'modoCaptura'>>,
   promocionesAcumulables = false,
+  permitirVentaBajoCostoGeneral = false,
 ): VentaRow => {
   const unidades = resolveVentaUnits(producto);
   const baseRow: VentaRow = {
@@ -684,7 +706,7 @@ const ventaRowFromProducto = (
     factorConversion: unidades.factorConversion,
     modoCaptura: overrides?.modoCaptura ?? 'venta',
   };
-   const resolved = resolvePrecioVentaRow(baseRow, cantidad, tipoCliente, mayoreoGlobal, promocionesAcumulables);
+   const resolved = resolvePrecioVentaRow(baseRow, cantidad, tipoCliente, mayoreoGlobal, promocionesAcumulables, permitirVentaBajoCostoGeneral);
   return {
     ...baseRow,
     precioVenta: String(resolved.precioVenta),
@@ -715,42 +737,6 @@ const isValidMoney = (value: string) => {
   const parsed = Number(trimmed);
   return Number.isFinite(parsed) && parsed > 0;
 };
-
-function ShortcutHint({ keys, label }: { keys: string; label: string }) {
-  return (
-    <Box
-      component="span"
-      sx={{
-        display: 'inline-flex',
-        alignItems: 'center',
-        gap: 0.75,
-        color: 'text.secondary',
-        fontSize: '0.78rem',
-        whiteSpace: 'nowrap',
-      }}
-    >
-      <Box
-        component="kbd"
-        sx={{
-          px: 0.75,
-          py: 0.2,
-          borderRadius: 0.75,
-          border: '1px solid',
-          borderColor: 'divider',
-          bgcolor: 'background.paper',
-          color: 'text.primary',
-          fontFamily: 'inherit',
-          fontSize: '0.72rem',
-          fontWeight: 700,
-          lineHeight: 1.4,
-        }}
-      >
-        {keys}
-      </Box>
-      {label}
-    </Box>
-  );
-}
 
 function ButtonContentWithShortcut({ children, shortcut }: { children: ReactNode; shortcut: string }) {
   return (
@@ -796,6 +782,10 @@ export function NuevaVenta() {
   const [clienteRapidoNombre, setClienteRapidoNombre] = useState('');
   const [clienteRapidoTelefono, setClienteRapidoTelefono] = useState('');
   const [clienteRapidoDomicilio, setClienteRapidoDomicilio] = useState('');
+  const [clienteRapidoNombres, setClienteRapidoNombres] = useState('');
+  const [clienteRapidoApellidoPaterno, setClienteRapidoApellidoPaterno] = useState('');
+  const [clienteRapidoApellidoMaterno, setClienteRapidoApellidoMaterno] = useState('');
+  const [clienteRapidoActivo, setClienteRapidoActivo] = useState(false);
   const [clientesCotizacion, setClientesCotizacion] = useState<Cliente[]>([]);
   const [clienteCotizacionBusqueda, setClienteCotizacionBusqueda] = useState('');
   const [clienteCotizacionSeleccionado, setClienteCotizacionSeleccionado] = useState<Cliente | null>(null);
@@ -822,15 +812,16 @@ export function NuevaVenta() {
   const [apartarClienteSeleccionado, setApartarClienteSeleccionado] = useState<Cliente | null>(null);
   const [apartarResolviendoClientes, setApartarResolviendoClientes] = useState(false);
   const [openCobrar, setOpenCobrar] = useState(false);
+  const [openAtajos, setOpenAtajos] = useState(false);
+  const [lineaRecienAgregada, setLineaRecienAgregada] = useState<string | null>(null);
   const [efectivoRecibido, setEfectivoRecibido] = useState('');
   const [vueltoExacto, setVueltoExacto] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [openConfirmarVenta, setOpenConfirmarVenta] = useState(false);
-  const [recordarConfirmacionVenta, setRecordarConfirmacionVenta] = useState(false);
   const [ticketsEnEspera, setTicketsEnEspera] = useState<TicketEnEspera[]>([]);
   const [openEspera, setOpenEspera] = useState(false);
   const [referenciaEspera, setReferenciaEspera] = useState('');
-  const [openRecuperar, setOpenRecuperar] = useState(false);
+  const [esperaMenuAnchor, setEsperaMenuAnchor] = useState<HTMLElement | null>(null);
+  const esperaButtonRef = useRef<HTMLButtonElement>(null);
   const [cajaAbierta, setCajaAbierta] = useState(false);
   const [checkingCaja, setCheckingCaja] = useState(true);
   const [cajaCheckError, setCajaCheckError] = useState('');
@@ -840,9 +831,11 @@ export function NuevaVenta() {
   const [consultaPrecioOpciones, setConsultaPrecioOpciones] = useState<ProductoInventario[]>([]);
   const [consultaPrecioProducto, setConsultaPrecioProducto] = useState<ProductoInventario | null>(null);
   const [consultaPrecioLoading, setConsultaPrecioLoading] = useState(false);
-  const [ventaRapidaDescripcion, setVentaRapidaDescripcion] = useState('');
+const [ventaRapidaDescripcion, setVentaRapidaDescripcion] = useState('');
   const [ventaRapidaCantidad, setVentaRapidaCantidad] = useState('1');
   const [ventaRapidaPrecio, setVentaRapidaPrecio] = useState('');
+  const [unidadesVentaRapida, setUnidadesVentaRapida] = useState<UnidadMedida[]>([]);
+  const [ventaRapidaUnidad, setVentaRapidaUnidad] = useState<UnidadMedida | null>(null);
   const [openAutorizacionDiverso, setOpenAutorizacionDiverso] = useState(false);
   const [autorizadoresVenta, setAutorizadoresVenta] = useState<UsuarioSistema[]>([]);
   const [cargandoAutorizadoresVenta, setCargandoAutorizadoresVenta] = useState(false);
@@ -861,13 +854,15 @@ export function NuevaVenta() {
   const [mayoreoGlobal, setMayoreoGlobal] = useState(0);
   const [ventaConfig, setVentaConfig] = useState<VentaConfigGeneral>({
     mayoreoGlobal: 0,
+    ivaPorcentaje: 16,
     articuloDiversoTopeLinea: 0,
     articuloDiversoTopeVenta: 0,
     promocionesAcumulables: false,
     permitirPrecioManualTodos: true,
+    permitirVentaBajoCostoGeneral: false,
   });
   const [openStockAgotado, setOpenStockAgotado] = useState(false);
-  const [productoAgotado, setProductoAgotado] = useState<{ id: string; descripcion: string; codigoProveedor: string } | null>(null);
+  const [productoAgotado, setProductoAgotado] = useState<ProductoInventario | null>(null);
   const [alternativas, setAlternativas] = useState<{ id: string; descripcion: string; marca: string; stock: number; precioVenta: number; codigoProveedor: string; cajaInner?: number; cajaMaster?: number; unidad?: string }[]>([]);
   const [productoInfo, setProductoInfo] = useState<ProductoInventario | null>(null);
   const [loadingInfo, setLoadingInfo] = useState(false);
@@ -893,12 +888,30 @@ export function NuevaVenta() {
   const canUseCredito = user?.role === 'SUPERADMIN' || user?.role === 'ADMIN';
   const precioEditable = ventaConfig.permitirPrecioManualTodos || user?.role === 'ADMIN' || user?.role === 'SUPERADMIN';
   const canUseVentaRapida = Boolean(user?.id && sucursalId);
+  const clienteRapidoNombreCompleto = [clienteRapidoNombres, clienteRapidoApellidoPaterno, clienteRapidoApellidoMaterno]
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .join(' ');
   const busquedaDebounced = useDebouncedValue(busqueda, 300);
   const consultaPrecioBusquedaDebounced = useDebouncedValue(consultaPrecioBusqueda, 300);
   const location = useLocation();
   const theme = useTheme();
   const isSmallScreen = useMediaQuery(theme.breakpoints.down('md'));
-  const compactFooterActions = useMediaQuery(theme.breakpoints.down('lg'));
+const compactFooterActions = useMediaQuery(theme.breakpoints.down('lg'));
+
+  useEffect(() => {
+    const cargarTickets = async () => {
+      try {
+        const rows = await invoke<TicketEnEspera[]>('listar_tickets_espera');
+        if (mountedRef.current) {
+          setTicketsEnEspera(rows);
+        }
+      } catch (error) {
+        showToast(`Error al cargar tickets en espera: ${error}`, 'error');
+      }
+    };
+    cargarTickets();
+  }, []);
 
   useEffect(() => {
     const state = location.state as { cotizacionPrecargada?: CotizacionPrecarga } | null;
@@ -916,8 +929,61 @@ export function NuevaVenta() {
       setLoading(true);
       if (!mountedRef.current) return;
       const rowsToLoad: VentaRow[] = [];
+      let productoDiverso: ProductoInventario | null = null;
+      const buildDiverseRow = (det: CotizacionPrecargaDetalle, producto: ProductoInventario): VentaRow => ({
+        lineId: crypto.randomUUID(),
+        productoId: producto.id,
+        codigoProveedor: producto.codigoProveedor,
+        descripcion: det.productoDescripcion || producto.descripcion,
+        marca: det.productoMarca || producto.marca || 'Sin marca',
+        marcaId: producto.marcaId,
+        categoria: producto.categoria,
+        categoriaId: producto.categoriaId,
+        unidad: det.productoUnidad || producto.unidad || 'Pieza',
+        unidadId: producto.unidadId,
+        cantidad: String(det.cantidad),
+        precioVenta: String(Number(det.precioUnitario || 0)),
+        precioOriginal: Number(det.precioOriginal || det.precioUnitario || 0),
+        precioDescontado: null,
+        nombrePromo: null,
+        promocionId: null,
+        promoTipoDescuento: null,
+        promoValor: null,
+        promocionesActivas: [],
+        promocionesAplicadas: [],
+        costoPromedio: producto.costoPromedio ?? 0,
+        precioMostrador: Number(det.precioOriginal || det.precioUnitario || 0),
+        precioMedioMayoreoConIva: producto.precioMedioMayoreoConIva ?? 0,
+        precioMayoreoConIva: producto.precioMayoreoConIva ?? 0,
+        precioDistribuidorConIva: producto.precioDistribuidorConIva ?? 0,
+        precioDistribuidor: producto.precioDistribuidor ?? 0,
+        precioMayoreo: producto.precioMayoreo ?? 0,
+        precioMedioMayoreo: producto.precioMedioMayoreo ?? 0,
+        precioMinimoVenta: producto.precioMinimoVenta ?? 0,
+        mayoreoApartir: producto.mayoreoApartir ?? 0,
+        aGranel: producto.aGranel ?? false,
+        noEnCatalogo: producto.noEnCatalogo ?? false,
+        ventasNegativas: producto.ventasNegativas ?? false,
+        tipoPrecioVendido: det.tipoPrecio || 'DIVERSO',
+        origenPrecioBase: 'DIVERSO',
+        cajaInner: producto.cajaInner ?? 0,
+        cajaMaster: producto.cajaMaster ?? 0,
+        presentacion: 'unidad',
+        unidadCompra: producto.unidadCompra || producto.unidad || 'Pieza',
+        unidadVenta: producto.unidadVenta || producto.unidad || 'Pieza',
+        factorConversion: producto.factorConversion ?? 1,
+        modoCaptura: 'venta',
+        precioYaResuelto: true,
+      });
       for (const det of cotData.detalles) {
         try {
+          if (det.productoId === 'VENTA-DIVERSA') {
+            if (!productoDiverso) {
+              productoDiverso = await invoke<ProductoInventario>('asegurar_producto_venta_diversa', { sucursalId });
+            }
+            rowsToLoad.push(buildDiverseRow(det, productoDiverso));
+            continue;
+          }
           const data = await invoke<ProductoInventario[]>('buscar_productos_por_sucursal', {
             sucursalId,
             query: det.productoCodigo || det.productoId,
@@ -927,89 +993,43 @@ export function NuevaVenta() {
             showToast(`Producto ${det.productoDescripcion || det.productoId} no encontrado en esta sucursal.`, 'warning');
             continue;
           }
-          if (det.productoId === 'VENTA-DIVERSA') {
-            rowsToLoad.push({
-              lineId: crypto.randomUUID(),
-              productoId: producto.id,
-              codigoProveedor: producto.codigoProveedor,
-              descripcion: det.productoDescripcion || producto.descripcion,
-              marca: det.productoMarca || producto.marca || 'Sin marca',
-              marcaId: producto.marcaId,
-              categoria: producto.categoria,
-              categoriaId: producto.categoriaId,
-              unidad: det.productoUnidad || producto.unidad || 'Pieza',
-              unidadId: producto.unidadId,
-              cantidad: String(det.cantidad),
-              precioVenta: String(Number(det.precioUnitario || 0)),
-              precioOriginal: Number(det.precioOriginal || det.precioUnitario || 0),
-              precioDescontado: null,
-              nombrePromo: null,
-              promocionId: null,
-              promoTipoDescuento: null,
-              promoValor: null,
-              promocionesActivas: [],
-              promocionesAplicadas: [],
-              costoPromedio: producto.costoPromedio ?? 0,
-              precioMostrador: Number(det.precioOriginal || det.precioUnitario || 0),
-              precioMedioMayoreoConIva: producto.precioMedioMayoreoConIva ?? 0,
-              precioMayoreoConIva: producto.precioMayoreoConIva ?? 0,
-              precioDistribuidorConIva: producto.precioDistribuidorConIva ?? 0,
-              precioDistribuidor: producto.precioDistribuidor ?? 0,
-              precioMayoreo: producto.precioMayoreo ?? 0,
-              precioMedioMayoreo: producto.precioMedioMayoreo ?? 0,
-              precioMinimoVenta: producto.precioMinimoVenta ?? 0,
-              mayoreoApartir: producto.mayoreoApartir ?? 0,
-              aGranel: producto.aGranel ?? false,
-              noEnCatalogo: producto.noEnCatalogo ?? false,
-              ventasNegativas: producto.ventasNegativas ?? false,
-              tipoPrecioVendido: det.tipoPrecio || 'DIVERSO',
-              origenPrecioBase: 'DIVERSO',
-              cajaInner: producto.cajaInner ?? 0,
-              cajaMaster: producto.cajaMaster ?? 0,
-              presentacion: 'unidad',
-              unidadCompra: producto.unidadCompra || producto.unidad || 'Pieza',
-              unidadVenta: producto.unidadVenta || producto.unidad || 'Pieza',
-              factorConversion: producto.factorConversion ?? 1,
-              modoCaptura: 'venta',
-            });
-          } else {
-            const baseRow = ventaRowFromProducto(producto, det.cantidad, tipoClienteActivo, mayoreoGlobal, {
-              lineId: crypto.randomUUID(),
-              presentacion: 'unidad',
-            }, ventaConfig.promocionesAcumulables);
-            const promoIds = (det.promocionId || '').split('|').filter(Boolean);
-            const promoTipos = (det.promocionTipoDescuento || '').split('|').filter(Boolean);
-            const promoValores = (det.promocionValor || '0').split('|').filter(Boolean);
-            const promoCount = Math.max(promoIds.length, promoTipos.length, promoValores.length);
-            if (promoCount > 0 && (promoIds.length !== promoCount || promoTipos.length !== promoCount || promoValores.length !== promoCount)) {
-              console.warn(
-                `[cotizacion] promocionId(${promoIds.length})/tipoDescuento(${promoTipos.length})/valor(${promoValores.length}) ` +
-                `desalineados para detalle ${det.productoId}. Usando máximo común: ${promoCount}.`,
-              );
-            }
-            const promosPrevias = promoCount > 0
-              ? Array.from({ length: promoCount }, (_, i) => ({
-                  id: promoIds[i] || '',
-                  nombre: det.promocionNombre || '',
-                  tipoDescuento: promoTipos[i] || '',
-                  valor: Number(promoValores[i] || 0),
-                  permitePerdida: false,
-                }))
-              : baseRow.promocionesAplicadas;
-            rowsToLoad.push({
-              ...baseRow,
-              descripcion: det.productoDescripcion || baseRow.descripcion,
-              marca: det.productoMarca || baseRow.marca,
-              unidad: det.productoUnidad || baseRow.unidad,
-              precioVenta: String(Number(det.precioUnitario || 0)),
-              precioOriginal: Number(det.precioOriginal || det.precioUnitario || baseRow.precioOriginal || 0),
-              tipoPrecioVendido: det.tipoPrecio || baseRow.tipoPrecioVendido,
-              origenPrecioBase: inferOrigenPrecioBase(det.tipoPrecio || baseRow.tipoPrecioVendido),
-              nombrePromo: det.promocionNombre || baseRow.nombrePromo,
-              promocionId: det.promocionId || baseRow.promocionId,
-              promocionesAplicadas: promosPrevias,
-            });
+          const baseRow = ventaRowFromProducto(producto, det.cantidad, tipoClienteActivo, mayoreoGlobal, {
+            lineId: crypto.randomUUID(),
+            presentacion: 'unidad',
+          }, ventaConfig.promocionesAcumulables);
+          const promoIds = (det.promocionId || '').split('|').filter(Boolean);
+          const promoTipos = (det.promocionTipoDescuento || '').split('|').filter(Boolean);
+          const promoValores = (det.promocionValor || '0').split('|').filter(Boolean);
+          const promoCount = Math.max(promoIds.length, promoTipos.length, promoValores.length);
+          if (promoCount > 0 && (promoIds.length !== promoCount || promoTipos.length !== promoCount || promoValores.length !== promoCount)) {
+            console.warn(
+              `[cotizacion] promocionId(${promoIds.length})/tipoDescuento(${promoTipos.length})/valor(${promoValores.length}) ` +
+              `desalineados para detalle ${det.productoId}. Usando máximo común: ${promoCount}.`,
+            );
           }
+          const promosPrevias = promoCount > 0
+            ? Array.from({ length: promoCount }, (_, i) => ({
+                id: promoIds[i] || '',
+                nombre: det.promocionNombre || '',
+                tipoDescuento: promoTipos[i] || '',
+                valor: Number(promoValores[i] || 0),
+                permitePerdida: false,
+              }))
+            : baseRow.promocionesAplicadas;
+          rowsToLoad.push({
+            ...baseRow,
+            descripcion: det.productoDescripcion || baseRow.descripcion,
+            marca: det.productoMarca || baseRow.marca,
+            unidad: det.productoUnidad || baseRow.unidad,
+            precioVenta: String(Number(det.precioUnitario || 0)),
+            precioOriginal: Number(det.precioOriginal || det.precioUnitario || baseRow.precioOriginal || 0),
+            tipoPrecioVendido: det.tipoPrecio || baseRow.tipoPrecioVendido,
+            origenPrecioBase: inferOrigenPrecioBase(det.tipoPrecio || baseRow.tipoPrecioVendido),
+            nombrePromo: det.promocionNombre || baseRow.nombrePromo,
+            promocionId: det.promocionId || baseRow.promocionId,
+            promocionesAplicadas: promosPrevias,
+            precioYaResuelto: true,
+          });
         } catch {
           showToast(`Producto ${det.productoDescripcion || det.productoId} no encontrado en esta sucursal.`, 'warning');
         }
@@ -1037,8 +1057,35 @@ export function NuevaVenta() {
       setLoading(false);
       showToast('Cotización precargada. Confirma método de pago y cobra.', 'info');
     };
-    void cargar();
+void cargar();
   }, [carrito.length, location.state, sucursalId]);
+
+  useEffect(() => {
+    if (!openVentaRapida) return;
+    let isMounted = true;
+    setVentaRapidaUnidad(null);
+    invoke<UnidadMedida[]>('get_unidades')
+      .then((unidades) => {
+        if (!isMounted) return;
+        setUnidadesVentaRapida(unidades);
+        const pieza =
+          unidades.find((u) => u.id === 'UNIDAD-VENTA-DIVERSA') ??
+          unidades.find(
+            (u) => u.nombre.trim().toLowerCase() === 'pieza' ||
+              u.claveSat.trim().toUpperCase() === 'H87',
+          ) ??
+          unidades[0] ??
+          null;
+        setVentaRapidaUnidad(pieza);
+      })
+      .catch((error) => {
+        console.error('Error al cargar unidades para artículo diverso:', error);
+        setUnidadesVentaRapida([]);
+      });
+    return () => {
+      isMounted = false;
+    };
+  }, [openVentaRapida]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -1058,10 +1105,12 @@ export function NuevaVenta() {
         setMayoreoGlobal(config.mayoreoGlobal || 0);
         setVentaConfig({
           mayoreoGlobal: Number(config.mayoreoGlobal || 0),
+          ivaPorcentaje: Math.min(30, Math.max(0, Number((config as VentaConfigGeneral).ivaPorcentaje ?? 16))),
           articuloDiversoTopeLinea: Number(config.articuloDiversoTopeLinea || 0),
           articuloDiversoTopeVenta: Number(config.articuloDiversoTopeVenta || 0),
           promocionesAcumulables: Boolean(config.promocionesAcumulables),
           permitirPrecioManualTodos: config.permitirPrecioManualTodos !== false,
+          permitirVentaBajoCostoGeneral: Boolean(config.permitirVentaBajoCostoGeneral),
         });
       })
       .catch(() => {});
@@ -1263,7 +1312,7 @@ export function NuevaVenta() {
   const cotizacionDetallesPreview = useMemo<CotizacionVentaPreview[]>(() =>
     carrito.map((row) => {
       const cantidad = calcularCantidadBase(Number(row.cantidad || 0), row.presentacion, row.cajaInner, row.cajaMaster);
-      const resolved = resolvePrecioCotizacionRow(row, cotizacionTipoPrecio, ventaConfig.promocionesAcumulables);
+      const resolved = resolvePrecioCotizacionRow(row, cotizacionTipoPrecio, ventaConfig.promocionesAcumulables, ventaConfig.permitirVentaBajoCostoGeneral);
       const precioUnitario = Number(resolved.precioVenta || 0);
       const precioOriginal = Number(resolved.precioOriginal ?? precioUnitario);
       const descuentoUnitario = Math.max(0, precioOriginal - precioUnitario);
@@ -1281,12 +1330,12 @@ export function NuevaVenta() {
         tipoPrecio: resolved.tipoPrecioVendido,
       };
     }),
-  [carrito, cotizacionTipoPrecio]);
+  [carrito, cotizacionTipoPrecio, ventaConfig.permitirVentaBajoCostoGeneral]);
 
   const apartadoDetallesPreview = useMemo<ApartadoPreview[]>(() =>
     carrito.map((row) => {
       const cantidad = calcularCantidadBase(Number(row.cantidad || 0), row.presentacion, row.cajaInner, row.cajaMaster);
-      const resolved = resolvePrecioCotizacionRow(row, apartarTipoPrecio, ventaConfig.promocionesAcumulables);
+      const resolved = resolvePrecioCotizacionRow(row, apartarTipoPrecio, ventaConfig.promocionesAcumulables, ventaConfig.permitirVentaBajoCostoGeneral);
       const precioUnitario = Number(resolved.precioVenta || 0);
       const precioOriginal = Number(resolved.precioOriginal ?? precioUnitario);
       const descuentoUnitario = Math.max(0, precioOriginal - precioUnitario);
@@ -1304,7 +1353,7 @@ export function NuevaVenta() {
         tipoPrecio: resolved.tipoPrecioVendido,
       };
     }),
-  [apartarTipoPrecio, carrito]);
+  [apartarTipoPrecio, carrito, ventaConfig.permitirVentaBajoCostoGeneral]);
 
   const totalCotizacion = useMemo(() =>
     fromCents(cotizacionDetallesPreview.reduce((acc, item) => acc + toCents(item.importe), 0)),
@@ -1337,7 +1386,7 @@ export function NuevaVenta() {
         if (row.origenPrecioBase === 'MANUAL') return row;
         const cantidad = Number(row.cantidad || 0);
         if (!Number.isFinite(cantidad) || cantidad <= 0) return row;
-        const resolved = resolvePrecioVentaRow(row, cantidad, tipoClienteActivo, mayoreoGlobal, ventaConfig.promocionesAcumulables);
+        const resolved = resolvePrecioVentaRow(row, cantidad, tipoClienteActivo, mayoreoGlobal, ventaConfig.promocionesAcumulables, ventaConfig.permitirVentaBajoCostoGeneral);
         return {
           ...row,
           precioVenta: String(resolved.precioVenta),
@@ -1347,7 +1396,7 @@ export function NuevaVenta() {
         };
       }),
     );
-  }, [mayoreoGlobal, tipoClienteActivo, ventaConfig.promocionesAcumulables]);
+  }, [mayoreoGlobal, tipoClienteActivo, ventaConfig.promocionesAcumulables, ventaConfig.permitirVentaBajoCostoGeneral]);
 
   const subtotalSinDescuento = useMemo(
     () =>
@@ -1484,10 +1533,12 @@ export function NuevaVenta() {
     cantidadAgregada: number,
     options?: Partial<Pick<VentaRow, 'modoCaptura'>>,
   ) => {
+    let lineaAfectadaId: string | null = null;
     setCarrito((prev) => {
       const idx = prev.findIndex((item) => item.productoId === producto.id);
       if (idx >= 0) {
         setSelectedRowIndex(idx);
+        lineaAfectadaId = prev[idx].lineId;
         return prev.map((item, index) => {
           if (index !== idx) return item;
           const cantidad = Number(item.cantidad || 0) + cantidadAgregada;
@@ -1509,17 +1560,27 @@ export function NuevaVenta() {
               modoCaptura: options?.modoCaptura ?? item.modoCaptura,
             },
             ventaConfig.promocionesAcumulables,
+            ventaConfig.permitirVentaBajoCostoGeneral,
           );
         });
       }
       setSelectedRowIndex(prev.length);
+      const nuevaLineId = crypto.randomUUID();
+      lineaAfectadaId = nuevaLineId;
       return [
         ...prev,
         ventaRowFromProducto(producto, cantidadAgregada, tipoClienteActivo, mayoreoGlobal, {
+          lineId: nuevaLineId,
           modoCaptura: options?.modoCaptura ?? 'venta',
-        }, ventaConfig.promocionesAcumulables),
+        }, ventaConfig.promocionesAcumulables, ventaConfig.permitirVentaBajoCostoGeneral),
       ];
     });
+    if (lineaAfectadaId) {
+      setLineaRecienAgregada(lineaAfectadaId);
+      window.setTimeout(() => {
+        setLineaRecienAgregada((current) => (current === lineaAfectadaId ? null : current));
+      }, 500);
+    }
   };
 
   const closeCapturaGranel = () => {
@@ -1621,6 +1682,7 @@ export function NuevaVenta() {
         if (row.productoId === 'VENTA-DIVERSA') return row;
         const producto = index.get(row.productoId);
         if (!producto) return row;
+        if (row.precioYaResuelto) return row;
         if (row.origenPrecioBase === 'MANUAL') {
           return row;
         }
@@ -1629,7 +1691,7 @@ export function NuevaVenta() {
             lineId: row.lineId,
             presentacion: row.presentacion,
             modoCaptura: row.modoCaptura,
-          }, ventaConfig.promocionesAcumulables);
+          }, ventaConfig.promocionesAcumulables, ventaConfig.permitirVentaBajoCostoGeneral);
           const tier = row.tipoPrecioSeleccionado;
           let price = 0;
           switch (tier) {
@@ -1640,7 +1702,7 @@ export function NuevaVenta() {
           }
           const resolved = aplicarPromoPreview(baseRow, price, tier,
             tier === 'MOSTRADOR' ? 'MOSTRADOR' : 'CLIENTE',
-            ventaConfig.promocionesAcumulables);
+            ventaConfig.promocionesAcumulables, ventaConfig.permitirVentaBajoCostoGeneral);
           return {
             ...baseRow,
             precioVenta: String(resolved.precioVenta || 0),
@@ -1656,7 +1718,7 @@ export function NuevaVenta() {
           lineId: row.lineId,
           presentacion: row.presentacion,
           modoCaptura: row.modoCaptura,
-        }, ventaConfig.promocionesAcumulables);
+        }, ventaConfig.promocionesAcumulables, ventaConfig.permitirVentaBajoCostoGeneral);
       }),
     );
   };
@@ -1700,7 +1762,7 @@ export function NuevaVenta() {
         'sugerir_alternativos',
         { sucursalId, productoId: producto.id, categoriaId: producto.categoriaId, limite: 6 },
       ).then((sugerencias) => {
-        setProductoAgotado({ id: producto.id, descripcion: producto.descripcion, codigoProveedor: producto.codigoProveedor || producto.id });
+        setProductoAgotado(producto);
         setAlternativas(sugerencias);
         setOpenStockAgotado(true);
       }).catch((error) => {
@@ -1739,6 +1801,19 @@ export function NuevaVenta() {
     } as unknown as ProductoInventario;
     addProducto(producto);
   };
+
+  const handleRegistrarStockAgotado = useCallback(() => {
+    if (!productoAgotado) return;
+    setOpenStockAgotado(false);
+    setProductoGlobalRegistro(productoAgotado);
+    setScannedCodeRegistro(
+      productoAgotado.codigoBarras ||
+      productoAgotado.codigoProveedor ||
+      productoAgotado.claveProducto ||
+      productoAgotado.id,
+    );
+    setOpenRegistroRapido(true);
+  }, [productoAgotado]);
 
   const handleProductoCreado = useCallback(
     (producto: ProductoInventario) => {
@@ -1911,7 +1986,7 @@ export function NuevaVenta() {
         const updated = { ...row, [field]: normalizedValue };
         const cantidad = Number(cantidadInterna || 0);
         if (!Number.isFinite(cantidad) || cantidad <= 0) return updated;
-        const resolved = resolvePrecioVentaRow(updated, cantidad, tipoClienteActivo, mayoreoGlobal, ventaConfig.promocionesAcumulables);
+        const resolved = resolvePrecioVentaRow(updated, cantidad, tipoClienteActivo, mayoreoGlobal, ventaConfig.promocionesAcumulables, ventaConfig.permitirVentaBajoCostoGeneral);
         return {
           ...updated,
           cantidad: String(cantidad),
@@ -1961,7 +2036,7 @@ export function NuevaVenta() {
         }
         const resolved = aplicarPromoPreview(row, price, tier,
           tier === 'MOSTRADOR' ? 'MOSTRADOR' : 'CLIENTE',
-          ventaConfig.promocionesAcumulables);
+          ventaConfig.promocionesAcumulables, ventaConfig.permitirVentaBajoCostoGeneral);
         return {
           ...row,
           precioVenta: String(resolved.precioVenta || 0),
@@ -1970,6 +2045,7 @@ export function NuevaVenta() {
           tipoPrecioVendido: resolved.tipoPrecioVendido,
           origenPrecioBase: resolved.origenPrecioBase,
           promoDescartada: resolved.promoDescartada ?? [],
+          precioYaResuelto: undefined,
         };
       }),
     );
@@ -1987,6 +2063,10 @@ export function NuevaVenta() {
     setClienteRapidoNombre('');
     setClienteRapidoTelefono('');
     setClienteRapidoDomicilio('');
+    setClienteRapidoNombres('');
+    setClienteRapidoApellidoPaterno('');
+    setClienteRapidoApellidoMaterno('');
+    setClienteRapidoActivo(false);
     setClienteCotizacionBusqueda('');
     setClienteCotizacionSeleccionado(null);
     setClientesCotizacion([]);
@@ -2026,8 +2106,8 @@ export function NuevaVenta() {
             marcaId: producto.marcaId,
             categoria: producto.categoria,
             categoriaId: producto.categoriaId,
-            unidad: producto.unidad || 'Pieza',
-            unidadId: producto.unidadId,
+unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
+            unidadId: ventaRapidaUnidad?.id || producto.unidadId,
             cantidad: String(cantidad),
             precioVenta: String(precioNormalizado),
             precioOriginal: precioNormalizado,
@@ -2036,8 +2116,8 @@ export function NuevaVenta() {
             cajaInner: 0,
             cajaMaster: 0,
             presentacion: 'unidad' as Presentacion,
-            unidadCompra: producto.unidadCompra || producto.unidad || 'Pieza',
-            unidadVenta: producto.unidadVenta || producto.unidad || 'Pieza',
+            unidadCompra: ventaRapidaUnidad?.nombre || producto.unidadCompra || producto.unidad || 'Pieza',
+            unidadVenta: ventaRapidaUnidad?.nombre || producto.unidadVenta || producto.unidad || 'Pieza',
             factorConversion: producto.factorConversion ?? 1,
             modoCaptura: 'venta',
           },
@@ -2046,6 +2126,7 @@ export function NuevaVenta() {
       setVentaRapidaDescripcion('');
       setVentaRapidaCantidad('1');
       setVentaRapidaPrecio('');
+      setVentaRapidaUnidad(null);
       setOpenVentaRapida(false);
       showToast('Artículo diverso agregado.', 'success');
     } catch (error) {
@@ -2090,7 +2171,7 @@ export function NuevaVenta() {
     setClienteCotizacionSeleccionado(selectedCliente);
     setClienteCotizacionBusqueda(selectedCliente?.nombre ?? '');
     setClientesCotizacion(selectedCliente ? [selectedCliente] : []);
-    setCotizacionNombreReferencia(clienteRapidoNombre);
+    setCotizacionNombreReferencia(clienteRapidoNombreCompleto);
     setCotizacionTelefonoReferencia(clienteRapidoTelefono);
     setCotizacionVigencia('15');
     setCotizacionObservaciones('');
@@ -2108,7 +2189,7 @@ export function NuevaVenta() {
     focusSearch();
   };
 
-  const handleGuardarEnEspera = () => {
+  const handleGuardarEnEspera = async () => {
     if (carrito.length === 0) {
       showToast('No hay productos para poner en espera.', 'warning');
       return;
@@ -2118,18 +2199,28 @@ export function NuevaVenta() {
       return;
     }
 
-    const ticket: TicketEnEspera = {
-      id: Date.now(),
-      referencia: referenciaEspera.trim(),
-      productos: carrito,
-      total,
-    };
+    try {
+      const id = await invoke<number>('guardar_ticket_espera', {
+        referencia: referenciaEspera.trim(),
+        productos: carrito,
+        total,
+      });
+      const ticket: TicketEnEspera = {
+        id,
+        referencia: referenciaEspera.trim(),
+        productos: carrito,
+        total,
+        creadoEn: new Date().toISOString(),
+      };
 
-    setTicketsEnEspera((prev) => [ticket, ...prev]);
-    clearVenta();
-    setOpenEspera(false);
-    setReferenciaEspera('');
-    showToast('Ticket puesto en espera.', 'success');
+      setTicketsEnEspera((prev) => [ticket, ...prev]);
+      clearVenta();
+      setOpenEspera(false);
+      setReferenciaEspera('');
+      showToast('Ticket puesto en espera.', 'success');
+    } catch (error) {
+      showToast(`Error al guardar el ticket en espera: ${error}`, 'error');
+    }
   };
 
   const imprimirTicketVenta = async (venta: RegistrarVentaPayload) => {
@@ -2163,6 +2254,7 @@ export function NuevaVenta() {
         telefono: sucursal?.telefono,
         metodoPago,
         estado: 'COMPLETADA',
+        cliente: clienteSeleccionado?.nombre ?? (clienteRapidoNombreCompleto || undefined),
         productos: carrito.map((row) => {
           const cantidad = calcularCantidadBase(Number(row.cantidad || 0), row.presentacion, row.cajaInner, row.cajaMaster);
           const precio = Number(row.precioVenta || 0);
@@ -2186,16 +2278,49 @@ export function NuevaVenta() {
         cambio: metodoPago === 'EFECTIVO' ? fromCents(toCents(Math.max(cambio, 0))) : undefined,
         mensaje: 'Gracias por su compra',
         mostrarSubtotalIva: config.mostrarSubtotalIva ?? true,
+        ivaPorcentaje: ventaConfig.ivaPorcentaje,
       },
     });
     return printerName;
   };
 
-  const handleRecuperarTicket = (ticket: TicketEnEspera) => {
-    setCarrito(ticket.productos);
-    setTicketsEnEspera((prev) => prev.filter((item) => item.id !== ticket.id));
-    setOpenRecuperar(false);
-    showToast('Ticket recuperado correctamente.', 'success');
+  const handleRecuperarTicket = async (ticket: TicketEnEspera) => {
+    setEsperaMenuAnchor(null);
+    if (carrito.length > 0) {
+      const confirmed = await confirmAction({
+        title: 'Reemplazar carrito actual',
+        message: `Tu carrito tiene ${carrito.length} producto(s). Al recuperar "${ticket.referencia}" se reemplazará el carrito actual.`,
+        confirmText: 'Reemplazar carrito',
+        confirmColor: 'warning',
+      });
+      if (!confirmed) return;
+    }
+    try {
+      await invoke('eliminar_ticket_espera', { id: ticket.id });
+      setCarrito(ticket.productos);
+      setTicketsEnEspera((prev) => prev.filter((item) => item.id !== ticket.id));
+      showToast('Ticket recuperado correctamente.', 'success');
+    } catch (error) {
+      showToast(`Error al recuperar el ticket: ${error}`, 'error');
+    }
+  };
+
+  const handleDescartarTicket = async (ticket: TicketEnEspera) => {
+    const confirmed = await confirmAction({
+      title: 'Descartar ticket en espera',
+      message: `¿Descartar el ticket "${ticket.referencia}" por ${formatMoney(ticket.total)}? Esta acción no se puede deshacer.`,
+      confirmText: 'Descartar',
+      confirmColor: 'error',
+    });
+    if (!confirmed) return;
+    try {
+      await invoke('eliminar_ticket_espera', { id: ticket.id });
+      setTicketsEnEspera((prev) => prev.filter((item) => item.id !== ticket.id));
+      if (ticketsEnEspera.length === 1) setEsperaMenuAnchor(null);
+      showToast('Ticket descartado.', 'success');
+    } catch (error) {
+      showToast(`Error al descartar el ticket: ${error}`, 'error');
+    }
   };
 
   const cerrarCotizacion = () => {
@@ -2250,12 +2375,14 @@ export function NuevaVenta() {
         telefono: sucursal?.telefono,
         metodoPago: 'APARTADO',
         estado: estadoApartado,
+        cliente: apartarClienteSeleccionado?.nombre ?? (apartarNombreReferencia.trim() || undefined),
         productos: detallesPreview.map((row) => {
           const cantidad = row.cantidad;
           const precio = Number(row.precioUnitario || 0);
           return {
             descripcion: row.descripcion,
             marca: row.marca,
+            unidad: row.unidad || 'Pieza',
             cantidad,
             precioUnitario: precio,
             importe: fromCents(toCents(cantidad * precio)),
@@ -2269,6 +2396,7 @@ export function NuevaVenta() {
         fechaVencimiento: apartarVencimiento || undefined,
         mensaje: 'Gracias por su apartado',
         mostrarSubtotalIva: config.mostrarSubtotalIva ?? true,
+        ivaPorcentaje: ventaConfig.ivaPorcentaje,
       },
     });
     return printerName;
@@ -2306,9 +2434,11 @@ export function NuevaVenta() {
         telefono: sucursal?.telefono,
         metodoPago: 'COTIZACION',
         estado: 'PENDIENTE',
+        cliente: clienteCotizacionSeleccionado?.nombre ?? (cotizacionNombreReferencia.trim() || undefined),
         productos: detalles.map((item) => ({
           descripcion: item.descripcion,
           marca: item.marca || undefined,
+          unidad: item.unidad || 'Pieza',
           cantidad: item.cantidad,
           precioUnitario: item.precioUnitario,
           importe: item.importe,
@@ -2318,6 +2448,7 @@ export function NuevaVenta() {
         total: totalCotizacion,
         mensaje: 'Gracias por su preferencia',
         mostrarSubtotalIva: config.mostrarSubtotalIva ?? true,
+        ivaPorcentaje: ventaConfig.ivaPorcentaje,
       },
     });
     return printerName;
@@ -2347,12 +2478,13 @@ export function NuevaVenta() {
           observaciones: cotizacionObservaciones.trim() || undefined,
           nombreReferencia: cotizacionNombreReferencia.trim() || undefined,
           telefonoReferencia: cotizacionTelefonoReferencia.trim() || undefined,
-          detalles: cotizacionDetallesPreview.map((item) => ({
+          detalles: cotizacionDetallesPreview.map((item, idx) => ({
             productoId: item.productoId,
             productoDescripcion: item.descripcion,
             cantidad: item.cantidad,
             precioUnitario: item.precioUnitario,
             tipoPrecio: item.tipoPrecio || cotizacionTipoPrecio,
+            origenPrecioBase: carrito[idx]?.precioYaResuelto ? 'PRECARGADO' : (carrito[idx]?.origenPrecioBase || 'MOSTRADOR'),
           })),
         },
       });
@@ -2423,10 +2555,11 @@ export function NuevaVenta() {
           detalles: apartadoDetallesPreview.map((row, idx) => ({
             id: crypto.randomUUID(),
             productoId: row.productoId,
+            productoDescripcion: row.descripcion,
             cantidad: row.cantidad,
             precioVentaPactado: row.precioUnitario,
             tipoPrecioVendido: row.tipoPrecio,
-            origenPrecioBase: carrito[idx]?.origenPrecioBase || 'MOSTRADOR',
+            origenPrecioBase: carrito[idx]?.precioYaResuelto ? 'PRECARGADO' : (carrito[idx]?.origenPrecioBase || 'MOSTRADOR'),
           })),
         },
       });
@@ -2496,10 +2629,6 @@ export function NuevaVenta() {
       setOpenAutorizacionDiverso(true);
       return;
     }
-    if (!confirmacionForzada && !recordarConfirmacionVenta) {
-      setOpenConfirmarVenta(true);
-      return;
-    }
 
     confirmarCobroLockRef.current = true;
     setLoading(true);
@@ -2513,7 +2642,7 @@ export function NuevaVenta() {
         clienteId: clienteId || undefined,
         efectivoRecibido: metodoPago === 'EFECTIVO' ? fromCents(toCents(Number(efectivoRecibido || 0))) : undefined,
         cambioEntregado: metodoPago === 'EFECTIVO' ? fromCents(toCents(Math.max(cambio, 0))) : undefined,
-        clienteRapidoNombre: clienteRapidoNombre.trim() || undefined,
+        clienteRapidoNombre: clienteRapidoNombreCompleto || clienteRapidoNombre.trim() || undefined,
         clienteRapidoTelefono: clienteRapidoTelefono.trim() || undefined,
         clienteRapidoDomicilio: clienteRapidoDomicilio.trim() || undefined,
         diverseAuthorizedUserId: requiereAutorizacionDiverso ? autorizadorDiversoSeleccionado?.id?.trim() || undefined : undefined,
@@ -2529,16 +2658,23 @@ export function NuevaVenta() {
           precioOriginal: getPrecioOriginal(row),
           descuentoAplicado: getDescuentoUnitario(row),
           origenPrecioBase: row.origenPrecioBase,
+          unidad: row.tipoPrecioVendido === 'DIVERSO' ? row.unidad : undefined,
         })),
       };
 
       await invoke('registrar_venta', { venta: payload });
       if (cotizacionPrecargadaIdRef.current) {
-        invoke('vincular_cotizacion_con_venta', {
-          cotizacionId: cotizacionPrecargadaIdRef.current,
-          ventaId: payload.id,
-        }).catch((error) => { console.error('Error vinculando cotización:', error); });
+        const cotizacionId = cotizacionPrecargadaIdRef.current;
         cotizacionPrecargadaIdRef.current = null;
+        try {
+          const vinculo = await invoke<VincularCotizacionResult>('vincular_cotizacion_con_venta', {
+            cotizacionId,
+            ventaId: payload.id,
+          });
+          if (!vinculo.vinculada) showToast(vinculo.mensaje, 'warning');
+        } catch (error) {
+          console.error('Error vinculando cotización:', error);
+        }
       }
       try {
         const printerName = await imprimirTicketVenta(payload);
@@ -2547,7 +2683,6 @@ export function NuevaVenta() {
         showToast(`Venta registrada, pero la impresora de tickets no está disponible. ${String(printError)}`, 'error');
       }
       setOpenCobrar(false);
-      setOpenConfirmarVenta(false);
       setOpenAutorizacionDiverso(false);
       setAutorizadorDiversoBusqueda('');
       setAutorizadorDiversoSeleccionado(null);
@@ -2648,20 +2783,10 @@ export function NuevaVenta() {
   });
   useDialogHotkeys({
     open: openCobrar,
-    disabled: cobroBloqueado || openConfirmarVenta || openAutorizacionDiverso,
+    disabled: cobroBloqueado || openAutorizacionDiverso,
     cancelDisabled: loading,
     onConfirm: () => void confirmarCobro(),
     onCancel: () => setOpenCobrar(false),
-  });
-  useDialogHotkeys({
-    open: openConfirmarVenta,
-    disabled: loading,
-    cancelDisabled: loading,
-    onConfirm: () => {
-      setOpenConfirmarVenta(false);
-      void confirmarCobro(true);
-    },
-    onCancel: () => setOpenConfirmarVenta(false),
   });
 
   useEffect(() => {
@@ -2748,8 +2873,8 @@ export function NuevaVenta() {
       if (key === 'F2') {
         event.preventDefault();
         setOpenCobrar(false);
-        setOpenEspera(false);
-        setOpenRecuperar(false);
+setOpenEspera(false);
+        setEsperaMenuAnchor(null);
         setOpenVentaRapida(false);
         setOpenConsultaPrecio(false);
         setOpenCotizacion(false);
@@ -2789,7 +2914,7 @@ export function NuevaVenta() {
 
       if (key === 'F7') {
         event.preventDefault();
-        setOpenRecuperar(true);
+        if (ticketsEnEspera.length > 0 && esperaButtonRef.current) setEsperaMenuAnchor(esperaButtonRef.current);
         return;
       }
 
@@ -2802,11 +2927,6 @@ export function NuevaVenta() {
       if (key === 'F10') {
         event.preventDefault();
         if (loading) return;
-        if (openConfirmarVenta) {
-          setOpenConfirmarVenta(false);
-          void confirmarCobro(true);
-          return;
-        }
         if (openCobrar) {
           void confirmarCobro();
           return;
@@ -2835,19 +2955,15 @@ export function NuevaVenta() {
           <Typography variant="h5" sx={{ fontWeight: 700 }}>
             Punto de Venta
           </Typography>
-          <Stack direction="row" spacing={1.5} useFlexGap sx={{ mt: 1, flexWrap: 'wrap' }}>
-            {canUseVentaRapida && <ShortcutHint keys="F1" label="Artículo diverso" />}
-            <ShortcutHint keys="F2" label="Buscar" />
-            <ShortcutHint keys="F3" label="Precios" />
-            <ShortcutHint keys="F4" label="Cobrar" />
-            <ShortcutHint keys="F6" label="Espera" />
-            <ShortcutHint keys="F7" label="Recuperar" />
-            <ShortcutHint keys="F8" label="Nueva venta" />
-            <ShortcutHint keys="F10" label="Confirmar" />
-            <ShortcutHint keys="F12" label="Cobro rápido" />
-          </Stack>
         </Box>
-        <ModuleHelpButton moduleId="ventas" />
+        <Stack direction="row" spacing={0.5} sx={{ alignItems: 'center' }}>
+          <Tooltip title="Atajos de teclado">
+            <IconButton onClick={() => setOpenAtajos(true)} size="small">
+              <KeyboardIcon fontSize="small" />
+            </IconButton>
+          </Tooltip>
+          <ModuleHelpButton moduleId="ventas" />
+        </Stack>
       </Box>
 
       <Paper elevation={1} sx={{ p: 2, borderRadius: 2, mb: 2, flexShrink: 0 }}>
@@ -2896,9 +3012,17 @@ export function NuevaVenta() {
             open={busqueda.trim().length >= 3 && !resolviendoBusqueda && busquedaSearched}
             slotProps={{ listbox: { style: { maxHeight: 360 } } }}
             noOptionsText={
-              busqueda.trim().length < 3
-                ? 'Escribe al menos 3 caracteres para buscar coincidencias'
-                : 'No se encontraron productos'
+              busqueda.trim().length < 3 ? (
+                'Escribe al menos 3 caracteres para buscar coincidencias'
+              ) : (
+                <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 0.5, py: 1 }}>
+                  <SearchOffIcon sx={{ fontSize: 28, opacity: 0.35 }} />
+                  <Typography variant="body2" sx={{ fontWeight: 600 }}>No se encontraron productos</Typography>
+                  <Typography variant="caption" color="text.secondary">
+                    Verifica el código o usa "Artículo diverso" si no está en catálogo.
+                  </Typography>
+                </Box>
+              )
             }
             inputValue={busqueda}
             onInputChange={(_, value, reason) => {
@@ -3042,7 +3166,11 @@ export function NuevaVenta() {
                   hover
                   selected={selectedRowIndex === index}
                   onClick={() => setSelectedRowIndex(index)}
-                  sx={{ '& > td': { verticalAlign: 'middle' } }}
+                  sx={{
+                    '& > td': { verticalAlign: 'middle' },
+                    transition: 'background-color 400ms ease-out',
+                    bgcolor: lineaRecienAgregada === row.lineId ? 'success.light' : 'transparent',
+                  }}
                 >
                   <RowNumberCell index={pageIndex} />
                   <TableCell sx={{ p: 1 }}>
@@ -3377,32 +3505,42 @@ export function NuevaVenta() {
               </Typography>
             )}
           </Box>
-          <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1, alignItems: { xs: 'stretch', md: 'flex-end' }, flex: 1, minWidth: { xs: '100%', md: 0 } }}>
-            <Box sx={{ display: 'flex', gap: isSmallScreen ? 0.75 : 1, flexWrap: 'wrap', justifyContent: { xs: 'stretch', md: 'flex-end' } }}>
+          <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1.25, alignItems: { xs: 'stretch', md: 'flex-end' }, flex: 1, minWidth: { xs: '100%', md: 0 } }}>
+            <Box
+              sx={{
+                display: 'flex',
+                gap: isSmallScreen ? 0.5 : 0.75,
+                flexWrap: 'wrap',
+                justifyContent: { xs: 'stretch', md: 'flex-end' },
+                p: 0.75,
+                borderRadius: 2,
+                bgcolor: 'action.hover',
+              }}
+            >
               {!isSmallScreen && canUseVentaRapida && (
                 <Tooltip title="Artículo diverso (F1)" disableHoverListener={!compactFooterActions}>
                   <Button
                     variant="outlined"
-                    size="medium"
-                    startIcon={compactFooterActions ? undefined : <AddCircleOutlineIcon />}
+                    size="small"
+                    startIcon={compactFooterActions ? undefined : <AddCircleOutlineIcon fontSize="small" />}
                     onClick={() => setOpenVentaRapida(true)}
                     sx={{
-                      minHeight: 46,
-                      minWidth: compactFooterActions ? 52 : 162,
-                      px: compactFooterActions ? 0 : 1.8,
-                      borderRadius: 2,
-                      fontWeight: 700,
+                      minHeight: 36,
+                      minWidth: compactFooterActions ? 40 : 150,
+                      px: compactFooterActions ? 0 : 1.5,
+                      borderRadius: 1.5,
+                      fontWeight: 600,
                     }}
                   >
-                    {compactFooterActions ? <AddCircleOutlineIcon /> : <ButtonContentWithShortcut shortcut="F1">Artículo diverso</ButtonContentWithShortcut>}
+                    {compactFooterActions ? <AddCircleOutlineIcon fontSize="small" /> : <ButtonContentWithShortcut shortcut="F1">Artículo diverso</ButtonContentWithShortcut>}
                   </Button>
                 </Tooltip>
               )}
               <Tooltip title="Consultar precio (F3)" disableHoverListener={!compactFooterActions}>
                 <Button
                   variant="outlined"
-                  size="medium"
-                  startIcon={compactFooterActions ? undefined : <InfoOutlinedIcon />}
+                  size="small"
+                  startIcon={compactFooterActions ? undefined : <InfoOutlinedIcon fontSize="small" />}
                   onClick={() => {
                     setOpenConsultaPrecio(true);
                     setConsultaPrecioBusqueda('');
@@ -3410,103 +3548,94 @@ export function NuevaVenta() {
                     setConsultaPrecioProducto(null);
                   }}
                   sx={{
-                    minHeight: 46,
-                    minWidth: compactFooterActions ? 52 : 158,
-                    px: compactFooterActions ? 0 : 1.8,
-                    borderRadius: 2,
-                    fontWeight: 700,
+                    minHeight: 36,
+                    minWidth: compactFooterActions ? 40 : 146,
+                    px: compactFooterActions ? 0 : 1.5,
+                    borderRadius: 1.5,
+                    fontWeight: 600,
                   }}
                 >
-                  {compactFooterActions ? <InfoOutlinedIcon /> : <ButtonContentWithShortcut shortcut="F3">Consultar precio</ButtonContentWithShortcut>}
+                  {compactFooterActions ? <InfoOutlinedIcon fontSize="small" /> : <ButtonContentWithShortcut shortcut="F3">Consultar precio</ButtonContentWithShortcut>}
                 </Button>
               </Tooltip>
               <Tooltip title="Poner en espera (F6)" disableHoverListener={!compactFooterActions}>
                 <span>
                   <Button
                     variant="outlined"
-                    size="medium"
-                    startIcon={compactFooterActions ? undefined : <PauseCircleOutlineIcon />}
+                    size="small"
+                    startIcon={compactFooterActions ? undefined : <PauseCircleOutlineIcon fontSize="small" />}
                     onClick={() => setOpenEspera(true)}
                     disabled={carrito.length === 0}
                     sx={{
-                      minHeight: 46,
-                      minWidth: compactFooterActions ? 52 : 168,
-                      px: compactFooterActions ? 0 : 1.8,
-                      borderRadius: 2,
-                      fontWeight: 700,
+                      minHeight: 36,
+                      minWidth: compactFooterActions ? 40 : 154,
+                      px: compactFooterActions ? 0 : 1.5,
+                      borderRadius: 1.5,
+                      fontWeight: 600,
                     }}
                   >
-                    {compactFooterActions ? <PauseCircleOutlineIcon /> : (isSmallScreen ? 'Espera' : <ButtonContentWithShortcut shortcut="F6">Poner en espera</ButtonContentWithShortcut>)}
+                    {compactFooterActions ? <PauseCircleOutlineIcon fontSize="small" /> : (isSmallScreen ? 'Espera' : <ButtonContentWithShortcut shortcut="F6">Poner en espera</ButtonContentWithShortcut>)}
+                  </Button>
+                </span>
+              </Tooltip>
+              <Tooltip title="Recuperar ticket en espera (F7)" disableHoverListener={!compactFooterActions}>
+                <span>
+                  <Button
+                    ref={esperaButtonRef}
+                    variant="outlined"
+                    size="small"
+                    onClick={() => setEsperaMenuAnchor(esperaButtonRef.current)}
+                    disabled={ticketsEnEspera.length === 0}
+                    sx={{
+                      minHeight: 36,
+                      minWidth: 40,
+                      px: 0,
+                      borderRadius: 1.5,
+                      fontWeight: 600,
+                    }}
+                  >
+                    <Badge color="primary" badgeContent={ticketsEnEspera.length} max={99}>
+                      <UndoIcon fontSize="small" />
+                    </Badge>
                   </Button>
                 </span>
               </Tooltip>
               {!isSmallScreen && (
-                <Tooltip title="Recuperar ticket en espera (F7)" disableHoverListener={!compactFooterActions}>
-                  <Button
-                    variant="outlined"
-                    size="medium"
-                    startIcon={compactFooterActions ? undefined : <UndoIcon />}
-                    onClick={() => setOpenRecuperar(true)}
-                    sx={{
-                      minHeight: 46,
-                      minWidth: compactFooterActions ? 52 : 152,
-                      px: compactFooterActions ? 0 : 1.8,
-                      borderRadius: 2,
-                      fontWeight: 700,
-                    }}
-                  >
-                    {compactFooterActions ? (
-                      <Badge color="primary" badgeContent={ticketsEnEspera.length} max={99}>
-                        <UndoIcon />
-                      </Badge>
-                    ) : (
-                      <Badge color="primary" badgeContent={ticketsEnEspera.length} max={99}>
-                        <Box component="span" sx={{ px: 1 }}>
-                          <ButtonContentWithShortcut shortcut="F7">Recuperar</ButtonContentWithShortcut>
-                        </Box>
-                      </Badge>
-                    )}
-                  </Button>
-                </Tooltip>
-              )}
-              {!isSmallScreen && (
                 <Tooltip title="Nueva venta (F8)" disableHoverListener={!compactFooterActions}>
                   <Button
                     variant="outlined"
-                    size="medium"
-                    startIcon={compactFooterActions ? undefined : <SearchIcon />}
+                    size="small"
+                    startIcon={compactFooterActions ? undefined : <SearchIcon fontSize="small" />}
                     onClick={handleNuevaVenta}
                     sx={{
-                      minHeight: 46,
-                      minWidth: compactFooterActions ? 52 : 150,
-                      px: compactFooterActions ? 0 : 1.8,
-                      borderRadius: 2,
-                      fontWeight: 700,
+                      minHeight: 36,
+                      minWidth: compactFooterActions ? 40 : 138,
+                      px: compactFooterActions ? 0 : 1.5,
+                      borderRadius: 1.5,
+                      fontWeight: 600,
                     }}
                   >
-                    {compactFooterActions ? <SearchIcon /> : <ButtonContentWithShortcut shortcut="F8">Nueva venta</ButtonContentWithShortcut>}
+                    {compactFooterActions ? <SearchIcon fontSize="small" /> : <ButtonContentWithShortcut shortcut="F8">Nueva venta</ButtonContentWithShortcut>}
                   </Button>
                 </Tooltip>
               )}
-            </Box>
-            <Box sx={{ display: 'flex', gap: isSmallScreen ? 0.75 : 1, flexWrap: 'wrap', justifyContent: { xs: 'stretch', md: 'flex-end' } }}>
               <Tooltip title="Cotizar" disableHoverListener={!compactFooterActions}>
                 <span>
                   <Button
                     variant="outlined"
-                    size="medium"
-                    startIcon={compactFooterActions ? undefined : <DescriptionOutlinedIcon />}
+                    size="small"
+                    startIcon={compactFooterActions ? undefined : <DescriptionOutlinedIcon fontSize="small" />}
                     onClick={prepararCotizacion}
                     disabled={loading || guardandoCotizacion || carrito.length === 0 || carritoInvalido}
                     sx={{
-                      minHeight: 46,
-                      minWidth: compactFooterActions ? 52 : 132,
-                      px: compactFooterActions ? 0 : 1.8,
-                      borderRadius: 2,
-                      fontWeight: 700,
+                      minHeight: 36,
+                      minWidth: compactFooterActions ? 40 : 120,
+                      px: compactFooterActions ? 0 : 1.5,
+                      borderRadius: 1.5,
+                      fontWeight: 600,
                     }}
                   >
-                    {compactFooterActions ? <DescriptionOutlinedIcon /> : 'Cotizar'}
+                    {compactFooterActions ? <DescriptionOutlinedIcon fontSize="small" /> : 'Cotizar'}
                   </Button>
                 </span>
               </Tooltip>
@@ -3514,40 +3643,45 @@ export function NuevaVenta() {
                 <span>
                   <Button
                     variant="outlined"
-                    size="medium"
-                    startIcon={compactFooterActions ? undefined : <BookmarkBorderIcon />}
+                    size="small"
+                    startIcon={compactFooterActions ? undefined : <BookmarkBorderIcon fontSize="small" />}
                     onClick={prepararApartar}
                     disabled={loading || carrito.length === 0 || carritoInvalido}
                     sx={{
-                      minHeight: 46,
-                      minWidth: compactFooterActions ? 52 : 132,
-                      px: compactFooterActions ? 0 : 1.8,
-                      borderRadius: 2,
-                      fontWeight: 700,
+                      minHeight: 36,
+                      minWidth: compactFooterActions ? 40 : 120,
+                      px: compactFooterActions ? 0 : 1.5,
+                      borderRadius: 1.5,
+                      fontWeight: 600,
                     }}
                   >
-                    {compactFooterActions ? <BookmarkBorderIcon /> : 'Apartar'}
+                    {compactFooterActions ? <BookmarkBorderIcon fontSize="small" /> : 'Apartar'}
                   </Button>
                 </span>
               </Tooltip>
+            </Box>
+            <Box sx={{ display: 'flex', justifyContent: { xs: 'stretch', md: 'flex-end' } }}>
               <Tooltip title={tieneAdvertenciaMinimo ? 'Hay productos con precio por debajo del mínimo. Corrige o elimina esas líneas para cobrar.' : 'Cobrar venta (F4)'} disableHoverListener={!compactFooterActions}>
-                <span>
+                <span style={{ width: isSmallScreen ? '100%' : undefined }}>
                   <Button
                     variant="contained"
-                    size="medium"
+                    size="large"
+                    fullWidth={isSmallScreen}
                     startIcon={compactFooterActions ? undefined : <PaymentsIcon />}
                     onClick={() => void prepararCobro()}
                     disabled={loading || checkingCaja || carrito.length === 0 || !cajaAbierta || carritoInvalido || tieneAdvertenciaMinimo}
                     sx={{
-                      minHeight: 48,
-                      minWidth: compactFooterActions ? 56 : 196,
-                      px: compactFooterActions ? 0 : 2.2,
+                      minHeight: 64,
+                      minWidth: compactFooterActions ? 76 : 240,
+                      px: compactFooterActions ? 0 : 3,
                       borderRadius: 2,
-                    fontWeight: 800,
-                  }}
-                >
-                  {compactFooterActions ? <PaymentsIcon /> : (isSmallScreen ? 'Cobrar' : <ButtonContentWithShortcut shortcut="F4">Cobrar venta</ButtonContentWithShortcut>)}
-                </Button>
+                      fontWeight: 900,
+                      fontSize: '1.05rem',
+                      boxShadow: 3,
+                    }}
+                  >
+                    {compactFooterActions ? <PaymentsIcon /> : (isSmallScreen ? 'Cobrar' : <ButtonContentWithShortcut shortcut="F4">Cobrar venta</ButtonContentWithShortcut>)}
+                  </Button>
                 </span>
               </Tooltip>
             </Box>
@@ -3568,6 +3702,12 @@ export function NuevaVenta() {
             placeholder="Ej: Cliente de las mangueras"
             inputRef={referenciaInputRef}
             autoFocus
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                if (!esperaDisabled) void handleGuardarEnEspera();
+              }
+            }}
           />
         </DialogContent>
         <DialogActions>
@@ -3578,28 +3718,52 @@ export function NuevaVenta() {
         </DialogActions>
       </Dialog>
 
-      <Dialog open={openRecuperar} onClose={loading ? undefined : () => setOpenRecuperar(false)} maxWidth="sm" fullWidth>
-        <DialogTitle>Tickets en espera</DialogTitle>
-        <DialogContent sx={{ gap: 2, pt: 1 }}>
-          {ticketsEnEspera.length === 0 ? (
-            <Typography color="text.secondary">No hay tickets en espera.</Typography>
-          ) : (
-            <List>
-              {ticketsEnEspera.map((ticket) => (
-                <ListItemButton key={ticket.id} onClick={() => handleRecuperarTicket(ticket)}>
-                  <ListItemText
-                    primary={ticket.referencia}
-                    secondary={`${new Date(ticket.id).toLocaleTimeString()} · Total: ${formatMoney(ticket.total)}`}
-                  />
-                </ListItemButton>
-              ))}
-            </List>
-          )}
-        </DialogContent>
-        <DialogActions sx={{ p: 2 }}>
-          <Button onClick={() => setOpenRecuperar(false)}>Cerrar</Button>
-        </DialogActions>
-      </Dialog>
+      <Menu
+        anchorEl={esperaMenuAnchor}
+        open={Boolean(esperaMenuAnchor)}
+        onClose={() => setEsperaMenuAnchor(null)}
+        disableAutoFocusItem
+        slotProps={{
+          paper: {
+            sx: { maxHeight: 320, overflow: 'auto', minWidth: 320, width: { xs: 'calc(100vw - 32px)', sm: 380 } },
+          },
+        }}
+      >
+        {ticketsEnEspera.length === 0 ? (
+          <MenuItem disabled sx={{ justifyContent: 'center', opacity: '1 !important' }}>
+            <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 0.5, py: 1 }}>
+              <HourglassEmptyIcon sx={{ fontSize: 32, opacity: 0.35 }} />
+              <Typography variant="body2" sx={{ fontWeight: 600 }}>No hay tickets en espera</Typography>
+              <Typography variant="caption" color="text.secondary" sx={{ textAlign: 'center' }}>
+                Usa "Poner en espera" para guardar un ticket y volver a él después.
+              </Typography>
+            </Box>
+          </MenuItem>
+        ) : (
+          ticketsEnEspera.map((ticket) => (
+            <MenuItem
+              key={ticket.id}
+              onClick={() => handleRecuperarTicket(ticket)}
+              sx={{ display: 'flex', alignItems: 'center', gap: 1.5, py: 1 }}
+            >
+              <Box sx={{ flex: 1, minWidth: 0 }}>
+                <Typography variant="body2" sx={{ fontWeight: 700 }} noWrap>{ticket.referencia}</Typography>
+                <Typography variant="caption" color="text.secondary">
+                  {new Date(ticket.creadoEn).toLocaleTimeString()} · {formatMoney(ticket.total)}
+                </Typography>
+              </Box>
+              <IconButton
+                size="small"
+                color="error"
+                aria-label={`Descartar ticket ${ticket.referencia}`}
+                onClick={(e) => { e.stopPropagation(); void handleDescartarTicket(ticket); }}
+              >
+                <DeleteIcon fontSize="small" />
+              </IconButton>
+            </MenuItem>
+          ))
+        )}
+      </Menu>
 
       <Dialog
         open={Boolean(productoGranel)}
@@ -3784,6 +3948,50 @@ export function NuevaVenta() {
         </DialogActions>
       </Dialog>
 
+      <Dialog open={openAtajos} onClose={() => setOpenAtajos(false)} maxWidth="xs" fullWidth>
+        <DialogTitle>Atajos de teclado</DialogTitle>
+        <DialogContent>
+          <Stack spacing={1.25} sx={{ py: 0.5 }}>
+            {[
+              { keys: 'F1', label: 'Artículo diverso' },
+              { keys: 'F2', label: 'Enfocar buscador de productos' },
+              { keys: 'F3', label: 'Consultar precio' },
+              { keys: 'F4', label: 'Cobrar venta' },
+              { keys: 'F6', label: 'Poner ticket en espera' },
+              { keys: 'F7', label: 'Recuperar ticket en espera' },
+              { keys: 'F8', label: 'Nueva venta' },
+              { keys: 'F10', label: 'Confirmar el diálogo abierto (Cobrar o Espera)' },
+              { keys: 'F12', label: 'Cobro rápido' },
+            ].map((atajo) => (
+              <Box key={atajo.keys} sx={{ display: 'flex', alignItems: 'center', gap: 1.5 }}>
+                <Box
+                  component="kbd"
+                  sx={{
+                    px: 1,
+                    py: 0.3,
+                    borderRadius: 0.75,
+                    border: '1px solid',
+                    borderColor: 'divider',
+                    bgcolor: 'background.default',
+                    fontFamily: 'inherit',
+                    fontSize: '0.78rem',
+                    fontWeight: 700,
+                    minWidth: 34,
+                    textAlign: 'center',
+                  }}
+                >
+                  {atajo.keys}
+                </Box>
+                <Typography variant="body2">{atajo.label}</Typography>
+              </Box>
+            ))}
+          </Stack>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setOpenAtajos(false)} color="inherit">Cerrar</Button>
+        </DialogActions>
+      </Dialog>
+
       <Dialog open={openVentaRapida} onClose={loading ? undefined : () => setOpenVentaRapida(false)} maxWidth="xs" fullWidth>
         <DialogTitle>Artículo diverso</DialogTitle>
         <DialogContent sx={{ gap: 2, px: 3, pb: 2 }}>
@@ -3804,14 +4012,29 @@ export function NuevaVenta() {
             placeholder="Ej: Cable por metro, tornillería surtida"
             autoFocus
           />
-          <TextField
-            size="small"
-            label="Cantidad"
-            type="number"
-            value={ventaRapidaCantidad}
-            onChange={(e) => setVentaRapidaCantidad(e.target.value)}
-            slotProps={{ htmlInput: { min: 0.01, step: '0.01' } }}
-          />
+          <Box sx={{ display: 'flex', gap: 2 }}>
+            <TextField
+              size="small"
+              label="Cantidad"
+              type="number"
+              value={ventaRapidaCantidad}
+              onChange={(e) => setVentaRapidaCantidad(e.target.value)}
+              slotProps={{ htmlInput: { min: 0.01, step: '0.01' } }}
+              sx={{ flex: 1 }}
+            />
+            <Autocomplete
+              size="small"
+              options={unidadesVentaRapida}
+              value={ventaRapidaUnidad}
+              onChange={(_, value) => setVentaRapidaUnidad(value)}
+              getOptionLabel={(option) => option.nombre}
+              isOptionEqualToValue={(option, value) => option.id === value.id}
+              sx={{ flex: 1 }}
+              renderInput={(params) => (
+                <TextField {...params} label="Unidad" placeholder="Selecciona la unidad de venta" />
+              )}
+            />
+          </Box>
           <TextField
             size="small"
             label="Precio neto"
@@ -3850,9 +4073,14 @@ export function NuevaVenta() {
             getOptionLabel={(option) => `${option.nombre} (${option.role})`}
             isOptionEqualToValue={(option, value) => option.id === value.id}
             noOptionsText={
-              autorizadorDiversoBusqueda.trim().length < 2
-                ? 'Escribe al menos 2 letras para buscar autorizador'
-                : 'No se encontraron autorizadores'
+              autorizadorDiversoBusqueda.trim().length < 2 ? (
+                'Escribe al menos 2 letras para buscar autorizador'
+              ) : (
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, justifyContent: 'center' }}>
+                  <SearchOffIcon sx={{ fontSize: 18, opacity: 0.35 }} />
+                  <Typography variant="body2">No se encontraron autorizadores</Typography>
+                </Box>
+              )
             }
             renderInput={(params) => (
               <TextField
@@ -3864,9 +4092,8 @@ export function NuevaVenta() {
               />
             )}
           />
-          <TextField
+          <PasswordField
             label="Contraseña o PIN"
-            type="password"
             value={autorizadorDiversoClave}
             onChange={(event) => setAutorizadorDiversoClave(event.target.value)}
           />
@@ -4289,9 +4516,14 @@ export function NuevaVenta() {
             loading={consultaPrecioLoading}
             slotProps={{ listbox: { style: { maxHeight: 360 } } }}
             noOptionsText={
-              consultaPrecioBusqueda.trim().length < 2
-                ? 'Escribe al menos 2 letras para buscar'
-                : 'No se encontraron productos'
+              consultaPrecioBusqueda.trim().length < 2 ? (
+                'Escribe al menos 2 letras para buscar'
+              ) : (
+                <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 0.5, py: 1 }}>
+                  <SearchOffIcon sx={{ fontSize: 24, opacity: 0.35 }} />
+                  <Typography variant="body2">No se encontraron productos</Typography>
+                </Box>
+              )
             }
             renderOption={(props, option) => {
               const { key, ...boxProps } = props;
@@ -4578,6 +4810,10 @@ export function NuevaVenta() {
               setClienteSeleccionado(newValue);
               setClienteId(newValue?.id ?? '');
               setClienteBusqueda(newValue ? newValue.nombre : '');
+              setClienteRapidoActivo(false);
+              setClienteRapidoNombres('');
+              setClienteRapidoApellidoPaterno('');
+              setClienteRapidoApellidoMaterno('');
             }}
             getOptionLabel={(option) => {
               if (typeof option === 'string') return option;
@@ -4635,6 +4871,43 @@ export function NuevaVenta() {
             )}
             sx={{ width: '100%' }}
           />
+
+          {!clienteSeleccionado && (
+            <>
+              <FormControlLabel
+                control={
+                  <Checkbox
+                    checked={clienteRapidoActivo}
+                    onChange={(e) => setClienteRapidoActivo(e.target.checked)}
+                  />
+                }
+                label="Cliente rápido (opcional)"
+                sx={{ width: '100%' }}
+              />
+              {clienteRapidoActivo && (
+                <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', sm: '1fr 1fr' } }}>
+                  <TextField
+                    size="small"
+                    label="Nombre(s)"
+                    value={clienteRapidoNombres}
+                    onChange={(e) => setClienteRapidoNombres(e.target.value)}
+                  />
+                  <TextField
+                    size="small"
+                    label="Apellido paterno"
+                    value={clienteRapidoApellidoPaterno}
+                    onChange={(e) => setClienteRapidoApellidoPaterno(e.target.value)}
+                  />
+                  <TextField
+                    size="small"
+                    label="Apellido materno (opcional)"
+                    value={clienteRapidoApellidoMaterno}
+                    onChange={(e) => setClienteRapidoApellidoMaterno(e.target.value)}
+                  />
+                </Box>
+              )}
+            </>
+          )}
 
           {ahorroTotal > 0 && (
             <Paper elevation={0} sx={{ p: 1.5, borderRadius: 1.5, border: '1px solid', borderColor: 'success.main', bgcolor: (theme) => theme.palette.mode === 'dark' ? 'rgba(46, 125, 50, 0.12)' : 'rgba(46, 125, 50, 0.08)' }}>
@@ -4697,59 +4970,6 @@ export function NuevaVenta() {
         </DialogActions>
       </Dialog>
 
-      <Dialog open={openConfirmarVenta} onClose={loading ? undefined : () => setOpenConfirmarVenta(false)} maxWidth="xs" fullWidth>
-        <DialogTitle sx={{ display: 'flex', alignItems: 'center', gap: 1.25, pb: 1 }}>
-          <ReceiptLongIcon color="primary" />
-          Confirmar venta
-        </DialogTitle>
-        <DialogContent sx={{ gap: 2 }}>
-          <DialogContentText>
-            Antes de registrar la venta, confirma que el método de pago y el total sean correctos.
-          </DialogContentText>
-          <Paper
-            elevation={0}
-            sx={{
-              p: 1.5,
-              borderRadius: 1.5,
-              border: '1px solid',
-              borderColor: 'divider',
-              bgcolor: 'background.default',
-            }}
-          >
-            <Box sx={{ display: 'flex', justifyContent: 'space-between', gap: 2, mb: 0.75 }}>
-              <Typography variant="body2" color="text.secondary">Método</Typography>
-              <Typography variant="body2" sx={{ fontWeight: 700 }}>{metodoPago}</Typography>
-            </Box>
-            <Box sx={{ display: 'flex', justifyContent: 'space-between', gap: 2 }}>
-              <Typography variant="body2" color="text.secondary">Total</Typography>
-              <Typography variant="h6" sx={{ fontWeight: 800 }}>{formatMoney(total)}</Typography>
-            </Box>
-          </Paper>
-          <FormControlLabel
-            control={
-              <Checkbox
-                checked={recordarConfirmacionVenta}
-                onChange={(event) => setRecordarConfirmacionVenta(event.target.checked)}
-              />
-            }
-            label="Recordar mi elección durante esta sesión"
-          />
-        </DialogContent>
-        <DialogActions>
-          <Button onClick={() => setOpenConfirmarVenta(false)} disabled={loading}>Revisar</Button>
-          <AsyncButton
-            variant="contained"
-            onClick={() => {
-              setOpenConfirmarVenta(false);
-              void confirmarCobro(true);
-            }}
-            loading={loading}
-            loadingText="Registrando..."
-          >
-            <ButtonContentWithShortcut shortcut="F10">Proceder con la venta</ButtonContentWithShortcut>
-          </AsyncButton>
-        </DialogActions>
-      </Dialog>
 
       {productoAgotado && (
         <StockAgotadoModal
@@ -4761,6 +4981,7 @@ export function NuevaVenta() {
           sucursalId={sucursalId}
           alternativas={alternativas}
           onAgregar={handleAgregarAlternativa}
+          onRegistrarStock={handleRegistrarStockAgotado}
         />
       )}
 

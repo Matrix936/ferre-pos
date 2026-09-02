@@ -14,6 +14,7 @@ import {
 } from '@mui/material';
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { OtpInput } from '../../shared/components/OtpInput';
+import { PasswordField } from '../../shared/components/PasswordField';
 
 interface RecuperarPasswordDialogProps {
   open: boolean;
@@ -156,17 +157,15 @@ export function RecuperarPasswordDialog({ open, onClose }: RecuperarPasswordDial
             <Typography variant="body2" color="text.secondary">
               Crea una nueva contraseña para tu cuenta.
             </Typography>
-            <TextField
+            <PasswordField
               label="Nueva contraseña"
-              type="password"
               value={nuevaPassword}
               onChange={(e) => setNuevaPassword(e.target.value)}
               autoFocus
               fullWidth
             />
-            <TextField
+            <PasswordField
               label="Confirmar contraseña"
-              type="password"
               value={confirmarPassword}
               onChange={(e) => setConfirmarPassword(e.target.value)}
               fullWidth

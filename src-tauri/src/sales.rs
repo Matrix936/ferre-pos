@@ -12,8 +12,8 @@ use crate::money::{
     cents_to_money, normalize_money, round_money, try_money_to_cents,
 };
 use crate::products::{
-    apply_active_promotion, map_producto_con_stock, precio_base_por_cantidad,
-    precio_por_tipo_cliente, ProductoConStock,
+    apply_active_promotion, precio_base_por_cantidad, precio_por_tipo_cliente, query_producto_con_stock,
+    ProductoConStock,
 };
 use crate::traceability::{consume_for_sale, restore_from_sale};
 use crate::validation::{normalize_plain_trim, normalize_title_trim, round_quantity};
@@ -37,6 +37,8 @@ pub struct SaleLineInput {
     pub descuento_aplicado: Option<f64>,
     #[serde(default)]
     pub origen_precio_base: Option<String>,
+    #[serde(default)]
+    pub unidad: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -188,6 +190,7 @@ pub fn consolidate_sale_lines(details: &[SaleLineInput]) -> Result<Vec<SaleLineI
                 precio_original: detail.precio_original,
                 descuento_aplicado: detail.descuento_aplicado,
                 origen_precio_base: detail.origen_precio_base.clone(),
+                unidad: detail.unidad.clone(),
             });
             continue;
         }
@@ -220,6 +223,7 @@ pub fn consolidate_sale_lines(details: &[SaleLineInput]) -> Result<Vec<SaleLineI
                 precio_original: detail.precio_original,
                 descuento_aplicado: detail.descuento_aplicado,
                 origen_precio_base: detail.origen_precio_base.clone(),
+                unidad: detail.unidad.clone(),
             });
         }
     }
@@ -304,96 +308,28 @@ pub fn register_sale(
         (0, None)
     };
 
-    let (mayoreo_global, articulo_diverso_tope_linea, articulo_diverso_tope_venta, permitir_precio_manual_todos): (f64, f64, f64, bool) = tx
+    let (mayoreo_global, articulo_diverso_tope_linea, articulo_diverso_tope_venta, permitir_precio_manual_todos, permite_vender_bajo_costo): (f64, f64, f64, bool, bool) = tx
         .query_row(
-            "SELECT COALESCE(mayoreo_global, 0), COALESCE(articulo_diverso_tope_linea, 0), COALESCE(articulo_diverso_tope_venta, 0), COALESCE(permitir_precio_manual_todos, 1) FROM configuracion_general WHERE sucursal_id = ?1",
+            "SELECT COALESCE(mayoreo_global, 0), COALESCE(articulo_diverso_tope_linea, 0), COALESCE(articulo_diverso_tope_venta, 0), COALESCE(permitir_precio_manual_todos, 1), COALESCE(permitir_venta_bajo_costo_general, 0) FROM configuracion_general WHERE sucursal_id = ?1",
             [&sale.sucursal_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get::<_, i64>(3)? == 1)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get::<_, i64>(3)? == 1, row.get::<_, i64>(4)? == 1)),
         )
         .optional()?
-        .unwrap_or((0.0, 0.0, 0.0, true));
+        .unwrap_or((0.0, 0.0, 0.0, true, false));
 
     let mut articulo_diverso_max_linea = 0.0_f64;
     let mut articulo_diverso_total = 0.0_f64;
 
     for line in &sale.detalles {
-        let mut product: ProductoConStock = tx
-            .query_row(
-                "
-                SELECT
-                    p.id,
-                    TRIM(COALESCE(p.codigo_barras, '')),
-                    TRIM(COALESCE(p.codigo_proveedor, '')),
-                    TRIM(COALESCE(p.proveedor_id, '')),
-                    TRIM(COALESCE(p.clave_producto, '')),
-                    TRIM(COALESCE(p.descripcion, '')),
-                    COALESCE(m.nombre, ''),
-                    COALESCE(c.nombre, ''),
-                    COALESCE(u.nombre, ''),
-                    COALESCE(NULLIF(i.costo_promedio, 0), NULLIF(p.costo_promedio, 0), p.precio_costo),
-                    COALESCE(NULLIF(i.costo_promedio, 0), NULLIF(p.costo_promedio, 0), p.precio_costo),
-                    COALESCE(NULLIF(i.precio_venta, 0), p.precio_venta),
-                    TRIM(COALESCE(p.sat_clave_prod_serv, '')),
-                    TRIM(COALESCE(p.sat_clave_unidad, '')),
-                    i.sucursal_id,
-                    i.stock,
-                    i.stock_minimo,
-                    COALESCE(p.mayoreo_apartir, 0),
-                    COALESCE(p.a_granel, 0),
-                    COALESCE(p.no_en_catalogo, 0),
-                    COALESCE(p.ventas_negativas, 0),
-                    COALESCE(p.requiere_trazabilidad, 0),
-                    p.caducidad,
-                    TRIM(COALESCE(p.descripcion_catalogo, '')),
-                    TRIM(COALESCE(p.unidad_compra, '')),
-                    TRIM(COALESCE(p.unidad_venta, '')),
-                    COALESCE(NULLIF(p.factor_conversion, 0), 1.0),
-                    TRIM(COALESCE(p.margen_mercado, '')),
-                    COALESCE(p.caja_inner, 0),
-                    COALESCE(p.caja_master, 0),
-                    COALESCE(p.precio_base, 0),
-                    COALESCE(p.precio_minimo_venta, 0),
-                    COALESCE(p.es_alta_rotacion, 0),
-                    COALESCE(NULLIF(i.precio_distribuidor, 0), p.precio_distribuidor_con_iva),
-                    COALESCE(NULLIF(i.precio_mayoreo, 0), p.precio_mayoreo_con_iva),
-                    COALESCE(p.precio_publico_con_iva, 0),
-                    COALESCE(NULLIF(i.precio_medio_mayoreo, 0), p.precio_medio_mayoreo_con_iva),
-                    COALESCE(p.precio_distribuidor_sin_iva, 0),
-                    COALESCE(p.precio_mayoreo_sin_iva, 0),
-                    COALESCE(p.precio_publico_sin_iva, 0),
-                    COALESCE(p.precio_medio_mayoreo_sin_iva, 0),
-                    TRIM(COALESCE(p.familia_codigo, '')),
-                    TRIM(COALESCE(p.familia_descripcion, '')),
-                    COALESCE(p.peso_kg, 0),
-                    COALESCE(p.volumen_cm3, 0),
-                    COALESCE(p.marca_id, ''),
-                    COALESCE(p.categoria_id, ''),
-                    COALESCE(p.unidad_id, ''),
-                    COALESCE(i.tiene_caducidad, 0),
-                    i.ultima_fecha_ingreso,
-                    i.fecha_caducidad,
-                    COALESCE(i.precio_distribuidor, 0),
-                    COALESCE(i.precio_mayoreo, 0),
-                    COALESCE(i.precio_medio_mayoreo, 0)
-                FROM productos p
-                LEFT JOIN marcas m ON m.id = p.marca_id
-                LEFT JOIN categorias c ON c.id = p.categoria_id
-                LEFT JOIN unidades u ON u.id = p.unidad_id
-                INNER JOIN inventario_sucursal i ON i.producto_id = p.id
-                WHERE p.id = ?1
-                  AND i.sucursal_id = ?2
-                  AND p.eliminado = 0
-                  AND i.eliminado = 0
-                ",
-                params![line.producto_id, sale.sucursal_id],
-                map_producto_con_stock,
-            )
-            .map_err(|_| {
-                AppError::Validation(format!(
-                    "El producto {} no existe en el inventario de la sucursal.",
-                    line.producto_id
-                ))
-            })?;
+        let mut product: ProductoConStock =
+            query_producto_con_stock(&tx, &line.producto_id, &sale.sucursal_id, false).map_err(
+                |_| {
+                    AppError::Validation(format!(
+                        "El producto {} no existe en el inventario de la sucursal.",
+                        line.producto_id
+                    ))
+                },
+            )?;
 
         if !product.a_granel && (line.cantidad - line.cantidad.round()).abs() > 0.000_001 {
             return Err(AppError::Validation(format!(
@@ -446,7 +382,7 @@ pub fn register_sale(
                     "No tienes permiso para aplicar precios personalizados.".to_string(),
                 ));
             }
-            if product.costo_promedio > 0.0 && manual_price + 0.001 < product.costo_promedio {
+            if product.costo_promedio > 0.0 && manual_price + 0.001 < product.costo_promedio && !permite_vender_bajo_costo {
                 return Err(AppError::Validation(format!(
                     "El precio personalizado (${:.2}) para {} no puede ser menor al costo del producto (${:.2}).",
                     manual_price, product.descripcion, product.costo_promedio
@@ -526,7 +462,12 @@ pub fn register_sale(
             original_price,
             applied_discount,
             allows_negative_stock: product.ventas_negativas,
-            unidad_venta: product.unidad_venta.clone(),
+            unidad_venta: line
+                .unidad
+                .as_deref()
+                .map(normalize_title_trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| product.unidad_venta.clone()),
             is_virtual: diverse_sale,
         });
     }
@@ -670,7 +611,7 @@ pub fn cancel_sale(
         ));
     }
 
-    validate_cancellation_authorizer(&tx, &input, &branch_id, total, &actor.id, &actor.role)?;
+    validate_cancellation_authorizer(&tx, &input.authorized_user_id, &input.authorization_secret, &branch_id, total, &actor.id, &actor.role)?;
     let auto_autorizado = !is_admin_role(&actor.role) && input.authorized_user_id == actor.id;
     let cash_session_id: Option<String> = tx
         .query_row(
@@ -738,14 +679,17 @@ pub fn cancel_sale(
     )
     .map_err(|error| map_write_error(error, "factura"))?;
 
-    let sale_lines = load_cancellable_lines(&tx, &input.sale_id)?;
-    if sale_lines.is_empty() {
-        return Err(AppError::Conflict(
-            "La venta no contiene productos y no puede cancelarse automáticamente.".to_string(),
-        ));
-    }
     if input.reintegrar_stock {
+        let sale_lines = load_cancellable_lines(&tx, &input.sale_id)?;
+        if sale_lines.is_empty() {
+            return Err(AppError::Conflict(
+                "La venta no contiene productos y no puede cancelarse automáticamente.".to_string(),
+            ));
+        }
         for (product_id, quantity, unit_cost, factor_conversion) in sale_lines {
+            if product_id == "VENTA-DIVERSA" {
+                continue;
+            }
             let stock_qty = if factor_conversion > 0.0 && (factor_conversion - 1.0).abs() > 0.001 {
                 quantity * factor_conversion
             } else {
@@ -991,15 +935,16 @@ pub fn validate_authorizer_password(
     Ok(())
 }
 
-fn validate_cancellation_authorizer(
+pub fn validate_cancellation_authorizer(
     tx: &rusqlite::Transaction<'_>,
-    input: &CancelSaleInput,
+    authorized_user_id: &str,
+    authorization_secret: &str,
     sale_branch_id: &str,
     sale_total: f64,
     session_user_id: &str,
     session_user_role: &str,
 ) -> Result<(), AppError> {
-    let same_user = input.authorized_user_id == session_user_id;
+    let same_user = authorized_user_id == session_user_id;
     if same_user && !is_admin_role(session_user_role) {
         let (permitir, monto_max): (bool, f64) = tx
             .query_row(
@@ -1010,13 +955,13 @@ fn validate_cancellation_authorizer(
             .optional()?
             .unwrap_or((false, 0.0));
         if permitir && sale_total <= monto_max {
-            return validate_authorizer_password(tx, &input.authorized_user_id, &input.authorization_secret, sale_branch_id, false);
+            return validate_authorizer_password(tx, authorized_user_id, authorization_secret, sale_branch_id, false);
         }
         return Err(AppError::Auth(
             "Esta operación excede el monto permitido para auto-autorización. Se requiere que un ADMIN o SUPERADMIN inicie la cancelación desde su propia sesión.".to_string(),
         ));
     }
-    validate_authorizer_password(tx, &input.authorized_user_id, &input.authorization_secret, sale_branch_id, true)
+    validate_authorizer_password(tx, authorized_user_id, authorization_secret, sale_branch_id, true)
 }
 
 fn load_cancellable_lines(
@@ -1026,8 +971,7 @@ fn load_cancellable_lines(
     let mut statement = tx.prepare(
         "
         SELECT dv.producto_id, dv.cantidad, dv.costo_unitario_pactado,
-               COALESCE(NULLIF(p.factor_conversion, 0), 1.0),
-               CASE WHEN TRIM(COALESCE(p.clave_producto, '')) = 'VENTA_DIVERSA' THEN 1 ELSE 0 END
+               COALESCE(NULLIF(p.factor_conversion, 0), 1.0)
         FROM detalle_ventas dv
         INNER JOIN productos p ON p.id = dv.producto_id
         WHERE dv.venta_id = ?1
@@ -1039,15 +983,12 @@ fn load_cancellable_lines(
             row.get::<_, f64>(1)?,
             row.get::<_, f64>(2)?,
             row.get::<_, f64>(3)?,
-            row.get::<_, i64>(4)? == 1,
         ))
     })?;
     let mut result = Vec::new();
     for row in rows {
-        let (product_id, quantity, unit_cost, factor_conversion, is_virtual) = row?;
-        if !is_virtual {
-            result.push((product_id, quantity, unit_cost, factor_conversion));
-        }
+        let (product_id, quantity, unit_cost, factor_conversion) = row?;
+        result.push((product_id, quantity, unit_cost, factor_conversion));
     }
     Ok(result)
 }
@@ -1389,6 +1330,9 @@ fn decrease_inventory(
     branch_id: &str,
     line: &CalculatedSaleLine,
 ) -> Result<(), AppError> {
+    if line.product_id == "VENTA-DIVERSA" {
+        return Ok(());
+    }
     let qty = stock_quantity(line.quantity, line.factor_conversion);
     let affected = if line.allows_negative_stock {
         tx.execute(
@@ -1540,6 +1484,7 @@ mod tests {
                 articulo_diverso_tope_venta REAL NOT NULL DEFAULT 0,
                 promociones_acumulables INTEGER NOT NULL DEFAULT 0,
                 permitir_precio_manual_todos INTEGER NOT NULL DEFAULT 1,
+                permitir_venta_bajo_costo_general INTEGER NOT NULL DEFAULT 0,
                 permitir_devolucion_usuario INTEGER NOT NULL DEFAULT 0,
                 monto_max_devolucion_usuario REAL NOT NULL DEFAULT 0,
                 permitir_cancelacion_usuario INTEGER NOT NULL DEFAULT 0,
@@ -1715,6 +1660,27 @@ mod tests {
                 50, '27111602', 'H87', 0, 0, 0,
                 'Caja', 'Pieza', 1, '', 0, 0, 50, 45,
                 0, 40, 42, 50, 48, 34.48, 36.21, 43.10, 41.38,
+'', '', 0, 0, 0
+            );
+            INSERT INTO productos (
+                id, codigo_barras, codigo_proveedor, proveedor_id, clave_producto,
+                descripcion, marca_id, categoria_id, unidad_id,
+                costo_promedio, precio_costo, precio_venta, sat_clave_prod_serv,
+                sat_clave_unidad, a_granel, no_en_catalogo, ventas_negativas,
+                requiere_trazabilidad, unidad_compra, unidad_venta,
+                factor_conversion, margen_mercado, caja_inner, caja_master,
+                precio_base, precio_minimo_venta, es_alta_rotacion,
+                precio_distribuidor_con_iva, precio_mayoreo_con_iva,
+                precio_publico_con_iva, precio_medio_mayoreo_con_iva,
+                precio_distribuidor_sin_iva, precio_mayoreo_sin_iva,
+                precio_publico_sin_iva, precio_medio_mayoreo_sin_iva,
+                familia_codigo, familia_descripcion, peso_kg, volumen_cm3, eliminado
+            ) VALUES (
+                'VENTA-DIVERSA', 'VENTA-DIVERSA', 'VENTA-DIVERSA', 'PROV-1', 'VENTA_DIVERSA',
+                'Artículo diverso', 'MARCA-TEST', 'CAT-TEST', 'UNI-TEST', 0, 0,
+                0, '01010101', 'H87', 1, 1, 1,
+                0, 'Caja', 'Pieza', 1, '', 0, 0, 0, 45,
+                0, 40, 42, 50, 48, 34.48, 36.21, 43.10, 41.38,
                 '', '', 0, 0, 0
             );
             INSERT INTO inventario_sucursal (
@@ -1749,6 +1715,39 @@ mod tests {
         }
     }
 
+    fn insert_diverse_only_sale(conn: &Connection, venta_id: &str, total: f64) -> Result<(), String> {
+        conn.execute(
+            "
+            INSERT INTO ventas (
+                id, usuario_id, sucursal_id, fecha, total, metodo_pago,
+                efectivo_recibido, cambio_entregado, cliente_id, estado,
+                requiere_factura, sync_uuid, sincronizado, updated_at
+            ) VALUES (?1, 'USR-1', 'SUC-1', '2026-06-14T10:00:00', ?2, 'EFECTIVO',
+                ?2, 0, NULL, 'COMPLETADA',
+                0, 'SYNC-DIVERSA', 0, datetime('now'))
+            ",
+            params![venta_id, total],
+        )
+        .map_err(|error| error.to_string())?;
+        conn.execute(
+            "
+            INSERT INTO detalle_ventas (
+                id, venta_id, producto_id, cantidad, precio_venta_pactado,
+                costo_unitario_pactado, tipo_precio_vendido, precio_original,
+                descuento_aplicado, producto_descripcion, unidad_venta,
+                sync_uuid, sincronizado, updated_at
+            ) VALUES (
+                ?1, ?2, 'VENTA-DIVERSA', 1, ?3,
+                0, 'DIVERSO', ?3, 0, 'Corte de manguera', 'Pieza',
+                'SYNC-DIVERSA-DET', 0, datetime('now')
+            )
+            ",
+            params![format!("{}-DET-1", venta_id), venta_id, total],
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
     fn valid_sale() -> RegisterSaleInput {
         RegisterSaleInput {
             id: "VENTA-1".to_string(),
@@ -1777,6 +1776,7 @@ mod tests {
                 precio_original: None,
                 descuento_aplicado: None,
                 origen_precio_base: None,
+                unidad: None,
             }],
         }
     }
@@ -1808,6 +1808,7 @@ mod tests {
                 precio_original: None,
                 descuento_aplicado: None,
                 origen_precio_base: None,
+                unidad: None,
             },
             SaleLineInput {
                 id: "DET-2".to_string(),
@@ -1819,6 +1820,7 @@ mod tests {
                 precio_original: None,
                 descuento_aplicado: None,
                 origen_precio_base: None,
+                unidad: None,
             },
         ];
 
@@ -1842,6 +1844,7 @@ mod tests {
                 precio_original: Some(25.0),
                 descuento_aplicado: Some(0.0),
                 origen_precio_base: None,
+                unidad: None,
             },
             SaleLineInput {
                 id: "DET-2".to_string(),
@@ -1853,6 +1856,7 @@ mod tests {
                 precio_original: Some(15.0),
                 descuento_aplicado: Some(0.0),
                 origen_precio_base: None,
+                unidad: None,
             },
         ];
 
@@ -1876,6 +1880,7 @@ mod tests {
                 precio_original: None,
                 descuento_aplicado: None,
                 origen_precio_base: None,
+                unidad: None,
             },
             SaleLineInput {
                 id: "DET-2".to_string(),
@@ -1887,6 +1892,7 @@ mod tests {
                 precio_original: None,
                 descuento_aplicado: None,
                 origen_precio_base: None,
+                unidad: None,
             },
         ];
         assert!(consolidate_sale_lines(&details).is_err());
@@ -2161,6 +2167,7 @@ mod tests {
             precio_original: None,
             descuento_aplicado: None,
             origen_precio_base: Some("MANUAL".to_string()),
+            unidad: None,
         }];
         sale.efectivo_recibido = Some(35.0);
         sale.cambio_entregado = Some(0.0);
@@ -2186,6 +2193,65 @@ mod tests {
             )
             .map_err(|error| error.to_string())?;
         assert_eq!(stock, 4.0);
+        Ok(())
+    }
+
+    #[test]
+    fn diverse_only_sale_cancels_without_reintegrate_stock() -> Result<(), String> {
+        let mut conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        create_sale_test_schema(&conn)?;
+        insert_diverse_only_sale(&conn, "VENTA-DIVERSA-1", 25.0)?;
+
+        let mut cancellation = valid_cancellation();
+        cancellation.sale_id = "VENTA-DIVERSA-1".to_string();
+        cancellation.reintegrar_stock = false;
+        cancel_sale(&mut conn, &test_actor(), cancellation).map_err(|error| error.to_string())?;
+
+        let status: String = conn
+            .query_row(
+                "SELECT estado FROM ventas WHERE id = 'VENTA-DIVERSA-1'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        assert_eq!(status, "CANCELADA");
+        Ok(())
+    }
+
+    #[test]
+    fn diverse_only_sale_cancels_with_reintegrate_stock_without_touching_inventory()
+        -> Result<(), String>
+    {
+        let mut conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        create_sale_test_schema(&conn)?;
+        insert_diverse_only_sale(&conn, "VENTA-DIVERSA-2", 25.0)?;
+
+        let movement_count_before: i64 = conn
+            .query_row("SELECT COUNT(*) FROM movimientos_inventario", [], |row| {
+                row.get(0)
+            })
+            .map_err(|error| error.to_string())?;
+        assert_eq!(movement_count_before, 0);
+
+        let mut cancellation = valid_cancellation();
+        cancellation.sale_id = "VENTA-DIVERSA-2".to_string();
+        cancellation.reintegrar_stock = true;
+        cancel_sale(&mut conn, &test_actor(), cancellation).map_err(|error| error.to_string())?;
+
+        let status: String = conn
+            .query_row(
+                "SELECT estado FROM ventas WHERE id = 'VENTA-DIVERSA-2'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        let movement_count_after: i64 = conn
+            .query_row("SELECT COUNT(*) FROM movimientos_inventario", [], |row| {
+                row.get(0)
+            })
+            .map_err(|error| error.to_string())?;
+        assert_eq!(status, "CANCELADA");
+        assert_eq!(movement_count_after, 0);
         Ok(())
     }
 }

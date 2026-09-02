@@ -1,5 +1,11 @@
 @import "tailwindcss";
 
+/* ── Oculta el ícono nativo de "mostrar contraseña" de Edge/Chromium ── */
+/* Se reemplaza por el ícono propio de PasswordField (src/shared/components/PasswordField.tsx) */
+input[type="password"]::-ms-reveal {
+  display: none;
+}
+
 /* ── Scrollbar global (más delgada, colores por modo) ── */
 ::-webkit-scrollbar {
   width: 6px;

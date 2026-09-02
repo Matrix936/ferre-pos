@@ -35,6 +35,7 @@ import {
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { ConfirmActionDialog } from '../../shared/components/ConfirmActionDialog';
 import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
+import { PasswordField } from '../../shared/components/PasswordField';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { configActionButtonSx, configIconBadgeSx, configPanelSx, configSectionHeaderSx } from '../components/configSectionStyles';
 
@@ -552,10 +553,9 @@ export function SincronizacionConfigView() {
               disabled={isBusy}
               sx={{ mb: 2 }}
             />
-            <TextField
+            <PasswordField
               fullWidth
               label="Service Role Key"
-              type="password"
               value={inputKey}
               onChange={(event) => setInputKey(event.target.value)}
               disabled={isBusy}
@@ -836,11 +836,10 @@ export function SincronizacionConfigView() {
               ? 'Confirma tu contraseña actual de SUPERADMIN para revelar la clave SQLCipher almacenada en esta computadora.'
               : 'Confirma tu contraseña actual de SUPERADMIN para exportar una copia descifrada de la base local.'}
           </Typography>
-          <TextField
+          <PasswordField
             autoFocus
             fullWidth
             label="Contraseña actual"
-            type="password"
             value={recoveryPassword}
             onChange={(event) => setRecoveryPassword(event.target.value)}
             disabled={recoveryBusy}

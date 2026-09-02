@@ -24,6 +24,7 @@ import { useAuth } from '../../auth/context/AuthContext';
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 import { OtpInput } from '../../shared/components/OtpInput';
+import { PasswordField } from '../../shared/components/PasswordField';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 
@@ -285,16 +286,14 @@ export function MiPerfilView() {
         </Typography>
 
         <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: '1fr 1fr' }, gap: 3 }}>
-          <TextField
+          <PasswordField
             label="Nueva contraseña"
-            type="password"
             value={nuevaPassword}
             onChange={(event) => setNuevaPassword(event.target.value)}
             fullWidth
           />
-          <TextField
+          <PasswordField
             label="Confirmar nueva contraseña"
-            type="password"
             value={confirmarPassword}
             onChange={(event) => setConfirmarPassword(event.target.value)}
             fullWidth
@@ -321,10 +320,9 @@ export function MiPerfilView() {
           <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
             Ingresa tu contraseña actual para guardar los cambios de tu perfil.
           </Typography>
-          <TextField
+          <PasswordField
             autoFocus
             label="Contraseña actual"
-            type="password"
             value={passwordActual}
             onChange={(event) => setPasswordActual(event.target.value)}
             required

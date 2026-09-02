@@ -1,4 +1,5 @@
 use crate::money::round_money;
+use crate::{iva_rate_from_porcentaje, normalize_iva_porcentaje, DEFAULT_IVA_PORCENTAJE};
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize, Clone)]
@@ -36,6 +37,8 @@ pub(crate) struct LabelPrintPayloadInput {
 pub(crate) struct TicketProductoInput {
     pub(crate) descripcion: String,
     pub(crate) marca: Option<String>,
+    #[serde(default)]
+    pub(crate) unidad: Option<String>,
     pub(crate) cantidad: f64,
     #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub(crate) precio_unitario: f64,
@@ -56,8 +59,10 @@ pub(crate) struct TicketPayloadInput {
     pub(crate) empresa_nombre: Option<String>,
     pub(crate) rfc: Option<String>,
     pub(crate) telefono: Option<String>,
-    pub(crate) metodo_pago: String,
+pub(crate) metodo_pago: String,
     pub(crate) estado: Option<String>,
+    #[serde(default)]
+    pub(crate) cliente: Option<String>,
     pub(crate) productos: Vec<TicketProductoInput>,
     pub(crate) subtotal: f64,
     pub(crate) descuento: f64,
@@ -69,6 +74,7 @@ pub(crate) struct TicketPayloadInput {
     pub(crate) fecha_vencimiento: Option<String>,
     pub(crate) mensaje: Option<String>,
     pub(crate) mostrar_subtotal_iva: Option<bool>,
+    pub(crate) iva_porcentaje: Option<f64>,
 }
 
 fn cp850_byte(ch: char) -> u8 {
@@ -109,6 +115,21 @@ fn escpos_text_line(buffer: &mut Vec<u8>, text: &str) {
 
 fn money_text(value: f64) -> String {
     format!("${:.2}", round_money(value))
+}
+
+fn quantity_text(value: f64) -> String {
+    if !value.is_finite() {
+        return "0".to_string();
+    }
+
+    let mut text = format!("{:.3}", value);
+    while text.contains('.') && text.ends_with('0') {
+        text.pop();
+    }
+    if text.ends_with('.') {
+        text.pop();
+    }
+    text
 }
 
 fn transliterate_label_text(input: &str) -> String {
@@ -213,6 +234,26 @@ fn ticket_two_columns(left: &str, right: &str, width: usize) -> String {
     let left_len = left.chars().count();
     let spaces = width.saturating_sub(left_len + right_len);
     format!("{left}{}{right}", " ".repeat(spaces))
+}
+
+fn ticket_two_columns_wrapped(left: &str, value: &str, width: usize) -> Vec<String> {
+    // Igual que ticket_two_columns pero soporta valores largos: la primera línea
+    // lleva la etiqueta y el valor alineado a la derecha; las líneas continuas del
+    // valor envuelto quedan también alineadas a la derecha (terminan en el margen).
+    // Se reserva espacio para la etiqueta al envolver, para que nunca se trunque.
+    let label_len = left.chars().count();
+    let value_width = width.saturating_sub(label_len + 1);
+    let wrapped = wrap_ticket_text_lines(value, value_width);
+    if wrapped.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![ticket_two_columns(left, &wrapped[0], width)];
+    for line in &wrapped[1..] {
+        let len = line.chars().count();
+        let padding = width.saturating_sub(len);
+        lines.push(format!("{}{}", " ".repeat(padding), line));
+    }
+    lines
 }
 
 fn optional_ticket_text(value: &Option<String>, fallback: &str) -> String {
@@ -548,9 +589,20 @@ pub(crate) fn build_ticket_escpos(
     buffer.extend_from_slice(&[0x1B, 0x47, 0x01]);
     buffer.extend_from_slice(&[0x1D, 0x45, ticket_density]);
     buffer.extend_from_slice(&[0x1B, 0x21, 0x00]);
-    let _subtotal_recibido = ticket.subtotal;
-    let subtotal_iva_incluido = round_money(ticket.total / 1.16);
+    let iva_porcentaje = normalize_iva_porcentaje(
+        ticket
+            .iva_porcentaje
+            .unwrap_or(DEFAULT_IVA_PORCENTAJE),
+    );
+    let iva_rate = iva_rate_from_porcentaje(iva_porcentaje);
+    let iva_factor = 1.0 + iva_rate;
+    let subtotal_iva_incluido = round_money(ticket.total / iva_factor);
     let iva_incluido = round_money(ticket.total - subtotal_iva_incluido);
+    let iva_label = if (iva_porcentaje.fract()).abs() < f64::EPSILON {
+        format!("IVA {:.0}%", iva_porcentaje)
+    } else {
+        format!("IVA {:.2}%", iva_porcentaje)
+    };
     let metodo_pago = ticket.metodo_pago.trim().to_uppercase();
 
     buffer.extend_from_slice(&[0x1B, 0x61, 0x01]);
@@ -598,6 +650,16 @@ pub(crate) fn build_ticket_escpos(
         &mut buffer,
         &ticket_two_columns("Cajero", &ticket.cajero, width),
     );
+    if let Some(cliente) = ticket
+        .cliente
+        .as_ref()
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        for line in ticket_two_columns_wrapped("Cliente", cliente, width) {
+            escpos_text_line(&mut buffer, &line);
+        }
+    }
     escpos_text_line(
         &mut buffer,
         &ticket_two_columns("Pago", &metodo_pago, width),
@@ -613,7 +675,8 @@ pub(crate) fn build_ticket_escpos(
     escpos_text_line(&mut buffer, &separator);
 
     for producto in &ticket.productos {
-        let description_lines = wrap_ticket_text_lines(&producto.descripcion, width);
+        let descripcion_upper = producto.descripcion.to_uppercase();
+        let description_lines = wrap_ticket_text_lines(&descripcion_upper, width);
         if description_lines.is_empty() {
             escpos_text_line(&mut buffer, "");
         } else {
@@ -627,13 +690,25 @@ pub(crate) fn build_ticket_escpos(
             .map(|value| value.trim())
             .filter(|value| !value.is_empty())
         {
-            for line in wrap_ticket_text_lines(marca, width) {
+            let marca_upper = marca.to_uppercase();
+            for line in wrap_ticket_text_lines(&marca_upper, width) {
                 escpos_text_line(&mut buffer, &line);
             }
         }
+        let cantidad = quantity_text(producto.cantidad);
+        let cantidad_unidad = if let Some(unidad) = producto
+            .unidad
+            .as_ref()
+            .map(|value| value.trim().to_uppercase())
+            .filter(|value| !value.is_empty())
+        {
+            format!("{cantidad} {unidad}")
+        } else {
+            cantidad
+        };
         let cantidad_precio = format!(
-            "{:.3} x {}",
-            producto.cantidad,
+            "{} x {}",
+            cantidad_unidad,
             money_text(producto.precio_unitario)
         );
         escpos_text_line(
@@ -644,14 +719,15 @@ pub(crate) fn build_ticket_escpos(
 
     escpos_text_line(&mut buffer, &separator);
     let mostrar_detalle = ticket.mostrar_subtotal_iva.unwrap_or(true);
+    let subtotal_con_iva = round_money(ticket.total + ticket.descuento);
     if mostrar_detalle {
         escpos_text_line(
             &mut buffer,
-            &ticket_two_columns("Subtotal", &money_text(subtotal_iva_incluido), width),
+            &ticket_two_columns(&iva_label, &money_text(iva_incluido), width),
         );
         escpos_text_line(
             &mut buffer,
-            &ticket_two_columns("IVA 16%", &money_text(iva_incluido), width),
+            &ticket_two_columns("Subtotal", &money_text(subtotal_con_iva), width),
         );
     }
     if ticket.descuento > 0.0 {
@@ -772,11 +848,13 @@ mod tests {
             empresa_nombre: Some("Ferreteria".to_string()),
             rfc: Some("XAXX010101000".to_string()),
             telefono: Some("951 000 0000".to_string()),
-            metodo_pago: "EFECTIVO".to_string(),
+metodo_pago: "EFECTIVO".to_string(),
             estado: Some("COMPLETADA".to_string()),
+            cliente: None,
             productos: vec![TicketProductoInput {
                 descripcion: "Martillo".to_string(),
                 marca: Some("Prueba".to_string()),
+                unidad: Some("pieza".to_string()),
                 cantidad: 1.0,
                 precio_unitario: 116.0,
                 importe: 116.0,
@@ -791,6 +869,7 @@ mod tests {
             fecha_vencimiento: None,
             mensaje: Some("Gracias".to_string()),
             mostrar_subtotal_iva: Some(true),
+            iva_porcentaje: None,
         }
     }
 
@@ -908,6 +987,62 @@ mod tests {
         assert_eq!(
             encode_cp850("áéíóúñÑ"),
             vec![0xA0, 0x82, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5]
+        );
+    }
+
+    #[test]
+    fn cliente_corto_queda_alineado_a_la_derecha() {
+        let lines = ticket_two_columns_wrapped("Cliente", "JUAN PEREZ", 42);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].chars().count(), 42, "línea: {}", lines[0]);
+        assert!(lines[0].starts_with("Cliente"), "línea: {}", lines[0]);
+        assert!(lines[0].ends_with("PEREZ"), "el valor debe quedar al margen derecho: {}", lines[0]);
+        assert_eq!(
+            lines[0].trim_end(),
+            lines[0],
+            "la línea no debe tener espacios finales: {}",
+            lines[0]
+        );
+    }
+
+    #[test]
+    fn cliente_largo_se_envuelve_y_continua_alineado_a_la_derecha() {
+        let nombre = "JUAN CARLOS PEREZ GONZALEZ LOPEZ MARTINEZ HERNANDEZ RUIZ";
+        let lines = ticket_two_columns_wrapped("Cliente", nombre, 42);
+        assert!(lines.len() > 1, "un nombre largo debe envolverse en varias líneas");
+        assert!(lines[0].starts_with("Cliente"), "línea 0: {}", lines[0]);
+        for (index, line) in lines.iter().enumerate() {
+            assert_eq!(
+                line.chars().count(),
+                42,
+                "línea {index} debe medir exactamente el ancho del papel: {line}"
+            );
+            assert_eq!(
+                line.trim_end(),
+                line,
+                "línea {index} no debe tener espacios finales: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn ticket_imprime_cliente_alineado_a_la_derecha() {
+        let mut ticket = valid_ticket();
+        ticket.cliente = Some("JUAN CARLOS PEREZ".to_string());
+        let bytes = valid_ticket_bytes(&ticket, false);
+
+        let expected = ticket_two_columns_wrapped("Cliente", "JUAN CARLOS PEREZ", 42);
+        assert_eq!(expected.len(), 1);
+        let expected_bytes = encode_cp850(&expected[0]);
+        assert!(
+            bytes.windows(expected_bytes.len()).any(|window| window == expected_bytes),
+            "el ticket debe contener la línea de cliente alineada a la derecha"
+        );
+
+        let old_left = encode_cp850("Cliente: JUAN CARLOS PEREZ");
+        assert!(
+            !bytes.windows(old_left.len()).any(|window| window == old_left),
+            "el formato antiguo 'Cliente: nombre' pegado a la izquierda no debe existir"
         );
     }
 }

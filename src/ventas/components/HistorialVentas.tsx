@@ -29,6 +29,7 @@ import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTa
 import { EmptyState } from '../../shared/components/EmptyState';
 import { TablePager } from '../../shared/components/TablePager';
 import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
+import { PasswordField } from '../../shared/components/PasswordField';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
 import { useDebouncedValue } from '../../shared/hooks/useDebouncedValue';
 import { useFeedback } from '../../shared/hooks/useFeedback';
@@ -771,9 +772,8 @@ export function HistorialVentasView() {
                   ? 'Ingresa tu contraseña para auto-autorizar la cancelación.'
                   : 'Ingresa la contraseña del autorizador (ADMIN/SUPERADMIN).'}
               </Typography>
-              <TextField
+              <PasswordField
                 label={user?.role === 'USUARIO' ? 'Tu contraseña' : 'Contraseña/PIN autorizador'}
-                type="password"
                 value={usuarioAutorizoClave}
                 onChange={(e) => setUsuarioAutorizoClave(e.target.value)}
                 autoFocus
@@ -982,9 +982,8 @@ export function HistorialVentasView() {
           <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
             Se devolverán {devolucionSeleccionada.length} producto(s) por {formatMoney(totalDevolucionPreview)}.
           </Typography>
-          <TextField
+          <PasswordField
             label="Contraseña/PIN autorizador"
-            type="password"
             value={claveDevolucion}
             onChange={(e) => setClaveDevolucion(e.target.value)}
             autoFocus

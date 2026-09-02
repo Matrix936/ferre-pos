@@ -151,6 +151,8 @@ export function PromocionesView() {
   const [marcaInput, setMarcaInput] = useState('');
   const [tipoAlcance, setTipoAlcance] = useState<TipoAlcance>('');
   const [valorError, setValorError] = useState('');
+  const [bajoCostoInfo, setBajoCostoInfo] = useState('');
+  const [permiteBajoCostoGeneral, setPermiteBajoCostoGeneral] = useState(false);
   const [alcanceError, setAlcanceError] = useState('');
   const [fechaError, setFechaError] = useState('');
   const [sucursalesError, setSucursalesError] = useState('');
@@ -223,6 +225,32 @@ export function PromocionesView() {
     return ids;
   };
 
+  useEffect(() => {
+    let active = true;
+    const ids = getScopedSucursalIds();
+    if (ids.length === 0) {
+      setPermiteBajoCostoGeneral(false);
+      return () => {
+        active = false;
+      };
+    }
+    Promise.all(
+      ids.map((sucursalId) =>
+        invoke<{ permitirVentaBajoCostoGeneral?: boolean }>('get_configuracion_general', { sucursalId }),
+      ),
+    )
+      .then((configs) => {
+        if (active) setPermiteBajoCostoGeneral(configs.some((c) => Boolean(c?.permitirVentaBajoCostoGeneral)));
+      })
+      .catch(() => {
+        if (active) setPermiteBajoCostoGeneral(false);
+      });
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sucursalIds, user?.sucursalId, isSuperAdmin]);
+
   const fetchProductosPromociones = async (ids: string[] = sucursalIds, options?: { active?: () => boolean }) => {
     const requestId = ++dataRequestRef.current;
     const data = await invoke<ProductoPromocionPrecio[]>('get_productos_para_promociones', {
@@ -279,6 +307,7 @@ export function PromocionesView() {
     setMarcaInput('');
     setTipoAlcance('');
     setValorError('');
+    setBajoCostoInfo('');
     setAlcanceError('');
     setFechaError('');
     setSucursalesError('');
@@ -306,6 +335,7 @@ export function PromocionesView() {
       setMarcaInput(productos.find((p) => p.marcaId === promo.marca)?.marca ?? promo.marca ?? '');
       setTipoAlcance(promo.productoId ? 'PRODUCTO' : promo.categoriaId ? 'CATEGORIA' : promo.marca ? 'MARCA' : '');
       setValorError('');
+      setBajoCostoInfo('');
       setAlcanceError('');
       setFechaError('');
       setSucursalesError('');
@@ -387,17 +417,22 @@ export function PromocionesView() {
     if (tipoDescuento === 'MONTO_FIJO' && productoSeleccionado && numericValue > productoSeleccionado.precioVenta) {
       return 'El descuento no puede superar el precio de venta del producto.';
     }
-    if (tipoAlcance === 'PRODUCTO' && productoSeleccionado) {
+if (tipoAlcance === 'PRODUCTO' && productoSeleccionado) {
       const descuento = tipoDescuento === 'PORCENTAJE'
         ? productoSeleccionado.precioVenta * (numericValue / 100)
         : numericValue;
       const precioFinal = productoSeleccionado.precioVenta - descuento;
       const costo = productoSeleccionado.precioCosto || 0;
       const precioMinimo = productoSeleccionado.precioMinimoVenta || 0;
+      setBajoCostoInfo('');
       const piso = Math.max(costo, precioMinimo);
       if (piso > 0 && precioFinal < piso) {
         if (precioMinimo > 0 && precioMinimo >= costo) {
           return 'Este descuento dejaría el producto por debajo del precio mínimo de venta configurado.';
+        }
+        if (permiteBajoCostoGeneral) {
+          setBajoCostoInfo('Este descuento deja el precio de venta por debajo del costo. El interruptor "venta bajo costo" está activo, por lo que puedes continuar, pero el backend confirmará cada sucursal.');
+          return '';
         }
         return '¡Cuidado! Este descuento supera tu margen de ganancia y venderás este producto perdiendo dinero.';
       }
@@ -791,6 +826,7 @@ export function PromocionesView() {
                 <TextField select label="Tipo" value={tipoDescuento} onChange={(e) => {
                   setTipoDescuento(e.target.value as TipoDescuento);
                   setValorError('');
+                  setBajoCostoInfo('');
                 }}>
                   <MenuItem value="PORCENTAJE">Porcentaje</MenuItem>
                   <MenuItem value="MONTO_FIJO">Monto fijo</MenuItem>
@@ -802,10 +838,11 @@ export function PromocionesView() {
                   onChange={(e) => {
                     setValor(e.target.value);
                     setValorError('');
+                    setBajoCostoInfo('');
                   }}
                   required
                   error={Boolean(valorError)}
-                  helperText={valorError || (tipoDescuento === 'PORCENTAJE' ? 'Entre 1 y 100.' : 'Monto neto a descontar.')}
+                  helperText={valorError || bajoCostoInfo || (tipoDescuento === 'PORCENTAJE' ? 'Entre 1 y 100.' : 'Monto neto a descontar.')}
                   slotProps={{
                     htmlInput: { min: tipoDescuento === 'PORCENTAJE' ? 1 : 0.01, max: tipoDescuento === 'PORCENTAJE' ? 100 : undefined, step: '0.01' },
                     input: {

@@ -21,6 +21,7 @@ import {
 } from '@mui/material';
 import {
   Add as AddIcon,
+  CategoryOutlined,
   Delete as DeleteIcon,
   Edit as EditIcon,
   AssignmentOutlined,
@@ -338,6 +339,17 @@ export function ProyectoRentabilidadView({ open, onClose, proyectoId, proyectoNo
                       </TableCell>
                     </TableRow>
                   ))}
+                  {partidasPorCategoria.size === 0 && (
+                    <TableRow>
+                      <TableCell colSpan={5} align="center">
+                        <EmptyState
+                          icon={<CategoryOutlined />}
+                          title="Sin resumen por categoría"
+                          message="Agrega partidas de presupuesto para ver el desglose por categoría."
+                        />
+                      </TableCell>
+                    </TableRow>
+                  )}
               </TableBody>
             </BusinessTable>
           </Box>

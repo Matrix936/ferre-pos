@@ -7,35 +7,36 @@ Sistema POS (Point of Sale) diseñado para ferreterías. Ejecuta localmente en u
 ## Diagrama de Contenedores (C4 simplificado)
 
 ```
-┌─────────────────────────────────────────────────────────────┐
-│                   ferre-pos (Tauri App)                      │
-│  ┌───────────┐  ┌──────────────┐  ┌──────────────────────┐  │
-│  │ Frontend  │  │ Rust Backend │  │   SQLite Local DB    │  │
-│  │ (Webview) │◄─┤  (lib.rs)   │◄─┤ (ferre_pos.db)       │  │
-│  │ HTML/CSS  │  │  Tauri CMDS │  │  ~53 tablas          │  │
-│  │ Vanilla JS│  │  Sync Engine│  │                      │  │
-│  └───────────┘  └──────┬───────┘  └──────────────────────┘  │
-│                        │                                     │
-└────────────────────────┼─────────────────────────────────────┘
-                         │
-                         │ (HTTPS — batch sync)
-                         ▼
-              ┌─────────────────────┐
-              │   Supabase / PG     │
-              │  Remote Backup/     │
-              │  External Query     │
-              └─────────────────────┘
+┌──────────────────────────────────────────────────────────────────┐
+│                     ferre-pos (Tauri v2 App)                      │
+│  ┌────────────────┐  ┌────────────────┐  ┌──────────────────┐   │
+│  │ Frontend        │  │ Rust Backend   │  │ SQLite Local DB  │   │
+│  │ (Webview)       │◄─┤ (lib.rs +     │◄─┤ (ferre_pos.db,   │   │
+│  │ React + Vite    │  │  ~28 módulos) │  │  cifrado SQLCipher)│  │
+│  │ MUI + Tailwind  │  │ Tauri CMDS    │  │  ~53 tablas       │   │
+│  │                 │  │ Sync Engine   │  │                   │   │
+│  └────────────────┘  └──────┬─────────┘  └──────────────────┘   │
+│                              │                                    │
+└──────────────────────────────┼────────────────────────────────────┘
+                               │
+                               │ (HTTPS — batch sync)
+                               ▼
+                    ┌─────────────────────┐
+                    │   Supabase / PG     │
+                    │  Remote Backup/     │
+                    │  External Query     │
+                    └─────────────────────┘
 ```
 
 ## Stack Tecnológico (resumen)
 
-| Capa           | Tecnología                  |
-|----------------|-----------------------------|
-| Frontend       | HTML + CSS + Vanilla JS     |
-| Backend        | Rust (TauriCommands)        |
-| Base local     | SQLite vía rusqlite         |
-| Base remota    | PostgreSQL vía Supabase     |
-| Build tool     | Cargo + Tauri CLI           |
+| Capa           | Tecnología                              |
+|----------------|------------------------------------------|
+| Frontend       | React 19 + TypeScript + Vite + MUI + Tailwind |
+| Backend        | Rust, edition 2021 (Tauri v2 Commands)  |
+| Base local     | SQLite cifrada (SQLCipher) vía rusqlite |
+| Base remota    | PostgreSQL vía Supabase                 |
+| Build tool     | Cargo + Tauri CLI + Vite                |
 
 ## Documentos de Arquitectura
 
@@ -47,3 +48,4 @@ Sistema POS (Point of Sale) diseñado para ferreterías. Ejecuta localmente en u
 | [04-seguridad.md](04-seguridad.md)                 | Permisos, roles, integridad de precios         |
 | [05-flujos-principales.md](05-flujos-principales.md)| Flujos de negocio: venta, compra, traspaso, etc|
 | [06-decisiones-tecnicas.md](06-decisiones-tecnicas.md)| Decisiones de arquitectura y trade-offs       |
+| [07-diseno-ui.md](07-diseno-ui.md)                 | Sistema de diseño visual: tokens, componentes, patrones de UI |

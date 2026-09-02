@@ -6,8 +6,9 @@ use serde::Deserialize;
 use crate::errors::{map_write_error, AppError};
 use crate::ids::generate_uuid_like;
 use crate::inventory::insertar_movimiento_inventario;
-use crate::money::{money_to_cents, round_money};
-use crate::validation::normalize_plain_trim;
+use crate::money::{cents_to_money, money_to_cents, round_money};
+use crate::validation::{normalize_business_datetime_input, normalize_plain_trim};
+use crate::{iva_rate_from_porcentaje, normalize_iva_porcentaje, DEFAULT_IVA_PORCENTAJE};
 
 #[derive(Debug, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -43,6 +44,14 @@ pub(crate) struct RegistrarCompraInput {
     pub(crate) fecha_vencimiento_personalizada: Option<String>,
     #[serde(default)]
     pub(crate) orden_compra_id: Option<String>,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents_opt", serialize_with = "crate::money::serialize_cents_opt")]
+    pub(crate) subtotal_sin_iva: Option<f64>,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents_opt", serialize_with = "crate::money::serialize_cents_opt")]
+    pub(crate) iva_total: Option<f64>,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents_opt", serialize_with = "crate::money::serialize_cents_opt")]
+    pub(crate) total_con_iva: Option<f64>,
+    #[serde(default)]
+    pub(crate) iva_porcentaje: Option<f64>,
 }
 
 fn default_condicion_pago() -> String {
@@ -116,10 +125,14 @@ pub(crate) fn validate_purchase(input: &RegistrarCompraInput) -> Result<(), AppE
             "Falta la sucursal de la compra.".to_string(),
         ));
     }
-    if input.fecha.trim().is_empty() {
-        return Err(AppError::Validation(
-            "La compra necesita fecha.".to_string(),
-        ));
+    normalize_business_datetime_input(&input.fecha, "fecha de compra")?;
+    if let Some(fecha_vencimiento) = input
+        .fecha_vencimiento_personalizada
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        normalize_business_datetime_input(fecha_vencimiento, "fecha de vencimiento")?;
     }
     if !valid_condicion_pago(&input.condicion_pago) {
         return Err(AppError::Validation(
@@ -206,6 +219,51 @@ pub(crate) fn purchase_total_cents(details: &[CompraDetalleInput]) -> Result<i64
     })
 }
 
+fn resolve_purchase_tax_totals(
+    tx: &Transaction<'_>,
+    input: &RegistrarCompraInput,
+    details: &[CompraDetalleInput],
+) -> Result<(f64, f64, f64, f64), AppError> {
+    let configured_iva: Option<f64> = tx
+        .query_row(
+            "SELECT COALESCE(iva_porcentaje, ?2) FROM configuracion_general WHERE sucursal_id = ?1",
+            params![input.sucursal_id.trim(), DEFAULT_IVA_PORCENTAJE],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let iva_porcentaje = normalize_iva_porcentaje(
+        input
+            .iva_porcentaje
+            .or(configured_iva)
+            .unwrap_or(DEFAULT_IVA_PORCENTAJE),
+    );
+    let iva_rate = iva_rate_from_porcentaje(iva_porcentaje);
+    let subtotal_from_lines = cents_to_money(purchase_total_cents(details)?);
+    let subtotal_sin_iva = input
+        .subtotal_sin_iva
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .map(round_money)
+        .unwrap_or(subtotal_from_lines);
+    let total_con_iva = input
+        .total_con_iva
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .map(round_money)
+        .unwrap_or_else(|| round_money(subtotal_sin_iva * (1.0 + iva_rate)));
+    let iva_total = input
+        .iva_total
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .map(round_money)
+        .unwrap_or_else(|| round_money((total_con_iva - subtotal_sin_iva).max(0.0)));
+
+    if subtotal_sin_iva <= 0.0 || total_con_iva <= 0.0 || total_con_iva + 0.01 < subtotal_sin_iva {
+        return Err(AppError::Validation(
+            "Los totales fiscales de la compra son inválidos.".to_string(),
+        ));
+    }
+
+    Ok((subtotal_sin_iva, iva_total, total_con_iva, iva_porcentaje))
+}
+
 pub(crate) fn post_purchase(
     tx: &Transaction<'_>,
     input: &RegistrarCompraInput,
@@ -213,8 +271,9 @@ pub(crate) fn post_purchase(
 ) -> Result<PurchasePostingResult, AppError> {
     validate_purchase(input)?;
     let details = consolidate_purchase_lines(&input.detalles)?;
-    let total = crate::money::cents_to_money(purchase_total_cents(&details)?);
-    if !total.is_finite() || total <= 0.0 {
+    let (subtotal_sin_iva, iva_total, total_con_iva, iva_porcentaje) =
+        resolve_purchase_tax_totals(tx, input, &details)?;
+    if !total_con_iva.is_finite() || total_con_iva <= 0.0 {
         return Err(AppError::Validation(
             "La compra tiene un total inválido.".to_string(),
         ));
@@ -228,27 +287,31 @@ pub(crate) fn post_purchase(
     tx.execute(
         "
             INSERT INTO compras (
-                id, proveedor_id, sucursal_id, fecha, total,
+                id, proveedor_id, sucursal_id, fecha,
+                subtotal_sin_iva, iva_total, total_con_iva, total, iva_porcentaje,
                 condicion_pago, fecha_vencimiento, estado_pago,
                 proyecto_id, sync_uuid, sincronizado, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6,
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9,
               CASE
-                WHEN ?6 = 'CREDITO_15' THEN datetime(?4, '+15 days')
-                WHEN ?6 = 'CREDITO_30' THEN datetime(?4, '+30 days')
-                WHEN ?6 = 'CREDITO_60' THEN datetime(?4, '+60 days')
-                WHEN ?6 = 'CREDITO_90' THEN datetime(?4, '+90 days')
-                WHEN ?6 = 'CREDITO_PERSONALIZADO' AND ?9 != '' THEN ?9
+                WHEN ?9 = 'CREDITO_15' THEN datetime(?4, '+15 days')
+                WHEN ?9 = 'CREDITO_30' THEN datetime(?4, '+30 days')
+                WHEN ?9 = 'CREDITO_60' THEN datetime(?4, '+60 days')
+                WHEN ?9 = 'CREDITO_90' THEN datetime(?4, '+90 days')
+                WHEN ?9 = 'CREDITO_PERSONALIZADO' AND ?12 != '' THEN ?12
                 ELSE NULL
               END,
-              CASE WHEN ?6 = 'CONTADO' THEN 'PAGADO' ELSE 'PENDIENTE' END,
-              ?7, ?8, 0, datetime('now'))
+              CASE WHEN ?9 = 'CONTADO' THEN 'PAGADO' ELSE 'PENDIENTE' END,
+              ?10, ?11, 0, datetime('now'))
         ",
         params![
             input.id.trim(),
             input.proveedor_id.trim(),
             input.sucursal_id.trim(),
             input.fecha.trim(),
-            total,
+            subtotal_sin_iva,
+            iva_total,
+            total_con_iva,
+            iva_porcentaje,
             condicion,
             input.proyecto_id.as_deref(),
             generate_uuid_like(),
@@ -268,7 +331,7 @@ pub(crate) fn post_purchase(
             params![
                 generate_uuid_like(),
                 input.id.trim(),
-                total,
+                total_con_iva,
                 input.fecha.trim(),
                 generate_uuid_like(),
             ],
@@ -415,7 +478,7 @@ pub(crate) fn post_purchase(
     }
 
     Ok(PurchasePostingResult {
-        total,
+        total: total_con_iva,
         line_count: details.len(),
     })
 }
@@ -711,6 +774,10 @@ mod tests {
                 proveedor_id TEXT NOT NULL,
                 sucursal_id TEXT NOT NULL,
                 fecha TEXT NOT NULL,
+                subtotal_sin_iva REAL NOT NULL DEFAULT 0,
+                iva_total REAL NOT NULL DEFAULT 0,
+                total_con_iva REAL NOT NULL DEFAULT 0,
+                iva_porcentaje REAL NOT NULL DEFAULT 16,
                 total REAL NOT NULL,
                 condicion_pago TEXT NOT NULL DEFAULT 'CONTADO',
                 fecha_vencimiento TEXT,
@@ -730,6 +797,10 @@ mod tests {
                 sync_uuid TEXT NOT NULL,
                 sincronizado INTEGER NOT NULL,
                 updated_at TEXT NOT NULL
+            );
+            CREATE TABLE configuracion_general (
+                sucursal_id TEXT PRIMARY KEY,
+                iva_porcentaje REAL NOT NULL DEFAULT 16
             );
             CREATE TABLE detalle_compras (
                 id TEXT PRIMARY KEY,
@@ -759,6 +830,7 @@ mod tests {
             INSERT INTO proveedores VALUES ('PROV-1', 0);
             INSERT INTO proveedores VALUES ('PROV-2', 0);
             INSERT INTO sucursales VALUES ('SUC-1', 0);
+            INSERT INTO configuracion_general VALUES ('SUC-1', 16);
             INSERT INTO productos (
                 id, proveedor_id, precio_costo, costo_promedio, precio_venta,
                 precio_distribuidor_con_iva, precio_mayoreo_con_iva, precio_medio_mayoreo_con_iva,
@@ -785,6 +857,10 @@ mod tests {
             proyecto_id: None,
             fecha_vencimiento_personalizada: None,
             orden_compra_id: None,
+            subtotal_sin_iva: None,
+            iva_total: None,
+            total_con_iva: None,
+            iva_porcentaje: None,
         }
     }
 
@@ -872,7 +948,15 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .map_err(|error| error.to_string())?;
-        assert_eq!(result.total, 600.0);
+        assert_eq!(result.total, 696.0);
+        let fiscal_totals: (f64, f64, f64, f64) = conn
+            .query_row(
+                "SELECT subtotal_sin_iva, iva_total, total_con_iva, iva_porcentaje FROM compras WHERE id = 'COMPRA-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .map_err(|error| error.to_string())?;
+        assert_eq!(fiscal_totals, (600.0, 96.0, 696.0, 16.0));
         assert_eq!(inventory, (20.0, 50.0));
         assert_eq!(
             movement,
@@ -922,5 +1006,65 @@ mod tests {
         assert!(validate_purchase_order_transition("CONFIRMADA", "SUGERIDA").is_err());
         assert!(validate_purchase_order_transition("RECIBIDA", "CONFIRMADA").is_err());
         assert!(validate_purchase_order_transition("CANCELADA", "CONFIRMADA").is_err());
+    }
+
+    #[test]
+    fn purchase_rejects_epoch_timestamp_for_fecha() {
+        let mut conn = Connection::open_in_memory().map_err(|error| error.to_string()).unwrap();
+        purchase_schema(&mut conn).unwrap();
+        let tx = conn.transaction().unwrap();
+        let mut input = purchase_input("PROV-1");
+        input.fecha = "1756742400".to_string();
+        let msg = match post_purchase(
+            &tx,
+            &input,
+            PurchasePosting {
+                actor_id: "USR-1",
+                movement_reference_type: "COMPRA",
+                movement_reference_id: "COMPRA-1",
+                enforce_product_supplier: false,
+            },
+        ) {
+            Ok(_) => panic!("Se esperaba error con fecha epoch"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            msg.contains("ISO 8601"),
+            "Error debe mencionar ISO 8601: {}",
+            msg
+        );
+    }
+
+    #[test]
+    fn purchase_accepts_iso8601_fecha_for_post_purchase() -> Result<(), String> {
+        let mut conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        purchase_schema(&mut conn)?;
+        let tx = conn.transaction().map_err(|error| error.to_string())?;
+        let input = purchase_input("PROV-1");
+        post_purchase(
+            &tx,
+            &input,
+            PurchasePosting {
+                actor_id: "USR-1",
+                movement_reference_type: "COMPRA",
+                movement_reference_id: "COMPRA-1",
+                enforce_product_supplier: false,
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        let fecha: String = conn
+            .query_row(
+                "SELECT fecha FROM compras WHERE id = 'COMPRA-1'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        assert!(
+            fecha.starts_with("2026-"),
+            "fecha debe ser ISO 8601, obtuvo: {}",
+            fecha
+        );
+        Ok(())
     }
 }

@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import {
   Box, Paper, TextField, Alert, CircularProgress, Divider,
   FormControl, InputLabel, Select, MenuItem,
@@ -14,9 +14,11 @@ import {
 import { invoke } from '@tauri-apps/api/core';
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
+import { PasswordField } from '../../shared/components/PasswordField';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { useAuth } from '../../auth/context/AuthContext';
 import { useFeedback } from '../../shared/hooks/useFeedback';
+import { useConfirm } from '../../shared/context/ConfirmContext';
 import { parseMoneyInput } from '../../utils/money';
 import {
   configActionButtonSx,
@@ -34,6 +36,7 @@ interface ConfigGeneral {
   articuloDiversoTopeVenta: number;
   promocionesAcumulables: boolean;
   permitirPrecioManualTodos: boolean;
+  permitirVentaBajoCostoGeneral: boolean;
   permitirDevolucionUsuario: boolean;
   montoMaxDevolucionUsuario: number;
   permitirCancelacionUsuario: boolean;
@@ -51,9 +54,10 @@ export function GeneralConfigView() {
   const { sucursales } = useCatalogos();
   const { user } = useAuth();
   const { showFeedback } = useFeedback();
+  const { confirmAction } = useConfirm();
 
   const esSuperadmin = user?.role === 'SUPERADMIN';
-  const [sucursalId, setSucursalId] = useState(user?.sucursalId ?? '');
+  const [sucursalId, setSucursalId] = useState(esSuperadmin ? '' : (user?.sucursalId ?? ''));
   const [mayoreoGlobal, setMayoreoGlobal] = useState(0);
   const [stockMinimoDefault, setStockMinimoDefault] = useState(5);
   const [ivaPorcentaje, setIvaPorcentaje] = useState(16);
@@ -61,6 +65,7 @@ export function GeneralConfigView() {
   const [articuloDiversoTopeVenta, setArticuloDiversoTopeVenta] = useState(0);
   const [promocionesAcumulables, setPromocionesAcumulables] = useState(false);
   const [permitirPrecioManualTodos, setPermitirPrecioManualTodos] = useState(true);
+  const [permitirVentaBajoCostoGeneral, setPermitirVentaBajoCostoGeneral] = useState(false);
   const [permitirDevolucionUsuario, setPermitirDevolucionUsuario] = useState(false);
   const [montoMaxDevolucionUsuario, setMontoMaxDevolucionUsuario] = useState(0);
   const [permitirCancelacionUsuario, setPermitirCancelacionUsuario] = useState(false);
@@ -80,6 +85,40 @@ export function GeneralConfigView() {
   const [savingTerminal, setSavingTerminal] = useState(false);
   const sucursalActiva = sucursales.find((item) => item.id === sucursalId);
   const terminalSucursal = sucursales.find((item) => item.id === terminalSucursalId);
+  const sucursalNoSeleccionada = !sucursalId;
+
+  const operacionBaselineRef = useRef('');
+  const reglasBaselineRef = useRef('');
+  const correoBaselineRef = useRef('');
+  const buildOperacionSnapshot = () => JSON.stringify({ mayoreoGlobal, stockMinimoDefault, ivaPorcentaje });
+  const buildReglasSnapshot = () => JSON.stringify({
+    promocionesAcumulables, permitirPrecioManualTodos, permitirVentaBajoCostoGeneral,
+    permitirDevolucionUsuario, montoMaxDevolucionUsuario,
+    permitirCancelacionUsuario, montoMaxCancelacionUsuario,
+    articuloDiversoTopeLinea, articuloDiversoTopeVenta,
+  });
+  const buildCorreoSnapshot = () => JSON.stringify({
+    smtpHost, smtpPort, smtpUsuario, smtpPassword, emailOrigen, emailNombreRemitente,
+  });
+  const hayCambiosSinGuardar = Boolean(sucursalId) && (
+    buildOperacionSnapshot() !== operacionBaselineRef.current ||
+    buildReglasSnapshot() !== reglasBaselineRef.current ||
+    buildCorreoSnapshot() !== correoBaselineRef.current
+  );
+
+  const handleSucursalChange = async (nuevaSucursalId: string) => {
+    if (nuevaSucursalId === sucursalId) return;
+    if (hayCambiosSinGuardar) {
+      const confirmado = await confirmAction({
+        title: 'Cambiar de sucursal',
+        message: 'Tienes cambios sin guardar en esta sucursal. Si cambias de sucursal ahora, se perderán. ¿Deseas continuar?',
+        confirmText: 'Cambiar sucursal',
+        confirmColor: 'warning',
+      });
+      if (!confirmado) return;
+    }
+    setSucursalId(nuevaSucursalId);
+  };
 
   const buildOperacionPayload = () => ({
     sucursalId,
@@ -92,6 +131,7 @@ export function GeneralConfigView() {
     sucursalId,
     promocionesAcumulables,
     permitirPrecioManualTodos,
+    permitirVentaBajoCostoGeneral,
     permitirCancelacionUsuario,
     montoMaxCancelacionUsuario: Math.max(0, Number(montoMaxCancelacionUsuario || 0)),
     permitirDevolucionUsuario,
@@ -111,27 +151,77 @@ export function GeneralConfigView() {
   });
 
   const loadConfig = () => {
-    if (!sucursalId) return;
+    if (!sucursalId) {
+      operacionBaselineRef.current = '';
+      reglasBaselineRef.current = '';
+      correoBaselineRef.current = '';
+      return;
+    }
     setLoading(true);
     invoke<ConfigGeneral>('get_configuracion_general', { sucursalId })
       .then((config) => {
-        setMayoreoGlobal(config.mayoreoGlobal);
-        setStockMinimoDefault(Number(config.stockMinimoDefault || 5));
-        setIvaPorcentaje(Number(config.ivaPorcentaje ?? 16));
-        setArticuloDiversoTopeLinea(Number(config.articuloDiversoTopeLinea || 0));
-        setArticuloDiversoTopeVenta(Number(config.articuloDiversoTopeVenta || 0));
-        setPromocionesAcumulables(Boolean(config.promocionesAcumulables));
-        setPermitirPrecioManualTodos(config.permitirPrecioManualTodos !== false);
-        setPermitirDevolucionUsuario(Boolean(config.permitirDevolucionUsuario));
-        setMontoMaxDevolucionUsuario(Number(config.montoMaxDevolucionUsuario || 0));
-        setPermitirCancelacionUsuario(Boolean(config.permitirCancelacionUsuario));
-        setMontoMaxCancelacionUsuario(Number(config.montoMaxCancelacionUsuario || 0));
-        setSmtpHost(config.smtpHost || 'smtp.gmail.com');
-        setSmtpPort(config.smtpPort || '587');
-        setSmtpUsuario(config.smtpUsuario || '');
-        setSmtpPassword(config.smtpPassword || '');
-        setEmailOrigen(config.emailOrigen || '');
-        setEmailNombreRemitente(config.emailNombreRemitente || '');
+        const mayoreoGlobalCargado = config.mayoreoGlobal;
+        const stockMinimoDefaultCargado = Number(config.stockMinimoDefault || 5);
+        const ivaPorcentajeCargado = Number(config.ivaPorcentaje ?? 16);
+        const articuloDiversoTopeLineaCargado = Number(config.articuloDiversoTopeLinea || 0);
+        const articuloDiversoTopeVentaCargado = Number(config.articuloDiversoTopeVenta || 0);
+        const promocionesAcumulablesCargado = Boolean(config.promocionesAcumulables);
+        const permitirPrecioManualTodosCargado = config.permitirPrecioManualTodos !== false;
+        const permitirVentaBajoCostoGeneralCargado = Boolean(config.permitirVentaBajoCostoGeneral);
+        const permitirDevolucionUsuarioCargado = Boolean(config.permitirDevolucionUsuario);
+        const montoMaxDevolucionUsuarioCargado = Number(config.montoMaxDevolucionUsuario || 0);
+        const permitirCancelacionUsuarioCargado = Boolean(config.permitirCancelacionUsuario);
+        const montoMaxCancelacionUsuarioCargado = Number(config.montoMaxCancelacionUsuario || 0);
+        const smtpHostCargado = config.smtpHost || 'smtp.gmail.com';
+        const smtpPortCargado = config.smtpPort || '587';
+        const smtpUsuarioCargado = config.smtpUsuario || '';
+        const smtpPasswordCargado = config.smtpPassword || '';
+        const emailOrigenCargado = config.emailOrigen || '';
+        const emailNombreRemitenteCargado = config.emailNombreRemitente || '';
+
+        setMayoreoGlobal(mayoreoGlobalCargado);
+        setStockMinimoDefault(stockMinimoDefaultCargado);
+        setIvaPorcentaje(ivaPorcentajeCargado);
+        setArticuloDiversoTopeLinea(articuloDiversoTopeLineaCargado);
+        setArticuloDiversoTopeVenta(articuloDiversoTopeVentaCargado);
+        setPromocionesAcumulables(promocionesAcumulablesCargado);
+        setPermitirPrecioManualTodos(permitirPrecioManualTodosCargado);
+        setPermitirVentaBajoCostoGeneral(permitirVentaBajoCostoGeneralCargado);
+        setPermitirDevolucionUsuario(permitirDevolucionUsuarioCargado);
+        setMontoMaxDevolucionUsuario(montoMaxDevolucionUsuarioCargado);
+        setPermitirCancelacionUsuario(permitirCancelacionUsuarioCargado);
+        setMontoMaxCancelacionUsuario(montoMaxCancelacionUsuarioCargado);
+        setSmtpHost(smtpHostCargado);
+        setSmtpPort(smtpPortCargado);
+        setSmtpUsuario(smtpUsuarioCargado);
+        setSmtpPassword(smtpPasswordCargado);
+        setEmailOrigen(emailOrigenCargado);
+        setEmailNombreRemitente(emailNombreRemitenteCargado);
+
+        operacionBaselineRef.current = JSON.stringify({
+          mayoreoGlobal: mayoreoGlobalCargado,
+          stockMinimoDefault: stockMinimoDefaultCargado,
+          ivaPorcentaje: ivaPorcentajeCargado,
+        });
+        reglasBaselineRef.current = JSON.stringify({
+          promocionesAcumulables: promocionesAcumulablesCargado,
+          permitirPrecioManualTodos: permitirPrecioManualTodosCargado,
+          permitirVentaBajoCostoGeneral: permitirVentaBajoCostoGeneralCargado,
+          permitirDevolucionUsuario: permitirDevolucionUsuarioCargado,
+          montoMaxDevolucionUsuario: montoMaxDevolucionUsuarioCargado,
+          permitirCancelacionUsuario: permitirCancelacionUsuarioCargado,
+          montoMaxCancelacionUsuario: montoMaxCancelacionUsuarioCargado,
+          articuloDiversoTopeLinea: articuloDiversoTopeLineaCargado,
+          articuloDiversoTopeVenta: articuloDiversoTopeVentaCargado,
+        });
+        correoBaselineRef.current = JSON.stringify({
+          smtpHost: smtpHostCargado,
+          smtpPort: smtpPortCargado,
+          smtpUsuario: smtpUsuarioCargado,
+          smtpPassword: smtpPasswordCargado,
+          emailOrigen: emailOrigenCargado,
+          emailNombreRemitente: emailNombreRemitenteCargado,
+        });
       })
       .catch((err) => showFeedback(`Error al cargar configuración: ${err}`, 'error'))
       .finally(() => setLoading(false));
@@ -161,6 +251,7 @@ export function GeneralConfigView() {
       await invoke('guardar_configuracion_general', {
         config: buildOperacionPayload(),
       });
+      operacionBaselineRef.current = buildOperacionSnapshot();
       showFeedback('Parámetros comerciales guardados.', 'success');
     } catch (error) {
       showFeedback(`Error al guardar: ${error}`, 'error');
@@ -175,6 +266,7 @@ export function GeneralConfigView() {
       await invoke('guardar_configuracion_general', {
         config: buildReglasPayload(),
       });
+      reglasBaselineRef.current = buildReglasSnapshot();
       showFeedback('Reglas de mostrador guardadas.', 'success');
     } catch (error) {
       showFeedback(`Error al guardar: ${error}`, 'error');
@@ -189,6 +281,7 @@ export function GeneralConfigView() {
       await invoke('guardar_configuracion_general', {
         config: buildCorreoPayload(),
       });
+      correoBaselineRef.current = buildCorreoSnapshot();
       showFeedback('Configuración de correo guardada.', 'success');
     } catch (error) {
       showFeedback(`Error al guardar: ${error}`, 'error');
@@ -213,6 +306,64 @@ export function GeneralConfigView() {
 
   return (
     <Box sx={{ display: 'flex', flexDirection: 'column', gap: 3, p: { xs: 0, md: 1 } }}>
+      <Paper
+        elevation={0}
+        sx={{ ...configPanelSx, position: 'sticky', top: 54, zIndex: 2 }}
+      >
+        <Box sx={configSectionHeaderSx}>
+          <Box sx={{ display: 'flex', alignItems: 'flex-start', gap: 1.5 }}>
+            <Box sx={configIconBadgeSx}>
+              <StorefrontIcon fontSize="small" />
+            </Box>
+            <Box>
+              <Typography variant="h6" sx={{ fontWeight: 800 }}>
+                Sucursal a configurar
+              </Typography>
+              <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
+                Define sobre qué sucursal aplican los parámetros comerciales, las reglas de mostrador y el correo de más abajo.
+              </Typography>
+            </Box>
+          </Box>
+          {sucursalActiva && (
+            <Chip
+              label={`Editando: ${sucursalActiva.nombre}`}
+              color="primary"
+              variant="filled"
+              sx={{ fontWeight: 700 }}
+            />
+          )}
+        </Box>
+        <Divider sx={{ mb: 3 }} />
+
+        {esSuperadmin ? (
+          <FormControl sx={{ width: '100%', maxWidth: 420 }}>
+            <InputLabel>Sucursal a configurar</InputLabel>
+            <Select
+              value={sucursalId}
+              label="Sucursal a configurar"
+              onChange={(e) => handleSucursalChange(e.target.value)}
+            >
+              {sucursales.map((s) => (
+                <MenuItem key={s.id} value={s.id}>{s.nombre}</MenuItem>
+              ))}
+            </Select>
+          </FormControl>
+        ) : (
+          <TextField
+            label="Sucursal a configurar"
+            value={sucursalActiva?.nombre || user?.sucursalId || ''}
+            slotProps={{ input: { readOnly: true } }}
+            sx={{ width: '100%', maxWidth: 420 }}
+          />
+        )}
+
+        {sucursalNoSeleccionada && (
+          <Alert severity="warning" sx={{ mt: 2 }}>
+            Selecciona una sucursal para continuar. No podrás guardar cambios en los módulos de abajo hasta elegir una.
+          </Alert>
+        )}
+      </Paper>
+
       <Paper elevation={0} sx={configPanelSx}>
         <Box sx={configSectionHeaderSx}>
           <Box sx={{ display: 'flex', alignItems: 'flex-start', gap: 1.5 }}>
@@ -224,7 +375,7 @@ export function GeneralConfigView() {
                 Operación general
               </Typography>
               <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
-                Define qué sucursal representa este equipo y sobre qué sucursal estás editando reglas globales.
+                Define qué sucursal representa este equipo.
               </Typography>
             </Box>
           </Box>
@@ -314,30 +465,9 @@ export function GeneralConfigView() {
                 Parámetros comerciales
               </Typography>
               <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
-                Elige la sucursal cuyos parámetros comerciales editas; los valores iniciales se usan al crear inventario nuevo en esa sucursal.
+                Valores iniciales que se usan al crear inventario nuevo en la sucursal seleccionada arriba.
               </Typography>
             </Box>
-
-            {esSuperadmin ? (
-              <FormControl fullWidth>
-                <InputLabel>Sucursal a configurar</InputLabel>
-                <Select
-                  value={sucursalId}
-                  label="Sucursal a configurar"
-                  onChange={(e) => setSucursalId(e.target.value)}
-                >
-                  {sucursales.map((s) => (
-                    <MenuItem key={s.id} value={s.id}>{s.nombre}</MenuItem>
-                  ))}
-                </Select>
-              </FormControl>
-            ) : (
-              <TextField
-                label="Sucursal a configurar"
-                value={sucursalActiva?.nombre || user?.sucursalId || ''}
-                slotProps={{ input: { readOnly: true } }}
-              />
-            )}
 
             <TextField
               label="Cantidad mínima de mayoreo"
@@ -375,6 +505,7 @@ export function GeneralConfigView() {
               <AsyncButton
                 variant="contained"
                 onClick={handleSaveOperacion}
+                disabled={sucursalNoSeleccionada}
                 loading={savingOperacion}
                 loadingText="Guardando..."
                 sx={configActionButtonSx}
@@ -439,12 +570,40 @@ export function GeneralConfigView() {
                   onChange={(e) => setPermitirPrecioManualTodos(e.target.value === 'TODOS')}
                   helperText="Define si cualquier usuario puede editar manualmente el precio de venta, o solo ADMIN y SUPERADMIN."
                 >
-                  <MenuItem value="TODOS">Todos los usuarios</MenuItem>
-                  <MenuItem value="SOLO_ADMIN">Solo ADMIN y SUPERADMIN</MenuItem>
+<MenuItem value="TODOS">Todos los usuarios</MenuItem>
+                <MenuItem value="SOLO_ADMIN">Solo ADMIN y SUPERADMIN</MenuItem>
                 </TextField>
               )}
             </Box>
           </Box>
+
+          {esSuperadmin && (
+            <Box
+              sx={{
+                p: 2,
+                border: '1px solid',
+                borderColor: 'warning.main',
+                borderRadius: 2,
+                bgcolor: 'warning.light',
+              }}
+            >
+              <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 1 }}>
+                Venta por debajo del costo
+              </Typography>
+              <FormControlLabel
+                control={
+                  <Checkbox
+                    checked={permitirVentaBajoCostoGeneral}
+                    onChange={(e) => setPermitirVentaBajoCostoGeneral(e.target.checked)}
+                  />
+                }
+                label="Permitir vender por debajo del costo en ventas, apartados y cotizaciones"
+              />
+              <Typography variant="caption" color="text.secondary">
+                Impacto financiero: permite precios por debajo del costo sin restricción de rol en todos los flujos. No afecta quién puede editar precios manualmente.
+              </Typography>
+            </Box>
+          )}
 
           {esSuperadmin && (
             <Box
@@ -580,6 +739,7 @@ export function GeneralConfigView() {
           <AsyncButton
             variant="contained"
             onClick={handleSaveReglas}
+            disabled={sucursalNoSeleccionada}
             loading={savingReglas}
             loadingText="Guardando..."
             sx={configActionButtonSx}
@@ -641,9 +801,8 @@ export function GeneralConfigView() {
             onChange={(e) => setSmtpUsuario(e.target.value.trim())}
             helperText="Tu correo completo"
           />
-          <TextField
+          <PasswordField
             label="Contraseña SMTP"
-            type="password"
             value={smtpPassword}
             onChange={(e) => setSmtpPassword(e.target.value.replace(/\s+/g, ''))}
             helperText="Contraseña de aplicación"
@@ -675,6 +834,7 @@ export function GeneralConfigView() {
           <AsyncButton
             variant="contained"
             onClick={handleSaveCorreo}
+            disabled={sucursalNoSeleccionada}
             loading={savingCorreo}
             loadingText="Guardando..."
             sx={configActionButtonSx}

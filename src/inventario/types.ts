@@ -182,6 +182,10 @@ export interface RegistrarCompraPayload {
   proyectoId?: string;
   fechaVencimientoPersonalizada?: string;
   ordenCompraId?: string;
+  subtotalSinIva?: number;
+  ivaTotal?: number;
+  totalConIva?: number;
+  ivaPorcentaje?: number;
 }
 
 export interface VentaDetallePayload {
@@ -194,6 +198,7 @@ export interface VentaDetallePayload {
   precioOriginal?: number;
   descuentoAplicado?: number;
   origenPrecioBase?: string;
+  unidad?: string;
 }
 
 export interface RegistrarVentaPayload {

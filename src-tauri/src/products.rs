@@ -249,6 +249,21 @@ fn promociones_acumulables_para_sucursal(
     Ok(enabled == 1)
 }
 
+pub(crate) fn config_permite_venta_bajo_costo_general(
+    conn: &Connection,
+    sucursal_id: &str,
+) -> Result<bool, AppError> {
+    let flag = conn
+        .query_row(
+            "SELECT COALESCE(permitir_venta_bajo_costo_general, 0) FROM configuracion_general WHERE sucursal_id = ?1",
+            [sucursal_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    Ok(flag == 1)
+}
+
 pub(crate) fn apply_active_promotion(
     conn: &Connection,
     product: &mut ProductoConStock,
@@ -270,6 +285,8 @@ pub(crate) fn apply_active_promotion(
     let original = round_money(product.precio_venta);
     let promociones_acumulables =
         promociones_acumulables_para_sucursal(conn, &product.sucursal_id)?;
+    let permite_vender_bajo_costo =
+        config_permite_venta_bajo_costo_general(conn, &product.sucursal_id)?;
     let mut valid_promos: Vec<(ActivePromotion, f64)> = Vec::new();
 
     for promo in promociones {
@@ -277,7 +294,7 @@ pub(crate) fn apply_active_promotion(
         if discounted >= original {
             continue;
         }
-        if !promo.permite_perdida && discounted + 0.0001 < product.costo_promedio {
+        if !permite_vender_bajo_costo && !promo.permite_perdida && discounted + 0.0001 < product.costo_promedio {
             continue;
         }
         if !promo.permite_perdida && product.precio_minimo_venta > 0.0 && discounted + 0.0001 < product.precio_minimo_venta {
@@ -299,7 +316,7 @@ pub(crate) fn apply_active_promotion(
             if discounted >= current_price {
                 continue;
             }
-            if !promo.permite_perdida && discounted + 0.0001 < product.costo_promedio {
+            if !permite_vender_bajo_costo && !promo.permite_perdida && discounted + 0.0001 < product.costo_promedio {
                 continue;
             }
             if !promo.permite_perdida && product.precio_minimo_venta > 0.0 && discounted + 0.0001 < product.precio_minimo_venta {
@@ -351,7 +368,7 @@ pub(crate) fn apply_active_promotion(
 
     let (promo, discounted) = &valid_promos[best_index];
     if *discounted < original
-        && (promo.permite_perdida || (*discounted + 0.0001 >= product.costo_promedio
+        && (promo.permite_perdida || permite_vender_bajo_costo || (*discounted + 0.0001 >= product.costo_promedio
             && (product.precio_minimo_venta <= 0.0 || *discounted + 0.0001 >= product.precio_minimo_venta)))
     {
         product.promociones_activas = vec![promo.nombre.clone()];
@@ -437,14 +454,111 @@ pub(crate) fn map_producto_con_stock(row: &Row<'_>) -> rusqlite::Result<Producto
         permite_perdida: false,
         promo_tipo_descuento: None,
         promo_valor: None,
-        promociones_activas: Vec::new(),
+promociones_activas: Vec::new(),
         promociones_aplicadas: Vec::new(),
     })
 }
 
+/// Carga un producto con su inventario de la sucursal usando las mismas 54
+/// columnas que mapea `map_producto_con_stock`.
+///
+/// `left_join_inventario = true` tolera productos que no tienen renglón en
+/// `inventario_sucursal` de la sucursal (p. ej. cotizaciones de productos que
+/// aún no existen en la sucursal). En ese caso las columnas de inventario se
+/// leen como cero/vacío y `sucursal_id` se rellena con la sucursal solicitada.
+pub(crate) fn query_producto_con_stock(
+    conn: &Connection,
+    producto_id: &str,
+    sucursal_id: &str,
+    left_join_inventario: bool,
+) -> Result<ProductoConStock, AppError> {
+    let inventario_join = if left_join_inventario {
+        "LEFT JOIN inventario_sucursal i ON i.producto_id = p.id AND i.sucursal_id = ?2 AND i.eliminado = 0"
+    } else {
+        "INNER JOIN inventario_sucursal i ON i.producto_id = p.id"
+    };
+    let sucursal_where = if left_join_inventario {
+        ""
+    } else {
+        "  AND i.sucursal_id = ?2\n  AND i.eliminado = 0"
+    };
+    conn.query_row(
+        &format!(
+            "
+            SELECT
+                p.id,
+                TRIM(COALESCE(p.codigo_barras, '')),
+                TRIM(COALESCE(p.codigo_proveedor, '')),
+                TRIM(COALESCE(p.proveedor_id, '')),
+                TRIM(COALESCE(p.clave_producto, '')),
+                TRIM(COALESCE(p.descripcion, '')),
+                COALESCE(m.nombre, ''),
+                COALESCE(c.nombre, ''),
+                COALESCE(u.nombre, ''),
+                COALESCE(NULLIF(i.costo_promedio, 0), NULLIF(p.costo_promedio, 0), p.precio_costo),
+                COALESCE(NULLIF(i.costo_promedio, 0), NULLIF(p.costo_promedio, 0), p.precio_costo),
+                COALESCE(NULLIF(i.precio_venta, 0), p.precio_venta),
+                TRIM(COALESCE(p.sat_clave_prod_serv, '')),
+                TRIM(COALESCE(p.sat_clave_unidad, '')),
+                COALESCE(i.sucursal_id, ?2),
+                COALESCE(i.stock, 0),
+                COALESCE(i.stock_minimo, 0),
+                COALESCE(p.mayoreo_apartir, 0),
+                COALESCE(p.a_granel, 0),
+                COALESCE(p.no_en_catalogo, 0),
+                COALESCE(p.ventas_negativas, 0),
+                COALESCE(p.requiere_trazabilidad, 0),
+                p.caducidad,
+                TRIM(COALESCE(p.descripcion_catalogo, '')),
+                TRIM(COALESCE(p.unidad_compra, '')),
+                TRIM(COALESCE(p.unidad_venta, '')),
+                COALESCE(NULLIF(p.factor_conversion, 0), 1.0),
+                TRIM(COALESCE(p.margen_mercado, '')),
+                COALESCE(p.caja_inner, 0),
+                COALESCE(p.caja_master, 0),
+                COALESCE(p.precio_base, 0),
+                COALESCE(p.precio_minimo_venta, 0),
+                COALESCE(p.es_alta_rotacion, 0),
+                COALESCE(NULLIF(i.precio_distribuidor, 0), p.precio_distribuidor_con_iva),
+                COALESCE(NULLIF(i.precio_mayoreo, 0), p.precio_mayoreo_con_iva),
+                COALESCE(p.precio_publico_con_iva, 0),
+                COALESCE(NULLIF(i.precio_medio_mayoreo, 0), p.precio_medio_mayoreo_con_iva),
+                COALESCE(p.precio_distribuidor_sin_iva, 0),
+                COALESCE(p.precio_mayoreo_sin_iva, 0),
+                COALESCE(p.precio_publico_sin_iva, 0),
+                COALESCE(p.precio_medio_mayoreo_sin_iva, 0),
+                TRIM(COALESCE(p.familia_codigo, '')),
+                TRIM(COALESCE(p.familia_descripcion, '')),
+                COALESCE(p.peso_kg, 0),
+                COALESCE(p.volumen_cm3, 0),
+                COALESCE(p.marca_id, ''),
+                COALESCE(p.categoria_id, ''),
+                COALESCE(p.unidad_id, ''),
+                COALESCE(i.tiene_caducidad, 0),
+                i.ultima_fecha_ingreso,
+                i.fecha_caducidad,
+                COALESCE(i.precio_distribuidor, 0),
+                COALESCE(i.precio_mayoreo, 0),
+                COALESCE(i.precio_medio_mayoreo, 0)
+            FROM productos p
+            {inventario_join}
+            LEFT JOIN marcas m ON m.id = p.marca_id
+            LEFT JOIN categorias c ON c.id = p.categoria_id
+            LEFT JOIN unidades u ON u.id = p.unidad_id
+            WHERE p.id = ?1
+              AND p.eliminado = 0
+            {sucursal_where}
+            ",
+        ),
+        params![producto_id, sucursal_id],
+        map_producto_con_stock,
+    )
+    .map_err(AppError::from)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::discounted_price;
+    use super::*;
 
     #[test]
     fn percentage_discount_is_rounded_to_cents() {
@@ -459,5 +573,165 @@ mod tests {
     #[test]
     fn unknown_discount_type_preserves_price() {
         assert_eq!(discounted_price(25.5, "OTRO", 10.0), 25.5);
+    }
+
+    fn build_producto(
+        sucursal_id: &str,
+        precio_venta: f64,
+        costo_promedio: f64,
+        precio_minimo_venta: f64,
+    ) -> ProductoConStock {
+        ProductoConStock {
+            id: "PROD1".to_string(),
+            codigo_barras: String::new(),
+            codigo_proveedor: String::new(),
+            proveedor_id: String::new(),
+            clave_producto: String::new(),
+            descripcion: "Producto 1".to_string(),
+            marca: String::new(),
+            categoria: String::new(),
+            unidad: String::new(),
+            marca_id: String::new(),
+            categoria_id: String::new(),
+            unidad_id: String::new(),
+            precio_costo: costo_promedio,
+            costo_promedio,
+            precio_venta,
+            sat_clave_prod_serv: String::new(),
+            sat_clave_unidad: String::new(),
+            sucursal_id: sucursal_id.to_string(),
+            stock: 0.0,
+            stock_minimo: 0.0,
+            mayoreo_apartir: 0.0,
+            a_granel: false,
+            no_en_catalogo: false,
+            ventas_negativas: false,
+            requiere_trazabilidad: false,
+            caducidad: None,
+            descripcion_catalogo: String::new(),
+            unidad_compra: String::new(),
+            unidad_venta: String::new(),
+            factor_conversion: 1.0,
+            margen_mercado: String::new(),
+            caja_inner: 0.0,
+            caja_master: 0.0,
+            precio_base: 0.0,
+            precio_minimo_venta,
+            es_alta_rotacion: false,
+            precio_distribuidor_con_iva: 0.0,
+            precio_mayoreo_con_iva: 0.0,
+            precio_publico_con_iva: 0.0,
+            precio_medio_mayoreo_con_iva: 0.0,
+            precio_distribuidor_sin_iva: 0.0,
+            precio_mayoreo_sin_iva: 0.0,
+            precio_publico_sin_iva: 0.0,
+            precio_medio_mayoreo_sin_iva: 0.0,
+            familia_codigo: String::new(),
+            familia_descripcion: String::new(),
+            peso_kg: 0.0,
+            volumen_cm3: 0.0,
+            tiene_caducidad: false,
+            ultima_fecha_ingreso: None,
+            fecha_caducidad: None,
+            precio_distribuidor: 0.0,
+            precio_mayoreo: 0.0,
+            precio_medio_mayoreo: 0.0,
+            precio_original: None,
+            precio_descontado: None,
+            nombre_promo: None,
+            promocion_id: None,
+            permite_perdida: false,
+            promo_tipo_descuento: None,
+            promo_valor: None,
+            promociones_activas: Vec::new(),
+            promociones_aplicadas: Vec::new(),
+        }
+    }
+
+    fn setup_db(permite_vender_bajo_costo: bool) -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE promociones (
+                id TEXT PRIMARY KEY,
+                nombre TEXT NOT NULL,
+                tipo_descuento TEXT NOT NULL,
+                valor REAL NOT NULL,
+                permite_perdida INTEGER NOT NULL DEFAULT 0,
+                activo INTEGER NOT NULL DEFAULT 1,
+                eliminado INTEGER NOT NULL DEFAULT 0,
+                fecha_inicio TEXT NOT NULL,
+                fecha_fin TEXT NOT NULL,
+                producto_id TEXT,
+                categoria_id TEXT,
+                marca TEXT,
+                updated_at TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE promocion_sucursales (
+                promocion_id TEXT NOT NULL,
+                sucursal_id TEXT NOT NULL,
+                eliminado INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE promociones_perdida_permitida (
+                promocion_id TEXT NOT NULL,
+                producto_id TEXT NOT NULL,
+                sucursal_id TEXT NOT NULL,
+                eliminado INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE configuracion_general (
+                sucursal_id TEXT PRIMARY KEY,
+                promociones_acumulables INTEGER NOT NULL DEFAULT 0,
+                permitir_venta_bajo_costo_general INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO promociones (id, nombre, tipo_descuento, valor, permite_perdida, activo, eliminado, fecha_inicio, fecha_fin, producto_id, categoria_id, marca)
+            VALUES ('P1', 'Promo 30%', 'PORCENTAJE', 30, 0, 1, 0, '2020-01-01', '2035-01-01', NULL, NULL, NULL);
+            INSERT INTO promocion_sucursales (promocion_id, sucursal_id, eliminado) VALUES ('P1', 'S1', 0);
+            ",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO configuracion_general (sucursal_id, permitir_venta_bajo_costo_general) VALUES (?1, ?2)",
+            params!["S1", if permite_vender_bajo_costo { 1 } else { 0 }],
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn promo_below_cost_is_filtered_without_global_flag() {
+        let conn = setup_db(false);
+        let mut producto = build_producto("S1", 100.0, 80.0, 0.0);
+        apply_active_promotion(&conn, &mut producto).unwrap();
+        assert!(producto.promocion_id.is_none());
+        assert_eq!(producto.precio_venta, 100.0);
+    }
+
+    #[test]
+    fn promo_below_cost_applies_with_global_flag() {
+        let conn = setup_db(true);
+        let mut producto = build_producto("S1", 100.0, 80.0, 0.0);
+        apply_active_promotion(&conn, &mut producto).unwrap();
+        assert!(producto.promocion_id.is_some());
+        assert_eq!(producto.precio_venta, 70.0);
+    }
+
+    #[test]
+    fn globally_allowed_loss_still_respects_minimum_price() {
+        let conn = setup_db(true);
+        let mut producto = build_producto("S1", 100.0, 80.0, 75.0);
+        apply_active_promotion(&conn, &mut producto).unwrap();
+        assert!(producto.promocion_id.is_none());
+        assert_eq!(producto.precio_venta, 100.0);
+    }
+
+    #[test]
+    fn promo_allowing_loss_applies_below_cost_without_global_flag() {
+        let conn = setup_db(false);
+        conn.execute("UPDATE promociones SET permite_perdida = 1 WHERE id = 'P1'", [])
+            .unwrap();
+        let mut producto = build_producto("S1", 100.0, 80.0, 0.0);
+        apply_active_promotion(&conn, &mut producto).unwrap();
+        assert!(producto.promocion_id.is_some());
+        assert_eq!(producto.precio_venta, 70.0);
     }
 }

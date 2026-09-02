@@ -12,7 +12,7 @@ import {
   Tooltip,
   Typography,
 } from "@mui/material";
-import { ChevronRight } from "@mui/icons-material";
+
 import { Theme } from "@mui/material/styles";
 import { ReactNode, useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -58,11 +58,17 @@ interface NavGroup {
   items: NavItem[];
 }
 
+const inicioItem: NavItem = {
+  label: "Inicio",
+  tooltip: "Inicio",
+  to: "/",
+  icon: <IconifyIcon icon="solar:widget-3-line-duotone" />,
+};
+
 const navGroups: NavGroup[] = [
   {
     label: "Operación",
     items: [
-      { label: "Inicio", tooltip: "Inicio", to: "/", icon: <IconifyIcon icon="solar:widget-3-line-duotone" /> },
       { label: "Ventas", tooltip: "Punto de venta", to: "/ventas", icon: <IconifyIcon icon="solar:cart-5-line-duotone" /> },
       { label: "Historial Ventas", tooltip: "Historial de ventas", to: "/ventas/historial", icon: <IconifyIcon icon="solar:history-2-line-duotone" /> },
       { label: "Turnos", tooltip: "Historial de turnos", to: "/turnos", icon: <IconifyIcon icon="solar:calendar-mark-line-duotone" />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
@@ -74,7 +80,6 @@ const navGroups: NavGroup[] = [
       { label: "Clientes", tooltip: "Clientes y crédito", to: "/clientes", icon: <IconifyIcon icon="solar:users-group-two-rounded-line-duotone" />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
       { label: "Compras", tooltip: "Compras y entradas", to: "/compras", icon: <IconifyIcon icon="solar:cart-4-line-duotone" />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
       { label: "Reabasto", tooltip: "Sugerencias y órdenes de compra", to: "/reabasto", icon: <IconifyIcon icon="solar:clipboard-list-line-duotone" />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
-
       { label: "Promociones", tooltip: "Promociones y descuentos", to: "/promociones", icon: <IconifyIcon icon="solar:tag-line-duotone" />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
     ],
   },
@@ -126,6 +131,7 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
       items: group.items.filter(canSeeNavItem),
     }))
     .filter((group) => group.items.length > 0);
+
 
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => {
     try {
@@ -400,11 +406,14 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
             },
           }}
         >
-          {visibleNavGroups.map((group, groupIndex) => {
+          {renderNavItem(inicioItem)}
+
+          {visibleNavGroups.length > 0 && <Divider sx={{ my: 1, mx: isOpen ? 1 : 1.5 }} />}
+
+          {visibleNavGroups.map((group) => {
             const isCollapsed = collapsedGroups.has(group.label);
             return (
               <Box key={group.label} sx={{ mb: 1 }}>
-                {groupIndex > 0 && <Divider sx={{ my: 1, mx: isOpen ? 1 : 1.5 }} />}
                 <Typography
                   variant="caption"
                   onClick={() => isOpen && toggleGroup(group.label)}
@@ -429,17 +438,6 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
                   }}
                 >
                   {group.label}
-                  {isOpen && (
-                    <ChevronRight
-                      sx={{
-                        ml: 0.5,
-                        fontSize: "0.85rem",
-                        verticalAlign: "middle",
-                        transition: (theme) => theme.transitions.create("transform", { duration: 200 }),
-                        transform: isCollapsed ? "rotate(0deg)" : "rotate(90deg)",
-                      }}
-                    />
-                  )}
                 </Typography>
                 <Collapse in={isOpen ? !isCollapsed : true} timeout={250} easing="cubic-bezier(0.4, 0, 0.2, 1)">
                   {group.items.map(renderNavItem)}

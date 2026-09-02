@@ -154,6 +154,8 @@ export const moduleHelpContent: Record<string, ModuleHelpContent> = {
     summary: 'Muestra una vista agrupada del stock total del negocio para comparar presencia del producto entre sucursales.',
     points: [
       'Sirve para análisis global, no para capturar movimientos operativos.',
+      'La pestaña "Consolidado" agrupa el stock total del producto en todas las sucursales; expande una fila para ver el detalle.',
+      'La pestaña "Stock crítico" lista productos con existencia por debajo de su stock mínimo.',
       'Ayuda a detectar sobrestock en una sucursal y faltantes en otra.',
       'Úsalo como soporte para traspasos y decisiones de reabasto.',
     ],
@@ -266,6 +268,25 @@ export const moduleHelpContent: Record<string, ModuleHelpContent> = {
       'Es una herramienta de migración; no debe usarse como captura diaria de inventario.',
     ],
   },
+  actualizar_catalogo_truper: {
+    title: 'Asistente para actualizar catálogo Truper',
+    summary: 'Asistente en 4 pasos para actualizar el catálogo de productos Truper desde los archivos oficiales de Truper.',
+    points: [
+      'Paso 1 (Archivos): carga catalogo.csv (obligatorio) y catalogoDun.csv (opcional, para códigos de caja DUN-14).',
+      'Paso 2 (Alcance): elige si actualizas solo el catálogo general o también las sucursales seleccionadas.',
+      'Paso 3 (Revisión): el asistente detecta ambigüedades y te deja revisar los cambios antes de aplicar; nada se modifica todavía.',
+      'Paso 4 (Aplicar): al confirmar se actualizan productos, precios y costos, y se registra auditoría de los cambios.',
+    ],
+  },
+  alinear_costos_truper: {
+    title: 'Alinear costos con catálogo Truper',
+    summary: 'Corrige el costo de los productos que difieren del catálogo Truper para mantener tu inventario consistente.',
+    points: [
+      'Usa "Actualizar revisión" para volver a comparar el inventario contra el catálogo Truper.',
+      'La alineación solo cambia el costo hacia adelante; no modifica ventas ni compras pasadas.',
+      'Revisa las filas marcadas y confirma la alineación para aplicar los nuevos costos.',
+    ],
+  },
   perifericos: {
     title: 'Periféricos e impresión',
     summary: 'Define qué impresoras usará el sistema y cómo se comportarán tickets, etiquetas y pruebas de impresión.',
@@ -324,6 +345,8 @@ export const moduleHelpContent: Record<string, ModuleHelpContent> = {
     title: 'Indicador de inventario',
     summary: 'Te ayuda a vigilar valor de inventario, riesgo de agotados y exceso de mercancía inmóvil.',
     points: [
+      'La tabla inferior lista los productos con stock bajo (existencia igual o menor a su mínimo) para decidir reposición.',
+      'Las tarjetas y la gráfica resumen el total de la consulta: en rango, bajo, sin stock y sobreinventario.',
       'Es ideal para decidir reabasto, traspasos o limpieza de catálogo.',
       'Combínalo con Reabasto para actuar sobre faltantes reales.',
       'Muestra inventario como decisión gerencial, no como captura operativa.',

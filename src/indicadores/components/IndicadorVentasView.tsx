@@ -2,10 +2,13 @@ import { useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Alert, Box, Button, Paper, TableBody, TableCell, TableRow, Typography } from '@mui/material';
 import DownloadIcon from '@mui/icons-material/Download';
+import BarChartOutlined from '@mui/icons-material/BarChartOutlined';
+import PaymentsOutlined from '@mui/icons-material/PaymentsOutlined';
 import { useAuth } from '../../auth/context/AuthContext';
 import { IndicadorFiltro, IndicadorFiltros, IndicadorLoadingBanner, IndicadorPage, MetricCard, MetricGrid, comparisonText, emptyIndicadorFiltro, money, numberText, previousPeriodFiltro, toBackendFiltro } from './IndicadoresCommon';
 import { SimpleBarChart, SimpleDonutChart } from '../../shared/components/LazySimpleCharts';
 import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
+import { EmptyState } from '../../shared/components/EmptyState';
 import { TablePager } from '../../shared/components/TablePager';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { downloadCsv } from '../../shared/utils/csv';
@@ -155,6 +158,17 @@ export function IndicadorVentasView() {
                   <TableCell>{item.transacciones}</TableCell>
                 </TableRow>
               ))}
+              {data && (data?.metodos ?? []).length === 0 && (
+                <TableRow>
+                  <TableCell colSpan={4} align="center">
+                    <EmptyState
+                      icon={<PaymentsOutlined />}
+                      title="Sin ventas en el periodo"
+                      message="No se registraron cobros con el filtro seleccionado."
+                    />
+                  </TableCell>
+                </TableRow>
+              )}
             </TableBody>
           </BusinessTable>
         </Paper>
@@ -182,8 +196,19 @@ export function IndicadorVentasView() {
                     </TableCell>
                     <TableCell>{item.marca || '-'}</TableCell>
                     <TableCell>{item.unidadesVendidas}</TableCell>
+</TableRow>
+              ))}
+                {data && productosPager.paginatedRows.length === 0 && (
+                  <TableRow>
+                    <TableCell colSpan={4} align="center">
+                      <EmptyState
+                        icon={<BarChartOutlined />}
+                        title="Sin productos vendidos"
+                        message="No se registraron ventas de productos con el filtro seleccionado."
+                      />
+                    </TableCell>
                   </TableRow>
-                ))}
+                )}
         </TableBody>
       </BusinessTable>
       <TablePager {...pagerProps(productosPager, 'productos')} />

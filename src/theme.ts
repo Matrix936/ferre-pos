@@ -2,7 +2,13 @@ import { createContext } from 'react';
 import { alpha, createTheme } from '@mui/material/styles';
 import type { PaletteMode } from '@mui/material';
 
-export const ColorModeContext = createContext({
+export const ColorModeContext = createContext<{
+  mode: PaletteMode;
+  setMode: (mode: PaletteMode) => void;
+  toggleColorMode: () => void;
+}>({
+  mode: 'light',
+  setMode: () => {},
   toggleColorMode: () => {},
 });
 

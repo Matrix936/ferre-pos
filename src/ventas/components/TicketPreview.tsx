@@ -1,5 +1,6 @@
 import { Box, Divider, Paper, Typography } from '@mui/material';
 import logoDefecto from '../../images/logoDefecto.png';
+import { ivaLabel, splitIvaIncluded } from '../../utils/iva';
 
 interface TicketVenta {
   id: string;
@@ -18,6 +19,7 @@ interface TicketDetalle {
   id: string;
   descripcion: string;
   marca: string;
+  unidad?: string;
   cantidad: number;
   precioVentaPactado: number;
   descuentoAplicado?: number;
@@ -27,6 +29,7 @@ interface TicketDetalle {
 interface TicketPreviewProps {
   venta: TicketVenta;
   detalles: TicketDetalle[];
+  cliente?: string;
   descuento?: number;
   empresaNombre?: string;
   rfc?: string;
@@ -36,6 +39,7 @@ interface TicketPreviewProps {
   direccion?: string;
   logoSrc?: string;
   mostrarSubtotalIva?: boolean;
+  ivaPorcentaje?: number;
   anticipoTotal?: number;
   saldoPendiente?: number;
   fechaVencimiento?: string | null;
@@ -67,9 +71,20 @@ function TicketRow({ left, right, bold = false }: { left: string; right: string;
   );
 }
 
+function formatQuantity(value: number) {
+  if (!Number.isFinite(value)) return '0';
+  return value.toFixed(3).replace(/\.?0+$/, '');
+}
+
+function formatQuantityWithUnit(value: number, unidad?: string) {
+  const cleanUnit = unidad?.trim();
+  return cleanUnit ? `${formatQuantity(value)} ${cleanUnit}` : formatQuantity(value);
+}
+
 export function TicketPreview({
   venta,
   detalles,
+  cliente,
   descuento,
   empresaNombre = 'FERRETERIA',
   rfc = '',
@@ -77,18 +92,18 @@ export function TicketPreview({
   direccion = '',
   logoSrc = logoDefecto,
   mostrarSubtotalIva = true,
+  ivaPorcentaje = 16,
   anticipoTotal,
   saldoPendiente,
   fechaVencimiento,
 }: TicketPreviewProps) {
   const total = venta.total;
-  const subtotalCents = Math.round(total / 1.16);
-  const subtotal = subtotalCents;
-  const iva = total - subtotalCents;
+  const { iva } = splitIvaIncluded(total, ivaPorcentaje);
   const descuentoCalculado =
     typeof descuento === 'number'
       ? descuento
       : detalles.reduce((acc, item) => acc + ((item.descuentoAplicado ?? 0) * item.cantidad), 0);
+  const subtotal = total + descuentoCalculado;
   const isCredito = venta.metodoPago.toUpperCase() === 'CREDITO';
   const isEfectivo = venta.metodoPago.toUpperCase() === 'EFECTIVO';
   const isApartado = venta.metodoPago.toUpperCase() === 'APARTADO';
@@ -140,6 +155,7 @@ export function TicketPreview({
 
       <TicketRow left="Fecha" right={new Date(venta.fecha).toLocaleString()} />
       <TicketRow left="Cajero" right={venta.usuarioNombre} />
+      {cliente && <TicketRow left="Cliente" right={cliente} />}
       <TicketRow left="Pago" right={venta.metodoPago} />
       <TicketRow left="Estado" right={venta.estado} />
 
@@ -150,17 +166,17 @@ export function TicketPreview({
         return (
           <Box key={item.id} sx={{ mb: 1 }}>
             <Typography sx={{ fontFamily: ticketFont, fontSize: '13px', fontWeight: 700, lineHeight: 1.25 }}>
-              {item.descripcion}
+              {item.descripcion.toUpperCase()}
             </Typography>
             {item.marca && (
               <Typography sx={{ fontFamily: ticketFont, fontSize: '11px', color: 'text.secondary' }}>
-                {item.marca}
+                {item.marca.toUpperCase()}
               </Typography>
             )}
-            <TicketRow left={`${item.cantidad.toFixed(3)} x ${formatMoney(item.precioVentaPactado)}`} right={formatMoney(importe)} />
+            <TicketRow left={`${formatQuantityWithUnit(item.cantidad, item.unidad?.toUpperCase())} x ${formatMoney(item.precioVentaPactado)}`} right={formatMoney(importe)} />
             {item.cantidadDevuelta !== undefined && item.cantidadDevuelta > 0 && (
               <Typography sx={{ fontFamily: ticketFont, fontSize: '11px', color: 'success.main', fontWeight: 600 }}>
-                Devuelto: {item.cantidadDevuelta} unidades
+                Devuelto: {formatQuantityWithUnit(item.cantidadDevuelta, item.unidad?.toUpperCase())}
               </Typography>
             )}
           </Box>
@@ -171,11 +187,11 @@ export function TicketPreview({
 
       {mostrarSubtotalIva && (
         <>
+          <TicketRow left={ivaLabel(ivaPorcentaje)} right={formatMoney(iva)} />
           <TicketRow left="Subtotal" right={formatMoney(subtotal)} />
           {descuentoCalculado > 0 && (
             <TicketRow left="Descuento" right={`-${formatMoney(descuentoCalculado)}`} />
           )}
-          <TicketRow left="IVA 16%" right={formatMoney(iva)} />
         </>
       )}
       {isApartado && (

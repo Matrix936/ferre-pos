@@ -22,9 +22,11 @@ import {
   Cancel as CancelarIcon,
   ShoppingCart as ConvertirIcon,
   Today as VencerIcon,
+  RequestQuoteOutlined,
 } from '@mui/icons-material';
 import { useAuth } from '../../auth/context/AuthContext';
 import { AsyncButton } from '../../shared/components/AsyncButton';
+import { EmptyState } from '../../shared/components/EmptyState';
 import { SearchInput } from '../../shared/components/SearchInput';
 import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
 import { TablePager } from '../../shared/components/TablePager';
@@ -38,6 +40,7 @@ import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTrup
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { useDebouncedValue } from '../../shared/hooks/useDebouncedValue';
 import { formatMoney } from '../../utils/money';
+import { ivaLabel, splitIvaIncluded } from '../../utils/iva';
 
 interface CotizacionRow {
   id: string;
@@ -99,6 +102,10 @@ interface PerifericosConfig {
   updatedAt: string;
 }
 
+interface CotizacionConfigGeneral {
+  ivaPorcentaje?: number;
+}
+
 interface EmpresaConfigFiscal {
   rfc: string;
   razonSocial: string;
@@ -120,6 +127,15 @@ const estadosValidos = [
   { value: 'VENCIDA', label: 'Vencida', color: 'error' },
   { value: 'CANCELADA', label: 'Cancelada', color: 'error' },
 ] as const;
+
+const isBusinessDate = (value?: string | null) => {
+  if (!value || /^\d+$/.test(value.trim())) return false;
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) && date.getFullYear() >= 2000;
+};
+
+const formatDateSafe = (value?: string | null) => (isBusinessDate(value) ? new Date(value as string).toLocaleDateString() : '-');
+const formatDateTimeSafe = (value?: string | null) => (isBusinessDate(value) ? new Date(value as string).toLocaleString() : '-');
 
 export function HistorialCotizacionesModal({ open, onClose, sucursalId }: HistorialCotizacionesModalProps) {
   const { user } = useAuth();
@@ -143,6 +159,17 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
   const [reprinting, setReprinting] = useState(false);
   const isSuperAdmin = user?.role === 'SUPERADMIN';
   const detailProductosPager = useLocalPagination(detailCot?.detalles ?? []);
+
+  const getIvaPorcentajeForSucursal = useCallback(async (targetSucursalId?: string | null) => {
+    const resolvedSucursalId = targetSucursalId || sucursalId || user?.sucursalId;
+    if (!resolvedSucursalId) return 16;
+    try {
+      const config = await invoke<CotizacionConfigGeneral>('get_configuracion_general', { sucursalId: resolvedSucursalId });
+      return Math.min(30, Math.max(0, Number(config.ivaPorcentaje ?? 16)));
+    } catch {
+      return 16;
+    }
+  }, [sucursalId, user?.sucursalId]);
 
   useEffect(() => {
     detailProductosPager.resetPage();
@@ -222,14 +249,18 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
   };
 
   const precargarEnPos = async (id: string) => {
-    const confirmed = await confirmAction({
-      title: 'Precargar cotización en POS',
-      message: 'La cotización se cargará en el punto de venta. El cajero deberá confirmar cliente, método de pago y cobro.',
-      confirmText: 'Precargar',
-    });
-    if (!confirmed) return;
     try {
       const cotData = await invoke<CotizacionFull>('precargar_cotizacion_en_pos', { id });
+      const esVencidaOCancelada = cotData.estado === 'VENCIDA' || cotData.estado === 'CANCELADA';
+      const confirmed = await confirmAction({
+        title: 'Precargar cotización en POS',
+        message: esVencidaOCancelada
+          ? 'Esta cotización está vencida/cancelada. ¿Deseas precargarla de todos modos? El cajero deberá confirmar cliente, método de pago y cobro.'
+          : 'La cotización se cargará en el punto de venta. El cajero deberá confirmar cliente, método de pago y cobro.',
+        confirmText: 'Precargar',
+        confirmColor: esVencidaOCancelada ? 'warning' : undefined,
+      });
+      if (!confirmed) return;
       setOpenDetail(false);
       onClose();
       navigate('/ventas', { state: { cotizacionPrecargada: cotData } });
@@ -383,10 +414,10 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
       doc.text(`Folio: ${folio}`, lx, y);
       doc.setTextColor(0, 0, 0);
       doc.setFont('helvetica', 'normal');
-      doc.text(`Fecha: ${new Date(detailCot.fecha).toLocaleDateString()}`, rx, y, { align: 'right' });
+      doc.text(`Fecha: ${formatDateSafe(detailCot.fecha)}`, rx, y, { align: 'right' });
       y += 5;
       doc.text(`Cliente: ${detailCot.clienteNombre}`, lx, y);
-      doc.text(`Válida hasta: ${new Date(detailCot.fechaVencimiento).toLocaleDateString()}`, rx, y, { align: 'right' });
+      doc.text(`Válida hasta: ${formatDateSafe(detailCot.fechaVencimiento)}`, rx, y, { align: 'right' });
       y += 5;
       if (detailCot.nombreReferencia) {
         doc.text(`Ref: ${(detailCot.nombreReferencia || '').toUpperCase()}${detailCot.telefonoReferencia ? ` — Tel: ${detailCot.telefonoReferencia.toUpperCase()}` : ''}`, lx, y);
@@ -399,6 +430,8 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
       const subtotal = detailCot.subtotal || detailCot.detalles.reduce((s, d) => s + d.cantidad * (d.precioOriginal || d.precioUnitario), 0);
       const descuento = detailCot.subtotal ? Math.max(0, detailCot.subtotal - detailCot.totalCotizacion) : 0;
       const total = detailCot.totalCotizacion || detailCot.detalles.reduce((s, d) => s + d.cantidad * d.precioUnitario, 0);
+      const ivaPorcentaje = await getIvaPorcentajeForSucursal(detailCot.sucursalId);
+      const ivaSplit = splitIvaIncluded(total, ivaPorcentaje);
 
       autoTable(doc, {
         startY: y + 6,
@@ -417,9 +450,9 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
         ]),
         foot: [
           ...(mostrarIVA ? [
+            ['', '', '', '', '', '', ivaLabel(ivaPorcentaje), `$${fmt(ivaSplit.iva)}`],
             ['', '', '', '', '', '', 'Subtotal', `$${fmt(subtotal)}`],
             ...(descuento > 0 ? [['', '', '', '', '', '', 'Descuento', `-$${fmt(descuento)}`]] : []),
-            ['', '', '', '', '', '', 'IVA 16%', `$${fmt(total - Math.round(total / 1.16))}`],
           ] : [
             ...(descuento > 0 ? [['', '', '', '', '', '', 'Descuento', `-$${fmt(descuento)}`]] : []),
           ]),
@@ -495,6 +528,7 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
       const subtotal = detailCot.subtotal || detailCot.detalles.reduce((s, d) => s + d.cantidad * (d.precioOriginal || d.precioUnitario), 0);
       const total = detailCot.totalCotizacion || detailCot.detalles.reduce((s, d) => s + d.cantidad * d.precioUnitario, 0);
       const descuento = detailCot.subtotal ? Math.max(0, detailCot.subtotal - detailCot.totalCotizacion) : 0;
+      const ivaPorcentaje = await getIvaPorcentajeForSucursal(detailCot.sucursalId);
 
       await invoke('imprimir_ticket_y_abrir_caja', {
         printerName,
@@ -504,7 +538,7 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
         ticket: {
           tituloDocumento: 'COTIZACION',
           folio: detailCot.folio || detailCot.id.slice(0, 8).toUpperCase(),
-          fecha: new Date(detailCot.fecha).toLocaleString(),
+          fecha: formatDateTimeSafe(detailCot.fecha),
           cajero: detailCot.usuarioNombre,
           sucursal: detailCot.sucursalNombre,
           direccion: sucursal?.direccion,
@@ -516,9 +550,13 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
           telefono: sucursal?.telefono,
           metodoPago: 'COTIZACION',
           estado: detailCot.estado,
+          cliente: detailCot.clienteId && detailCot.clienteId !== 'CLIENTE-MOSTRADOR'
+            ? detailCot.clienteNombre
+            : (detailCot.nombreReferencia || undefined),
           productos: detailCot.detalles.map((item) => ({
             descripcion: item.productoDescripcion,
             marca: item.productoMarca || undefined,
+            unidad: item.productoUnidad || 'Pieza',
             cantidad: item.cantidad,
             precioUnitario: item.precioUnitario,
             importe: item.cantidad * item.precioUnitario,
@@ -528,6 +566,7 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
           total,
           mensaje: detailCot.estado === 'BORRADOR' ? 'Documento informativo de cotización.' : 'Gracias por su preferencia.',
           mostrarSubtotalIva: config.mostrarSubtotalIva ?? true,
+          ivaPorcentaje,
         },
       });
       showFeedback('Cotización enviada a impresión.');
@@ -546,6 +585,7 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
   const accionesEstado = (estado: string) => {
     if (estado === 'BORRADOR') return ['PDF', 'CANCELADA', 'CONVERTIR'];
     if (estado === 'ENVIADA') return ['PDF', 'CANCELADA', 'VENCIDA', 'CONVERTIR'];
+    if (estado === 'ACEPTADA' || estado === 'VENCIDA' || estado === 'CANCELADA') return ['PDF', 'CONVERTIR'];
     return [];
   };
 
@@ -595,8 +635,14 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
                 </TableRow>
               ) : cotizaciones.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={isSuperAdmin ? 8 : 7} align="center" sx={{ py: 4, color: 'text.secondary' }}>
-                    {debouncedSearch ? 'Sin resultados.' : 'No hay cotizaciones registradas.'}
+                  <TableCell colSpan={isSuperAdmin ? 8 : 7} align="center">
+                    <EmptyState
+                      icon={<RequestQuoteOutlined />}
+                      title={debouncedSearch ? 'Sin resultados' : 'Sin cotizaciones registradas'}
+                      message={debouncedSearch
+                        ? 'Ninguna cotización coincide con la búsqueda.'
+                        : 'Las cotizaciones creadas aparecerán aquí.'}
+                    />
                   </TableCell>
                 </TableRow>
               ) : (
@@ -606,7 +652,7 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
                     <TableCell sx={{ fontWeight: 600 }}>{c.folio || c.id.slice(0, 8)}</TableCell>
                     <TableCell>{c.clienteNombre}{c.nombreReferencia ? ` — ${c.nombreReferencia}` : ''}</TableCell>
                     {isSuperAdmin && <TableCell>{c.sucursalNombre}</TableCell>}
-                    <TableCell>{new Date(c.fecha).toLocaleDateString()}</TableCell>
+                    <TableCell>{formatDateSafe(c.fecha)}</TableCell>
                     <TableCell>{formatMoney(c.totalCotizacion ?? 0)}</TableCell>
                     <TableCell>{estadoChip(c.estado)}</TableCell>
                     <TableCell align="right">
@@ -647,7 +693,7 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
                   {estadoChip(detailCot.estado)}
                 </Box>
                 <Typography variant="body2">Sucursal: {detailCot.sucursalNombre}</Typography>
-                <Typography variant="body2">Vence: {new Date(detailCot.fechaVencimiento).toLocaleDateString()}</Typography>
+                <Typography variant="body2">Vence: {formatDateSafe(detailCot.fechaVencimiento)}</Typography>
                 {detailCot.folio && <Typography variant="body2">Folio: {detailCot.folio}</Typography>}
                 {detailCot.ventaId && <Typography variant="body2">Venta: {detailCot.ventaId.slice(0, 8)}</Typography>}
                 {detailCot.origen && <Typography variant="body2">Origen: {detailCot.origen}</Typography>}
@@ -668,6 +714,7 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
                   { label: 'Producto' },
                   { label: 'Tipo' },
                   { label: 'Cantidad', align: 'right' },
+                  { label: 'Unidad', align: 'right' },
                   { label: 'Precio', align: 'right' },
                   { label: 'Importe', align: 'right' },
                 ]}
@@ -700,6 +747,7 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
                       </TableCell>
                       <TableCell>{d.tipoPrecio}</TableCell>
                       <TableCell align="right">{fmt(d.cantidad)}</TableCell>
+                      <TableCell align="right">{d.productoUnidad || '—'}</TableCell>
                       <TableCell align="right">${fmt(d.precioUnitario)}</TableCell>
                       <TableCell align="right" sx={{ fontWeight: 600 }}>${fmt(d.cantidad * d.precioUnitario)}</TableCell>
                     </TableRow>

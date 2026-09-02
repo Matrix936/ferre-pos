@@ -136,3 +136,67 @@ Algunas tablas usan prefijos descriptivos: `detalle_` (detalle de documentos pad
 2. Agrupar las limpiezas de test (expect → unwrap_err/unwrap con msg descriptivo, o better: assertions con `assert_eq!`/`is_err()`) en un commit dedicado.
 
 > Este ítem existe para que la próxima auditoría no "descubra" el fallo desde cero. No es deuda de ningún commit específico — es un bloqueo de verificación pre-existente que se documenta explícitamente aquí.
+
+## 15. Cotizaciones marcadas "Vencidas" el mismo día de su creación
+
+**Estado**: Caso cerrado (confirmado y resuelto con corrección de datos; sin cambios de código).
+
+**Síntoma**: Cotizaciones (folios COT-017-902, COT-018-902, COT-019-902 y COT-001-C88) aparecían con estado `VENCIDA` el mismo día de su creación, con `fecha_vencimiento` todavía en el futuro.
+
+**Causa raíz (confirmada)**: Estas filas nacieron en la era del patrón `current_timestamp_string()` (epoch seconds) del build viejo — el mismo defecto ya corregido en otras tablas — y entraron a la base local vía importación/restauración masiva de datos heredados (marcas inequívocas: 10 filas con el mismo `created_at` al segundo el 17-jul, 2 filas en el mismo segundo el 13-ago, folio COT-015 duplicado). La migración `migrate_fix_cotizaciones_fechas_invalidas` normalizó las fechas (`fecha = created_at` al segundo, `fecha_vencimiento = fecha + vigencia_dias`) pero **conservó el `estado='VENCIDA'`** grabado en el dato corrupto. El pull de sync escribe `estado` verbatim, así que el estado se propagó a todas las máquinas/Supabase.
+
+**Evidencia de que el código actual es limpio**: el flujo de creación de cotizaciones nunca usó `current_timestamp_string()` (INSERT idéntico desde el commit más antiguo 6741ec4; el frontend envía `toISOString()`) y el lote de auto-vencido es UTC-consistente. Ninguna de las 4 filas tiene historial de aceptación/cancelación (`venta_id`, `fecha_aceptacion`, `fecha_cancelacion`, `usuario_cancelo` en NULL) → el marcado vino del lote automático, no de acción manual.
+
+**Decisión (2026-08-28)**: Corrección exclusivamente de datos, patrón estándar (dry-run → aprobación → backfill idempotente):
+- No se recalcula `fecha_vencimiento`: se verificó que ya es exactamente `fecha + vigencia_dias` (la Opción B resultó no-op).
+- Solo se revierte `estado`: `VENCIDA → ENVIADA` (sin historial de conversión; si lo hubiera, se usaría ACEPTADA/CANCELADA), para filas con `datetime(fecha_vencimiento) >= datetime('now')`: 3 en sucursal 902 + 1 en C88. `c925a304` (vigencia 5, caducó el 18-ago) queda excluida porque venció legítimamente.
+- Aplicación: migración idempotente del escritorio (se propaga a las 3 máquinas al actualizar) + script one-off en Supabase (evita que el pull re-importe `VENCIDA`), marcando `sincronizado = 0`.
+
+**Regla derivada**: el `estado` de cotizaciones que entra por pull no se cruza contra `fecha_vencimiento`. Defensa adicional opcional (no requerida para este caso): guard de pull que no propague `VENCIDA` con vencimiento futuro.
+
+## 16. Venta por debajo del costo global (`permitir_venta_bajo_costo_general`)
+
+**Contexto**: Las promociones ya permitían vender bajo costo por artículo vía `permite_perdida`; el precio manual tenía piso de costo (`precio + 0.001 < costo` bloquea) sin forma de relajarlo de manera global. Se pidió un interruptor general para vender por debajo del costo **sin** habilitar permisos de precio manual.
+
+**Decisión (2026-08-28)**: Nueva columna booleana `configuracion_general.permitir_venta_bajo_costo_general`, editable solo por SUPERADMIN (doble capa: UI oculta con `{esSuperadmin && ...}` + guard backend `is_superadmin`) y sin caché — se lee directo de la DB dentro de la transacción de cada operación. Semántica **OR** consistente en todos los puntos de aplicación dura:
+
+`!permite_perdida && !permite_vender_bajo_costo && precio + eps < costo`
+
+El toggle relaja **solo** el piso de COSTO. No relaja `precio_minimo_venta` ni otorga permiso de precio manual (independencia con `permitir_precio_manual_todos` verificada por auditoría: gates separados en `sales.rs` 448/453 y `lib.rs` 29281/29284).
+
+Puntos de aplicación (7):
+- Venta manual — `sales.rs:453`.
+- Venta vía promoción — `products.rs` `apply_active_promotion` (297/319/371), lectura fresh del flag en cada línea.
+- Apartado (precio manual y vía promoción) — `lib.rs:29284` y helper por línea (lectura fresh de la tupla en `lib.rs:29164-29173`).
+- Cotización vía promoción — `lib.rs:22620`/`22643`.
+- Cotización detalle final — `lib.rs:22866`.
+- Frontend: guard de Phase 0 en `NuevaVenta.tsx` (501/528/559) y estado de config para previsualizaciones (snapshot del mount).
+
+**Verificación posterior** (2026-08-28): el gate manual de apartado **ya estaba conectado al toggle** (no existe ninguna función `validar_precio_manual`; la auditoría lo confirmó por evidencia de líneas). Se agregaron tests de regresión que fijan el comportamiento: `apartado_precio_manual_bajo_costo_rechazado_sin_interruptor` y `apartado_precio_manual_bajo_costo_permitido_con_interruptor` (más 4 tests de promos en `products.rs`). El test ON pasó con producto real, dejando el apartado ABIERTO con el precio por debajo del costo pactado.
+
+**Riesgos aceptados** (registrados en auditoría del 2026-08-28, riesgo del hallazgo #4 **aceptado explícitamente**):
+- El frontend valida con un snapshot de config tomado al montar `NuevaVenta`; el backend re-valida con valor fresco dentro de la transacción al cobrar/apartar/cotizar. Hay una condición de carrera temporal entre el diálogo de Cobro y una desactivación del flag a media jornada: un cobro de una venta iniciada bajo costo puede rechazarse si el flag cambió antes de confirmar. Se acepta porque el backend (autoridad) decide con el valor fresco y el impacto es un rechazo explícito, nunca una venta no autorizada.
+
+**Regla de arquitectura**:
+- Todo flujo nuevo que restrinja precio vs. costo debe consultar el flag con la misma semántica OR (`|| permite_perdida || permite_vender_bajo_costo`), nunca encadenado a `permitir_precio_manual_todos`.
+- El toggle es SUPERADMIN-only, y su desactivación a media jornada no cancela ventas/apartados en curso (riesgo arriba).
+
+**Migración**: columna presente en el `CREATE TABLE` local (`lib.rs:6891`) + `add_column_if_missing` para bases existentes; en Supabase se aplica el ALTER manualmente:
+```sql
+ALTER TABLE public.configuracion_general
+  ADD COLUMN IF NOT EXISTS permitir_venta_bajo_costo_general boolean not null default false;
+```
+
+## 18. Autorización multi-sucursal respaldada por DB (`usuarios_sucursales_autorizadas`)
+
+**Contexto (Hallazgo B)**: Las funciones legacy `ensure_can_read_sucursal`, `ensure_can_read_venta`, `ensure_can_read_apartado` y `scoped_sucursal_for_read` decidían el alcance de sucursal en memoria usando solo `role` y `sucursal_id` del `Usuario`. `Usuario.sucursal_id` se sobreescribe en login con la sucursal del terminal (`lib.rs` ~8155), y la tabla de grants `usuarios_sucursales_autorizadas` **nunca se consultaba**, por lo que un ADMIN/USUARIO no podía operar sobre otra sucursal a la que sí estaba autorizado, y —más grave— un `scoped_sucursal_for_read` pedido con `requested=Some(otra_sucursal)` devolvía ese id sin verificar el grant, filtrando datos de sucursales no autorizadas.
+
+**Decisión (2026-09-01, Fases 1–3)**: El alcance de sucursal se resuelve contra la DB local vía `authorization::load_active_user_scope` + `user_can_access_branch_with_scope`, que evita el SELECT redundante del usuario. Las 4 funciones migrated:
+- `ensure_can_read_venta`/`ensure_can_read_apartado`: firma `(conn: &Connection, user, sucursal_id, usuario_id)` — consultan el grant.
+- `ensure_can_read_sucursal`: firma `(conn: &Connection, user, sucursal_id)` — consulta el grant.
+- `scoped_sucursal_for_read`: firma `(conn: &Connection, user, requested: Option<String>) -> AppResult<Option<String>>` — el caso `Some(id)` valida el grant vía DB y rechaza si no hay autorización; el caso `None` (agregado) conserva el comportamiento histórico: SUPERADMIN ve todas, no-superadmin queda en su `sucursal_id`.
+- Los presure readers se movieron de la capa async a las blocking fns (tras obtener `conn`/`tx`), sin atajo en memoria (ese patrón fue la causa raíz del Hallazgo B).
+
+**Mejora futura pendiente (Opción 2, NO descartada)**: para el caso `requested=None` (agregado sobre "todas las sucursales"), un no-SUPERADMIN con grants a otras sucursales debería poder consultar el agregado de **todas sus sucursales autorizadas** (`IN (...)`), no solo su sucursal propia. Hoy solo resuelve su `sucursal_id`. Es una **decisión deliberada de alcance para reducir riesgo** (evita cambiar el tipo de retorno a `Vec<String>` en los ~26 call sites), no una limitación permanente. Queda documentado aquí como trabajo futuro.
+
+**Regla de arquitectura**: ningún flujo de lectura/escritura por sucursal debe decidir alcance con `Usuario.sucursal_id` o `role` en memoria como autoridad; el grant viene de `usuarios_sucursales_autorizadas` (columna `eliminado`), consultado con la conexión ya abierta.

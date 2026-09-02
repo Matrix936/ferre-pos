@@ -8,6 +8,7 @@ import {
 import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
 import { Categoria, Marca, Proveedor, ProductoInventario, UnidadMedida } from '../../inventario/types';
 import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
+import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 
 interface StockOtraSucursal {
@@ -49,7 +50,7 @@ export function RegistrarProductoRapidoDialog({
   const [descripcion, setDescripcion] = useState('');
   const [precioVenta, setPrecioVenta] = useState('');
   const [stock, setStock] = useState('');
-  const [costoSinIva, setCostoSinIva] = useState('');
+  const [costoConIva, setCostoConIva] = useState('');
   const [proveedor, setProveedor] = useState<Proveedor | null>(null);
   const [categoria, setCategoria] = useState<Categoria | null>(null);
   const [marca, setMarca] = useState<Marca | null>(null);
@@ -84,7 +85,7 @@ export function RegistrarProductoRapidoDialog({
     setDescripcion(productoGlobal?.descripcion || '');
     setPrecioVenta(productoGlobal?.precioVenta ? String(productoGlobal.precioVenta) : '');
     setStock('');
-    setCostoSinIva(productoGlobal?.precioCosto && productoGlobal.precioCosto > 0 ? String(productoGlobal.precioCosto) : '');
+    setCostoConIva(productoGlobal?.precioCosto && productoGlobal.precioCosto > 0 ? String(productoGlobal.precioCosto) : '');
     setProveedor(null);
     setCategoria(null);
     setMarca(null);
@@ -137,7 +138,7 @@ export function RegistrarProductoRapidoDialog({
     if (!descripcion.trim()) errs.descripcion = 'La descripción es obligatoria';
     if (!precioVenta || Number(precioVenta) <= 0) errs.precioVenta = 'El precio debe ser mayor a 0';
     if (!stock || Number(stock) <= 0) errs.stock = 'El stock inicial debe ser mayor a 0';
-    if (!proveedor) errs.proveedor = 'Selecciona un proveedor';
+    if (!productoGlobal && !proveedor) errs.proveedor = 'Selecciona un proveedor';
     setErrors(errs);
     return Object.keys(errs).length === 0;
   }, [descripcion, precioVenta, stock, proveedor]);
@@ -152,8 +153,8 @@ export function RegistrarProductoRapidoDialog({
         descripcion: descripcion.trim(),
         precioVenta: Number(precioVenta),
         stock: Number(stock),
-        proveedorId: proveedor!.id,
-        costoSinIva: costoSinIva ? Number(costoSinIva) : undefined,
+        proveedorId: proveedor?.id ?? undefined,
+        costoSinIva: costoConIva ? Number(costoConIva) : undefined,
         categoriaId: categoria?.id ?? undefined,
         marcaId: marca?.id ?? undefined,
         unidadId: unidad?.id ?? undefined,
@@ -166,7 +167,7 @@ export function RegistrarProductoRapidoDialog({
       showFeedback(
         result.esNuevo
           ? 'Producto creado y agregado al carrito.'
-          : 'Producto agregado a la sucursal y al carrito.',
+          : 'Existencia registrada y producto agregado al carrito.',
         'success',
       );
       onProductoCreado(result.producto);
@@ -179,7 +180,7 @@ export function RegistrarProductoRapidoDialog({
     }
   }, [
     validate, codigoBarras, descripcion, precioVenta, stock, proveedor,
-    costoSinIva, categoria, marca, unidad, sucursalId, productoGlobal,
+    costoConIva, categoria, marca, unidad, sucursalId, productoGlobal,
     onProductoCreado, onClose, showFeedback,
   ]);
 
@@ -187,13 +188,30 @@ export function RegistrarProductoRapidoDialog({
   const categoriaOptions = useMemo(() => categorias, [categorias]);
   const marcaOptions = useMemo(() => marcas, [marcas]);
   const unidadOptions = useMemo(() => unidades, [unidades]);
+  const submitDisabled =
+    loading ||
+    !descripcion.trim() ||
+    !precioVenta ||
+    Number(precioVenta) <= 0 ||
+    !stock ||
+    Number(stock) <= 0 ||
+    (!productoGlobal && !proveedor);
+
+  useDialogHotkeys({
+    open,
+    disabled: submitDisabled,
+    cancelDisabled: loading,
+    onConfirm: () => void handleSubmit(),
+    onCancel: onClose,
+  });
 
   const title = productoGlobal
-    ? 'Producto encontrado en catálogo general'
+    ? 'Registrar existencia en sucursal'
     : 'Registrar producto nuevo';
+  const stockLabel = productoGlobal ? 'Existencia actual *' : 'Stock inicial *';
 
   return (
-    <Dialog open={open} onClose={onClose} maxWidth="sm" fullWidth disableRestoreFocus>
+    <Dialog open={open} onClose={loading ? undefined : onClose} maxWidth="sm" fullWidth disableRestoreFocus>
       <DialogTitle>{title}</DialogTitle>
       <DialogContent>
         <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2, pt: 1 }}>
@@ -205,8 +223,8 @@ export function RegistrarProductoRapidoDialog({
           )}
           {productoGlobal && (
             <Typography variant="body2" color="text.secondary">
-              El producto existe en el catálogo general pero no está disponible en esta sucursal.
-              Ingresa el stock inicial y confirma el precio para agregarlo.
+              El producto existe en el catálogo. Captura la existencia actual y confirma el precio
+              de venta para agregarlo al carrito.
             </Typography>
           )}
 
@@ -286,10 +304,9 @@ export function RegistrarProductoRapidoDialog({
               helperText={errors.precioVenta}
               slotProps={{ htmlInput: { min: 0, step: 0.01 } }}
               fullWidth
-              autoFocus={!!productoGlobal}
             />
             <TextField
-              label="Stock inicial *"
+              label={stockLabel}
               type="number"
               value={stock}
               onChange={(e) => setStock(e.target.value)}
@@ -297,21 +314,22 @@ export function RegistrarProductoRapidoDialog({
               helperText={errors.stock}
               slotProps={{ htmlInput: { min: 0, step: 1 } }}
               fullWidth
+              autoFocus={!!productoGlobal}
             />
           </Box>
 
           <TextField
-            label="Costo (sin IVA)"
+            label="Costo (con IVA incluido)"
             type="number"
-            value={costoSinIva}
-            onChange={(e) => setCostoSinIva(e.target.value)}
+            value={costoConIva}
+            onChange={(e) => setCostoConIva(e.target.value)}
             slotProps={{ htmlInput: { min: 0, step: 0.01 } }}
             fullWidth
           />
 
           <Autocomplete
             options={proveedorOptions}
-            getOptionLabel={(o) => `${o.nombre} (${o.id})`}
+            getOptionLabel={(o) => o.nombre}
             value={proveedor}
             onChange={(_, v) => setProveedor(v)}
             renderInput={(params) => (
@@ -358,7 +376,7 @@ export function RegistrarProductoRapidoDialog({
         <Button onClick={onClose} color="inherit" disabled={loading}>
           Cancelar
         </Button>
-        <Button onClick={handleSubmit} variant="contained" disabled={loading}>
+        <Button onClick={handleSubmit} variant="contained" disabled={submitDisabled}>
           {loading ? 'Guardando...' : 'Agregar al carrito'}
         </Button>
       </DialogActions>

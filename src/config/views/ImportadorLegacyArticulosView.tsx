@@ -437,231 +437,18 @@ const [confirmAlignmentOpen, setConfirmAlignmentOpen] = useState(false);
             <ModuleHelpButton moduleId="importador_legacy" />
           </Box>
 
-          <Alert severity="info" sx={{ mb: 2 }}>
-            <Typography variant="body2" sx={{ fontWeight: 700 }}>
-              El importador "Catálogo Universal Truper" quedó integrado en el asistente "Actualizar Catálogo Truper" (abajo).
-            </Typography>
-            <Typography variant="body2">
-              Úsalo para importar y actualizar el catálogo: además de lo que hacía el flujo anterior, revisa ambigüedades, actualiza varias sucursales a la vez y registra auditoría de los cambios.
-            </Typography>
-          </Alert>
-
-          {isSuperAdmin && (
+{isSuperAdmin && (
             <Paper sx={{ p: 2, mb: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider' }}>
               <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: { xs: 'flex-start', md: 'center' }, gap: 2, mb: 2 }}>
                 <Box>
                   <Typography variant="subtitle2" sx={{ fontWeight: 800 }}>
-                    Alinear costo de inventario con catálogo Truper
+                    Actualizar Catálogo Truper
                   </Typography>
-<Typography variant="body2" color="text.secondary">
-                    Cuando un producto tiene costo distinto al del catálogo Truper, puedes ajustarlo aquí. La acción solo cambia el costo hacia adelante y no modifica ventas ni compras pasadas.
+                  <Typography variant="body2" color="text.secondary">
+                    Actualiza el catálogo de productos Truper con un catalogo.csv reciente. El asistente te guía paso a paso y no modifica nada hasta que confirmas al final.
                   </Typography>
                 </Box>
-                <Button
-                  variant="outlined"
-                  startIcon={isLoadingAlignment ? <CircularProgress size={16} /> : <RefreshIcon />}
-                  onClick={loadAlignmentRows}
-                  disabled={isLoadingAlignment || isAligningCosts}
-                >
-                  Actualizar revisión
-                </Button>
-              </Box>
-
-              <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: '1.4fr 1fr 1fr auto' }, gap: 1.5, mb: 2, alignItems: 'center' }}>
-                <TextField
-                  label="Buscar fila producto+sucursal"
-                  value={alignmentSearch}
-                  onChange={(event) => {
-                    setAlignmentSearch(event.target.value);
-                    alignmentPager.resetPage();
-                  }}
-                  size="small"
-                  placeholder="Código, descripción o sucursal"
-                />
-                <TextField
-                  select
-                  label="Sucursal"
-                  value={alignmentSucursalId}
-                  onChange={(event) => {
-                    setAlignmentSucursalId(event.target.value);
-                    alignmentPager.resetPage();
-                  }}
-                  size="small"
-                >
-                  <MenuItem value="">Todas</MenuItem>
-                  {sucursales.map((sucursal) => (
-                    <MenuItem key={sucursal.id} value={sucursal.id}>
-                      {sucursal.nombre}
-                    </MenuItem>
-                  ))}
-                </TextField>
-                <TextField
-                  label="Diferencia mínima"
-                  value={alignmentMinDiff}
-                  onChange={(event) => {
-                    setAlignmentMinDiff(event.target.value);
-                    alignmentPager.resetPage();
-                  }}
-                  size="small"
-                  type="number"
-                  slotProps={{ htmlInput: { min: 0, step: 0.01 } }}
-                />
-                <FormControlLabel
-                  control={(
-                    <Checkbox
-                      checked={alignmentOnlyStock}
-                      onChange={(event) => {
-                        setAlignmentOnlyStock(event.target.checked);
-                        alignmentPager.resetPage();
-                      }}
-                    />
-                  )}
-                  label="Solo con stock"
-                  sx={{ m: 0, whiteSpace: 'nowrap' }}
-                />
-              </Box>
-
-              <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1, alignItems: 'center', mb: 1.5 }}>
-                <Chip size="small" label={`${filteredAlignmentRows.length} filas producto+sucursal en revisión`} />
-                <Chip size="small" color="primary" variant="outlined" label={`${selectedAlignmentRows.length} filas producto+sucursal seleccionadas`} />
-                <Chip size="small" color={selectedImpact >= 0 ? 'warning' : 'info'} variant="outlined" label={`Impacto seleccionado: ${formatMoney(selectedImpact)}`} />
-                <Button size="small" onClick={toggleFilteredAlignmentRows} disabled={filteredAlignmentRows.length === 0 || isAligningCosts}>
-                  {allFilteredAlignmentSelected
-                    ? `Limpiar filtradas (${filteredAlignmentRows.length})`
-                    : `Seleccionar todas las filtradas (${filteredAlignmentRows.length})`}
-                </Button>
-              </Box>
-
-{alignmentResult && (
-                <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1, alignItems: 'center', mb: 2 }}>
-                  <KpiChip label="Costos ajustados" value={alignmentResult.filasActualizadas} tone="success" />
-                  {alignmentResult.filasRechazadas > 0 && (
-                    <KpiChip label="Filas omitidas" value={alignmentResult.filasRechazadas} tone="warning" />
-                  )}
-                  <KpiChip label="Impacto de valuación" value={formatMoney(alignmentResult.impactoValuacion)} tone="info" />
-                  {alignmentResult.rechazos.length > 0 && (
-                    <Box sx={{ width: '100%', maxHeight: 160, overflow: 'auto', border: '1px solid', borderColor: 'divider', borderRadius: 1, p: 1, mt: 0.5 }}>
-                      {alignmentResult.rechazos.slice(0, 20).map((rechazo) => (
-                        <Typography key={`${rechazo.productoId}-${rechazo.sucursalId}`} variant="caption" sx={{ display: 'block' }}>
-                          {rechazo.codigoProveedor || rechazo.productoId}: {rechazo.motivo}
-                        </Typography>
-                      ))}
-                    </Box>
-                  )}
-                </Box>
-              )}
-
-              <BusinessTable
-                headers={[
-                  {
-                    label: (
-                      <Checkbox
-                        size="small"
-                        checked={allFilteredAlignmentSelected}
-                        indeterminate={someFilteredAlignmentSelected}
-                        disabled={filteredAlignmentRows.length === 0 || isAligningCosts}
-                        onChange={toggleFilteredAlignmentRows}
-                        slotProps={{ input: { 'aria-label': 'Seleccionar todas las filas producto-sucursal filtradas' } }}
-                      />
-                    ),
-                    width: 52,
-                    align: 'center',
-                  },
-                  { label: 'Código', align: 'center' },
-                  { label: 'Producto' },
-                  { label: 'Sucursal', align: 'center' },
-                  { label: 'Stock', align: 'right' },
-{ label: 'Costo actual', align: 'right' },
-                  { label: 'Costo actual c/IVA', align: 'right' },
-                  { label: 'Catálogo sin IVA', align: 'right' },
-                  { label: 'Catálogo con IVA', align: 'right' },
-                  { label: 'Diferencia', align: 'right' },
-                  { label: 'Impacto valuación', align: 'right' },
-                ]}
-                minWidth={1420}
-                showRowNumber
-                rowNumberPage={alignmentPager.page}
-                rowNumberPageSize={alignmentPager.pageSize}
-                density="comfortable"
-              >
-                <TableBody>
-                  {alignmentPager.paginatedRows.map((row, index) => {
-                    const key = alignmentKey(row);
-                    const checked = selectedAlignmentKeys.has(key);
-                    return (
-                      <TableRow key={key} hover selected={checked}>
-                        <RowNumberCell index={index} />
-                        <TableCell align="center">
-                          <Checkbox checked={checked} onChange={() => toggleAlignmentRow(row)} disabled={isAligningCosts} />
-                        </TableCell>
-                        <TableCell align="center">{row.codigoProveedor}</TableCell>
-                        <TableCell sx={{ whiteSpace: 'normal !important', minWidth: 260 }}>{row.descripcion}</TableCell>
-                        <TableCell align="center">{row.sucursalNombre}</TableCell>
-                        <TableCell align="right">{row.stock.toLocaleString('es-MX')}</TableCell>
-                        <TableCell align="right">{formatMoney(row.costoActual)}</TableCell>
-                        <TableCell align="right">{formatMoney(row.costoActualConIva)}</TableCell>
-                        <TableCell align="right">{formatMoney(row.costoCatalogoSinIva)}</TableCell>
-                        <TableCell align="right">{formatMoney(row.costoCatalogoConIva)}</TableCell>
-                        <TableCell align="right" sx={{ color: row.diferenciaUnitaria >= 0 ? 'warning.main' : 'info.main', fontWeight: 700 }}>
-                          {formatMoney(row.diferenciaUnitaria)}
-                        </TableCell>
-                        <TableCell align="right" sx={{ fontWeight: 700 }}>{formatMoney(row.impactoValuacion)}</TableCell>
-                      </TableRow>
-                    );
-                  })}
-{filteredAlignmentRows.length === 0 && (
-                    <TableRow>
-                      <TableCell colSpan={12} align="center">
-                        <EmptyState
-                          icon={<CategoryOutlined />}
-                          title="Sin filas desalineadas"
-                          message="No hay filas producto+sucursal desalineadas con los filtros actuales."
-                        />
-                      </TableCell>
-                    </TableRow>
-                  )}
-                </TableBody>
-              </BusinessTable>
-              <TablePager
-                page={alignmentPager.page}
-                pageSize={alignmentPager.pageSize}
-                totalPages={alignmentPager.totalPages}
-                totalRows={alignmentPager.totalRows}
-                fromRow={alignmentPager.fromRow}
-                toRow={alignmentPager.toRow}
-                canPreviousPage={alignmentPager.canPreviousPage}
-                canNextPage={alignmentPager.canNextPage}
-                onPreviousPage={alignmentPager.previousPage}
-                onNextPage={alignmentPager.nextPage}
-                onPageSizeChange={alignmentPager.setPageSize}
-                rowLabel="filas producto+sucursal"
-              />
-
-              <Box sx={{ display: 'flex', justifyContent: 'flex-end', mt: 2 }}>
-                <AsyncButton
-                  variant="contained"
-                  color="warning"
-                  startIcon={<PriceCheckIcon />}
-                  disabled={selectedAlignmentRows.length === 0 || isLoadingAlignment || isAligningCosts}
-                  loading={isAligningCosts}
-                  loadingText="Alineando..."
-                  onClick={() => setConfirmAlignmentOpen(true)}
-                >
-                  Alinear seleccionadas
-                </AsyncButton>
-              </Box>
-            </Paper>
-          )}
-
-          {isSuperAdmin && (
-            <Paper sx={{ p: 2, mb: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider' }}>
-              <Box sx={{ mb: 2 }}>
-                <Typography variant="subtitle2" sx={{ fontWeight: 800 }}>
-                  Actualizar Catálogo Truper
-                </Typography>
-                <Typography variant="body2" color="text.secondary">
-                  Actualiza el catálogo de productos Truper con un catalogo.csv reciente. El asistente te guía paso a paso y no modifica nada hasta que confirmas al final.
-                </Typography>
+                <ModuleHelpButton moduleId="actualizar_catalogo_truper" />
               </Box>
 
               <Stepper activeStep={updActiveStep} sx={{ mb: 3 }}>
@@ -1024,6 +811,216 @@ const [confirmAlignmentOpen, setConfirmAlignmentOpen] = useState(false);
                   </Button>
                 )}
 </Box>
+            </Paper>
+          )}
+
+          {isSuperAdmin && (
+            <Paper sx={{ p: 2, mb: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider' }}>
+              <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: { xs: 'flex-start', md: 'center' }, gap: 2, mb: 2 }}>
+<Box>
+                  <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                    <Typography variant="subtitle2" sx={{ fontWeight: 800 }}>
+                      Alinear costo de inventario con catálogo Truper
+                    </Typography>
+                    <ModuleHelpButton moduleId="alinear_costos_truper" />
+                  </Box>
+                  <Typography variant="body2" color="text.secondary">
+                    Cuando un producto tiene costo distinto al del catálogo Truper, puedes ajustarlo aquí. La acción solo cambia el costo hacia adelante y no modifica ventas ni compras pasadas.
+                  </Typography>
+                </Box>
+                <Button
+                  variant="outlined"
+                  startIcon={isLoadingAlignment ? <CircularProgress size={16} /> : <RefreshIcon />}
+                  onClick={loadAlignmentRows}
+                  disabled={isLoadingAlignment || isAligningCosts}
+                >
+                  Actualizar revisión
+                </Button>
+              </Box>
+
+              <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: '1.4fr 1fr 1fr auto' }, gap: 1.5, mb: 2, alignItems: 'center' }}>
+                <TextField
+                  label="Buscar fila producto + sucursal"
+                  value={alignmentSearch}
+                  onChange={(event) => {
+                    setAlignmentSearch(event.target.value);
+                    alignmentPager.resetPage();
+                  }}
+                  size="small"
+                  placeholder="Código, descripción o sucursal"
+                />
+                <TextField
+                  select
+                  label="Sucursal"
+                  value={alignmentSucursalId}
+                  onChange={(event) => {
+                    setAlignmentSucursalId(event.target.value);
+                    alignmentPager.resetPage();
+                  }}
+                  size="small"
+                >
+                  <MenuItem value="">Todas</MenuItem>
+                  {sucursales.map((sucursal) => (
+                    <MenuItem key={sucursal.id} value={sucursal.id}>
+                      {sucursal.nombre}
+                    </MenuItem>
+                  ))}
+                </TextField>
+                <TextField
+                  label="Diferencia mínima"
+                  value={alignmentMinDiff}
+                  onChange={(event) => {
+                    setAlignmentMinDiff(event.target.value);
+                    alignmentPager.resetPage();
+                  }}
+                  size="small"
+                  type="number"
+                  slotProps={{ htmlInput: { min: 0, step: 0.01 } }}
+                />
+                <FormControlLabel
+                  control={(
+                    <Checkbox
+                      checked={alignmentOnlyStock}
+                      onChange={(event) => {
+                        setAlignmentOnlyStock(event.target.checked);
+                        alignmentPager.resetPage();
+                      }}
+                    />
+                  )}
+                  label="Solo con stock"
+                  sx={{ m: 0, whiteSpace: 'nowrap' }}
+                />
+              </Box>
+
+              <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1, alignItems: 'center', mb: 1.5 }}>
+                <Chip size="small" label={`${filteredAlignmentRows.length} filas producto+sucursal en revisión`} />
+                <Chip size="small" color="primary" variant="outlined" label={`${selectedAlignmentRows.length} filas producto+sucursal seleccionadas`} />
+                <Chip size="small" color={selectedImpact >= 0 ? 'warning' : 'info'} variant="outlined" label={`Impacto seleccionado: ${formatMoney(selectedImpact)}`} />
+                <Button size="small" onClick={toggleFilteredAlignmentRows} disabled={filteredAlignmentRows.length === 0 || isAligningCosts}>
+                  {allFilteredAlignmentSelected
+                    ? `Limpiar filtradas (${filteredAlignmentRows.length})`
+                    : `Seleccionar todas las filtradas (${filteredAlignmentRows.length})`}
+                </Button>
+              </Box>
+
+{alignmentResult && (
+                <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1, alignItems: 'center', mb: 2 }}>
+                  <KpiChip label="Costos ajustados" value={alignmentResult.filasActualizadas} tone="success" />
+                  {alignmentResult.filasRechazadas > 0 && (
+                    <KpiChip label="Filas omitidas" value={alignmentResult.filasRechazadas} tone="warning" />
+                  )}
+                  <KpiChip label="Impacto de valuación" value={formatMoney(alignmentResult.impactoValuacion)} tone="info" />
+                  {alignmentResult.rechazos.length > 0 && (
+                    <Box sx={{ width: '100%', maxHeight: 160, overflow: 'auto', border: '1px solid', borderColor: 'divider', borderRadius: 1, p: 1, mt: 0.5 }}>
+                      {alignmentResult.rechazos.slice(0, 20).map((rechazo) => (
+                        <Typography key={`${rechazo.productoId}-${rechazo.sucursalId}`} variant="caption" sx={{ display: 'block' }}>
+                          {rechazo.codigoProveedor || rechazo.productoId}: {rechazo.motivo}
+                        </Typography>
+                      ))}
+                    </Box>
+                  )}
+                </Box>
+              )}
+
+              <BusinessTable
+                headers={[
+                  {
+                    label: (
+                      <Checkbox
+                        size="small"
+                        checked={allFilteredAlignmentSelected}
+                        indeterminate={someFilteredAlignmentSelected}
+                        disabled={filteredAlignmentRows.length === 0 || isAligningCosts}
+                        onChange={toggleFilteredAlignmentRows}
+                        slotProps={{ input: { 'aria-label': 'Seleccionar todas las filas producto-sucursal filtradas' } }}
+                      />
+                    ),
+                    width: 52,
+                    align: 'center',
+                  },
+                  { label: 'Código', align: 'center' },
+                  { label: 'Producto' },
+                  { label: 'Sucursal', align: 'center' },
+                  { label: 'Stock', align: 'right' },
+{ label: 'Costo actual', align: 'right' },
+                  { label: 'Costo actual c/IVA', align: 'right' },
+                  { label: 'Catálogo sin IVA', align: 'right' },
+                  { label: 'Catálogo con IVA', align: 'right' },
+                  { label: 'Diferencia', align: 'right' },
+                  { label: 'Impacto valuación', align: 'right' },
+                ]}
+                minWidth={1420}
+                showRowNumber
+                rowNumberPage={alignmentPager.page}
+                rowNumberPageSize={alignmentPager.pageSize}
+                density="comfortable"
+              >
+                <TableBody>
+                  {alignmentPager.paginatedRows.map((row, index) => {
+                    const key = alignmentKey(row);
+                    const checked = selectedAlignmentKeys.has(key);
+                    return (
+                      <TableRow key={key} hover selected={checked}>
+                        <RowNumberCell index={index} />
+                        <TableCell align="center">
+                          <Checkbox checked={checked} onChange={() => toggleAlignmentRow(row)} disabled={isAligningCosts} />
+                        </TableCell>
+                        <TableCell align="center">{row.codigoProveedor}</TableCell>
+                        <TableCell sx={{ whiteSpace: 'normal !important', minWidth: 260 }}>{row.descripcion}</TableCell>
+                        <TableCell align="center">{row.sucursalNombre}</TableCell>
+                        <TableCell align="right">{row.stock.toLocaleString('es-MX')}</TableCell>
+                        <TableCell align="right">{formatMoney(row.costoActual)}</TableCell>
+                        <TableCell align="right">{formatMoney(row.costoActualConIva)}</TableCell>
+                        <TableCell align="right">{formatMoney(row.costoCatalogoSinIva)}</TableCell>
+                        <TableCell align="right">{formatMoney(row.costoCatalogoConIva)}</TableCell>
+                        <TableCell align="right" sx={{ color: row.diferenciaUnitaria >= 0 ? 'warning.main' : 'info.main', fontWeight: 700 }}>
+                          {formatMoney(row.diferenciaUnitaria)}
+                        </TableCell>
+                        <TableCell align="right" sx={{ fontWeight: 700 }}>{formatMoney(row.impactoValuacion)}</TableCell>
+                      </TableRow>
+                    );
+                  })}
+{filteredAlignmentRows.length === 0 && (
+                    <TableRow>
+                      <TableCell colSpan={12} align="center">
+                        <EmptyState
+                          icon={<CategoryOutlined />}
+                          title="Sin filas desalineadas"
+                          message="No hay filas producto+sucursal desalineadas con los filtros actuales."
+                        />
+                      </TableCell>
+                    </TableRow>
+                  )}
+                </TableBody>
+              </BusinessTable>
+              <TablePager
+                page={alignmentPager.page}
+                pageSize={alignmentPager.pageSize}
+                totalPages={alignmentPager.totalPages}
+                totalRows={alignmentPager.totalRows}
+                fromRow={alignmentPager.fromRow}
+                toRow={alignmentPager.toRow}
+                canPreviousPage={alignmentPager.canPreviousPage}
+                canNextPage={alignmentPager.canNextPage}
+                onPreviousPage={alignmentPager.previousPage}
+                onNextPage={alignmentPager.nextPage}
+                onPageSizeChange={alignmentPager.setPageSize}
+                rowLabel="filas producto+sucursal"
+              />
+
+              <Box sx={{ display: 'flex', justifyContent: 'flex-end', mt: 2 }}>
+                <AsyncButton
+                  variant="contained"
+                  color="warning"
+                  startIcon={<PriceCheckIcon />}
+                  disabled={selectedAlignmentRows.length === 0 || isLoadingAlignment || isAligningCosts}
+                  loading={isAligningCosts}
+                  loadingText="Alineando..."
+                  onClick={() => setConfirmAlignmentOpen(true)}
+                >
+                  Alinear seleccionadas
+                </AsyncButton>
+              </Box>
             </Paper>
           )}
         </CardContent>

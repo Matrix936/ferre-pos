@@ -6,7 +6,7 @@ import {
   Button, Box, Typography, Stack, IconButton,
 } from '@mui/material';
 import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
-import { WarningAmber as WarningIcon, ChevronLeft as ChevronLeftIcon, ChevronRight as ChevronRightIcon } from '@mui/icons-material';
+import { WarningAmber as WarningIcon, ChevronLeft as ChevronLeftIcon, ChevronRight as ChevronRightIcon, Add as AddIcon } from '@mui/icons-material';
 import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
 
 interface AlternativaSugerida {
@@ -33,6 +33,7 @@ interface StockAgotadoModalProps {
   sucursalId: string;
   alternativas: AlternativaSugerida[];
   onAgregar: (productoId: string) => void;
+  onRegistrarStock: () => void;
 }
 
 import { formatMoney } from '../../utils/money';
@@ -48,6 +49,7 @@ export function StockAgotadoModal({
   sucursalId,
   alternativas,
   onAgregar,
+  onRegistrarStock,
 }: StockAgotadoModalProps) {
   const [pagina, setPagina] = useState(0);
   const [otrasSucursales, setOtrasSucursales] = useState<StockOtraSucursal[]>([]);
@@ -200,6 +202,15 @@ export function StockAgotadoModal({
             No hay productos similares disponibles en esta sucursal.
           </Typography>
         )}
+
+        <Button
+          variant="outlined" size="small"
+          startIcon={<AddIcon />}
+          onClick={onRegistrarStock}
+          sx={{ mt: 1 }}
+        >
+          Registrar existencia
+        </Button>
       </DialogContent>
       <DialogActions>
         <Button onClick={onClose} color="inherit">Ignorar</Button>

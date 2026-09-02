@@ -20,6 +20,15 @@ pub(crate) fn user_can_access_branch(
     branch_id: &str,
 ) -> Result<bool, AppError> {
     let scope = load_active_user_scope(conn, user_id)?;
+    user_can_access_branch_with_scope(conn, user_id, branch_id, &scope)
+}
+
+pub(crate) fn user_can_access_branch_with_scope(
+    conn: &Connection,
+    user_id: &str,
+    branch_id: &str,
+    scope: &UserScope,
+) -> Result<bool, AppError> {
     if scope.is_superadmin() || scope.branch_id == branch_id {
         return Ok(true);
     }

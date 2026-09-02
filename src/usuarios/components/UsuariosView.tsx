@@ -50,6 +50,7 @@ import { useDirty } from '../../shared/hooks/useDirty';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
+import { PasswordField } from '../../shared/components/PasswordField';
 
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
@@ -659,7 +660,7 @@ export function UsuariosView() {
               }}
             />
             {!editMode && (
-              <TextField label="Contrasena" type="password" value={password} onChange={(event) => setPassword(event.target.value)} fullWidth required />
+              <PasswordField label="Contrasena" value={password} onChange={(event) => setPassword(event.target.value)} fullWidth required />
             )}
             <TextField select label="Rol" value={role} onChange={(event) => setRole(event.target.value as Role)} fullWidth required disabled={isAdmin}>
               {!isAdmin && <MenuItem value="SUPERADMIN">Super Administrador</MenuItem>}

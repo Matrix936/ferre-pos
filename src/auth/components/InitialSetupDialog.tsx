@@ -18,6 +18,7 @@ import {
 } from "@mui/material";
 import { Business, CloudUpload, CorporateFare, PersonAdd, Save } from "@mui/icons-material";
 import { AsyncButton } from '../../shared/components/AsyncButton';
+import { PasswordField } from '../../shared/components/PasswordField';
 import { Role } from "../types";
 import { Usuario } from "../../usuarios/types";
 import { Sucursal } from "../../sucursales/types";
@@ -359,9 +360,8 @@ export function InitialSetupDialog({ open, onClose, onComplete }: InitialSetupDi
               required
               fullWidth
             />
-            <TextField
+            <PasswordField
               label="Contraseña"
-              type="password"
               value={password}
               onChange={(event) => setPassword(event.target.value)}
               required
