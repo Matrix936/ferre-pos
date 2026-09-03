@@ -1152,6 +1152,10 @@ as $$
   union all select 'cotizacion_detalles',   max(updated_at), count(*) from cotizacion_detalles;
 $$;
 
-grant execute on function public.sync_watermarks(text[]) to service_role;
+-- CREATE FUNCTION otorga EXECUTE a PUBLIC por defecto: se revoca para que solo
+-- service_role (la app de escritorio) pueda llamar el RPC. anon / authenticated
+-- (dashboard) no lo necesitan.
+revoke execute on function public.sync_watermarks(text[]) from public;
+grant  execute on function public.sync_watermarks(text[]) to service_role;
 
 notify pgrst, 'reload schema';
