@@ -2523,6 +2523,25 @@ pub struct SupabaseConfig {
     is_connected: bool,
 }
 
+/// Vista de `supabase_config` segura para el renderer: NUNCA incluye la llave.
+/// La `anon_key` almacenada es en realidad la service_role key del proyecto
+/// (bypassa RLS); no debe cruzar el puente IPC hacia el webview.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct SupabaseConfigPublic {
+    url: String,
+    is_connected: bool,
+}
+
+impl From<SupabaseConfig> for SupabaseConfigPublic {
+    fn from(config: SupabaseConfig) -> Self {
+        SupabaseConfigPublic {
+            url: config.url,
+            is_connected: config.is_connected,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncMigrationStatus {
@@ -29658,7 +29677,7 @@ fn ensure_no_open_cash_sessions(conn: &Connection) -> AppResult<()> {
 async fn get_supabase_config(
     state_db: tauri::State<'_, DbState>,
     state_sesion: tauri::State<'_, SesionActual>,
-) -> AppResult<SupabaseConfig> {
+) -> AppResult<SupabaseConfigPublic> {
     let session_user = {
         let sesion = state_sesion
             .0
@@ -29676,7 +29695,7 @@ async fn get_supabase_config(
 fn get_supabase_config_blocking(
     pool: DbPool,
     session_user: Option<Usuario>,
-) -> AppResult<SupabaseConfig> {
+) -> AppResult<SupabaseConfigPublic> {
     let conn = pool
         .get()
         .map_err(AppError::from)
@@ -29684,9 +29703,9 @@ fn get_supabase_config_blocking(
     require_superadmin_or_initial_setup_user(&conn, session_user.as_ref())?;
     Ok(get_supabase_config_from_conn(&conn)
         .map_err(to_command_error)?
-        .unwrap_or(SupabaseConfig {
+        .map(SupabaseConfigPublic::from)
+        .unwrap_or(SupabaseConfigPublic {
             url: String::new(),
-            anon_key: String::new(),
             is_connected: false,
         }))
 }
@@ -29697,7 +29716,7 @@ async fn test_and_save_supabase_connect(
     state_sesion: tauri::State<'_, SesionActual>,
     url: String,
     anon_key: String,
-) -> AppResult<SupabaseConfig> {
+) -> AppResult<SupabaseConfigPublic> {
     let session_user = {
         let sesion = state_sesion
             .0
@@ -29717,7 +29736,7 @@ fn test_and_save_supabase_connect_blocking(
     session_user: Option<Usuario>,
     url: String,
     anon_key: String,
-) -> AppResult<SupabaseConfig> {
+) -> AppResult<SupabaseConfigPublic> {
     let conn = pool
         .get()
         .map_err(AppError::from)
@@ -29756,6 +29775,7 @@ fn test_and_save_supabase_connect_blocking(
 
     get_supabase_config_from_conn(&conn)
         .map_err(to_command_error)?
+        .map(SupabaseConfigPublic::from)
         .ok_or_else(|| "No se pudo leer la configuración guardada.".to_string())
 }
 

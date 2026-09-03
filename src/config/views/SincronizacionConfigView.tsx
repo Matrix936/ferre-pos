@@ -41,7 +41,6 @@ import { configActionButtonSx, configIconBadgeSx, configPanelSx, configSectionHe
 
 interface SupabaseConfig {
   url: string;
-  anonKey: string;
   isConnected: boolean;
 }
 

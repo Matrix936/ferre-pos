@@ -61,8 +61,40 @@ En tablas `SOFT_DELETE_TABLES`: `deleted_at` evita pérdida accidental y permite
 ## Sincronización y Seguridad
 
 - La conexión a Supabase usa HTTPS.
-- La clave de servicio (service_role) está embebida en el binario compilado.
 - No hay autenticación de usuario contra Supabase — toda la seguridad recae en la app local.
+
+### Credencial de Supabase — dónde vive y cómo se guarda
+
+- La app se conecta a Supabase con la **service_role key** del proyecto (un JWT `role: service_role` que **bypassa por completo la RLS**: lectura/escritura/borrado sobre toda tabla, storage y `auth.users`, y ejecución de cualquier RPC).
+- **No está embebida en el binario ni en el código fuente.** La ingresa el SUPERADMIN en *Ajustes › Sincronización* (campo "Service Role Key", `SincronizacionConfigView.tsx`) y se guarda en la tabla local `supabase_config`, columna `anon_key` (nombre heredado; el valor real es la service_role key), fila `id = 1`.
+- Esa tabla vive dentro de la base **SQLCipher** (`ferre_pos.db`), cuya llave de cifrado de 32 bytes se guarda en el **Windows Credential Manager** (`db_crypto.rs`, cuenta `sqlcipher-key`).
+- El comando Tauri `get_supabase_config` **no** devuelve la llave al renderer: expone solo `{ url, isConnected }` (`SupabaseConfigPublic`). `test_and_save_supabase_connect` tampoco la eco de vuelta. La llave solo se usa dentro del proceso Rust (worker de sync y comandos de respaldo).
+- El backup/export (`BACKUP_TABLES`) **excluye** `supabase_config`; los JSON de respaldo no contienen la credencial.
+
+### Riesgo de extracción (abierto — mitigación coordinada por el owner)
+
+El cifrado en reposo protege el archivo, pero **no** protege contra el usuario logueado de la propia PC:
+
+1. **Windows Credential Manager** es legible por cualquier proceso del mismo usuario Windows, sin elevación (`CredRead` vía PowerShell/P-Invoke, NirSoft `CredentialsFileView`, etc.). Con la llave SQLCipher se abre `ferre_pos.db` y se lee `SELECT anon_key FROM supabase_config` en ~2 minutos. Deshabilitar DevTools **no** afecta esta vía.
+2. **Copia offline**: llevarse `ferre_pos.db` + el blob de CredMan y descifrar en otra máquina.
+3. **IPC → renderer**: mitigado parcialmente al dejar de exponer la llave en `get_supabase_config`; queda el residuo histórico en memoria del proceso WebView2 hasta redesplegar.
+4. **Copias descifradas en disco** (p. ej. exports de recuperación) contienen la credencial en claro.
+
+Cualquiera de las terminales de tienda —o quien tenga minutos de acceso físico/RDP a una— puede extraer una llave con control remoto total sobre los datos de **todas las sucursales**, usable desde internet, hasta que se rote.
+
+### Plan de mitigación
+
+**Inmediato:**
+1. Rotar la service_role key / JWT secret en Supabase (invalida la llave filtrada; rompe todas las terminales y scripts de seed hasta actualizarlos — requiere ventana de mantenimiento).
+2. Cargar la llave nueva en cada terminal desde *Ajustes › Sincronización*.
+3. Actualizar los scripts locales (`seed-owner.mjs`, etc.) con la llave nueva en un `.env` no versionado.
+4. Borrar toda `.db` descifrada en claro de los equipos.
+5. ✅ Hecho: `get_supabase_config` ya no devuelve la llave al renderer.
+
+**Corto plazo — sacar service_role del cliente** (causa raíz: no hay auth de usuario contra Supabase). Elegir una:
+- **A (recomendada):** auth por terminal + RLS real que acote cada tabla a su `sucursal_id`. Compromiso de una terminal → datos de una sucursal, revocable individualmente.
+- **B:** Edge Function / proxy que retiene service_role del lado servidor; el cliente usa un token por terminal.
+- **C (interina):** rol Postgres restringido a las 43 tablas de sync (sin `auth`/`storage`/RPCs admin), con su propia llave y RLS on.
 
 ## Notas de Seguridad Física
 
