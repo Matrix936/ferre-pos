@@ -1012,3 +1012,146 @@ begin
         );
     end loop;
 end $$;
+
+-- =============================================================
+-- RPC de watermarks de sincronización
+-- =============================================================
+-- Detector de cambios de sync en 1 request. El worker del cliente comparaba
+-- ~44 tablas con 1 GET por tabla cada ciclo (~85% del egress sostenido eran los
+-- headers HTTP de esos requests vacíos). Esta función devuelve, en UNA respuesta,
+-- (tabla, max(updated_at), count(*)) de todas las PULL_TABLES, scopeado a las
+-- sucursales del equipo. El cliente compara contra lo último visto (IGUALDAD de
+-- string, no orden) y solo hace el GET completo de una tabla cuando su watermark
+-- cambió. Si esta función no existe, el cliente hace "fail open" => comportamiento
+-- anterior sin regresión.
+--
+-- SECURITY INVOKER (default, NO usar DEFINER): con la service_role key funciona
+-- igual; cuando llegue auth por terminal + RLS, hereda el scope del llamador.
+--
+-- p_sucursal_ids es text[] (no uuid[]): sucursales.id y todas las columnas
+-- sucursal_id están declaradas TEXT en este schema. El cliente Rust envía los ids
+-- como strings. Con uuid[] fallaba: "operator does not exist: text = uuid".
+--
+-- El filtro por sucursal de cada tabla replica EXACTAMENTE lo que baja el cliente
+-- (append_sucursal_filter / build_full_pull_endpoint en src-tauri/src/lib.rs), no
+-- lo que "debería": si el RPC scopea de más, el gate saltaría pulls que el cliente
+-- sí hace. Por eso pagos_compras, detalle_traspasos, usuarios_sucursales_autorizadas
+-- y clientes_datos_fiscales van sin filtro (el cliente los baja completos).
+
+create or replace function public.sync_watermarks(p_sucursal_ids text[] default null)
+returns table (tabla text, max_updated_at timestamptz, row_count bigint)
+language sql
+stable
+set search_path = public, pg_temp
+as $$
+  with scope as (select p_sucursal_ids as ids)
+
+  -- ===== Tablas con sucursal_id propio o denormalizado =====
+  select 'inventario_sucursal', max(updated_at), count(*) from inventario_sucursal, scope
+    where scope.ids is null or sucursal_id = any(scope.ids)
+  union all
+  select 'ventas', max(updated_at), count(*) from ventas, scope
+    where scope.ids is null or sucursal_id = any(scope.ids)
+  union all
+  select 'detalle_ventas', max(updated_at), count(*) from detalle_ventas, scope
+    where scope.ids is null or sucursal_id = any(scope.ids)
+  union all
+  select 'caja_movimientos', max(updated_at), count(*) from caja_movimientos, scope
+    where scope.ids is null or sucursal_id = any(scope.ids)
+  union all
+  select 'movimientos_inventario', max(updated_at), count(*) from movimientos_inventario, scope
+    where scope.ids is null or sucursal_id = any(scope.ids)
+  union all
+  select 'cajas_sesiones', max(updated_at), count(*) from cajas_sesiones, scope
+    where scope.ids is null or sucursal_id = any(scope.ids)
+  union all
+  select 'compras', max(updated_at), count(*) from compras, scope
+    where scope.ids is null or sucursal_id = any(scope.ids)
+  union all
+  select 'detalle_compras', max(updated_at), count(*) from detalle_compras, scope
+    where scope.ids is null or sucursal_id = any(scope.ids)
+  union all
+  select 'creditos_abonos', max(updated_at), count(*) from creditos_abonos, scope
+    where scope.ids is null or sucursal_id = any(scope.ids)
+  union all
+  select 'mermas_ajustes', max(updated_at), count(*) from mermas_ajustes, scope
+    where scope.ids is null or sucursal_id = any(scope.ids)
+  union all
+  select 'facturas_emitidas', max(updated_at), count(*) from facturas_emitidas, scope
+    where scope.ids is null or sucursal_id = any(scope.ids)
+  union all
+  select 'devoluciones', max(updated_at), count(*) from devoluciones, scope
+    where scope.ids is null or sucursal_id = any(scope.ids)
+  union all
+  select 'detalle_devoluciones', max(updated_at), count(*) from detalle_devoluciones, scope
+    where scope.ids is null or sucursal_id = any(scope.ids)
+  union all
+  select 'garantias', max(updated_at), count(*) from garantias, scope
+    where scope.ids is null or sucursal_id = any(scope.ids)
+  union all
+  select 'bitacora_auditoria', max(updated_at), count(*) from bitacora_auditoria, scope
+    where scope.ids is null or sucursal_id = any(scope.ids)
+  union all
+  select 'apartados', max(updated_at), count(*) from apartados, scope
+    where scope.ids is null or sucursal_id = any(scope.ids)
+  union all
+  select 'detalle_apartados', max(updated_at), count(*) from detalle_apartados, scope
+    where scope.ids is null or sucursal_id = any(scope.ids)
+  union all
+  select 'apartados_pagos', max(updated_at), count(*) from apartados_pagos, scope
+    where scope.ids is null or sucursal_id = any(scope.ids)
+  union all
+  select 'ordenes_compra_sugeridas', max(updated_at), count(*) from ordenes_compra_sugeridas, scope
+    where scope.ids is null or sucursal_id = any(scope.ids)
+  union all
+  select 'detalle_ordenes_compra_sugeridas', max(updated_at), count(*) from detalle_ordenes_compra_sugeridas, scope
+    where scope.ids is null or sucursal_id = any(scope.ids)
+  union all
+  select 'producto_trazabilidad', max(updated_at), count(*) from producto_trazabilidad, scope
+    where scope.ids is null or sucursal_id = any(scope.ids)
+  union all
+  select 'promocion_sucursales', max(updated_at), count(*) from promocion_sucursales, scope
+    where scope.ids is null or sucursal_id = any(scope.ids)
+  union all
+  select 'promociones_perdida_permitida', max(updated_at), count(*) from promociones_perdida_permitida, scope
+    where scope.ids is null or sucursal_id = any(scope.ids)
+  union all
+  select 'configuracion_general', max(updated_at), count(*) from configuracion_general, scope
+    where scope.ids is null or sucursal_id = any(scope.ids)
+  union all
+  select 'usuarios', max(updated_at), count(*) from usuarios, scope
+    where scope.ids is null or sucursal_id = any(scope.ids)
+
+  -- ===== traspasos: el cliente filtra por or(origen, destino) =====
+  union all
+  select 'traspasos', max(updated_at), count(*) from traspasos, scope
+    where scope.ids is null
+       or sucursal_origen_id = any(scope.ids)
+       or sucursal_destino_id = any(scope.ids)
+
+  -- ===== Tablas que el cliente NO filtra por sucursal (pull global) =====
+  union all select 'pagos_compras',                   max(updated_at), count(*) from pagos_compras
+  union all select 'detalle_traspasos',               max(updated_at), count(*) from detalle_traspasos
+  union all select 'usuarios_sucursales_autorizadas', max(updated_at), count(*) from usuarios_sucursales_autorizadas
+  union all select 'clientes_datos_fiscales',         max(updated_at), count(*) from clientes_datos_fiscales
+
+  -- ===== Catálogos / config global =====
+  union all select 'sucursales',            max(updated_at), count(*) from sucursales
+  union all select 'empresa_config_fiscal', max(updated_at), count(*) from empresa_config_fiscal
+  union all select 'proveedores',           max(updated_at), count(*) from proveedores
+  union all select 'marcas',                max(updated_at), count(*) from marcas
+  union all select 'categorias',            max(updated_at), count(*) from categorias
+  union all select 'unidades',              max(updated_at), count(*) from unidades
+  union all select 'productos',             max(updated_at), count(*) from productos
+  union all select 'clientes',              max(updated_at), count(*) from clientes
+  union all select 'promociones',           max(updated_at), count(*) from promociones
+  union all select 'catalogo_dun',          max(updated_at), count(*) from catalogo_dun
+  union all select 'proyectos',             max(updated_at), count(*) from proyectos
+  union all select 'presupuestos_obra',     max(updated_at), count(*) from presupuestos_obra
+  union all select 'cotizaciones',          max(updated_at), count(*) from cotizaciones
+  union all select 'cotizacion_detalles',   max(updated_at), count(*) from cotizacion_detalles;
+$$;
+
+grant execute on function public.sync_watermarks(text[]) to service_role;
+
+notify pgrst, 'reload schema';

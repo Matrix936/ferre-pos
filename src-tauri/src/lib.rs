@@ -107,7 +107,8 @@ use stock_operations::{
     RegistrarCompraInput, RegistrarMermaAjusteInput, RegistrarTraspasoInput,
 };
 use supabase_client::{
-    assert_supabase_config_values, supabase_request_builder, supabase_upsert_builder,
+    assert_supabase_config_values, supabase_auth_builder, supabase_request_builder,
+    supabase_upsert_builder,
 };
 use sync_status::{
     count_sync_pending, count_table_sync_pending, current_sqlite_timestamp,
@@ -319,6 +320,47 @@ const GUARDED_CURSOR_TABLES: &[&str] = &[
 
 fn uses_separate_pull_cursor(table: &str) -> bool {
     GUARDED_CURSOR_TABLES.contains(&table)
+}
+
+// Detector de cambios de pull en 1 request: la función Postgres `sync_watermarks`
+// devuelve (tabla, max(updated_at), count(*)) de todas las PULL_TABLES scopeadas a
+// las sucursales del equipo. El worker compara contra lo último visto (igualdad de
+// string, no orden) y SOLO llama al pull de una tabla si su watermark cambió.
+// "Fail open": cualquier fallo del RPC (404 no desplegado, red, parseo) => se
+// pulea todo como antes, sin regresión.
+const SYNC_WATERMARKS_RPC: &str = "sync_watermarks";
+// Cada tanto se ignora el gate y se barre todo, por si el RPC informa mal (bug de
+// filtro) o el estado local quedó desalineado tras un restore no cubierto.
+const WATERMARK_BYPASS_INTERVAL_SECS: i64 = 30 * 60;
+
+fn watermark_seen_table_name() -> &'static str {
+    "sync_watermark_seen"
+}
+
+#[derive(Debug, Clone)]
+struct RemoteWatermark {
+    max_updated_at: String,
+    row_count: i64,
+}
+
+/// Decide si se SALTA el pull de una tabla este ciclo. Pura para poder testearla.
+fn should_skip_pull(
+    watermark_available: bool,
+    watermark_changed: bool,
+    is_cursorless: bool,
+    cursorless_backstop_due: bool,
+    watermark_bypass_due: bool,
+) -> bool {
+    if !watermark_available {
+        return false; // RPC falló => pulear como hoy
+    }
+    if watermark_bypass_due {
+        return false; // barrido completo periódico
+    }
+    if is_cursorless && cursorless_backstop_due {
+        return false; // garantía dura de 6 h intacta
+    }
+    !watermark_changed
 }
 
 fn compute_sync_worker_sleep_secs(
@@ -4851,6 +4893,158 @@ mod tests {
     }
 
     #[test]
+    fn should_skip_pull_respects_fail_open_and_overrides() {
+        // Sin watermark disponible (RPC falló) => NUNCA se saltea (fallback = pulear todo).
+        assert!(!should_skip_pull(false, false, false, false, false));
+        assert!(!should_skip_pull(false, false, true, false, false));
+        // Barrido periódico (bypass due) => no se saltea aunque el watermark no haya cambiado.
+        assert!(!should_skip_pull(true, false, false, false, true));
+        // Cursorless con la garantía dura de 6 h vencida => no se saltea.
+        assert!(!should_skip_pull(true, false, true, true, false));
+        // Cursorless con backstop vencido pero tabla CON cursor => el backstop no aplica.
+        assert!(should_skip_pull(true, false, false, true, false));
+        // Watermark sin cambios, sin overrides => SE SALTEA.
+        assert!(should_skip_pull(true, false, false, false, false));
+        // Watermark cambió => no se saltea.
+        assert!(!should_skip_pull(true, true, false, false, false));
+    }
+
+    #[test]
+    fn watermark_changed_on_count_delta() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        init_db(&conn).map_err(|e| e.to_string())?;
+        let seen = RemoteWatermark { max_updated_at: "2026-09-03T10:00:00+00:00".into(), row_count: 100 };
+        record_watermark_seen(&conn, "ventas", &seen, 1_000).map_err(|e| e.to_string())?;
+
+        let mismo_max_mas_filas =
+            RemoteWatermark { max_updated_at: "2026-09-03T10:00:00+00:00".into(), row_count: 101 };
+        assert!(
+            watermark_changed(&conn, "ventas", &mismo_max_mas_filas).map_err(|e| e.to_string())?,
+            "un count distinto con el mismo max(updated_at) debe contar como cambio (fila huérfana con updated_at retroactivo)"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn watermark_changed_on_max_updated_at_delta() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        init_db(&conn).map_err(|e| e.to_string())?;
+        let seen = RemoteWatermark { max_updated_at: "2026-09-03T10:00:00+00:00".into(), row_count: 100 };
+        record_watermark_seen(&conn, "ventas", &seen, 1_000).map_err(|e| e.to_string())?;
+
+        let mismo_count_max_nuevo =
+            RemoteWatermark { max_updated_at: "2026-09-03T10:05:00+00:00".into(), row_count: 100 };
+        assert!(
+            watermark_changed(&conn, "ventas", &mismo_count_max_nuevo).map_err(|e| e.to_string())?
+        );
+
+        // Idéntico byte a byte => NO cambió.
+        assert!(!watermark_changed(&conn, "ventas", &seen).map_err(|e| e.to_string())?);
+        Ok(())
+    }
+
+    #[test]
+    fn watermark_changed_is_equality_not_ordering() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        init_db(&conn).map_err(|e| e.to_string())?;
+        // Lo visto tiene más dígitos de precisión fraccionaria que lo remoto (mismo instante).
+        let seen = RemoteWatermark { max_updated_at: "2026-09-03T10:00:00.850000+00:00".into(), row_count: 100 };
+        record_watermark_seen(&conn, "ventas", &seen, 1_000).map_err(|e| e.to_string())?;
+        let remoto = RemoteWatermark { max_updated_at: "2026-09-03T10:00:00.85+00:00".into(), row_count: 100 };
+
+        // Debe reportar "cambió" (comparación por igualdad) => pull espurio, SEGURO.
+        // Lo que NUNCA debe pasar es devolver false por creer que el remoto "está atrás".
+        assert!(
+            watermark_changed(&conn, "ventas", &remoto).map_err(|e| e.to_string())?,
+            "igualdad de string, no orden: cualquier diferencia de formato dispara un pull (seguro)"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn watermark_empty_table_no_false_positive() -> Result<(), String> {
+        // Tabla vacía en ambos lados: el RPC devuelve max(updated_at)=NULL, que
+        // `fetch_sync_watermarks` parsea a "" (string vacío), y row_count=0.
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        init_db(&conn).map_err(|e| e.to_string())?;
+        let vacia = RemoteWatermark { max_updated_at: String::new(), row_count: 0 };
+
+        // 1er ciclo: nunca vista => "cambió" => se pulea (pull vacío, 0 filas).
+        assert!(watermark_changed(&conn, "cotizaciones", &vacia).map_err(|e| e.to_string())?);
+        record_watermark_seen(&conn, "cotizaciones", &vacia, 1_000).map_err(|e| e.to_string())?;
+
+        // 2do ciclo, sigue vacía: ("",0) == ("",0) => NO cambió => se saltea. Sin falso positivo.
+        assert!(!watermark_changed(&conn, "cotizaciones", &vacia).map_err(|e| e.to_string())?);
+
+        // Aparece la 1ra fila remota: cambió => se pulea. Sin falso negativo.
+        let con_una = RemoteWatermark { max_updated_at: "2026-09-03T12:00:00+00:00".into(), row_count: 1 };
+        assert!(watermark_changed(&conn, "cotizaciones", &con_una).map_err(|e| e.to_string())?);
+        Ok(())
+    }
+
+    #[test]
+    fn watermark_unseen_table_is_changed() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        init_db(&conn).map_err(|e| e.to_string())?;
+        let remoto = RemoteWatermark { max_updated_at: "2026-09-03T10:00:00+00:00".into(), row_count: 5 };
+        assert!(
+            watermark_changed(&conn, "productos", &remoto).map_err(|e| e.to_string())?,
+            "tabla nunca chequeada => siempre 'cambió' (arranque en frío pulea todo)"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn record_watermark_seen_upserts_and_bypass_marker_tracks_epoch() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        init_db(&conn).map_err(|e| e.to_string())?;
+
+        // Tabla vacía => sin barrido previo => epoch 0 (barrido inmediato).
+        assert_eq!(last_watermark_bypass_epoch(&conn).map_err(|e| e.to_string())?, 0);
+
+        let w1 = RemoteWatermark { max_updated_at: "A".into(), row_count: 1 };
+        record_watermark_seen(&conn, "ventas", &w1, 100).map_err(|e| e.to_string())?;
+        let w2 = RemoteWatermark { max_updated_at: "B".into(), row_count: 2 };
+        record_watermark_seen(&conn, "ventas", &w2, 200).map_err(|e| e.to_string())?;
+        // Upsert: la segunda escritura pisa a la primera.
+        assert!(!watermark_changed(&conn, "ventas", &w2).map_err(|e| e.to_string())?);
+        assert!(watermark_changed(&conn, "ventas", &w1).map_err(|e| e.to_string())?);
+
+        // El marcador de bypass es una fila centinela independiente de las tablas reales.
+        record_watermark_bypass_done(&conn, 12_345).map_err(|e| e.to_string())?;
+        assert_eq!(last_watermark_bypass_epoch(&conn).map_err(|e| e.to_string())?, 12_345);
+        // Registrar tablas reales después NO retrocede el marcador de bypass.
+        record_watermark_seen(&conn, "productos", &w1, 50).map_err(|e| e.to_string())?;
+        assert_eq!(last_watermark_bypass_epoch(&conn).map_err(|e| e.to_string())?, 12_345);
+        Ok(())
+    }
+
+    #[test]
+    fn restore_clears_watermark_seen() -> Result<(), String> {
+        // El restore destructivo (`sincronizar_desde_nube`) hace este DELETE para que
+        // el gate re-verifique todo desde cero en vez de confiar en estado obsoleto.
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        init_db(&conn).map_err(|e| e.to_string())?;
+        let w = RemoteWatermark { max_updated_at: "X".into(), row_count: 9 };
+        record_watermark_seen(&conn, "ventas", &w, 100).map_err(|e| e.to_string())?;
+        record_watermark_bypass_done(&conn, 100).map_err(|e| e.to_string())?;
+
+        conn.execute(&format!("DELETE FROM {}", watermark_seen_table_name()), [])
+            .map_err(|e| e.to_string())?;
+
+        assert!(
+            watermark_changed(&conn, "ventas", &w).map_err(|e| e.to_string())?,
+            "tras el restore, toda tabla vuelve a 'cambió' => pull garantizado"
+        );
+        assert_eq!(
+            last_watermark_bypass_epoch(&conn).map_err(|e| e.to_string())?,
+            0,
+            "tras el restore, el próximo ciclo hace un barrido completo"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn sync_worker_backoff_escalates_on_idle_and_resets_on_activity() {
         // Actividad real siempre vuelve al paso base.
         assert_eq!(compute_sync_worker_sleep_secs(false, true, 0, 0), 30);
@@ -6185,6 +6379,13 @@ fn init_db(conn: &Connection) -> Result<(), AppError> {
             tabla TEXT PRIMARY KEY,
             last_updated_at TEXT NOT NULL DEFAULT '1970-01-01',
             last_uuid TEXT NOT NULL DEFAULT '0'
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_watermark_seen (
+            tabla TEXT PRIMARY KEY,
+            last_remote_max_updated_at TEXT NOT NULL DEFAULT '',
+            last_remote_count INTEGER NOT NULL DEFAULT -1,
+            checked_at_epoch INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS perifericos_config (
@@ -8194,6 +8395,13 @@ fn migrate_sync_runtime_status(conn: &Connection) -> Result<(), AppError> {
             tabla TEXT PRIMARY KEY,
             last_updated_at TEXT NOT NULL DEFAULT '1970-01-01',
             last_uuid TEXT NOT NULL DEFAULT '0'
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_watermark_seen (
+            tabla TEXT PRIMARY KEY,
+            last_remote_max_updated_at TEXT NOT NULL DEFAULT '',
+            last_remote_count INTEGER NOT NULL DEFAULT -1,
+            checked_at_epoch INTEGER NOT NULL DEFAULT 0
         );
         ",
     )?;
@@ -26534,6 +26742,145 @@ fn record_pull_cursor(
     Ok(())
 }
 
+/// POST /rest/v1/rpc/sync_watermarks. Devuelve `None` ante CUALQUIER fallo
+/// (RPC no desplegado => 404, red, cuerpo no-JSON): el llamador cae al
+/// comportamiento de hoy (pulear cada tabla con sus propios GET).
+fn fetch_sync_watermarks(
+    client: &reqwest::blocking::Client,
+    config: &SupabaseConfig,
+    sucursal_ids: &[String],
+) -> Option<HashMap<String, RemoteWatermark>> {
+    let endpoint = format!(
+        "{}/rest/v1/rpc/{}",
+        config.url.trim_end_matches('/'),
+        SYNC_WATERMARKS_RPC
+    );
+    let body = serde_json::json!({
+        "p_sucursal_ids": if sucursal_ids.is_empty() {
+            JsonValue::Null
+        } else {
+            serde_json::json!(sucursal_ids)
+        }
+    });
+    let response = supabase_auth_builder(client.post(&endpoint), &config.anon_key)
+        .header("Content-Type", "application/json")
+        .json(&body)
+        .send()
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    // El primer GET delta hacía el clock sync; al saltarlo lo hacemos aquí.
+    update_clock_offset(&response);
+    let rows: Vec<JsonValue> = response.json().ok()?;
+    let mut map = HashMap::with_capacity(rows.len());
+    for row in rows {
+        let Some(table) = row.get("tabla").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let row_count = row
+            .get("row_count")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(-1);
+        let max_updated_at = row
+            .get("max_updated_at")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        map.insert(
+            table.to_string(),
+            RemoteWatermark {
+                max_updated_at,
+                row_count,
+            },
+        );
+    }
+    Some(map)
+}
+
+/// Compara el watermark remoto contra lo último visto. IGUALDAD de string, no
+/// orden: la pregunta es "¿cambió el watermark remoto desde que lo miré?", no
+/// "¿el remoto va adelante de mí?" — así no hay hazard de ordenamiento
+/// lexicográfico con timestamps de precisión fraccionaria distinta.
+fn watermark_changed(
+    conn: &Connection,
+    table: &str,
+    remote: &RemoteWatermark,
+) -> Result<bool, AppError> {
+    let seen: Option<(String, i64)> = conn
+        .query_row(
+            &format!(
+                "SELECT last_remote_max_updated_at, last_remote_count FROM {} WHERE tabla = ?1",
+                watermark_seen_table_name()
+            ),
+            [table],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()
+        .map_err(AppError::from)?;
+    Ok(match seen {
+        None => true, // nunca chequeada
+        Some((max_seen, count_seen)) => {
+            max_seen != remote.max_updated_at || count_seen != remote.row_count
+        }
+    })
+}
+
+/// Registra el watermark remoto como "visto". Se llama SOLO tras un pull exitoso
+/// de la tabla — si el pull falla, el siguiente ciclo lo reintenta.
+fn record_watermark_seen(
+    conn: &Connection,
+    table: &str,
+    remote: &RemoteWatermark,
+    now_epoch: i64,
+) -> Result<(), AppError> {
+    conn.execute(
+        &format!(
+            "INSERT INTO {tbl} (tabla, last_remote_max_updated_at, last_remote_count, checked_at_epoch) \
+             VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(tabla) DO UPDATE SET \
+               last_remote_max_updated_at = excluded.last_remote_max_updated_at, \
+               last_remote_count = excluded.last_remote_count, \
+               checked_at_epoch = excluded.checked_at_epoch",
+            tbl = watermark_seen_table_name()
+        ),
+        params![table, remote.max_updated_at, remote.row_count, now_epoch],
+    )?;
+    Ok(())
+}
+
+// Fila centinela en `sync_watermark_seen` que guarda el epoch del último barrido
+// completo (bypass del gate). No es un nombre de tabla real, así que el loop sobre
+// PULL_TABLES nunca la toca.
+const WATERMARK_BYPASS_MARKER: &str = "__sync_watermark_bypass__";
+
+/// Epoch del último barrido completo que ignoró el gate del watermark. 0 si nunca
+/// ocurrió (primer arranque, o tras un restore que limpió la tabla) ⇒ barrido
+/// inmediato.
+fn last_watermark_bypass_epoch(conn: &Connection) -> Result<i64, AppError> {
+    conn.query_row(
+        &format!(
+            "SELECT COALESCE(MAX(checked_at_epoch), 0) FROM {} WHERE tabla = ?1",
+            watermark_seen_table_name()
+        ),
+        [WATERMARK_BYPASS_MARKER],
+        |row| row.get::<_, i64>(0),
+    )
+    .map_err(AppError::from)
+}
+
+fn record_watermark_bypass_done(conn: &Connection, now_epoch: i64) -> Result<(), AppError> {
+    record_watermark_seen(
+        conn,
+        WATERMARK_BYPASS_MARKER,
+        &RemoteWatermark {
+            max_updated_at: String::new(),
+            row_count: 0,
+        },
+        now_epoch,
+    )
+}
+
 /// Siembra `sync_pull_cursor` y `sync_full_pull_state` para las tablas guardadas,
 /// una sola vez, sin pisar filas ya presentes.
 ///
@@ -29042,10 +29389,13 @@ fn pull_cursorless_table(
     config: &SupabaseConfig,
     table: &str,
     sucursal_ids: &[String],
+    remote_count_hint: Option<i64>,
 ) -> AppResult<usize> {
     // Routing híbrido de tablas sin columna de cursor (pull_cursor_column == None):
     //   - Chequeo ligero de cardinalidad (SELECT id 1 fila + header Content-Range).
     //   - Garantía dura FULL_PULL_INTERVAL_SECS por si el chequeo ligero falla.
+    //   - `remote_count_hint`: si `sync_watermarks` ya trajo el conteo, se reusa y
+    //     se ahorra el GET de cardinalidad individual.
     let now_epoch = unix_seconds();
     let (last_full, local_count) = {
         let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
@@ -29067,7 +29417,9 @@ fn pull_cursorless_table(
         (last_full, local_count)
     };
 
-    let remote_count = remote_count_for_table(client, config, table, sucursal_ids);
+    let remote_count = remote_count_hint
+        .filter(|count| *count >= 0)
+        .or_else(|| remote_count_for_table(client, config, table, sucursal_ids));
     if remote_count.is_none() {
         log::warn!(
             "[sync-worker] chequeo de conteo de {table} falló; se decidirá con el intervalo de garantía"
@@ -29167,6 +29519,7 @@ fn pull_guarded_cursor_table(
     config: &SupabaseConfig,
     table: &str,
     sucursal_ids: &[String],
+    remote_count_hint: Option<i64>,
 ) -> AppResult<usize> {
     let now_epoch = unix_seconds();
     let (last_full, local_count) = {
@@ -29189,7 +29542,9 @@ fn pull_guarded_cursor_table(
         (last_full, local_count)
     };
 
-    let remote_count = remote_count_for_table(client, config, table, sucursal_ids);
+    let remote_count = remote_count_hint
+        .filter(|count| *count >= 0)
+        .or_else(|| remote_count_for_table(client, config, table, sucursal_ids));
     if remote_count.is_none() {
         log::warn!(
             "[sync-worker] chequeo de conteo de {table} falló; se mantiene modo delta"
@@ -29236,8 +29591,32 @@ fn run_auto_pull_once(pool: &DbPool) -> AppResult<usize> {
 
     let client = build_blocking_http_client(Duration::from_secs(20))?;
     drop(conn);
+    let now_epoch = unix_seconds();
     let mut total = 0;
     let mut errors = Vec::new();
+
+    // Detector de cambios en 1 request. `None` => cada tabla se pulea como antes.
+    let sucursal_ids_para_watermark = {
+        let conn = pool
+            .get()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        get_local_sucursal_ids(&conn).map_err(to_command_error)?
+    };
+    let watermarks =
+        fetch_sync_watermarks(&client, &config, &sucursal_ids_para_watermark);
+
+    let bypass_due = with_sqlite_busy_retry("La lectura del marcador de barrido de watermark", || {
+        let conn = pool
+            .get()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        Ok(now_epoch - last_watermark_bypass_epoch(&conn).map_err(to_command_error)?
+            >= WATERMARK_BYPASS_INTERVAL_SECS)
+    })?;
+    if watermarks.is_none() {
+        log::info!("[sync-worker] sync_watermarks no disponible; se pulea cada tabla (fallback)");
+    }
 
     for table in PULL_TABLES {
         // Recalcular por tabla: sucursales se baja primero en el mismo ciclo, así las
@@ -29249,19 +29628,85 @@ fn run_auto_pull_once(pool: &DbPool) -> AppResult<usize> {
                 .map_err(to_command_error)?;
             get_local_sucursal_ids(&conn).map_err(to_command_error)?
         };
-        let result = if pull_cursor_column(table).is_none() {
-            pull_cursorless_table(pool, &client, &config, table, &sucursal_ids)
+
+        let is_cursorless = pull_cursor_column(table).is_none();
+        let wm = watermarks.as_ref().and_then(|map| map.get(*table));
+
+        let skip = with_sqlite_busy_retry(&format!("La evaluación del gate de pull de {table}"), || {
+            let conn = pool
+                .get()
+                .map_err(AppError::from)
+                .map_err(to_command_error)?;
+            let cursorless_backstop_due = is_cursorless
+                && now_epoch - last_full_pull_epoch(&conn, table).map_err(to_command_error)?
+                    >= FULL_PULL_INTERVAL_SECS;
+            let changed = match wm {
+                Some(remote) => watermark_changed(&conn, table, remote).map_err(to_command_error)?,
+                None => true,
+            };
+            Ok(should_skip_pull(
+                watermarks.is_some(),
+                changed,
+                is_cursorless,
+                cursorless_backstop_due,
+                bypass_due,
+            ))
+        })?;
+        if skip {
+            continue;
+        }
+
+        let remote_count_hint = wm.map(|remote| remote.row_count);
+        let result = if is_cursorless {
+            pull_cursorless_table(pool, &client, &config, table, &sucursal_ids, remote_count_hint)
         } else if GUARDED_CURSOR_TABLES.contains(table) {
-            pull_guarded_cursor_table(pool, &client, &config, table, &sucursal_ids)
+            pull_guarded_cursor_table(pool, &client, &config, table, &sucursal_ids, remote_count_hint)
         } else {
             pull_delta_table(pool, &client, &config, table, &sucursal_ids)
         };
         match result {
-            Ok(downloaded) => total += downloaded,
+            Ok(downloaded) => {
+                total += downloaded;
+                // Registrar el watermark visto SOLO tras un pull exitoso. No es fatal:
+                // si falla, el siguiente ciclo re-evalúa y re-pulea esta tabla.
+                if let Some(remote) = wm {
+                    let recorded = with_sqlite_busy_retry(
+                        &format!("El registro del watermark de {table}"),
+                        || {
+                            let conn = pool
+                                .get()
+                                .map_err(AppError::from)
+                                .map_err(to_command_error)?;
+                            record_watermark_seen(&conn, table, remote, now_epoch)
+                                .map_err(to_command_error)
+                        },
+                    );
+                    if let Err(error) = recorded {
+                        log::warn!(
+                            "[sync-worker] no se pudo registrar el watermark de {table} ({error}); se re-evaluará el próximo ciclo"
+                        );
+                    }
+                }
+            }
             Err(error) => {
                 log::error!("[sync-worker] bajada de {table} pospuesta: {error}");
                 errors.push(format!("{table}: {error}"));
             }
+        }
+    }
+
+    // Marcar el barrido completo como hecho. No es fatal: si falla, el próximo
+    // ciclo vuelve a barrer todo (bypass_due sigue en true).
+    if bypass_due && errors.is_empty() && watermarks.is_some() {
+        let recorded = with_sqlite_busy_retry("El registro del barrido de watermark", || {
+            let conn = pool
+                .get()
+                .map_err(AppError::from)
+                .map_err(to_command_error)?;
+            record_watermark_bypass_done(&conn, now_epoch).map_err(to_command_error)
+        });
+        if let Err(error) = recorded {
+            log::warn!("[sync-worker] no se pudo registrar el barrido de watermark ({error})");
         }
     }
 
@@ -30058,6 +30503,12 @@ fn sincronizar_desde_nube_blocking(pool: DbPool, session_user: Option<Usuario>) 
         tablas,
     };
     apply_backup_to_conn(&mut conn, backup).map_err(to_command_error)?;
+    // El restore destructivo reemplaza los datos locales; el gate de watermark
+    // debe re-verificar todas las tablas desde cero en el próximo ciclo en lugar
+    // de confiar en el estado previo (que ya no corresponde a lo que hay local).
+    conn.execute(&format!("DELETE FROM {}", watermark_seen_table_name()), [])
+        .map_err(|error| map_write_error(error, "estado de sincronización"))
+        .map_err(to_command_error)?;
     update_sync_runtime_status(&conn, None).map_err(to_command_error)
 }
 
