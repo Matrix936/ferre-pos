@@ -9,7 +9,6 @@ import React, {
 } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { User, AuthState } from '../types';
-import { SESSION_LOCK_KEY } from '../hooks/useInactivityTimer';
 
 const PERSISTED_UI_KEYS = [
   'systemName',
@@ -67,7 +66,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const login = useCallback((user: User) => {
     sessionRequestIdRef.current += 1;
-    sessionStorage.removeItem(SESSION_LOCK_KEY);
     setState({ user, isAuthenticated: true, isLoading: false });
   }, []);
 

@@ -13,7 +13,6 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::process::Command;
 use std::sync::Mutex;
 use std::time::Duration;
-use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut};
 
 mod audit;
 mod authorization;
@@ -20109,32 +20108,6 @@ async fn obtener_clave_recuperacion_db(
 }
 
 #[tauri::command]
-async fn verificar_password_sesion_actual(
-    state_db: tauri::State<'_, DbState>,
-    state_sesion: tauri::State<'_, SesionActual>,
-    password: String,
-) -> Result<bool, String> {
-    let usuario_actual = current_session_user(&state_sesion)?;
-
-    let pool = state_db.0.clone();
-    run_blocking_task("La verificación de contraseña", move || {
-        let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
-        let stored_password: String = conn
-            .query_row(
-                "SELECT password_hash FROM usuarios WHERE id = ?1 AND eliminado = 0 AND COALESCE(activo, 1) = 1",
-                [&usuario_actual.id],
-                |row| row.get(0),
-            )
-            .map_err(AppError::from)
-            .map_err(to_command_error)?;
-
-        verify_password_and_migrate(&conn, &usuario_actual.id, &password, &stored_password)
-            .map_err(to_command_error)
-    })
-    .await
-}
-
-#[tauri::command]
 async fn exportar_respaldo_descifrado_db(
     state_db: tauri::State<'_, DbState>,
     state_sesion: tauri::State<'_, SesionActual>,
@@ -33847,54 +33820,6 @@ fn delete_sucursal_blocking(pool: DbPool, id: String) -> AppResult<()> {
     Ok(())
 }
 
-#[derive(Default)]
-struct ReloadBlockerRegistered(Mutex<bool>);
-
-const RELOAD_SHORTCUT_COUNT: usize = 3;
-
-fn reload_shortcut(index: usize) -> Shortcut {
-    match index {
-        0 => Shortcut::new(Some(Modifiers::CONTROL), Code::KeyR),
-        1 => Shortcut::new(None, Code::F5),
-        _ => Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyR),
-    }
-}
-
-#[tauri::command]
-fn set_session_lock_blocker(
-    app: tauri::AppHandle,
-    state: tauri::State<ReloadBlockerRegistered>,
-    enabled: bool,
-) -> Result<(), String> {
-    let mut registered = state
-        .0
-        .lock()
-        .map_err(|error| format!("Error al acceder al estado del bloqueador de recarga: {error}"))?;
-
-    if enabled && !*registered {
-        let mut done = 0usize;
-        for index in 0..RELOAD_SHORTCUT_COUNT {
-            match app.global_shortcut().register(reload_shortcut(index)) {
-                Ok(_) => done += 1,
-                Err(error) => {
-                    for prev in 0..done {
-                        let _ = app.global_shortcut().unregister(reload_shortcut(prev));
-                    }
-                    return Err(format!("No se pudo registrar el bloqueo de recarga: {error}"));
-                }
-            }
-        }
-        *registered = true;
-    } else if !enabled && *registered {
-        for index in 0..RELOAD_SHORTCUT_COUNT {
-            let _ = app.global_shortcut().unregister(reload_shortcut(index));
-        }
-        *registered = false;
-    }
-
-    Ok(())
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     if let Err(error) = try_run() {
@@ -33922,10 +33847,8 @@ fn try_run() -> Result<(), String> {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(DbState(pool))
         .manage(SesionActual(Mutex::new(None)))
-        .manage(ReloadBlockerRegistered::default())
         .setup(move |_| {
             start_sync_worker(worker_pool.clone());
             Ok(())
@@ -34028,8 +33951,6 @@ fn try_run() -> Result<(), String> {
             verificar_smtp_configurado,
             verificar_conexion_internet,
             obtener_clave_recuperacion_db,
-            verificar_password_sesion_actual,
-            set_session_lock_blocker,
             exportar_respaldo_descifrado_db,
             enviar_codigo_verificacion,
             verificar_codigo,

@@ -10,10 +10,6 @@ import { LoginForm } from "./auth/components/LoginForm";
 import { DashboardLayout } from "./layout/components/DashboardLayout";
 import { RoleGuard } from "./auth/components/RoleGuard";
 import { AppErrorBoundary } from "./shared/components/AppErrorBoundary";
-import { SessionLockOverlay } from "./auth/components/SessionLockOverlay";
-import { useInactivityTimer } from "./auth/hooks/useInactivityTimer";
-
-const INACTIVITY_TIMEOUT_MS = 8 * 60 * 1000;
 
 const DashboardView = lazy(() => import("./dashboard/components/DashboardView").then((module) => ({ default: module.DashboardView })));
 const MiPerfilView = lazy(() => import("./perfil/components/MiPerfilView").then((module) => ({ default: module.MiPerfilView })));
@@ -54,14 +50,6 @@ function RouteFallback() {
   );
 }
 
-function SessionLock() {
-  const { isAuthenticated } = useAuth();
-  const { locked, unlock } = useInactivityTimer(INACTIVITY_TIMEOUT_MS, isAuthenticated);
-
-  if (!locked) return null;
-  return <SessionLockOverlay onUnlock={unlock} />;
-}
-
 // Componente interno para manejar la lógica de rutas
 function Root() {
   const { isAuthenticated, isLoading } = useAuth();
@@ -81,7 +69,6 @@ function Root() {
 
   return (
     <AppErrorBoundary resetKey={location.pathname}>
-      <SessionLock />
       <DashboardLayout>
         <AppErrorBoundary resetKey={location.pathname}>
           <Suspense fallback={<RouteFallback />}>
