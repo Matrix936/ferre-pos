@@ -36,3 +36,8 @@ docs/ferreteria_descifrada.db
 
 # === HERRAMIENTAS DE IA (estado local, no del producto) ===
 .opencode/
+
+# Coordinacion IA
+.ai/planes/
+
+/target/
