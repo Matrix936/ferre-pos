@@ -5513,6 +5513,247 @@ mod tests {
     }
 
     #[test]
+    fn inventario_consolidado_respeta_sucursales_autorizadas_por_rol() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        conn.execute_batch(
+            "
+            CREATE TABLE sucursales (
+                id TEXT PRIMARY KEY,
+                nombre TEXT NOT NULL,
+                eliminado INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE usuarios (
+                id TEXT PRIMARY KEY,
+                role TEXT NOT NULL,
+                sucursal_id TEXT NOT NULL,
+                activo INTEGER NOT NULL DEFAULT 1,
+                eliminado INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE usuarios_sucursales_autorizadas (
+                usuario_id TEXT NOT NULL,
+                sucursal_id TEXT NOT NULL,
+                autorizado_por TEXT NOT NULL,
+                creado_en TEXT NOT NULL DEFAULT (datetime('now')),
+                eliminado INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (usuario_id, sucursal_id)
+            );
+            CREATE TABLE marcas (id TEXT PRIMARY KEY, nombre TEXT NOT NULL);
+            CREATE TABLE categorias (id TEXT PRIMARY KEY, nombre TEXT NOT NULL);
+            CREATE TABLE unidades (id TEXT PRIMARY KEY, nombre TEXT NOT NULL);
+            CREATE TABLE productos (
+                id TEXT PRIMARY KEY,
+                descripcion TEXT NOT NULL,
+                codigo_barras TEXT,
+                clave_producto TEXT,
+                codigo_proveedor TEXT,
+                marca_id TEXT,
+                categoria_id TEXT,
+                unidad_id TEXT,
+                no_en_catalogo INTEGER NOT NULL DEFAULT 0,
+                eliminado INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE inventario_sucursal (
+                producto_id TEXT NOT NULL,
+                sucursal_id TEXT NOT NULL,
+                stock REAL NOT NULL DEFAULT 0,
+                stock_minimo REAL NOT NULL DEFAULT 0,
+                costo_promedio REAL NOT NULL DEFAULT 0,
+                eliminado INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (producto_id, sucursal_id)
+            );
+            INSERT INTO sucursales VALUES
+                ('SUC-1', 'Matriz', 0),
+                ('SUC-2', 'Norte', 0),
+                ('SUC-3', 'Sur', 0);
+            INSERT INTO usuarios VALUES
+                ('SUPER-1', 'SUPERADMIN', 'SUC-1', 1, 0),
+                ('ADMIN-1', 'ADMIN', 'SUC-1', 1, 0);
+            INSERT INTO usuarios_sucursales_autorizadas (usuario_id, sucursal_id, autorizado_por)
+                VALUES ('ADMIN-1', 'SUC-2', 'SUPER-1');
+            INSERT INTO productos (id, descripcion, codigo_barras, clave_producto) VALUES
+                ('P-1', 'Martillo', '111', 'MAR-1'),
+                ('P-ONLY-3', 'Exclusivo Sur', '333', 'SUR-1');
+            INSERT INTO inventario_sucursal VALUES
+                ('P-1', 'SUC-1', 10.0, 2.0, 50.0, 0),
+                ('P-1', 'SUC-2', 20.0, 3.0, 50.0, 0),
+                ('P-1', 'SUC-3', 30.0, 4.0, 50.0, 0),
+                ('P-ONLY-3', 'SUC-3', 5.0, 1.0, 10.0, 0);
+            ",
+        )
+        .map_err(|error| error.to_string())?;
+
+        let superadmin = Usuario {
+            id: "SUPER-1".to_string(),
+            email: "s@x.com".to_string(),
+            nombre: "S".to_string(),
+            role: "SUPERADMIN".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            activo: true,
+            email_verificado: false,
+        };
+        let admin = Usuario {
+            id: "ADMIN-1".to_string(),
+            email: "a@x.com".to_string(),
+            nombre: "A".to_string(),
+            role: "ADMIN".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            activo: true,
+            email_verificado: false,
+        };
+
+        let super_rows = get_inventario_consolidado_conn(&conn, &superadmin, None)?;
+        assert_eq!(super_rows.len(), 2);
+        let super_p1 = super_rows
+            .iter()
+            .find(|r| r.producto_id == "P-1")
+            .ok_or_else(|| "SUPERADMIN debe ver P-1".to_string())?;
+        assert_eq!(super_p1.stock_total, 60.0);
+        assert_eq!(super_p1.sucursales.len(), 3);
+
+        let admin_rows = get_inventario_consolidado_conn(&conn, &admin, None)?;
+        assert_eq!(admin_rows.len(), 1);
+        assert_eq!(admin_rows[0].producto_id, "P-1");
+        assert_eq!(admin_rows[0].stock_total, 30.0);
+        assert_eq!(admin_rows[0].stock_minimo_total, 5.0);
+        let branch_ids: Vec<&str> = admin_rows[0]
+            .sucursales
+            .iter()
+            .map(|s| s.sucursal_id.as_str())
+            .collect();
+        assert_eq!(branch_ids, vec!["SUC-1", "SUC-2"]);
+
+        conn.execute(
+            "UPDATE usuarios_sucursales_autorizadas SET eliminado = 1 WHERE usuario_id = 'ADMIN-1' AND sucursal_id = 'SUC-2'",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+        let revoked_rows = get_inventario_consolidado_conn(&conn, &admin, None)?;
+        assert_eq!(revoked_rows.len(), 1);
+        assert_eq!(revoked_rows[0].stock_total, 10.0);
+        let revoked_branch_ids: Vec<&str> = revoked_rows[0]
+            .sucursales
+            .iter()
+            .map(|s| s.sucursal_id.as_str())
+            .collect();
+        assert_eq!(revoked_branch_ids, vec!["SUC-1"]);
+        Ok(())
+    }
+
+    #[test]
+    fn stock_critico_respeta_sucursales_autorizadas_y_valida_target() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        conn.execute_batch(
+            "
+            CREATE TABLE sucursales (
+                id TEXT PRIMARY KEY,
+                nombre TEXT NOT NULL,
+                eliminado INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE usuarios (
+                id TEXT PRIMARY KEY,
+                role TEXT NOT NULL,
+                sucursal_id TEXT NOT NULL,
+                activo INTEGER NOT NULL DEFAULT 1,
+                eliminado INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE usuarios_sucursales_autorizadas (
+                usuario_id TEXT NOT NULL,
+                sucursal_id TEXT NOT NULL,
+                autorizado_por TEXT NOT NULL,
+                creado_en TEXT NOT NULL DEFAULT (datetime('now')),
+                eliminado INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (usuario_id, sucursal_id)
+            );
+            CREATE TABLE marcas (id TEXT PRIMARY KEY, nombre TEXT NOT NULL);
+            CREATE TABLE unidades (id TEXT PRIMARY KEY, nombre TEXT NOT NULL);
+            CREATE TABLE productos (
+                id TEXT PRIMARY KEY,
+                codigo_proveedor TEXT,
+                descripcion TEXT NOT NULL,
+                marca_id TEXT,
+                unidad_id TEXT,
+                no_en_catalogo INTEGER NOT NULL DEFAULT 0,
+                eliminado INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE inventario_sucursal (
+                producto_id TEXT NOT NULL,
+                sucursal_id TEXT NOT NULL,
+                stock REAL NOT NULL DEFAULT 0,
+                stock_minimo REAL NOT NULL DEFAULT 0,
+                eliminado INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (producto_id, sucursal_id)
+            );
+            INSERT INTO sucursales VALUES
+                ('SUC-1', 'Matriz', 0),
+                ('SUC-2', 'Norte', 0),
+                ('SUC-3', 'Sur', 0);
+            INSERT INTO usuarios VALUES
+                ('SUPER-1', 'SUPERADMIN', 'SUC-1', 1, 0),
+                ('ADMIN-1', 'ADMIN', 'SUC-1', 1, 0);
+            INSERT INTO usuarios_sucursales_autorizadas (usuario_id, sucursal_id, autorizado_por)
+                VALUES ('ADMIN-1', 'SUC-2', 'SUPER-1');
+            INSERT INTO productos (id, codigo_proveedor, descripcion) VALUES
+                ('P-1', 'C1', 'Clavo 1'),
+                ('P-2', 'C2', 'Clavo 2'),
+                ('P-3', 'C3', 'Clavo 3');
+            INSERT INTO inventario_sucursal VALUES
+                ('P-1', 'SUC-1', 1.0, 5.0, 0),
+                ('P-2', 'SUC-2', 2.0, 5.0, 0),
+                ('P-3', 'SUC-3', 0.0, 5.0, 0);
+            ",
+        )
+        .map_err(|error| error.to_string())?;
+
+        let superadmin = Usuario {
+            id: "SUPER-1".to_string(),
+            email: "s@x.com".to_string(),
+            nombre: "S".to_string(),
+            role: "SUPERADMIN".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            activo: true,
+            email_verificado: false,
+        };
+        let admin = Usuario {
+            id: "ADMIN-1".to_string(),
+            email: "a@x.com".to_string(),
+            nombre: "A".to_string(),
+            role: "ADMIN".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            activo: true,
+            email_verificado: false,
+        };
+
+        let super_all = get_stock_critico_conn(&conn, &superadmin, None)?;
+        assert_eq!(super_all.len(), 3);
+        let super_s3 = get_stock_critico_conn(&conn, &superadmin, Some("SUC-3".to_string()))?;
+        assert_eq!(super_s3.len(), 1);
+        assert_eq!(super_s3[0].sucursal_id, "SUC-3");
+
+        let admin_all = get_stock_critico_conn(&conn, &admin, None)?;
+        let mut admin_branches: Vec<String> =
+            admin_all.into_iter().map(|r| r.sucursal_id).collect();
+        admin_branches.sort();
+        assert_eq!(admin_branches, vec!["SUC-1", "SUC-2"]);
+
+        let admin_s2 = get_stock_critico_conn(&conn, &admin, Some("SUC-2".to_string()))?;
+        assert_eq!(admin_s2.len(), 1);
+        assert_eq!(admin_s2[0].sucursal_id, "SUC-2");
+
+        assert!(get_stock_critico_conn(&conn, &admin, Some("SUC-3".to_string())).is_err());
+
+        conn.execute(
+            "UPDATE usuarios_sucursales_autorizadas SET eliminado = 1 WHERE usuario_id = 'ADMIN-1' AND sucursal_id = 'SUC-2'",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+        let admin_after_revoke = get_stock_critico_conn(&conn, &admin, None)?;
+        assert_eq!(admin_after_revoke.len(), 1);
+        assert_eq!(admin_after_revoke[0].sucursal_id, "SUC-1");
+        assert!(get_stock_critico_conn(&conn, &admin, Some("SUC-2".to_string())).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn crear_usuario_persiste_email_verificado_confirmado_antes_de_guardar() -> Result<(), String> {
         // Regresión: si el SUPERADMIN verifica el correo en el diálogo de "Nuevo usuario" antes
         // de hacer clic en "Crear" (la fila aún no existe, verificar_codigo actualiza 0 filas),
@@ -24299,36 +24540,84 @@ async fn get_inventario_consolidado(
     state_sesion: tauri::State<'_, SesionActual>,
     search: Option<String>,
 ) -> AppResult<Vec<InventarioConsolidadoRow>> {
-    require_admin_or_superadmin(&state_sesion)?;
+    let user = require_admin_or_superadmin(&state_sesion)?;
     let pool = state_db.0.clone();
     run_blocking_task("La consulta de inventario consolidado", move || {
-        get_inventario_consolidado_blocking(pool, search)
+        get_inventario_consolidado_blocking(pool, user, search)
     })
     .await
 }
 
-fn get_inventario_consolidado_blocking(pool: DbPool, search: Option<String>) -> AppResult<Vec<InventarioConsolidadoRow>> {
+fn get_inventario_consolidado_blocking(
+    pool: DbPool,
+    user: Usuario,
+    search: Option<String>,
+) -> AppResult<Vec<InventarioConsolidadoRow>> {
     let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+    get_inventario_consolidado_conn(&conn, &user, search)
+}
+
+fn get_inventario_consolidado_conn(
+    conn: &Connection,
+    user: &Usuario,
+    search: Option<String>,
+) -> AppResult<Vec<InventarioConsolidadoRow>> {
+    let authorized_branches =
+        authorization::authorized_branch_ids(conn, &user.id).map_err(to_command_error)?;
     let query_term = search.unwrap_or_default().trim().to_string();
     let like = format!("%{}%", query_term);
 
-    let mut stmt = conn.prepare(
-        "SELECT i.producto_id, p.descripcion, COALESCE(m.nombre, ''), COALESCE(c.nombre, ''), COALESCE(u.nombre, ''), SUM(i.stock) AS stock_total, SUM(i.stock_minimo) AS stock_minimo_total, AVG(i.costo_promedio) AS precio_costo FROM inventario_sucursal i INNER JOIN productos p ON i.producto_id = p.id LEFT JOIN marcas m ON m.id = p.marca_id LEFT JOIN categorias c ON c.id = p.categoria_id LEFT JOIN unidades u ON u.id = p.unidad_id WHERE p.eliminado = 0 AND i.eliminado = 0 AND COALESCE(p.no_en_catalogo, 0) = 0 AND (p.descripcion LIKE ?1 OR p.codigo_barras LIKE ?1 OR p.clave_producto LIKE ?1) GROUP BY i.producto_id ORDER BY stock_total ASC LIMIT 100"
-    ).map_err(AppError::from).map_err(to_command_error)?;
-    let iter = stmt.query_map(params![like], |row| {
+    let mut params_vec: Vec<Value> = vec![Value::Text(like)];
+    let branch_filter = match authorized_branches.as_deref() {
+        None => String::new(),
+        Some([]) => return Ok(Vec::new()),
+        Some(branches) => {
+            let placeholders = (0..branches.len())
+                .map(|idx| format!("?{}", idx + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            for branch_id in branches {
+                params_vec.push(Value::Text(branch_id.clone()));
+            }
+            format!(" AND i.sucursal_id IN ({placeholders})")
+        }
+    };
+
+    let sql = format!(
+        "SELECT i.producto_id, p.descripcion, COALESCE(m.nombre, ''), COALESCE(c.nombre, ''), COALESCE(u.nombre, ''), SUM(i.stock) AS stock_total, SUM(i.stock_minimo) AS stock_minimo_total, AVG(i.costo_promedio) AS precio_costo FROM inventario_sucursal i INNER JOIN productos p ON i.producto_id = p.id LEFT JOIN marcas m ON m.id = p.marca_id LEFT JOIN categorias c ON c.id = p.categoria_id LEFT JOIN unidades u ON u.id = p.unidad_id WHERE p.eliminado = 0 AND i.eliminado = 0 AND COALESCE(p.no_en_catalogo, 0) = 0 AND (p.descripcion LIKE ?1 OR p.codigo_barras LIKE ?1 OR p.clave_producto LIKE ?1){branch_filter} GROUP BY i.producto_id ORDER BY stock_total ASC LIMIT 100"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(AppError::from).map_err(to_command_error)?;
+    let iter = stmt.query_map(params_from_iter(params_vec.iter()), |row| {
         let producto_id: String = row.get(0)?;
         Ok((producto_id, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, f64>(5)?, row.get::<_, f64>(6)?, row.get::<_, f64>(7)?))
     }).map_err(AppError::from).map_err(to_command_error)?;
+
+    let breakdown_sql = match authorized_branches.as_deref() {
+        None => "SELECT s.id, s.nombre, COALESCE(i2.stock, 0), COALESCE(i2.stock_minimo, 0) FROM sucursales s LEFT JOIN inventario_sucursal i2 ON s.id = i2.sucursal_id AND i2.producto_id = ?1 WHERE s.eliminado = 0 ORDER BY s.nombre".to_string(),
+        Some(branches) => {
+            let placeholders = (0..branches.len())
+                .map(|idx| format!("?{}", idx + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "SELECT s.id, s.nombre, COALESCE(i2.stock, 0), COALESCE(i2.stock_minimo, 0) FROM sucursales s LEFT JOIN inventario_sucursal i2 ON s.id = i2.sucursal_id AND i2.producto_id = ?1 WHERE s.eliminado = 0 AND s.id IN ({placeholders}) ORDER BY s.nombre"
+            )
+        }
+    };
 
     let mut rows = Vec::new();
     for item in iter {
         let (producto_id, descripcion, marca, categoria, unidad, stock_total, stock_minimo_total, precio_costo) = item.map_err(AppError::from).map_err(to_command_error)?;
 
-        let mut stmt2 = conn.prepare(
-            "SELECT s.id, s.nombre, COALESCE(i2.stock, 0), COALESCE(i2.stock_minimo, 0) FROM sucursales s LEFT JOIN inventario_sucursal i2 ON s.id = i2.sucursal_id AND i2.producto_id = ?1 WHERE s.eliminado = 0 ORDER BY s.nombre"
-        ).map_err(AppError::from).map_err(to_command_error)?;
+        let mut stmt2 = conn.prepare(&breakdown_sql).map_err(AppError::from).map_err(to_command_error)?;
+        let mut breakdown_params: Vec<Value> = vec![Value::Text(producto_id.clone())];
+        if let Some(branches) = authorized_branches.as_deref() {
+            for branch_id in branches {
+                breakdown_params.push(Value::Text(branch_id.clone()));
+            }
+        }
 
-        let iter2 = stmt2.query_map([&producto_id], |row| {
+        let iter2 = stmt2.query_map(params_from_iter(breakdown_params.iter()), |row| {
             Ok(StockPorSucursal {
                 sucursal_id: row.get(0)?,
                 sucursal_nombre: row.get(1)?,
@@ -24363,23 +24652,60 @@ async fn get_stock_critico_sucursales(
     state_sesion: tauri::State<'_, SesionActual>,
     sucursal_id: Option<String>,
 ) -> AppResult<Vec<ProductoBajoStock>> {
-    require_admin_or_superadmin(&state_sesion)?;
-    let user = current_session_user(&state_sesion)?;
-    let target_branch = sucursal_id.unwrap_or(user.sucursal_id);
+    let user = require_admin_or_superadmin(&state_sesion)?;
     let pool = state_db.0.clone();
     run_blocking_task("La consulta de stock crítico", move || {
-        get_stock_critico_blocking(pool, target_branch)
+        get_stock_critico_blocking(pool, user, sucursal_id)
     })
     .await
 }
 
-fn get_stock_critico_blocking(pool: DbPool, sucursal_id: String) -> AppResult<Vec<ProductoBajoStock>> {
+fn get_stock_critico_blocking(
+    pool: DbPool,
+    user: Usuario,
+    sucursal_id: Option<String>,
+) -> AppResult<Vec<ProductoBajoStock>> {
     let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
-    let mut stmt = conn.prepare(
-        "SELECT i.producto_id, COALESCE(p.codigo_proveedor, ''), p.descripcion, COALESCE(m.nombre, ''), i.sucursal_id, s.nombre, i.stock, i.stock_minimo, COALESCE(u.nombre, '') FROM inventario_sucursal i INNER JOIN productos p ON i.producto_id = p.id INNER JOIN sucursales s ON i.sucursal_id = s.id LEFT JOIN marcas m ON m.id = p.marca_id LEFT JOIN unidades u ON u.id = p.unidad_id WHERE i.sucursal_id = ?1 AND i.stock_minimo > 0 AND i.stock <= i.stock_minimo AND i.eliminado = 0 AND p.eliminado = 0 AND COALESCE(p.no_en_catalogo, 0) = 0 ORDER BY (i.stock - i.stock_minimo) ASC LIMIT 50",
-    ).map_err(AppError::from).map_err(to_command_error)?;
+    get_stock_critico_conn(&conn, &user, sucursal_id)
+}
 
-    let iter = stmt.query_map([&sucursal_id], |row| {
+fn get_stock_critico_conn(
+    conn: &Connection,
+    user: &Usuario,
+    sucursal_id: Option<String>,
+) -> AppResult<Vec<ProductoBajoStock>> {
+    let requested = sucursal_id
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+
+    let mut params_vec: Vec<Value> = Vec::new();
+    let branch_filter = if let Some(target_branch) = requested {
+        ensure_can_read_sucursal(conn, user, &target_branch)?;
+        params_vec.push(Value::Text(target_branch));
+        "i.sucursal_id = ?1 AND ".to_string()
+    } else {
+        match authorization::authorized_branch_ids(conn, &user.id).map_err(to_command_error)? {
+            None => String::new(),
+            Some(branches) if branches.is_empty() => return Ok(Vec::new()),
+            Some(branches) => {
+                let placeholders = (0..branches.len())
+                    .map(|idx| format!("?{}", idx + 1))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                for branch_id in branches {
+                    params_vec.push(Value::Text(branch_id));
+                }
+                format!("i.sucursal_id IN ({placeholders}) AND ")
+            }
+        }
+    };
+
+    let sql = format!(
+        "SELECT i.producto_id, COALESCE(p.codigo_proveedor, ''), p.descripcion, COALESCE(m.nombre, ''), i.sucursal_id, s.nombre, i.stock, i.stock_minimo, COALESCE(u.nombre, '') FROM inventario_sucursal i INNER JOIN productos p ON i.producto_id = p.id INNER JOIN sucursales s ON i.sucursal_id = s.id LEFT JOIN marcas m ON m.id = p.marca_id LEFT JOIN unidades u ON u.id = p.unidad_id WHERE {branch_filter}i.stock_minimo > 0 AND i.stock <= i.stock_minimo AND i.eliminado = 0 AND p.eliminado = 0 AND COALESCE(p.no_en_catalogo, 0) = 0 ORDER BY (i.stock - i.stock_minimo) ASC LIMIT 50"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(AppError::from).map_err(to_command_error)?;
+
+    let iter = stmt.query_map(params_from_iter(params_vec.iter()), |row| {
         Ok(ProductoBajoStock {
             producto_id: row.get(0)?,
             codigo_proveedor: row.get(1)?,
