@@ -17,12 +17,13 @@ import {
   TextField,
   Typography,
 } from '@mui/material';
-import { Add as AddIcon, Delete as DeleteIcon, Edit as EditIcon, Save as SaveIcon } from '@mui/icons-material';
+import { Add as AddIcon, Delete as DeleteIcon, Edit as EditIcon, Save as SaveIcon, StraightenOutlined } from '@mui/icons-material';
 import { useCatalogos } from '../context/CatalogosContext';
 import { UnidadMedida } from '../../inventario/types';
 import { AsyncButton } from '../../shared/components/AsyncButton';
-import { BusinessTable } from '../../shared/components/BusinessTable';
+import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
 import { ConfirmActionDialog } from '../../shared/components/ConfirmActionDialog';
+import { EmptyState } from '../../shared/components/EmptyState';
 import { TablePager } from '../../shared/components/TablePager';
 import { TableActions } from '../../shared/components/TableActions';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
@@ -30,6 +31,7 @@ import { useDirty } from '../../shared/hooks/useDirty';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
+import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 
 
 export function UnidadesView() {
@@ -121,9 +123,12 @@ export function UnidadesView() {
     <Box sx={{ width: '100%', mt: 2 }}>
       <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 3, gap: 2, flexWrap: 'wrap' }}>
         <Typography variant="h5" sx={{ fontWeight: 700 }}>Unidades</Typography>
-        <Button variant="contained" startIcon={<AddIcon />} onClick={() => handleOpen()} disableElevation>
-          Nueva unidad
-        </Button>
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+          <ModuleHelpButton moduleId="unidades" />
+          <Button variant="contained" startIcon={<AddIcon />} onClick={() => handleOpen()} disableElevation>
+            Nueva unidad
+          </Button>
+        </Box>
       </Box>
 
       <Paper elevation={0} sx={{ p: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider', mb: 2 }}>
@@ -146,10 +151,14 @@ export function UnidadesView() {
           { label: 'Clave SAT' },
           { label: 'Acciones' },
         ]}
+        showRowNumber
+        rowNumberPage={unidadesPager.page}
+        rowNumberPageSize={unidadesPager.pageSize}
       >
         <TableBody>
-              {unidadesPager.paginatedRows.map((unidad) => (
+              {unidadesPager.paginatedRows.map((unidad, index) => (
                 <TableRow key={unidad.id} hover>
+                  <RowNumberCell index={index} />
                   <TableCell>{unidad.nombre}</TableCell>
                   <TableCell>{unidad.claveSat || '-'}</TableCell>
                   <TableCell>
@@ -164,8 +173,8 @@ export function UnidadesView() {
               ))}
               {filtered.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={3} align="center" sx={{ py: 4, color: 'text.secondary' }}>
-                    No hay unidades registradas.
+                  <TableCell colSpan={4} align="center">
+                    <EmptyState icon={<StraightenOutlined />} title="No hay unidades registradas." />
                   </TableCell>
                 </TableRow>
               )}

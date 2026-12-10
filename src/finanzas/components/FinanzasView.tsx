@@ -10,9 +10,12 @@ import {
   Tabs,
   Typography,
 } from '@mui/material';
+import { AccountBalanceWalletOutlined } from '@mui/icons-material';
 import { useAuth } from '../../auth/context/AuthContext';
-import { BusinessTable } from '../../shared/components/BusinessTable';
+import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
+import { EmptyState } from '../../shared/components/EmptyState';
 import { useFeedback } from '../../shared/hooks/useFeedback';
+import { formatMoney } from '../../utils/money';
 
 interface ArAgingRow {
   clienteId: string;
@@ -36,7 +39,7 @@ interface CxPAgingRow {
   comprasPendientes: number;
 }
 
-const fmt = (v: number) => `$${v.toFixed(2)}`;
+const fmt = (v: number) => formatMoney(v);
 
 const agingColor = (deuda: number, total: number): string => {
   if (total <= 0) return 'inherit';
@@ -99,6 +102,7 @@ export function FinanzasView() {
 
       {tab === 0 && (
         <BusinessTable
+          showRowNumber
           headers={[
             { label: 'Cliente' },
             { label: 'Lím. Crédito', align: 'right' },
@@ -112,13 +116,14 @@ export function FinanzasView() {
           <TableBody>
                 {arRows.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={7} align="center" sx={{ py: 4 }}>
-                      No hay cuentas por cobrar pendientes.
+                    <TableCell colSpan={8} align="center">
+                      <EmptyState icon={<AccountBalanceWalletOutlined />} title="No hay cuentas por cobrar pendientes." />
                     </TableCell>
                   </TableRow>
                 ) : (
-                  arRows.map((row) => (
+                  arRows.map((row, index) => (
                     <TableRow key={row.clienteId}>
+                      <RowNumberCell index={index} />
                       <TableCell>
                         <Typography variant="body2" sx={{ fontWeight: 600 }}>{row.clienteNombre}</Typography>
                       </TableCell>
@@ -164,6 +169,7 @@ export function FinanzasView() {
 
       {tab === 1 && (
         <BusinessTable
+          showRowNumber
           headers={[
             { label: 'Proveedor' },
             { label: 'Compras pend.', align: 'right' },
@@ -177,13 +183,14 @@ export function FinanzasView() {
           <TableBody>
                 {cxpRows.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={7} align="center" sx={{ py: 4 }}>
-                      No hay cuentas por pagar pendientes.
+                    <TableCell colSpan={8} align="center">
+                      <EmptyState icon={<AccountBalanceWalletOutlined />} title="No hay cuentas por pagar pendientes." />
                     </TableCell>
                   </TableRow>
                 ) : (
-                  cxpRows.map((row) => (
+                  cxpRows.map((row, index) => (
                     <TableRow key={row.proveedorId}>
+                      <RowNumberCell index={index} />
                       <TableCell>
                         <Typography variant="body2" sx={{ fontWeight: 600 }}>{row.proveedorNombre}</Typography>
                       </TableCell>

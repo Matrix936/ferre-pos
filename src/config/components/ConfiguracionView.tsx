@@ -14,6 +14,7 @@ import { SeccionGeneral } from './SeccionGeneral';
 import { SeccionMigracionLegacy } from './SeccionMigracionLegacy';
 import { SeccionPerifericos } from './SeccionPerifericos';
 import { SeccionSincronizacion } from './SeccionSincronizacion';
+import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 
 interface CustomTabPanelProps {
   children: ReactNode;
@@ -48,12 +49,17 @@ export function ConfiguracionView() {
   return (
     <Box sx={{ width: '100%', mt: 2 }}>
       <Box sx={{ mb: 2.5 }}>
-        <Typography variant="h5" sx={{ fontWeight: 800, color: 'text.primary' }}>
-          Configuración del sistema
-        </Typography>
-        <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
-          Administra apariencia, periféricos, sincronización y datos fiscales desde secciones independientes.
-        </Typography>
+        <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: { xs: 'flex-start', md: 'center' }, gap: 2 }}>
+          <Box>
+            <Typography variant="h5" sx={{ fontWeight: 800, color: 'text.primary' }}>
+              Configuración del sistema
+            </Typography>
+            <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
+              Administra apariencia, periféricos, sincronización y datos fiscales desde secciones independientes.
+            </Typography>
+          </Box>
+          <ModuleHelpButton moduleId="configuracion" />
+        </Box>
       </Box>
 
       <Paper

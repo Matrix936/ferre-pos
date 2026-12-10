@@ -3,21 +3,28 @@ import { invoke } from '@tauri-apps/api/core';
 import {
   Box,
   Button,
-  Chip,
   Dialog,
   DialogActions,
   DialogContent,
   DialogTitle,
   Divider,
+  InputAdornment,
   Paper,
   TextField,
+  Tooltip,
   Typography,
 } from '@mui/material';
-import { Save as SaveIcon } from '@mui/icons-material';
+import {
+  CheckCircleOutlined as CheckCircleOutlinedIcon,
+  Save as SaveIcon,
+  WarningAmberOutlined as WarningAmberOutlinedIcon,
+} from '@mui/icons-material';
 import { User } from '../../auth/types';
 import { useAuth } from '../../auth/context/AuthContext';
 import { AsyncButton } from '../../shared/components/AsyncButton';
+import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 import { OtpInput } from '../../shared/components/OtpInput';
+import { PasswordField } from '../../shared/components/PasswordField';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 
@@ -70,6 +77,10 @@ export function MiPerfilView() {
     setApellidoMaterno(nombreSeparado.apellidoMaterno);
     setEmail(user.email);
   }, [user]);
+
+  const emailActualNormalizado = user?.email.trim().toLowerCase() ?? '';
+  const emailCapturadoNormalizado = email.trim().toLowerCase();
+  const emailPendienteDeGuardar = Boolean(user) && emailCapturadoNormalizado !== emailActualNormalizado;
 
   const requestSave = () => {
     if (nuevaPassword && nuevaPassword !== confirmarPassword) {
@@ -126,6 +137,10 @@ export function MiPerfilView() {
 
   const handleEnviarCodigo = async () => {
     if (!email.trim()) return;
+    if (emailPendienteDeGuardar) {
+      showFeedback('Primero guarda el nuevo correo para poder verificarlo.', 'info');
+      return;
+    }
     setEnviandoCodigo(true);
     try {
       await invoke('enviar_codigo_verificacion', { email: email.trim() });
@@ -140,6 +155,10 @@ export function MiPerfilView() {
 
   const handleVerificarCodigo = async () => {
     if (!codigoVerificacion.trim()) return;
+    if (emailPendienteDeGuardar) {
+      showFeedback('Primero guarda el nuevo correo para poder verificarlo.', 'info');
+      return;
+    }
     setVerificandoEmail(true);
     try {
       await invoke('verificar_codigo', { email: email.trim(), codigo: codigoVerificacion.trim() });
@@ -164,9 +183,12 @@ export function MiPerfilView() {
 
   return (
     <Box sx={{ width: '100%', mt: 2 }}>
-      <Typography variant="h5" sx={{ fontWeight: 700, mb: 3, color: 'text.primary' }}>
-        Mi perfil
-      </Typography>
+      <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 2, mb: 3 }}>
+        <Typography variant="h5" sx={{ fontWeight: 700, color: 'text.primary' }}>
+          Mi perfil
+        </Typography>
+        <ModuleHelpButton moduleId="perfil" />
+      </Box>
 
       <Paper elevation={0} sx={{ p: 4, borderRadius: 2, border: '1px solid', borderColor: 'divider' }}>
         <Typography variant="h6" sx={{ fontWeight: 600, mb: 1 }}>
@@ -203,29 +225,58 @@ export function MiPerfilView() {
             value={email}
             onChange={(event) => setEmail(event.target.value)}
             required
-              fullWidth
-            />
-          </Box>
-
-          <Box sx={{ mt: 2, display: 'flex', alignItems: 'center', gap: 1 }}>
-            <Chip
-              label={user?.emailVerificado ? 'Verificado' : 'Pendiente'}
-              size="small"
-              color={user?.emailVerificado ? 'success' : 'warning'}
-              variant="outlined"
-            />
-            {!user?.emailVerificado && (
-              <AsyncButton
-                size="small"
-                variant="outlined"
-                onClick={handleEnviarCodigo}
-                loading={enviandoCodigo}
-                loadingText="Enviando..."
-                disabled={!email.trim()}
-              >
-                Verificar email
-              </AsyncButton>
-            )}
+            fullWidth
+            slotProps={{
+              input: {
+                endAdornment: (
+                  <InputAdornment position="end">
+                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
+                      <Tooltip
+                        title={user?.emailVerificado ? 'Correo verificado' : 'Correo pendiente de verificación'}
+                        arrow
+                      >
+                        <Box
+                          sx={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            width: 30,
+                            height: 30,
+                            borderRadius: '50%',
+                            color: user?.emailVerificado ? 'success.main' : 'warning.main',
+                            bgcolor: user?.emailVerificado ? 'success.50' : 'warning.50',
+                            border: '1px solid',
+                            borderColor: user?.emailVerificado ? 'success.light' : 'warning.light',
+                            cursor: 'help',
+                          }}
+                        >
+                          {user?.emailVerificado ? (
+                            <CheckCircleOutlinedIcon sx={{ fontSize: 18 }} />
+                          ) : (
+                            <WarningAmberOutlinedIcon sx={{ fontSize: 18 }} />
+                          )}
+                        </Box>
+                      </Tooltip>
+                      {!user?.emailVerificado && (
+                        <AsyncButton
+                          size="small"
+                          variant="text"
+                          onClick={handleEnviarCodigo}
+                          loading={enviandoCodigo}
+                          loadingText="Enviando..."
+                          disabled={!email.trim() || emailPendienteDeGuardar}
+                          sx={{ minWidth: 0, px: 0.75 }}
+                        >
+                          Verificar
+                        </AsyncButton>
+                      )}
+                    </Box>
+                  </InputAdornment>
+                ),
+              },
+            }}
+            helperText={emailPendienteDeGuardar ? 'Guarda el nuevo correo para poder enviar el código de verificación.' : ' '}
+          />
           </Box>
 
         <Divider sx={{ my: 4 }} />
@@ -235,16 +286,14 @@ export function MiPerfilView() {
         </Typography>
 
         <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: '1fr 1fr' }, gap: 3 }}>
-          <TextField
+          <PasswordField
             label="Nueva contraseña"
-            type="password"
             value={nuevaPassword}
             onChange={(event) => setNuevaPassword(event.target.value)}
             fullWidth
           />
-          <TextField
+          <PasswordField
             label="Confirmar nueva contraseña"
-            type="password"
             value={confirmarPassword}
             onChange={(event) => setConfirmarPassword(event.target.value)}
             fullWidth
@@ -271,10 +320,9 @@ export function MiPerfilView() {
           <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
             Ingresa tu contraseña actual para guardar los cambios de tu perfil.
           </Typography>
-          <TextField
+          <PasswordField
             autoFocus
             label="Contraseña actual"
-            type="password"
             value={passwordActual}
             onChange={(event) => setPasswordActual(event.target.value)}
             required
@@ -298,16 +346,33 @@ export function MiPerfilView() {
         </DialogActions>
       </Dialog>
 
-      <Dialog open={openVerificarEmail} onClose={() => setOpenVerificarEmail(false)} maxWidth="xs" fullWidth>
+      <Dialog
+        open={openVerificarEmail}
+        onClose={() => {
+          if (verificandoEmail) return;
+          setOpenVerificarEmail(false);
+          setCodigoVerificacion('');
+        }}
+        maxWidth="xs"
+        fullWidth
+      >
         <DialogTitle sx={{ fontWeight: 600 }}>Verificar correo</DialogTitle>
         <DialogContent sx={{ display: 'flex', flexDirection: 'column', gap: 2, pt: 2 }}>
           <Typography variant="body2" color="text.secondary" sx={{ textAlign: 'center' }}>
             Se envió un código de 6 dígitos a <strong>{email}</strong>. Ingrésalo aquí:
           </Typography>
-          <OtpInput value={codigoVerificacion} onChange={setCodigoVerificacion} autoFocus />
+          <OtpInput value={codigoVerificacion} onChange={setCodigoVerificacion} autoFocus disabled={verificandoEmail} />
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => setOpenVerificarEmail(false)}>Cancelar</Button>
+          <Button
+            onClick={() => {
+              setOpenVerificarEmail(false);
+              setCodigoVerificacion('');
+            }}
+            disabled={verificandoEmail}
+          >
+            Cancelar
+          </Button>
           <AsyncButton
             variant="contained"
             onClick={handleVerificarCodigo}

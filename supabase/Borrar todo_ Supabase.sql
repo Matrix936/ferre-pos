@@ -1,6 +1,10 @@
 -- ADVERTENCIA:
 -- Esto borra TODAS las tablas, vistas, funciones, triggers y datos dentro del schema public.
 -- No borra usuarios de auth.users ni archivos de storage, pero sí todo Ferre-POS en public.
+--
+-- Flujo oficial:
+-- 1) Ejecuta este archivo en Supabase SQL Editor.
+-- 2) Luego ejecuta supabase/schema_ferre_pos_completo.sql
 
 drop schema if exists public cascade;
 

@@ -12,15 +12,16 @@ import {
   Typography,
   Collapse,
   IconButton,
-  Table,
-  TableHead,
 } from '@mui/material';
-import { KeyboardArrowDown as ExpandIcon, KeyboardArrowUp as CollapseIcon } from '@mui/icons-material';
-import { BusinessTable } from '../../shared/components/BusinessTable';
+import { KeyboardArrowDown as ExpandIcon, KeyboardArrowUp as CollapseIcon, SearchOffOutlined, WarningAmberOutlined } from '@mui/icons-material';
+import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
+import { EmptyState } from '../../shared/components/EmptyState';
 import { TablePager } from '../../shared/components/TablePager';
+import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useDebouncedValue } from '../../shared/hooks/useDebouncedValue';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
+import { formatMoney } from '../../utils/money';
 
 interface StockPorSucursal {
   sucursalId: string;
@@ -56,33 +57,33 @@ const fmt = (v: number) => {
   return v.toFixed(2);
 };
 
-function ExpandableRow({ row }: { row: InventarioConsolidadoRow }) {
+function ExpandableRow({ row, index }: { row: InventarioConsolidadoRow; index: number }) {
   const [open, setOpen] = useState(false);
   return (
     <>
       <TableRow hover sx={{ cursor: 'pointer' }} onClick={() => setOpen(!open)}>
+        <RowNumberCell index={index} />
         <TableCell sx={{ fontWeight: 600 }}>{row.descripcion}</TableCell>
         <TableCell>{row.marca}</TableCell>
         <TableCell>{row.categoria}</TableCell>
         <TableCell align="right">{fmt(row.stockTotal)}</TableCell>
         <TableCell align="right">{fmt(row.stockMinimoTotal)}</TableCell>
-        <TableCell align="right">${fmt(row.precioCosto)}</TableCell>
+        <TableCell align="right">{formatMoney(row.precioCosto)}</TableCell>
         <TableCell>
           <IconButton size="small">{open ? <CollapseIcon fontSize="small" /> : <ExpandIcon fontSize="small" />}</IconButton>
         </TableCell>
       </TableRow>
       <TableRow>
-        <TableCell colSpan={7} sx={{ py: 0 }}>
+        <TableCell colSpan={8} sx={{ py: 0 }}>
           <Collapse in={open}>
             <Box sx={{ py: 1 }}>
-              <Table size="small">
-                <TableHead>
-                  <TableRow>
-                    <TableCell sx={{ fontWeight: 600 }}>Sucursal</TableCell>
-                    <TableCell sx={{ fontWeight: 600 }} align="right">Stock</TableCell>
-                    <TableCell sx={{ fontWeight: 600 }} align="right">Stock mínimo</TableCell>
-                  </TableRow>
-                </TableHead>
+              <BusinessTable
+                headers={[
+                  { label: 'Sucursal' },
+                  { label: 'Stock', align: 'right' },
+                  { label: 'Stock mínimo', align: 'right' },
+                ]}
+              >
                 <TableBody>
                   {row.sucursales.map((s) => (
                     <TableRow key={s.sucursalId}>
@@ -94,7 +95,7 @@ function ExpandableRow({ row }: { row: InventarioConsolidadoRow }) {
                     </TableRow>
                   ))}
                 </TableBody>
-              </Table>
+              </BusinessTable>
             </Box>
           </Collapse>
         </TableCell>
@@ -168,7 +169,10 @@ export function InventarioConsolidadoView() {
 
   return (
     <Box sx={{ width: '100%' }}>
-      <Typography variant="h5" sx={{ fontWeight: 700, mb: 2 }}>Inventario Consolidado</Typography>
+      <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 2, mb: 2 }}>
+        <Typography variant="h5" sx={{ fontWeight: 700 }}>Inventario Consolidado</Typography>
+        <ModuleHelpButton moduleId="inventario_consolidado" />
+      </Box>
 
       <Tabs value={tab} onChange={(_, v) => setTab(v)} sx={{ mb: 2 }}>
         <Tab label="Consolidado" />
@@ -188,6 +192,10 @@ export function InventarioConsolidadoView() {
               onChange={(e) => setSearch(e.target.value)}
             />
           </Box>
+          <Typography variant="h6" sx={{ fontWeight: 700, mb: 0.5 }}>Resumen por producto</Typography>
+          <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
+            Existencias totales del producto en todas las sucursales. Expande una fila para ver el detalle por sucursal.
+          </Typography>
           <BusinessTable
             headers={[
               { label: 'Producto' },
@@ -195,15 +203,18 @@ export function InventarioConsolidadoView() {
               { label: 'Categoría' },
               { label: 'Stock total', align: 'right' },
               { label: 'Stock mín total', align: 'right' },
-              { label: 'Costo prom.', align: 'right' },
+              { label: 'Costo prom. (con IVA)', align: 'right' },
               { label: '' },
             ]}
+            showRowNumber
+            rowNumberPage={consolidadoPager.page}
+            rowNumberPageSize={consolidadoPager.pageSize}
           >
             <TableBody>
                     {rows.length === 0 ? (
-                      <TableRow><TableCell colSpan={7} align="center">No se encontraron productos.</TableCell></TableRow>
+                      <TableRow><TableCell colSpan={8} align="center"><EmptyState icon={<SearchOffOutlined />} title="No se encontraron productos." /></TableCell></TableRow>
                   ) : (
-                    consolidadoPager.paginatedRows.map((r) => <ExpandableRow key={r.productoId} row={r} />)
+                    consolidadoPager.paginatedRows.map((r, index) => <ExpandableRow key={r.productoId} row={r} index={index} />)
                   )}
             </TableBody>
           </BusinessTable>
@@ -237,6 +248,10 @@ export function InventarioConsolidadoView() {
               onChange={(e) => setCriticoSearch(e.target.value)}
             />
           </Box>
+          <Typography variant="h6" sx={{ fontWeight: 700, mb: 0.5 }}>Stock crítico por sucursal</Typography>
+          <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
+            Productos con existencia por debajo de su stock mínimo en al menos una sucursal.
+          </Typography>
           <BusinessTable
             headers={[
               { label: 'Producto' },
@@ -245,13 +260,17 @@ export function InventarioConsolidadoView() {
               { label: 'Mínimo', align: 'right' },
               { label: 'Déficit', align: 'right' },
             ]}
+            showRowNumber
+            rowNumberPage={criticoPager.page}
+            rowNumberPageSize={criticoPager.pageSize}
           >
             <TableBody>
                   {filteredCriticos.length === 0 ? (
-                    <TableRow><TableCell colSpan={5} align="center">No hay productos con stock bajo.</TableCell></TableRow>
+                    <TableRow><TableCell colSpan={6} align="center"><EmptyState icon={<WarningAmberOutlined />} title="No hay productos con stock bajo." /></TableCell></TableRow>
                   ) : (
-                    criticoPager.paginatedRows.map((r) => (
+                    criticoPager.paginatedRows.map((r, index) => (
                       <TableRow key={`${r.productoId}-${r.sucursalId}`} hover>
+                        <RowNumberCell index={index} />
                         <TableCell sx={{ fontWeight: 600 }}>{r.descripcion}</TableCell>
                         <TableCell>{r.sucursalNombre}</TableCell>
                         <TableCell align="right" sx={{ color: 'error.main', fontWeight: 600 }}>{fmt(r.stock)}</TableCell>

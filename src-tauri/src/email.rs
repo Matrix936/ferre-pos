@@ -6,7 +6,7 @@ use rusqlite::Connection;
 
 fn leer_config_smtp(conn: &Connection) -> AppResult<(String, u16, String, String, String, String)> {
     let row: (String, String, String, String, String, String) = conn.query_row(
-        "SELECT COALESCE(smtp_host, ''), COALESCE(smtp_port, '587'), COALESCE(smtp_usuario, ''), COALESCE(smtp_password, ''), COALESCE(email_origen, ''), COALESCE(email_nombre_remitente, '')
+        "SELECT COALESCE(smtp_host, 'smtp.gmail.com'), COALESCE(smtp_port, '587'), COALESCE(smtp_usuario, ''), COALESCE(smtp_password, ''), COALESCE(email_origen, ''), COALESCE(email_nombre_remitente, '')
          FROM configuracion_general WHERE smtp_host != '' LIMIT 1",
         [],
         |row| Ok((

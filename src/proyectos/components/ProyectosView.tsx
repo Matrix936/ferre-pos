@@ -23,11 +23,13 @@ import {
   Delete as DeleteIcon,
   Edit as EditIcon,
   Analytics as RentabilidadIcon,
+  FolderOutlined,
   Save as SaveIcon,
 } from '@mui/icons-material';
 import { Cliente } from '../../inventario/types';
 import { AsyncButton } from '../../shared/components/AsyncButton';
-import { BusinessTable } from '../../shared/components/BusinessTable';
+import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
+import { EmptyState } from '../../shared/components/EmptyState';
 import { TablePager } from '../../shared/components/TablePager';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
 import { useDirty } from '../../shared/hooks/useDirty';
@@ -36,6 +38,7 @@ import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { useDebouncedValue } from '../../shared/hooks/useDebouncedValue';
 import { ProyectoRentabilidadView } from './ProyectoRentabilidadView';
+import { formatMoney, parseMoneyInput } from '../../utils/money';
 
 interface Proyecto {
   id: string;
@@ -67,7 +70,7 @@ const estadosList = [
   { value: 'CANCELADO', label: 'Cancelado', color: 'error' },
 ] as const;
 
-const fmt = (v: number) => `$${v.toFixed(2)}`;
+const fmt = (v: number) => formatMoney(v);
 
 export function ProyectosView() {
   const { showFeedback } = useFeedback();
@@ -219,7 +222,7 @@ export function ProyectosView() {
         ubicacion: ubicacion.trim() || undefined,
         fechaInicio: fechaInicio || undefined,
         fechaFinEstimada: fechaFinEstimada || undefined,
-        presupuestoTotal: parseFloat(presupuestoTotal) || 0,
+        presupuestoTotal: parseMoneyInput(presupuestoTotal),
         estado: estado || 'ACTIVO',
       };
       if (editMode) {
@@ -321,17 +324,21 @@ export function ProyectosView() {
           { label: 'Estado' },
           { label: 'Acciones', align: 'right' },
         ]}
+        showRowNumber
+        rowNumberPage={pager.page}
+        rowNumberPageSize={pager.pageSize}
       >
         <TableBody>
               {pager.paginatedRows.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={6} align="center">No se encontraron proyectos</TableCell>
+                  <TableCell colSpan={7} align="center"><EmptyState icon={<FolderOutlined />} title="No se encontraron proyectos" /></TableCell>
                 </TableRow>
               ) : (
-                pager.paginatedRows.map((p) => {
+                pager.paginatedRows.map((p, index) => {
                   const clienteName = clientes.find((c) => c.id === p.clienteId)?.nombre ?? p.clienteId;
                   return (
                     <TableRow key={p.id} hover>
+                      <RowNumberCell index={index} />
                       <TableCell sx={{ fontWeight: 600 }}>{p.nombre}</TableCell>
                       <TableCell>{clienteName}</TableCell>
                       <TableCell>{p.ubicacion}</TableCell>
@@ -407,8 +414,10 @@ export function ProyectosView() {
             }}
             loading={loadingClientes}
             noOptionsText="Escribe al menos 2 letras para buscar clientes"
-            renderOption={(props, option) => (
-              <li {...props} key={option.id}>
+            renderOption={(props, option) => {
+              const { key, ...liProps } = props;
+              return (
+                <li key={key} {...liProps}>
                 <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.25 }}>
                   <Typography variant="body2" sx={{ fontWeight: 700 }}>{option.nombre}</Typography>
                   <Typography variant="caption" color="text.secondary">
@@ -416,8 +425,9 @@ export function ProyectosView() {
                   </Typography>
                 </Box>
               </li>
-            )}
-            renderInput={(params) => (
+            );
+          }}
+          renderInput={(params) => (
               <TextField
                 {...params}
                 fullWidth

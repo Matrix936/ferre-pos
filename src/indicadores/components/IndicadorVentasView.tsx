@@ -2,13 +2,17 @@ import { useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Alert, Box, Button, Paper, TableBody, TableCell, TableRow, Typography } from '@mui/material';
 import DownloadIcon from '@mui/icons-material/Download';
+import BarChartOutlined from '@mui/icons-material/BarChartOutlined';
+import PaymentsOutlined from '@mui/icons-material/PaymentsOutlined';
 import { useAuth } from '../../auth/context/AuthContext';
 import { IndicadorFiltro, IndicadorFiltros, IndicadorLoadingBanner, IndicadorPage, MetricCard, MetricGrid, comparisonText, emptyIndicadorFiltro, money, numberText, previousPeriodFiltro, toBackendFiltro } from './IndicadoresCommon';
 import { SimpleBarChart, SimpleDonutChart } from '../../shared/components/LazySimpleCharts';
-import { BusinessTable } from '../../shared/components/BusinessTable';
+import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
+import { EmptyState } from '../../shared/components/EmptyState';
 import { TablePager } from '../../shared/components/TablePager';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { downloadCsv } from '../../shared/utils/csv';
+import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
 
 interface MetodoPagoResumen {
   metodoPago: string;
@@ -18,6 +22,7 @@ interface MetodoPagoResumen {
 
 interface ProductoMasVendido {
   productoId: string;
+  codigoProveedor: string;
   descripcion: string;
   marca: string;
   unidadesVendidas: number;
@@ -81,7 +86,7 @@ export function IndicadorVentasView() {
   }, [backendFiltro, filtro, user?.role, user?.sucursalId]);
 
   return (
-    <IndicadorPage title="Indicador de ventas" subtitle="Comportamiento de ventas por periodo, método de pago y productos.">
+    <IndicadorPage title="Indicador de ventas" subtitle="Comportamiento de ventas por periodo, método de pago y productos." helpModuleId="indicador_ventas">
       <IndicadorFiltros filtro={filtro} onChange={setFiltro} showCatalogFilters showPaymentFilter showUserFilter />
       <IndicadorLoadingBanner visible={loading} />
       {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
@@ -137,6 +142,7 @@ export function IndicadorVentasView() {
         <Paper elevation={0} sx={{ p: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider' }}>
           <Typography variant="subtitle2" sx={{ fontWeight: 800, mb: 1.5 }}>Métodos de pago</Typography>
           <BusinessTable
+            showRowNumber rowNumberPage={0} rowNumberPageSize={25}
             headers={[
               { label: 'Método' },
               { label: 'Total' },
@@ -144,17 +150,30 @@ export function IndicadorVentasView() {
             ]}
           >
             <TableBody>
-              {(data?.metodos ?? []).map((item) => (
+              {(data?.metodos ?? []).map((item, index) => (
                 <TableRow key={item.metodoPago}>
+                  <RowNumberCell index={index} />
                   <TableCell>{item.metodoPago}</TableCell>
                   <TableCell>{money(item.total)}</TableCell>
                   <TableCell>{item.transacciones}</TableCell>
                 </TableRow>
               ))}
+              {data && (data?.metodos ?? []).length === 0 && (
+                <TableRow>
+                  <TableCell colSpan={4} align="center">
+                    <EmptyState
+                      icon={<PaymentsOutlined />}
+                      title="Sin ventas en el periodo"
+                      message="No se registraron cobros con el filtro seleccionado."
+                    />
+                  </TableCell>
+                </TableRow>
+              )}
             </TableBody>
           </BusinessTable>
         </Paper>
         <BusinessTable
+          showRowNumber rowNumberPage={productosPager.page} rowNumberPageSize={productosPager.pageSize}
           headers={[
             { label: 'Producto' },
             { label: 'Marca' },
@@ -162,13 +181,34 @@ export function IndicadorVentasView() {
           ]}
         >
           <TableBody>
-                {productosPager.paginatedRows.map((item) => (
+                {productosPager.paginatedRows.map((item, index) => (
                   <TableRow key={item.productoId} hover>
-                    <TableCell>{item.descripcion}</TableCell>
+                    <RowNumberCell index={index} />
+                    <TableCell>
+                      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.25, minWidth: 0 }}>
+                        <AvatarProductoTruper
+                          codigo={item.codigoProveedor || item.productoId}
+                          descripcion={item.descripcion}
+                          sx={{ width: 34, height: 34, flexShrink: 0 }}
+                        />
+                        <Box sx={{ minWidth: 0 }}>{item.descripcion}</Box>
+                      </Box>
+                    </TableCell>
                     <TableCell>{item.marca || '-'}</TableCell>
                     <TableCell>{item.unidadesVendidas}</TableCell>
+</TableRow>
+              ))}
+                {data && productosPager.paginatedRows.length === 0 && (
+                  <TableRow>
+                    <TableCell colSpan={4} align="center">
+                      <EmptyState
+                        icon={<BarChartOutlined />}
+                        title="Sin productos vendidos"
+                        message="No se registraron ventas de productos con el filtro seleccionado."
+                      />
+                    </TableCell>
                   </TableRow>
-                ))}
+                )}
         </TableBody>
       </BusinessTable>
       <TablePager {...pagerProps(productosPager, 'productos')} />

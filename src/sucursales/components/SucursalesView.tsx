@@ -16,12 +16,13 @@ import {
   TextField, 
   Divider
 } from '@mui/material';
-import { Add as AddIcon, Edit as EditIcon, Delete as DeleteIcon, Save as SaveIcon } from '@mui/icons-material';
+import { Add as AddIcon, Edit as EditIcon, Delete as DeleteIcon, Save as SaveIcon, StoreOutlined } from '@mui/icons-material';
 import { invoke } from '@tauri-apps/api/core';
 import { Sucursal } from '../types';
 import { AsyncButton } from '../../shared/components/AsyncButton';
-import { BusinessTable } from '../../shared/components/BusinessTable';
+import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
 import { ConfirmActionDialog } from '../../shared/components/ConfirmActionDialog';
+import { EmptyState } from '../../shared/components/EmptyState';
 import { TablePager } from '../../shared/components/TablePager';
 import { TableActions } from '../../shared/components/TableActions';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
@@ -29,6 +30,7 @@ import { useDirty } from '../../shared/hooks/useDirty';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
+import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 
@@ -154,15 +156,18 @@ export function SucursalesView() {
         <Typography variant="h5" sx={{ fontWeight: 700, color: 'text.primary' }}>
           Gestión de sucursales
         </Typography>
-        <Button 
-          variant="contained" 
-          startIcon={<AddIcon />} 
-          onClick={() => handleOpen()}
-          disableElevation
-          sx={{ borderRadius: '8px', px: 3 }}
-        >
-          Nueva sucursal
-        </Button>
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+          <ModuleHelpButton moduleId="sucursales" />
+          <Button 
+            variant="contained" 
+            startIcon={<AddIcon />} 
+            onClick={() => handleOpen()}
+            disableElevation
+            sx={{ borderRadius: '8px', px: 3 }}
+          >
+            Nueva sucursal
+          </Button>
+        </Box>
       </Box>
 
       <Paper elevation={0} sx={{ p: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider', mb: 2 }}>
@@ -191,7 +196,7 @@ export function SucursalesView() {
         </Box>
       </Paper>
 
-      <BusinessTable
+<BusinessTable
         headers={[
           { label: 'Nombre' },
           { label: 'Dirección' },
@@ -200,10 +205,15 @@ export function SucursalesView() {
           { label: 'Acciones' },
         ]}
         minWidth={650}
+        resetScrollKey={`${search}-${sucursalesPager.page}-${sucursalesPager.pageSize}-${sucursalesPager.totalRows}`}
+        showRowNumber
+        rowNumberPage={sucursalesPager.page}
+        rowNumberPageSize={sucursalesPager.pageSize}
       >
         <TableBody>
-              {sucursalesPager.paginatedRows.map((sucursal) => (
+              {sucursalesPager.paginatedRows.map((sucursal, index) => (
                 <TableRow key={sucursal.id} hover sx={{ '&:last-child td, &:last-child th': { border: 0 } }}>
+                  <RowNumberCell index={index} />
                   <TableCell>{sucursal.nombre}</TableCell>
                   <TableCell>{sucursal.direccion}</TableCell>
                   <TableCell>{sucursal.telefono}</TableCell>
@@ -220,8 +230,8 @@ export function SucursalesView() {
               ))}
               {filteredSucursales.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={5} align="center" sx={{ py: 4, color: 'text.secondary' }}>
-                    No hay sucursales registradas.
+                  <TableCell colSpan={6} align="center">
+                    <EmptyState icon={<StoreOutlined />} title="No hay sucursales registradas." />
                   </TableCell>
                 </TableRow>
               )}

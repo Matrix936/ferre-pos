@@ -14,12 +14,15 @@ import {
   TextField,
   Typography,
 } from '@mui/material';
+import { SecurityOutlined } from '@mui/icons-material';
 import { useEffect, useMemo, useState } from 'react';
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
-import { BusinessTable } from '../../shared/components/BusinessTable';
+import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
+import { EmptyState } from '../../shared/components/EmptyState';
 import { TablePager } from '../../shared/components/TablePager';
 import { SearchInput } from '../../shared/components/SearchInput';
+import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 
 interface BitacoraItem {
@@ -132,7 +135,10 @@ export function AuditoriaView() {
               Trazabilidad de acciones sensibles por usuario, sucursal y módulo.
             </Typography>
           </Box>
-          <Chip label={loading ? 'Cargando...' : `${totalRows} eventos`} color={loading ? 'default' : 'primary'} variant="outlined" />
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+            <ModuleHelpButton moduleId="auditoria" />
+            <Chip label={loading ? 'Cargando...' : `${totalRows} eventos`} color={loading ? 'default' : 'primary'} variant="outlined" />
+          </Box>
         </Stack>
 
         <Box
@@ -194,18 +200,28 @@ export function AuditoriaView() {
             { label: 'Sucursal' },
             { label: 'Referencia' },
           ]}
+          showRowNumber
+          rowNumberPage={page}
+          rowNumberPageSize={pageSize}
           sx={{ mt: 2 }}
         >
           <TableBody>
-              {rows.length === 0 ? (
+              {rows.length === 0 && !loading ? (
                 <TableRow>
-                  <TableCell colSpan={7} align="center" sx={{ py: 5, color: 'text.secondary' }}>
-                    {loading ? 'Cargando eventos...' : 'No hay eventos con los filtros actuales.'}
+                  <TableCell colSpan={8} align="center">
+                    <EmptyState icon={<SecurityOutlined />} title="No hay eventos con los filtros actuales." />
+                  </TableCell>
+                </TableRow>
+              ) : rows.length === 0 && loading ? (
+                <TableRow>
+                  <TableCell colSpan={8} align="center" sx={{ py: 5, color: 'text.secondary' }}>
+                    Cargando eventos...
                   </TableCell>
                 </TableRow>
               ) : (
-                rows.map((row) => (
+                rows.map((row, index) => (
                   <TableRow key={row.id} hover>
+                    <RowNumberCell index={index} />
                     <TableCell>{formatDate(row.fecha)}</TableCell>
                     <TableCell><Chip size="small" label={row.entidadTipo} variant="outlined" /></TableCell>
                     <TableCell>{row.accion}</TableCell>

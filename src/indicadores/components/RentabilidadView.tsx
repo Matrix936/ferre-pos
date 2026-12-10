@@ -1,17 +1,21 @@
 import { useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Alert, Box, Button, TableBody, TableCell, TableRow } from '@mui/material';
+import BarChartOutlined from '@mui/icons-material/BarChartOutlined';
 import DownloadIcon from '@mui/icons-material/Download';
 import { useAuth } from '../../auth/context/AuthContext';
 import { IndicadorFiltro, IndicadorFiltros, IndicadorLoadingBanner, IndicadorPage, MetricCard, MetricGrid, comparisonText, emptyIndicadorFiltro, money, numberText, percent, previousPeriodFiltro, toBackendFiltro } from './IndicadoresCommon';
 import { SimpleBarChart } from '../../shared/components/LazySimpleCharts';
-import { BusinessTable } from '../../shared/components/BusinessTable';
+import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
+import { EmptyState } from '../../shared/components/EmptyState';
 import { TablePager } from '../../shared/components/TablePager';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { downloadCsv } from '../../shared/utils/csv';
+import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
 
 interface ProductoRentabilidad {
   productoId: string;
+  codigoProveedor: string;
   descripcion: string;
   marca: string;
   unidades: number;
@@ -76,7 +80,7 @@ export function RentabilidadView() {
   }, [backendFiltro, filtro, user?.role, user?.sucursalId]);
 
   return (
-    <IndicadorPage title="Rentabilidad" subtitle="Utilidad bruta, margen y productos que más aportan al negocio.">
+    <IndicadorPage title="Rentabilidad" subtitle="Utilidad bruta, margen y productos que más aportan al negocio." helpModuleId="rentabilidad">
       <IndicadorFiltros filtro={filtro} onChange={setFiltro} showCatalogFilters showPaymentFilter showUserFilter />
       <IndicadorLoadingBanner visible={loading} />
       {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
@@ -119,6 +123,7 @@ export function RentabilidadView() {
         </Button>
       </Box>
       <BusinessTable
+        showRowNumber rowNumberPage={pager.page} rowNumberPageSize={pager.pageSize}
         headers={[
           { label: 'Producto' },
           { label: 'Marca' },
@@ -130,9 +135,19 @@ export function RentabilidadView() {
         ]}
       >
         <TableBody>
-              {pager.paginatedRows.map((item) => (
+              {pager.paginatedRows.map((item, index) => (
                 <TableRow key={item.productoId} hover>
-                  <TableCell>{item.descripcion}</TableCell>
+                  <RowNumberCell index={index} />
+                  <TableCell>
+                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.25, minWidth: 0 }}>
+                      <AvatarProductoTruper
+                        codigo={item.codigoProveedor || item.productoId}
+                        descripcion={item.descripcion}
+                        sx={{ width: 34, height: 34, flexShrink: 0 }}
+                      />
+                      <Box sx={{ minWidth: 0 }}>{item.descripcion}</Box>
+                    </Box>
+                  </TableCell>
                   <TableCell>{item.marca || '-'}</TableCell>
                   <TableCell>{item.unidades}</TableCell>
                   <TableCell>{money(item.ventaTotal)}</TableCell>
@@ -142,7 +157,7 @@ export function RentabilidadView() {
                 </TableRow>
               ))}
               {pager.totalRows === 0 && (
-                <TableRow><TableCell colSpan={7} sx={{ py: 4, color: 'text.secondary' }}>Sin ventas para calcular rentabilidad.</TableCell></TableRow>
+                <TableRow><TableCell colSpan={8} align="center"><EmptyState icon={<BarChartOutlined />} title="Sin ventas para calcular rentabilidad." /></TableCell></TableRow>
               )}
         </TableBody>
       </BusinessTable>

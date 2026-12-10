@@ -6,7 +6,9 @@ use serde::Deserialize;
 use crate::errors::{map_write_error, AppError};
 use crate::ids::generate_uuid_like;
 use crate::inventory::insertar_movimiento_inventario;
-use crate::validation::{money_to_cents, normalize_plain_trim, round_money};
+use crate::money::{cents_to_money, money_to_cents, round_money};
+use crate::validation::{normalize_business_datetime_input, normalize_plain_trim};
+use crate::{iva_rate_from_porcentaje, normalize_iva_porcentaje, DEFAULT_IVA_PORCENTAJE};
 
 #[derive(Debug, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -14,7 +16,10 @@ pub(crate) struct CompraDetalleInput {
     pub(crate) id: String,
     pub(crate) producto_id: String,
     pub(crate) cantidad: f64,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub(crate) precio_costo_pactado: f64,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents_opt", serialize_with = "crate::money::serialize_cents_opt")]
+    pub(crate) subtotal_pactado: Option<f64>,
     #[serde(default)]
     pub(crate) tiene_caducidad: bool,
     #[serde(default)]
@@ -37,6 +42,16 @@ pub(crate) struct RegistrarCompraInput {
     pub(crate) proyecto_id: Option<String>,
     #[serde(default)]
     pub(crate) fecha_vencimiento_personalizada: Option<String>,
+    #[serde(default)]
+    pub(crate) orden_compra_id: Option<String>,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents_opt", serialize_with = "crate::money::serialize_cents_opt")]
+    pub(crate) subtotal_sin_iva: Option<f64>,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents_opt", serialize_with = "crate::money::serialize_cents_opt")]
+    pub(crate) iva_total: Option<f64>,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents_opt", serialize_with = "crate::money::serialize_cents_opt")]
+    pub(crate) total_con_iva: Option<f64>,
+    #[serde(default)]
+    pub(crate) iva_porcentaje: Option<f64>,
 }
 
 fn default_condicion_pago() -> String {
@@ -110,10 +125,14 @@ pub(crate) fn validate_purchase(input: &RegistrarCompraInput) -> Result<(), AppE
             "Falta la sucursal de la compra.".to_string(),
         ));
     }
-    if input.fecha.trim().is_empty() {
-        return Err(AppError::Validation(
-            "La compra necesita fecha.".to_string(),
-        ));
+    normalize_business_datetime_input(&input.fecha, "fecha de compra")?;
+    if let Some(fecha_vencimiento) = input
+        .fecha_vencimiento_personalizada
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        normalize_business_datetime_input(fecha_vencimiento, "fecha de vencimiento")?;
     }
     if !valid_condicion_pago(&input.condicion_pago) {
         return Err(AppError::Validation(
@@ -143,8 +162,13 @@ pub(crate) fn consolidate_purchase_lines(
         if let Some(index) = index_by_product.get(&product_id).copied() {
             let existing = &mut consolidated[index];
             let total_quantity = existing.cantidad + detail.cantidad;
-            let total_cost = (existing.cantidad * existing.precio_costo_pactado)
-                + (detail.cantidad * detail.precio_costo_pactado);
+            let existing_total = existing
+                .subtotal_pactado
+                .unwrap_or(existing.cantidad * existing.precio_costo_pactado);
+            let detail_total = detail
+                .subtotal_pactado
+                .unwrap_or(detail.cantidad * detail.precio_costo_pactado);
+            let total_cost = existing_total + detail_total;
             if !total_quantity.is_finite() || !total_cost.is_finite() || total_quantity <= 0.0 {
                 return Err(AppError::Validation(
                     "La compra excede las cantidades o importes permitidos.".to_string(),
@@ -152,6 +176,7 @@ pub(crate) fn consolidate_purchase_lines(
             }
             existing.cantidad = total_quantity;
             existing.precio_costo_pactado = round_money(total_cost / total_quantity);
+            existing.subtotal_pactado = Some(round_money(total_cost));
             existing.tiene_caducidad = existing.tiene_caducidad || detail.tiene_caducidad;
             if existing.ultima_fecha_ingreso.is_none() {
                 existing.ultima_fecha_ingreso = detail.ultima_fecha_ingreso.clone();
@@ -166,6 +191,7 @@ pub(crate) fn consolidate_purchase_lines(
                 producto_id: product_id,
                 cantidad: detail.cantidad,
                 precio_costo_pactado: round_money(detail.precio_costo_pactado),
+                subtotal_pactado: detail.subtotal_pactado.map(round_money),
                 tiene_caducidad: detail.tiene_caducidad,
                 ultima_fecha_ingreso: detail.ultima_fecha_ingreso.clone(),
                 fecha_caducidad: detail.fecha_caducidad.clone(),
@@ -177,7 +203,9 @@ pub(crate) fn consolidate_purchase_lines(
 
 pub(crate) fn purchase_total_cents(details: &[CompraDetalleInput]) -> Result<i64, AppError> {
     details.iter().try_fold(0_i64, |total, detail| {
-        let line_total = detail.cantidad * detail.precio_costo_pactado;
+        let line_total = detail
+            .subtotal_pactado
+            .unwrap_or(detail.cantidad * detail.precio_costo_pactado);
         if !line_total.is_finite() || line_total <= 0.0 {
             return Err(AppError::Validation(
                 "La compra contiene un importe inválido.".to_string(),
@@ -191,6 +219,51 @@ pub(crate) fn purchase_total_cents(details: &[CompraDetalleInput]) -> Result<i64
     })
 }
 
+fn resolve_purchase_tax_totals(
+    tx: &Transaction<'_>,
+    input: &RegistrarCompraInput,
+    details: &[CompraDetalleInput],
+) -> Result<(f64, f64, f64, f64), AppError> {
+    let configured_iva: Option<f64> = tx
+        .query_row(
+            "SELECT COALESCE(iva_porcentaje, ?2) FROM configuracion_general WHERE sucursal_id = ?1",
+            params![input.sucursal_id.trim(), DEFAULT_IVA_PORCENTAJE],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let iva_porcentaje = normalize_iva_porcentaje(
+        input
+            .iva_porcentaje
+            .or(configured_iva)
+            .unwrap_or(DEFAULT_IVA_PORCENTAJE),
+    );
+    let iva_rate = iva_rate_from_porcentaje(iva_porcentaje);
+    let subtotal_from_lines = cents_to_money(purchase_total_cents(details)?);
+    let subtotal_sin_iva = input
+        .subtotal_sin_iva
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .map(round_money)
+        .unwrap_or(subtotal_from_lines);
+    let total_con_iva = input
+        .total_con_iva
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .map(round_money)
+        .unwrap_or_else(|| round_money(subtotal_sin_iva * (1.0 + iva_rate)));
+    let iva_total = input
+        .iva_total
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .map(round_money)
+        .unwrap_or_else(|| round_money((total_con_iva - subtotal_sin_iva).max(0.0)));
+
+    if subtotal_sin_iva <= 0.0 || total_con_iva <= 0.0 || total_con_iva + 0.01 < subtotal_sin_iva {
+        return Err(AppError::Validation(
+            "Los totales fiscales de la compra son inválidos.".to_string(),
+        ));
+    }
+
+    Ok((subtotal_sin_iva, iva_total, total_con_iva, iva_porcentaje))
+}
+
 pub(crate) fn post_purchase(
     tx: &Transaction<'_>,
     input: &RegistrarCompraInput,
@@ -198,8 +271,9 @@ pub(crate) fn post_purchase(
 ) -> Result<PurchasePostingResult, AppError> {
     validate_purchase(input)?;
     let details = consolidate_purchase_lines(&input.detalles)?;
-    let total = crate::validation::cents_to_money(purchase_total_cents(&details)?);
-    if !total.is_finite() || total <= 0.0 {
+    let (subtotal_sin_iva, iva_total, total_con_iva, iva_porcentaje) =
+        resolve_purchase_tax_totals(tx, input, &details)?;
+    if !total_con_iva.is_finite() || total_con_iva <= 0.0 {
         return Err(AppError::Validation(
             "La compra tiene un total inválido.".to_string(),
         ));
@@ -213,27 +287,31 @@ pub(crate) fn post_purchase(
     tx.execute(
         "
             INSERT INTO compras (
-                id, proveedor_id, sucursal_id, fecha, total,
+                id, proveedor_id, sucursal_id, fecha,
+                subtotal_sin_iva, iva_total, total_con_iva, total, iva_porcentaje,
                 condicion_pago, fecha_vencimiento, estado_pago,
                 proyecto_id, sync_uuid, sincronizado, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6,
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9,
               CASE
-                WHEN ?6 = 'CREDITO_15' THEN datetime(?4, '+15 days')
-                WHEN ?6 = 'CREDITO_30' THEN datetime(?4, '+30 days')
-                WHEN ?6 = 'CREDITO_60' THEN datetime(?4, '+60 days')
-                WHEN ?6 = 'CREDITO_90' THEN datetime(?4, '+90 days')
-                WHEN ?6 = 'CREDITO_PERSONALIZADO' AND ?9 != '' THEN ?9
+                WHEN ?9 = 'CREDITO_15' THEN datetime(?4, '+15 days')
+                WHEN ?9 = 'CREDITO_30' THEN datetime(?4, '+30 days')
+                WHEN ?9 = 'CREDITO_60' THEN datetime(?4, '+60 days')
+                WHEN ?9 = 'CREDITO_90' THEN datetime(?4, '+90 days')
+                WHEN ?9 = 'CREDITO_PERSONALIZADO' AND ?12 != '' THEN ?12
                 ELSE NULL
               END,
-              CASE WHEN ?6 = 'CONTADO' THEN 'PAGADO' ELSE 'PENDIENTE' END,
-              ?7, ?8, 0, datetime('now'))
+              CASE WHEN ?9 = 'CONTADO' THEN 'PAGADO' ELSE 'PENDIENTE' END,
+              ?10, ?11, 0, datetime('now'))
         ",
         params![
             input.id.trim(),
             input.proveedor_id.trim(),
             input.sucursal_id.trim(),
             input.fecha.trim(),
-            total,
+            subtotal_sin_iva,
+            iva_total,
+            total_con_iva,
+            iva_porcentaje,
             condicion,
             input.proyecto_id.as_deref(),
             generate_uuid_like(),
@@ -242,19 +320,38 @@ pub(crate) fn post_purchase(
     )
     .map_err(|error| map_write_error(error, "compra"))?;
 
+    if condicion == "CONTADO" {
+        tx.execute(
+            "
+            INSERT INTO pagos_compras (
+                id, compra_id, monto, fecha, metodo_pago, afecta_caja,
+                sync_uuid, sincronizado, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, 'CONTADO', 0, ?5, 0, datetime('now'))
+            ",
+            params![
+                generate_uuid_like(),
+                input.id.trim(),
+                total_con_iva,
+                input.fecha.trim(),
+                generate_uuid_like(),
+            ],
+        )
+        .map_err(|error| map_write_error(error, "pago automatico de compra"))?;
+    }
+
     for detail in &details {
-        let (product_supplier, factor_conversion): (Option<String>, f64) = tx
+        let product_supplier: Option<String> = tx
             .query_row(
                 "
-                SELECT proveedor_id, COALESCE(NULLIF(factor_conversion, 0), 1.0)
+                SELECT proveedor_id
                 FROM productos
                 WHERE id = ?1 AND eliminado = 0
                 ",
                 [&detail.producto_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| row.get(0),
             )
             .optional()?
-            .unwrap_or((None, 1.0));
+            .unwrap_or(None);
         let product_supplier = product_supplier.ok_or_else(|| {
             AppError::Validation(format!(
                 "El producto {} no existe o fue eliminado.",
@@ -269,12 +366,15 @@ pub(crate) fn post_purchase(
             )));
         }
 
-        let stock_qty = if factor_conversion > 0.0 && (factor_conversion - 1.0).abs() > 0.001 {
-            detail.cantidad * factor_conversion
+        // Compras, recepciones de reabasto y entradas de almacén siempre operan
+        // en la unidad base del inventario. Las conversiones comerciales se aplican
+        // únicamente al vender o reservar mercancía desde mostrador.
+        let stock_qty = detail.cantidad;
+        let unit_cost = if let Some(subtotal_pactado) = detail.subtotal_pactado {
+            subtotal_pactado / stock_qty
         } else {
-            detail.cantidad
+            detail.precio_costo_pactado
         };
-        let unit_cost = round_money(detail.precio_costo_pactado);
         let (current_stock, current_cost) =
             inventory_average_cost(tx, &detail.producto_id, &input.sucursal_id)?;
         let new_stock = current_stock + stock_qty;
@@ -314,12 +414,16 @@ pub(crate) fn post_purchase(
             "
             INSERT INTO inventario_sucursal (
                 producto_id, sucursal_id, stock, stock_minimo, costo_promedio, precio_venta,
+                precio_distribuidor, precio_mayoreo, precio_medio_mayoreo,
                 tiene_caducidad, ultima_fecha_ingreso, fecha_caducidad,
                 eliminado, sincronizado, updated_at
             )
             VALUES (
                 ?1, ?2, ?3, 5, ?4,
                 COALESCE((SELECT precio_venta FROM productos WHERE id = ?1), 0),
+                COALESCE((SELECT precio_distribuidor_con_iva FROM productos WHERE id = ?1), 0),
+                COALESCE((SELECT precio_mayoreo_con_iva FROM productos WHERE id = ?1), 0),
+                COALESCE((SELECT precio_medio_mayoreo_con_iva FROM productos WHERE id = ?1), 0),
                 ?5, ?6, ?7,
                 0, 0, datetime('now')
             )
@@ -374,7 +478,7 @@ pub(crate) fn post_purchase(
     }
 
     Ok(PurchasePostingResult {
-        total,
+        total: total_con_iva,
         line_count: details.len(),
     })
 }
@@ -481,8 +585,12 @@ pub(crate) fn validate_purchase_order_transition(
             (current.as_str(), target.as_str()),
             ("SUGERIDA", "CONFIRMADA")
                 | ("SUGERIDA", "CANCELADA")
+                | ("CONFIRMADA", "PARCIAL")
                 | ("CONFIRMADA", "RECIBIDA")
                 | ("CONFIRMADA", "CANCELADA")
+                | ("PARCIAL", "PARCIAL")
+                | ("PARCIAL", "RECIBIDA")
+                | ("PARCIAL", "CANCELADA")
         );
     if allowed {
         Ok(())
@@ -513,6 +621,13 @@ fn validate_purchase_line(detail: &CompraDetalleInput) -> Result<(), AppError> {
         return Err(AppError::Validation(
             "El precio costo pactado debe ser mayor que cero.".to_string(),
         ));
+    }
+    if let Some(subtotal_pactado) = detail.subtotal_pactado {
+        if !subtotal_pactado.is_finite() || subtotal_pactado <= 0.0 {
+            return Err(AppError::Validation(
+                "El subtotal pactado de la compra debe ser mayor que cero.".to_string(),
+            ));
+        }
     }
     Ok(())
 }
@@ -605,6 +720,7 @@ mod tests {
             producto_id: "PROD-1".to_string(),
             cantidad: quantity,
             precio_costo_pactado: cost,
+            subtotal_pactado: None,
             tiene_caducidad: false,
             ultima_fecha_ingreso: None,
             fecha_caducidad: None,
@@ -628,6 +744,9 @@ mod tests {
                 precio_costo REAL NOT NULL DEFAULT 0,
                 costo_promedio REAL NOT NULL DEFAULT 0,
                 precio_venta REAL NOT NULL DEFAULT 0,
+                precio_distribuidor_con_iva REAL NOT NULL DEFAULT 0,
+                precio_mayoreo_con_iva REAL NOT NULL DEFAULT 0,
+                precio_medio_mayoreo_con_iva REAL NOT NULL DEFAULT 0,
                 sincronizado INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT,
                 eliminado INTEGER NOT NULL DEFAULT 0
@@ -639,6 +758,12 @@ mod tests {
                 stock_minimo REAL NOT NULL DEFAULT 0,
                 costo_promedio REAL NOT NULL DEFAULT 0,
                 precio_venta REAL NOT NULL DEFAULT 0,
+                precio_distribuidor REAL NOT NULL DEFAULT 0,
+                precio_mayoreo REAL NOT NULL DEFAULT 0,
+                precio_medio_mayoreo REAL NOT NULL DEFAULT 0,
+                tiene_caducidad INTEGER NOT NULL DEFAULT 0,
+                ultima_fecha_ingreso TEXT,
+                fecha_caducidad TEXT,
                 eliminado INTEGER NOT NULL DEFAULT 0,
                 sincronizado INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT,
@@ -649,10 +774,33 @@ mod tests {
                 proveedor_id TEXT NOT NULL,
                 sucursal_id TEXT NOT NULL,
                 fecha TEXT NOT NULL,
+                subtotal_sin_iva REAL NOT NULL DEFAULT 0,
+                iva_total REAL NOT NULL DEFAULT 0,
+                total_con_iva REAL NOT NULL DEFAULT 0,
+                iva_porcentaje REAL NOT NULL DEFAULT 16,
                 total REAL NOT NULL,
+                condicion_pago TEXT NOT NULL DEFAULT 'CONTADO',
+                fecha_vencimiento TEXT,
+                estado_pago TEXT NOT NULL DEFAULT 'PENDIENTE',
+                proyecto_id TEXT,
                 sync_uuid TEXT NOT NULL,
                 sincronizado INTEGER NOT NULL,
                 updated_at TEXT NOT NULL
+            );
+            CREATE TABLE pagos_compras (
+                id TEXT PRIMARY KEY,
+                compra_id TEXT NOT NULL,
+                monto REAL NOT NULL,
+                fecha TEXT NOT NULL,
+                metodo_pago TEXT NOT NULL,
+                afecta_caja INTEGER NOT NULL DEFAULT 0,
+                sync_uuid TEXT NOT NULL,
+                sincronizado INTEGER NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE configuracion_general (
+                sucursal_id TEXT PRIMARY KEY,
+                iva_porcentaje REAL NOT NULL DEFAULT 16
             );
             CREATE TABLE detalle_compras (
                 id TEXT PRIMARY KEY,
@@ -682,14 +830,17 @@ mod tests {
             INSERT INTO proveedores VALUES ('PROV-1', 0);
             INSERT INTO proveedores VALUES ('PROV-2', 0);
             INSERT INTO sucursales VALUES ('SUC-1', 0);
+            INSERT INTO configuracion_general VALUES ('SUC-1', 16);
             INSERT INTO productos (
                 id, proveedor_id, precio_costo, costo_promedio, precio_venta,
+                precio_distribuidor_con_iva, precio_mayoreo_con_iva, precio_medio_mayoreo_con_iva,
                 sincronizado, updated_at, eliminado
-            ) VALUES ('PROD-1', 'PROV-1', 40, 40, 80, 1, datetime('now'), 0);
+            ) VALUES ('PROD-1', 'PROV-1', 40, 40, 80, 0, 0, 0, 1, datetime('now'), 0);
             INSERT INTO inventario_sucursal (
                 producto_id, sucursal_id, stock, stock_minimo, costo_promedio,
-                precio_venta, eliminado, sincronizado, updated_at
-            ) VALUES ('PROD-1', 'SUC-1', 10, 1, 40, 80, 0, 1, datetime('now'));
+                precio_venta, precio_distribuidor, precio_mayoreo, precio_medio_mayoreo,
+                eliminado, sincronizado, updated_at
+            ) VALUES ('PROD-1', 'SUC-1', 10, 1, 40, 80, 0, 0, 0, 0, 1, datetime('now'));
             ",
         )
         .map_err(|error| error.to_string())
@@ -704,6 +855,12 @@ mod tests {
             condicion_pago: "CONTADO".to_string(),
             detalles: vec![purchase_line("DET-1", 10.0, 60.0)],
             proyecto_id: None,
+            fecha_vencimiento_personalizada: None,
+            orden_compra_id: None,
+            subtotal_sin_iva: None,
+            iva_total: None,
+            total_con_iva: None,
+            iva_porcentaje: None,
         }
     }
 
@@ -791,7 +948,15 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .map_err(|error| error.to_string())?;
-        assert_eq!(result.total, 600.0);
+        assert_eq!(result.total, 696.0);
+        let fiscal_totals: (f64, f64, f64, f64) = conn
+            .query_row(
+                "SELECT subtotal_sin_iva, iva_total, total_con_iva, iva_porcentaje FROM compras WHERE id = 'COMPRA-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .map_err(|error| error.to_string())?;
+        assert_eq!(fiscal_totals, (600.0, 96.0, 696.0, 16.0));
         assert_eq!(inventory, (20.0, 50.0));
         assert_eq!(
             movement,
@@ -841,5 +1006,65 @@ mod tests {
         assert!(validate_purchase_order_transition("CONFIRMADA", "SUGERIDA").is_err());
         assert!(validate_purchase_order_transition("RECIBIDA", "CONFIRMADA").is_err());
         assert!(validate_purchase_order_transition("CANCELADA", "CONFIRMADA").is_err());
+    }
+
+    #[test]
+    fn purchase_rejects_epoch_timestamp_for_fecha() {
+        let mut conn = Connection::open_in_memory().map_err(|error| error.to_string()).unwrap();
+        purchase_schema(&mut conn).unwrap();
+        let tx = conn.transaction().unwrap();
+        let mut input = purchase_input("PROV-1");
+        input.fecha = "1756742400".to_string();
+        let msg = match post_purchase(
+            &tx,
+            &input,
+            PurchasePosting {
+                actor_id: "USR-1",
+                movement_reference_type: "COMPRA",
+                movement_reference_id: "COMPRA-1",
+                enforce_product_supplier: false,
+            },
+        ) {
+            Ok(_) => panic!("Se esperaba error con fecha epoch"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            msg.contains("ISO 8601"),
+            "Error debe mencionar ISO 8601: {}",
+            msg
+        );
+    }
+
+    #[test]
+    fn purchase_accepts_iso8601_fecha_for_post_purchase() -> Result<(), String> {
+        let mut conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        purchase_schema(&mut conn)?;
+        let tx = conn.transaction().map_err(|error| error.to_string())?;
+        let input = purchase_input("PROV-1");
+        post_purchase(
+            &tx,
+            &input,
+            PurchasePosting {
+                actor_id: "USR-1",
+                movement_reference_type: "COMPRA",
+                movement_reference_id: "COMPRA-1",
+                enforce_product_supplier: false,
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        let fecha: String = conn
+            .query_row(
+                "SELECT fecha FROM compras WHERE id = 'COMPRA-1'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        assert!(
+            fecha.starts_with("2026-"),
+            "fecha debe ser ISO 8601, obtuvo: {}",
+            fecha
+        );
+        Ok(())
     }
 }

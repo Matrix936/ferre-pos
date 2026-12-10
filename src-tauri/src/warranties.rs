@@ -85,7 +85,6 @@ pub(crate) fn register(
     let reason = validate_register(&actor_id, &input)?;
     let mut conn = pool.get()?;
     let tx = conn.transaction()?;
-    let scope = authorization::require_active_admin(&tx, &actor_id)?;
 
     let sale = tx
         .query_row(
@@ -106,7 +105,7 @@ pub(crate) fn register(
         .optional()?
         .ok_or_else(|| AppError::Conflict("No se encontró la venta indicada.".to_string()))?;
     let (branch_id, customer_id, sale_status) = sale;
-    scope.ensure_branch_access(&branch_id)?;
+    authorization::require_active_admin_in_branch(&tx, &actor_id, &branch_id)?;
     if sale_status != "COMPLETADA" {
         return Err(AppError::Conflict(
             "Solo se pueden registrar garantías de ventas completadas.".to_string(),
@@ -248,7 +247,6 @@ pub(crate) fn resolve(
     let (status, diagnosis, solution) = validate_resolution(&actor_id, &input)?;
     let mut conn = pool.get()?;
     let tx = conn.transaction()?;
-    let scope = authorization::require_active_admin(&tx, &actor_id)?;
 
     let branch_id = tx
         .query_row(
@@ -263,7 +261,7 @@ pub(crate) fn resolve(
         )
         .optional()?
         .ok_or_else(|| AppError::Conflict("No se encontró la garantía indicada.".to_string()))?;
-    scope.ensure_branch_access(&branch_id)?;
+    authorization::require_active_admin_in_branch(&tx, &actor_id, &branch_id)?;
     ensure_trace_disposition_is_resolved(&tx, &input.garantia_id)?;
 
     let affected = tx

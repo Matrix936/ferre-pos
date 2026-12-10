@@ -14,19 +14,32 @@ import App from "./App";
 import './App.css';
 
 function AppThemeProvider({ children }: { children: React.ReactNode }) {
-  const [mode, setMode] = React.useState<PaletteMode>('light');
+  const [mode, setMode] = React.useState<PaletteMode>(() => {
+    const stored = localStorage.getItem('themeMode');
+    return stored === 'dark' ? 'dark' : 'light';
+  });
 
   React.useEffect(() => {
     document.documentElement.setAttribute('data-theme', mode);
   }, [mode]);
 
+  React.useEffect(() => {
+    localStorage.setItem('themeMode', mode);
+  }, [mode]);
+
+  const updateMode = React.useCallback((nextMode: PaletteMode) => {
+    setMode(nextMode);
+  }, []);
+
   const colorMode = React.useMemo(
     () => ({
+      mode,
+      setMode: updateMode,
       toggleColorMode: () => {
         setMode((prevMode) => (prevMode === 'light' ? 'dark' : 'light'));
       },
     }),
-    [],
+    [mode, updateMode],
   );
 
   const theme = React.useMemo(() => createAppTheme(mode), [mode]);

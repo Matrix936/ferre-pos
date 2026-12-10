@@ -1,8 +1,10 @@
 import { Box, Divider, Paper, Typography } from '@mui/material';
 import logoDefecto from '../../images/logoDefecto.png';
+import { ivaLabel, splitIvaIncluded } from '../../utils/iva';
 
 interface TicketVenta {
   id: string;
+  folio?: string;
   fecha: string;
   total: number;
   metodoPago: string;
@@ -17,26 +19,34 @@ interface TicketDetalle {
   id: string;
   descripcion: string;
   marca: string;
+  unidad?: string;
   cantidad: number;
   precioVentaPactado: number;
+  descuentoAplicado?: number;
   cantidadDevuelta?: number;
 }
 
 interface TicketPreviewProps {
   venta: TicketVenta;
   detalles: TicketDetalle[];
+  cliente?: string;
+  descuento?: number;
   empresaNombre?: string;
   rfc?: string;
   regimenFiscal?: string;
   codigoPostal?: string;
+  telefono?: string;
+  direccion?: string;
   logoSrc?: string;
   mostrarSubtotalIva?: boolean;
+  ivaPorcentaje?: number;
+  anticipoTotal?: number;
+  saldoPendiente?: number;
+  fechaVencimiento?: string | null;
 }
 
-const toCents = (value: number) => Math.round((Number.isFinite(value) ? value : 0) * 100);
-const fromCents = (value: number) => value / 100;
-const roundMoney = (value: number) => fromCents(toCents(value));
-const money = (value: number) => `$${roundMoney(value).toFixed(2)}`;
+import { formatMoney } from '../../utils/money';
+
 const ticketFont = "'Courier New', Courier, monospace";
 const CREDIT_NOTICE =
   'AVISO DE CRÉDITO: Este comprobante expira a los 30 días naturales de su expedición. Pasada la fecha límite de pago, se aplicará una penalización de interés moratorio mensual sobre el saldo pendiente. ';
@@ -61,28 +71,49 @@ function TicketRow({ left, right, bold = false }: { left: string; right: string;
   );
 }
 
+function formatQuantity(value: number) {
+  if (!Number.isFinite(value)) return '0';
+  return value.toFixed(3).replace(/\.?0+$/, '');
+}
+
+function formatQuantityWithUnit(value: number, unidad?: string) {
+  const cleanUnit = unidad?.trim();
+  return cleanUnit ? `${formatQuantity(value)} ${cleanUnit}` : formatQuantity(value);
+}
+
 export function TicketPreview({
   venta,
   detalles,
+  cliente,
+  descuento,
   empresaNombre = 'FERRETERIA',
   rfc = '',
-  regimenFiscal = '',
-  codigoPostal = '',
+  telefono = '',
+  direccion = '',
   logoSrc = logoDefecto,
   mostrarSubtotalIva = true,
+  ivaPorcentaje = 16,
+  anticipoTotal,
+  saldoPendiente,
+  fechaVencimiento,
 }: TicketPreviewProps) {
-  const totalCents = toCents(venta.total);
-  const total = fromCents(totalCents);
-  const subtotalCents = toCents(total / 1.16);
-  const subtotal = fromCents(subtotalCents);
-  const iva = fromCents(totalCents - subtotalCents);
-  const descuento = 0;
+  const total = venta.total;
+  const { iva } = splitIvaIncluded(total, ivaPorcentaje);
+  const descuentoCalculado =
+    typeof descuento === 'number'
+      ? descuento
+      : detalles.reduce((acc, item) => acc + ((item.descuentoAplicado ?? 0) * item.cantidad), 0);
+  const subtotal = total + descuentoCalculado;
   const isCredito = venta.metodoPago.toUpperCase() === 'CREDITO';
   const isEfectivo = venta.metodoPago.toUpperCase() === 'EFECTIVO';
-  const efectivoRecibido = roundMoney(typeof venta.efectivoRecibido === 'number' ? venta.efectivoRecibido : total);
-  const cambioEntregado = roundMoney(
-    typeof venta.cambioEntregado === 'number' ? venta.cambioEntregado : Math.max(efectivoRecibido - total, 0)
-  );
+  const isApartado = venta.metodoPago.toUpperCase() === 'APARTADO';
+  const anticipoApartado = anticipoTotal ?? 0;
+  const saldoApartado = saldoPendiente ?? 0;
+  const mostrarAnticipoApartado = anticipoApartado > 0;
+  const mostrarSaldoApartado = saldoApartado > 0;
+  const efectivoRecibido = typeof venta.efectivoRecibido === 'number' ? venta.efectivoRecibido : total;
+  const cambioEntregado =
+    typeof venta.cambioEntregado === 'number' ? venta.cambioEntregado : Math.max(efectivoRecibido - total, 0);
 
   return (
     <Paper
@@ -114,41 +145,38 @@ export function TicketPreview({
           {empresaNombre}
         </Typography>
         <Typography sx={{ fontFamily: ticketFont, fontSize: '12px' }}>RFC: {rfc || 'SIN RFC CONFIGURADO'}</Typography>
-        <Typography sx={{ fontFamily: ticketFont, fontSize: '12px' }}>
-          Régimen Fiscal: {regimenFiscal || 'N/D'}
-        </Typography>
-        <Typography sx={{ fontFamily: ticketFont, fontSize: '12px' }}>
-          C.P.: {codigoPostal || 'N/D'}
-        </Typography>
         <Typography sx={{ fontFamily: ticketFont, fontSize: '12px' }}>{venta.sucursalNombre}</Typography>
-        <Typography sx={{ fontFamily: ticketFont, fontSize: '12px' }}>FOLIO: {venta.id.slice(0, 8).toUpperCase()}</Typography>
+        <Typography sx={{ fontFamily: ticketFont, fontSize: '12px' }}>
+          FOLIO: {(venta.folio || venta.id.slice(0, 8)).toUpperCase()}
+        </Typography>
       </Box>
 
       <DashedDivider />
 
       <TicketRow left="Fecha" right={new Date(venta.fecha).toLocaleString()} />
       <TicketRow left="Cajero" right={venta.usuarioNombre} />
+      {cliente && <TicketRow left="Cliente" right={cliente} />}
       <TicketRow left="Pago" right={venta.metodoPago} />
       <TicketRow left="Estado" right={venta.estado} />
 
       <DashedDivider />
 
       {detalles.map((item) => {
-        const importe = roundMoney(item.cantidad * item.precioVentaPactado);
+        const importe = item.cantidad * item.precioVentaPactado;
         return (
           <Box key={item.id} sx={{ mb: 1 }}>
             <Typography sx={{ fontFamily: ticketFont, fontSize: '13px', fontWeight: 700, lineHeight: 1.25 }}>
-              {item.descripcion}
+              {item.descripcion.toUpperCase()}
             </Typography>
             {item.marca && (
               <Typography sx={{ fontFamily: ticketFont, fontSize: '11px', color: 'text.secondary' }}>
-                {item.marca}
+                {item.marca.toUpperCase()}
               </Typography>
             )}
-            <TicketRow left={`${item.cantidad.toFixed(3)} x ${money(item.precioVentaPactado)}`} right={money(importe)} />
+            <TicketRow left={`${formatQuantityWithUnit(item.cantidad, item.unidad?.toUpperCase())} x ${formatMoney(item.precioVentaPactado)}`} right={formatMoney(importe)} />
             {item.cantidadDevuelta !== undefined && item.cantidadDevuelta > 0 && (
               <Typography sx={{ fontFamily: ticketFont, fontSize: '11px', color: 'success.main', fontWeight: 600 }}>
-                Devuelto: {item.cantidadDevuelta} unidades
+                Devuelto: {formatQuantityWithUnit(item.cantidadDevuelta, item.unidad?.toUpperCase())}
               </Typography>
             )}
           </Box>
@@ -159,18 +187,36 @@ export function TicketPreview({
 
       {mostrarSubtotalIva && (
         <>
-          <TicketRow left="Subtotal" right={money(subtotal)} />
-          <TicketRow left="Descuento" right={`-${money(descuento)}`} />
-          <TicketRow left="IVA 16%" right={money(iva)} />
+          <TicketRow left={ivaLabel(ivaPorcentaje)} right={formatMoney(iva)} />
+          <TicketRow left="Subtotal" right={formatMoney(subtotal)} />
+          {descuentoCalculado > 0 && (
+            <TicketRow left="Descuento" right={`-${formatMoney(descuentoCalculado)}`} />
+          )}
         </>
       )}
+      {isApartado && (
+        <Box sx={{ mt: 1 }}>
+          {mostrarAnticipoApartado && (
+            <TicketRow left="Pago recibido" right={formatMoney(anticipoApartado)} />
+          )}
+          {mostrarSaldoApartado && (
+            <TicketRow left="Saldo pendiente" right={formatMoney(saldoApartado)} bold />
+          )}
+          {mostrarSaldoApartado && fechaVencimiento && (
+            <TicketRow
+              left="Vence"
+              right={new Date(fechaVencimiento).toLocaleDateString()}
+            />
+          )}
+        </Box>
+      )}
       <Box sx={{ mt: 1 }}>
-        <TicketRow left="TOTAL" right={money(total)} bold />
+        <TicketRow left="TOTAL" right={formatMoney(total)} bold />
       </Box>
       {isEfectivo && (
         <Box sx={{ mt: 1 }}>
-          <TicketRow left="Efectivo recibido" right={money(efectivoRecibido)} />
-          <TicketRow left="Cambio" right={money(cambioEntregado)} bold />
+          <TicketRow left="Efectivo recibido" right={formatMoney(efectivoRecibido)} />
+          <TicketRow left="Cambio" right={formatMoney(cambioEntregado)} bold />
         </Box>
       )}
 
@@ -198,6 +244,20 @@ export function TicketPreview({
       <Typography sx={{ fontFamily: ticketFont, fontSize: '13px', textAlign: 'center', fontWeight: 700 }}>
         ¡Gracias por su compra!
       </Typography>
+      {(direccion || telefono) && (
+        <Box sx={{ mt: 1.25 }}>
+          {direccion && (
+            <Typography sx={{ fontFamily: ticketFont, fontSize: '11px', textAlign: 'center', lineHeight: 1.25 }}>
+              {direccion}
+            </Typography>
+          )}
+          {telefono && (
+            <Typography sx={{ fontFamily: ticketFont, fontSize: '11px', textAlign: 'center', lineHeight: 1.25 }}>
+              Tel.: {telefono}
+            </Typography>
+          )}
+        </Box>
+      )}
     </Paper>
   );
 }

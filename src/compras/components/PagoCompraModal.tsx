@@ -26,8 +26,9 @@ interface PagoCompraModalProps {
   saldoPendiente: number;
 }
 
-const fmtMoney = (v: number) =>
-  `$${v.toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ',')}`;
+import { formatMoney, parseMoneyInput } from '../../utils/money';
+
+const fmtMoney = (v: number) => formatMoney(v);
 
 export function PagoCompraModal({
   open,
@@ -45,7 +46,7 @@ export function PagoCompraModal({
   const [loading, setLoading] = useState(false);
   const { showFeedback } = useFeedback();
 
-  const montoNumerico = parseFloat(monto);
+  const montoNumerico = parseMoneyInput(monto);
   const montoValido = !isNaN(montoNumerico) && montoNumerico > 0 && montoNumerico <= saldoPendiente;
 
   const handleSubmit = async () => {

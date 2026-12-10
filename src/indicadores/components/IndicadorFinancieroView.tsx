@@ -14,8 +14,10 @@ interface IndicadorFinancieroResumen {
   ventasTarjeta: number;
   ventasTransferencia: number;
   ventasCredito: number;
+  ventasApartado: number;
   compras: number;
   cuentasPorCobrar: number;
+  cuentasPorPagar: number;
   flujoNetoEstimado: number;
 }
 
@@ -65,7 +67,7 @@ export function IndicadorFinancieroView() {
   }, [backendFiltro, filtro, user?.role, user?.sucursalId]);
 
   return (
-    <IndicadorPage title="Indicador financiero" subtitle="Flujo por caja, métodos de pago, compras y cuentas por cobrar.">
+    <IndicadorPage title="Indicador financiero" subtitle="Flujo por caja, métodos de pago, compras y cuentas clave del negocio." helpModuleId="indicador_financiero">
       <IndicadorFiltros filtro={filtro} onChange={setFiltro} showPaymentFilter showUserFilter />
       <IndicadorLoadingBanner visible={loading} />
       {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
@@ -75,10 +77,12 @@ export function IndicadorFinancieroView() {
         <MetricCard label="Ventas tarjeta" value={money(data?.ventasTarjeta ?? 0)} helper={comparisonText(data?.ventasTarjeta ?? 0, previousData?.ventasTarjeta)} />
         <MetricCard label="Transferencias" value={money(data?.ventasTransferencia ?? 0)} helper={comparisonText(data?.ventasTransferencia ?? 0, previousData?.ventasTransferencia)} />
         <MetricCard label="Ventas a crédito" value={money(data?.ventasCredito ?? 0)} helper={comparisonText(data?.ventasCredito ?? 0, previousData?.ventasCredito)} />
+        <MetricCard label="Apartados liquidados" value={money(data?.ventasApartado ?? 0)} helper={comparisonText(data?.ventasApartado ?? 0, previousData?.ventasApartado)} />
         <MetricCard label="Ingresos caja" value={money(data?.ingresosCaja ?? 0)} helper={comparisonText(data?.ingresosCaja ?? 0, previousData?.ingresosCaja)} />
         <MetricCard label="Egresos caja" value={money(data?.egresosCaja ?? 0)} helper={comparisonText(data?.egresosCaja ?? 0, previousData?.egresosCaja)} />
         <MetricCard label="Compras" value={money(data?.compras ?? 0)} helper={comparisonText(data?.compras ?? 0, previousData?.compras)} />
         <MetricCard label="Cuentas por cobrar" value={money(data?.cuentasPorCobrar ?? 0)} />
+        <MetricCard label="Cuentas por pagar" value={money(data?.cuentasPorPagar ?? 0)} />
       </MetricGrid>
       <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', lg: '0.9fr 1.1fr' }, mb: 2 }}>
         <SimpleDonutChart
@@ -89,6 +93,7 @@ export function IndicadorFinancieroView() {
             { label: 'Tarjeta', value: data?.ventasTarjeta ?? 0, color: '#1976D2' },
             { label: 'Transferencia', value: data?.ventasTransferencia ?? 0, color: '#00897B' },
             { label: 'Crédito', value: data?.ventasCredito ?? 0, color: '#ED6C02' },
+            { label: 'Apartado', value: data?.ventasApartado ?? 0, color: '#7B1FA2' },
           ]}
           formatValue={money}
         />
@@ -100,6 +105,7 @@ export function IndicadorFinancieroView() {
             { label: 'Egresos caja', value: data?.egresosCaja ?? 0, color: '#D32F2F' },
             { label: 'Compras', value: data?.compras ?? 0, color: '#ED6C02' },
             { label: 'Cuentas por cobrar', value: data?.cuentasPorCobrar ?? 0, color: '#9C27B0' },
+            { label: 'Cuentas por pagar', value: data?.cuentasPorPagar ?? 0, color: '#6D4C41' },
           ]}
           formatValue={money}
         />
@@ -116,10 +122,12 @@ export function IndicadorFinancieroView() {
             { concepto: 'Ventas tarjeta', importe: data.ventasTarjeta },
             { concepto: 'Transferencias', importe: data.ventasTransferencia },
             { concepto: 'Ventas a credito', importe: data.ventasCredito },
+            { concepto: 'Apartados liquidados', importe: data.ventasApartado },
             { concepto: 'Ingresos caja', importe: data.ingresosCaja },
             { concepto: 'Egresos caja', importe: data.egresosCaja },
             { concepto: 'Compras', importe: data.compras },
             { concepto: 'Cuentas por cobrar', importe: data.cuentasPorCobrar },
+            { concepto: 'Cuentas por pagar', importe: data.cuentasPorPagar },
           ])}
         >
           Exportar CSV

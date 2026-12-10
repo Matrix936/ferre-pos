@@ -15,6 +15,13 @@ pub(crate) fn current_timestamp_string() -> String {
     seconds.to_string()
 }
 
+pub(crate) fn unix_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_else(|_| Duration::from_secs(0))
+        .as_secs() as i64
+}
+
 pub(crate) fn generate_uuid_like() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)

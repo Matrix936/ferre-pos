@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import {
   Box,
   Button,
+  Chip,
   Dialog,
   DialogActions,
   DialogContent,
@@ -11,12 +12,24 @@ import {
   TextField,
   Typography,
 } from '@mui/material';
-import { Add as AddIcon, Remove as RemoveIcon, PointOfSale as CorteIcon, Save as SaveIcon } from '@mui/icons-material';
+import {
+  AccessTime as AccessTimeIcon,
+  Add as AddIcon,
+  CalendarToday as CalendarTodayIcon,
+  Person as PersonIcon,
+  PointOfSale as CorteIcon,
+  Remove as RemoveIcon,
+  Save as SaveIcon,
+  Store as StoreIcon,
+} from '@mui/icons-material';
 import { useAuth } from '../../auth/context/AuthContext';
+import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { ConfirmActionDialog } from '../../shared/components/ConfirmActionDialog';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
 import { useFeedback } from '../../shared/hooks/useFeedback';
+import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
+import { formatMoney, toCents } from '../../utils/money';
 
 
 interface CajaSesion {
@@ -53,8 +66,6 @@ const parseMoneyInput = (value: string, fieldName: string, allowZero = true) => 
   }
   return amount;
 };
-
-const toCents = (value: number) => Math.round(value * 100);
 
 export function CajaView() {
   const { user } = useAuth();
@@ -107,6 +118,31 @@ export function CajaView() {
       active = false;
     };
   }, [user?.id, user?.sucursalId]);
+
+  const [elapsed, setElapsed] = useState('');
+  useEffect(() => {
+    if (!cajaActual?.sesion.fechaApertura) {
+      setElapsed('');
+      return;
+    }
+    const update = () => {
+      const apertura = new Date(cajaActual.sesion.fechaApertura.replace(' ', 'T'));
+      const diff = Date.now() - apertura.getTime();
+      if (diff < 0) { setElapsed('0m'); return; }
+      const hours = Math.floor(diff / 3600000);
+      const minutes = Math.floor((diff % 3600000) / 60000);
+      setElapsed(`${hours}h ${minutes}m`);
+    };
+    update();
+    const id = setInterval(update, 30000);
+    return () => clearInterval(id);
+  }, [cajaActual?.sesion.fechaApertura]);
+
+  const catalogos = useCatalogos();
+  const sucursalNombre = useMemo(() => {
+    if (!cajaActual) return '—';
+    return catalogos.sucursales.find((s) => s.id === cajaActual.sesion.sucursalId)?.nombre || cajaActual.sesion.sucursalId;
+  }, [cajaActual, catalogos.sucursales]);
 
   const handleAbrirCaja = async () => {
     if (!user?.id || !user?.sucursalId) return;
@@ -228,9 +264,12 @@ export function CajaView() {
 
   return (
     <Box sx={{ width: '100%', mt: 2 }}>
-      <Typography variant="h5" sx={{ fontWeight: 700, mb: 3 }}>
-        Caja
-      </Typography>
+      <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 2, mb: 3 }}>
+        <Typography variant="h5" sx={{ fontWeight: 700 }}>
+          Caja
+        </Typography>
+        <ModuleHelpButton moduleId="caja" />
+      </Box>
 
       {!cajaActual ? (
         <Paper elevation={0} sx={{ p: 3, borderRadius: 2, border: '1px solid', borderColor: 'divider' }}>
@@ -261,15 +300,70 @@ export function CajaView() {
       ) : (
         <>
           <Paper elevation={0} sx={{ p: 3, borderRadius: 2, border: '1px solid', borderColor: 'divider', mb: 2 }}>
-            <Typography variant="h6" sx={{ mb: 2, fontWeight: 600 }}>
-              Caja abierta
-            </Typography>
-            <Typography>Monto inicial: ${cajaActual.sesion.montoInicial.toFixed(2)}</Typography>
-            <Typography>Ventas en efectivo: ${cajaActual.ventasEfectivo.toFixed(2)}</Typography>
-            <Typography>Ingresos: ${cajaActual.ingresos.toFixed(2)}</Typography>
-            <Typography>Egresos: ${cajaActual.egresos.toFixed(2)}</Typography>
-            <Typography sx={{ mt: 1.5, fontWeight: 700, color: 'primary.main' }}>
-              Monto esperado: ${cajaActual.montoEsperadoActual.toFixed(2)}
+            <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 2.5 }}>
+              <Typography variant="h6" sx={{ fontWeight: 600 }}>
+                Caja abierta
+              </Typography>
+              <Chip label="Abierta" color="success" size="small" sx={{ borderRadius: '8px', fontWeight: 700 }} />
+            </Box>
+
+            <Paper elevation={0} sx={{ p: 2, mb: 2.5, borderRadius: 2, bgcolor: 'action.hover' }}>
+              <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: '1fr 1fr' }, gap: 2 }}>
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5 }}>
+                  <CalendarTodayIcon sx={{ color: 'text.secondary', fontSize: 20 }} />
+                  <Box>
+                    <Typography variant="caption" color="text.secondary" sx={{ display: 'block', lineHeight: 1.2 }}>
+                      Apertura
+                    </Typography>
+                    <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                      {new Date(cajaActual.sesion.fechaApertura.replace(' ', 'T')).toLocaleString('es-MX', { dateStyle: 'short', timeStyle: 'short' })}
+                    </Typography>
+                  </Box>
+                </Box>
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5 }}>
+                  <AccessTimeIcon sx={{ color: 'text.secondary', fontSize: 20 }} />
+                  <Box>
+                    <Typography variant="caption" color="text.secondary" sx={{ display: 'block', lineHeight: 1.2 }}>
+                      Tiempo transcurrido
+                    </Typography>
+                    <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                      {elapsed || '—'}
+                    </Typography>
+                  </Box>
+                </Box>
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5 }}>
+                  <PersonIcon sx={{ color: 'text.secondary', fontSize: 20 }} />
+                  <Box>
+                    <Typography variant="caption" color="text.secondary" sx={{ display: 'block', lineHeight: 1.2 }}>
+                      Cajero
+                    </Typography>
+                    <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                      {user?.nombre || '—'}
+                    </Typography>
+                  </Box>
+                </Box>
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5 }}>
+                  <StoreIcon sx={{ color: 'text.secondary', fontSize: 20 }} />
+                  <Box>
+                    <Typography variant="caption" color="text.secondary" sx={{ display: 'block', lineHeight: 1.2 }}>
+                      Sucursal
+                    </Typography>
+                    <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                      {sucursalNombre}
+                    </Typography>
+                  </Box>
+                </Box>
+              </Box>
+            </Paper>
+
+            <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: '1fr 1fr' }, gap: 1.5 }}>
+              <Typography>Monto inicial: <strong>{formatMoney(cajaActual.sesion.montoInicial)}</strong></Typography>
+              <Typography>Ventas en efectivo: <strong>{formatMoney(cajaActual.ventasEfectivo)}</strong></Typography>
+              <Typography>Ingresos: <strong>{formatMoney(cajaActual.ingresos)}</strong></Typography>
+              <Typography>Egresos: <strong>{formatMoney(cajaActual.egresos)}</strong></Typography>
+            </Box>
+            <Typography sx={{ mt: 2, fontWeight: 700, color: 'primary.main', fontSize: '1.1rem' }}>
+              Monto esperado: {formatMoney(cajaActual.montoEsperadoActual)}
             </Typography>
           </Paper>
 
@@ -313,7 +407,7 @@ export function CajaView() {
             error={(Boolean(montoMovimiento) && !montoMovimientoValido) || egresoSuperaCaja}
             helperText={
               egresoSuperaCaja
-                ? `El egreso no puede superar el efectivo esperado ($${cajaActual?.montoEsperadoActual.toFixed(2) || '0.00'}).`
+                ? `El egreso no puede superar el efectivo esperado (${formatMoney(cajaActual?.montoEsperadoActual ?? 0)}).`
                 : Boolean(montoMovimiento) && !montoMovimientoValido
                   ? 'Debe ser mayor a 0 y tener máximo 2 decimales.'
                   : ' '
@@ -340,7 +434,7 @@ export function CajaView() {
       <Dialog open={openCorte} onClose={loading ? undefined : () => setOpenCorte(false)} maxWidth="xs" fullWidth>
         <DialogTitle sx={{ pb: 1 }}>Corte de caja</DialogTitle>
         <DialogContent sx={{ '&&': { pt: 2.5 }, display: 'flex', flexDirection: 'column', gap: 2 }}>
-          <TextField label="Monto esperado" value={`$${cajaActual?.montoEsperadoActual.toFixed(2) || '0.00'}`} disabled />
+          <TextField label="Monto esperado" value={formatMoney(cajaActual?.montoEsperadoActual ?? 0)} disabled />
           <TextField
             label="Monto contado físicamente"
             type="number"
@@ -357,9 +451,20 @@ export function CajaView() {
             slotProps={{ htmlInput: { min: 0, step: '0.01', inputMode: 'decimal' } }}
           />
           <TextField
-            label="Diferencia"
-            value={`${diferencia >= 0 ? '+' : ''}$${diferencia.toFixed(2)}`}
+            label={
+              diferencia < 0
+                ? 'Faltante'
+                : diferencia > 0
+                  ? 'Sobrante'
+                  : 'Diferencia'
+            }
+            value={`${diferencia >= 0 ? '+' : ''}${formatMoney(diferencia)}`}
             disabled
+            helperText={
+              diferencia > 0 && cajaActual?.montoEsperadoActual != null && cajaActual.montoEsperadoActual < 0
+                ? 'La caja esperaba un déficit; el conteo confirma que no hay faltante.'
+                : undefined
+            }
           />
         </DialogContent>
         <DialogActions>
@@ -381,7 +486,13 @@ export function CajaView() {
       <ConfirmActionDialog
         open={pendingCloseAmount !== null}
         title="Confirmar corte con diferencia"
-        message={`La caja cerrará con una diferencia de ${diferencia >= 0 ? '+' : ''}$${diferencia.toFixed(2)}. ¿Confirmas el corte?`}
+        message={
+          diferencia < 0
+            ? `La caja cerrará con un faltante de ${formatMoney(Math.abs(diferencia))}. ¿Confirmas el corte?`
+            : diferencia > 0 && cajaActual?.montoEsperadoActual != null && cajaActual.montoEsperadoActual < 0
+              ? `La caja cerrará con un sobrante de ${formatMoney(diferencia)}. El monto esperado era negativo (${formatMoney(cajaActual.montoEsperadoActual)}) porque se registraron más egresos que ingresos en efectivo; el conteo real supera ese esperado. ¿Confirmas el corte?`
+              : `La caja cerrará con un sobrante de ${formatMoney(diferencia)}. ¿Confirmas el corte?`
+        }
         confirmText="Confirmar corte"
         confirmColor={diferencia < 0 ? 'error' : 'warning'}
         loading={loading}

@@ -16,6 +16,8 @@
         "width": 1280,
         "height": 720,
         "resizable": true,
+        "theme": "Light",
+        "backgroundColor": "#FFFFFF",
         "maximized": true, 
         "fullscreen": false
       }
@@ -37,6 +39,7 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "resources": []
   }
 }

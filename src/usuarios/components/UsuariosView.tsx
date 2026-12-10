@@ -10,6 +10,7 @@ import {
   DialogTitle,
   Divider,
   FormControlLabel,
+  InputAdornment,
   IconButton,
   MenuItem,
   Paper,
@@ -23,18 +24,23 @@ import {
 } from '@mui/material';
 import {
   Add as AddIcon,
+  Apartment as ApartmentIcon,
+  CheckCircleOutlined as CheckCircleOutlinedIcon,
   Delete as DeleteIcon,
   Edit as EditIcon,
   Lock as LockIcon,
   LockOpen as LockOpenIcon,
+  PersonOutlined,
   Save as SaveIcon,
+  WarningAmberOutlined as WarningAmberOutlinedIcon,
 } from '@mui/icons-material';
 import { invoke } from '@tauri-apps/api/core';
-import { Usuario } from '../types';
+import { AutorizacionSucursal, Usuario } from '../types';
 import { Role } from '../../auth/types';
+import { EmptyState } from '../../shared/components/EmptyState';
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { OtpInput } from '../../shared/components/OtpInput';
-import { BusinessTable } from '../../shared/components/BusinessTable';
+import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
 import { ConfirmActionDialog } from '../../shared/components/ConfirmActionDialog';
 import { TableActions } from '../../shared/components/TableActions';
 import { TablePager } from '../../shared/components/TablePager';
@@ -43,6 +49,8 @@ import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
 import { useDirty } from '../../shared/hooks/useDirty';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
+import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
+import { PasswordField } from '../../shared/components/PasswordField';
 
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
@@ -97,6 +105,14 @@ export function UsuariosView() {
   const [deletingId, setDeletingId] = useState('');
   const [togglingId, setTogglingId] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<Usuario | null>(null);
+  const [accesosUsuario, setAccesosUsuario] = useState<Usuario | null>(null);
+  const [accesos, setAccesos] = useState<AutorizacionSucursal[]>([]);
+  const [cargandoAccesos, setCargandoAccesos] = useState(false);
+  const [sucursalAutorizar, setSucursalAutorizar] = useState('');
+  const [otorgando, setOtorgando] = useState(false);
+  const [revocandoId, setRevocandoId] = useState('');
+
+  const esSuperadmin = usuarioSesion?.role === 'SUPERADMIN';
 
   const getSucursalName = (id: string) => sucursales.find((sucursal) => sucursal.id === id)?.nombre ?? id;
 
@@ -174,6 +190,7 @@ export function UsuariosView() {
       setEmailVerificado(true);
       setOpenVerificarEmail(false);
       setCodigoVerificacion('');
+      await refreshCatalogos();
       showFeedback('Correo verificado exitosamente.', 'success');
     } catch (error) {
       showFeedback(`Código inválido: ${error}`, 'error');
@@ -199,6 +216,7 @@ export function UsuariosView() {
       role: effectiveRole,
       sucursalId: effectiveSucursalId,
       activo,
+      emailVerificado,
     };
 
     const confirmed = await confirmAction({
@@ -278,6 +296,68 @@ export function UsuariosView() {
     }
   };
 
+  const handleAbrirAccesos = async (usuario: Usuario) => {
+    setAccesosUsuario(usuario);
+    setAccesos([]);
+    setSucursalAutorizar('');
+    setCargandoAccesos(true);
+    try {
+      const resultado = await invoke<AutorizacionSucursal[]>('listar_usuarios_sucursales_autorizadas', {
+        usuarioId: usuario.id,
+      });
+      setAccesos(resultado);
+    } catch (error) {
+      console.error('Error al consultar accesos:', error);
+      showFeedback(`Error al consultar accesos: ${error}`, 'error');
+    } finally {
+      setCargandoAccesos(false);
+    }
+  };
+
+  const handleOtorgar = async () => {
+    if (!accesosUsuario || !sucursalAutorizar) return;
+    setOtorgando(true);
+    try {
+      await invoke('otorgar_acceso_sucursal', {
+        usuarioId: accesosUsuario.id,
+        sucursalId: sucursalAutorizar,
+      });
+      showFeedback('Acceso otorgado correctamente.', 'success');
+      setSucursalAutorizar('');
+      await handleAbrirAccesos(accesosUsuario);
+    } catch (error) {
+      console.error('Error al otorgar acceso:', error);
+      showFeedback(`Error al otorgar acceso: ${error}`, 'error');
+    } finally {
+      setOtorgando(false);
+    }
+  };
+
+  const handleRevocar = async (acceso: AutorizacionSucursal) => {
+    if (!accesosUsuario) return;
+    const confirmed = await confirmAction({
+      title: 'Revocar acceso a sucursal',
+      message: `¿Revocar el acceso de "${accesosUsuario.nombre}" a "${acceso.sucursalNombre}"? Podrá volver a autorizarse en cualquier momento.`,
+      confirmText: 'Revocar',
+      confirmColor: 'error',
+    });
+    if (!confirmed) return;
+    setRevocandoId(acceso.sucursalId);
+    try {
+      await invoke('revocar_acceso_sucursal', {
+        usuarioId: accesosUsuario.id,
+        sucursalId: acceso.sucursalId,
+      });
+      showFeedback('Acceso revocado.', 'success');
+      await handleAbrirAccesos(accesosUsuario);
+    } catch (error) {
+      console.error('Error al revocar acceso:', error);
+      showFeedback(`Error al revocar acceso: ${error}`, 'error');
+    } finally {
+      setRevocandoId('');
+    }
+  };
+
   const filteredUsuarios = usuarios.filter((usuario) => {
     const query = search.trim().toLowerCase();
     if (!query) return true;
@@ -315,15 +395,18 @@ export function UsuariosView() {
         <Typography variant="h5" sx={{ fontWeight: 700, color: 'text.primary' }}>
           Gestion de usuarios
         </Typography>
-        <Button
-          variant="contained"
-          startIcon={<AddIcon />}
-          onClick={() => handleOpen()}
-          disableElevation
-          sx={{ borderRadius: '8px', px: 3 }}
-        >
-          Nuevo usuario
-        </Button>
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+          <ModuleHelpButton moduleId="usuarios" />
+          <Button
+            variant="contained"
+            startIcon={<AddIcon />}
+            onClick={() => handleOpen()}
+            disableElevation
+            sx={{ borderRadius: '8px', px: 3 }}
+          >
+            Nuevo usuario
+          </Button>
+        </Box>
       </Box>
 
       <Paper elevation={0} sx={{ p: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider', mb: 2 }}>
@@ -364,27 +447,49 @@ export function UsuariosView() {
           { label: 'Acciones', align: 'center' },
         ]}
         minWidth={760}
+        resetScrollKey={`${search}-${usuariosPager.page}-${usuariosPager.pageSize}-${usuariosPager.totalRows}`}
+        showRowNumber
+        rowNumberPage={usuariosPager.page}
+        rowNumberPageSize={usuariosPager.pageSize}
       >
         <TableBody>
-              {usuariosPager.paginatedRows.map((usuario) => (
+              {usuariosPager.paginatedRows.map((usuario, index) => (
                 <TableRow key={usuario.id} hover sx={{ '&:last-child td, &:last-child th': { border: 0 } }}>
+                  <RowNumberCell index={index} />
                   <TableCell>{usuario.nombre}</TableCell>
                   <TableCell>
                     <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 1 }}>
                       {usuario.email}
-                      <Chip
-                        label={usuario.emailVerificado ? 'Verificado' : 'Pendiente'}
-                        size="small"
-                        color={usuario.emailVerificado ? 'success' : 'warning'}
-                        variant="outlined"
-                        sx={{ height: 22, '& .MuiChip-label': { px: 0.75 } }}
-                      />
+                      <Tooltip title={usuario.emailVerificado ? 'Correo verificado' : 'Correo pendiente de verificación'} arrow>
+                        <Box
+                          sx={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            width: 26,
+                            height: 26,
+                            borderRadius: '50%',
+                            color: usuario.emailVerificado ? 'success.main' : 'warning.main',
+                            bgcolor: usuario.emailVerificado ? 'success.50' : 'warning.50',
+                            border: '1px solid',
+                            borderColor: usuario.emailVerificado ? 'success.light' : 'warning.light',
+                            cursor: 'help',
+                          }}
+                        >
+                          {usuario.emailVerificado ? (
+                            <CheckCircleOutlinedIcon sx={{ fontSize: 16 }} />
+                          ) : (
+                            <WarningAmberOutlinedIcon sx={{ fontSize: 16 }} />
+                          )}
+                        </Box>
+                      </Tooltip>
                     </Box>
                   </TableCell>
                   <TableCell>
                     <Chip
                       label={usuario.role}
                       color={usuario.role === 'SUPERADMIN' ? 'error' : usuario.role === 'ADMIN' ? 'warning' : 'primary'}
+                      variant="outlined"
                       size="small"
                       sx={{ borderRadius: '6px', fontWeight: 500 }}
                     />
@@ -444,13 +549,28 @@ export function UsuariosView() {
                         </IconButton>
                       </span>
                     </Tooltip>
+                    {esSuperadmin && (
+                      <Tooltip title="Sucursales autorizadas">
+                        <span>
+                          <IconButton
+                            color="secondary"
+                            onClick={() => void handleAbrirAccesos(usuario)}
+                            size="small"
+                            disabled={Boolean(deletingId) || Boolean(togglingId) || Boolean(revocandoId)}
+                            sx={{ ml: 1 }}
+                          >
+                            <ApartmentIcon fontSize="small" />
+                          </IconButton>
+                        </span>
+                      </Tooltip>
+                    )}
                   </TableCell>
                 </TableRow>
               ))}
               {filteredUsuarios.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={6} align="center" sx={{ py: 4, color: 'text.secondary' }}>
-                    No hay usuarios registrados.
+                  <TableCell colSpan={7} align="center">
+                    <EmptyState icon={<PersonOutlined />} title="No hay usuarios registrados." />
                   </TableCell>
                 </TableRow>
               )}
@@ -481,29 +601,66 @@ export function UsuariosView() {
             <TextField label="Nombres" value={nombres} onChange={(event) => setNombres(event.target.value)} fullWidth required />
             <TextField label="Apellido paterno" value={apellidoPaterno} onChange={(event) => setApellidoPaterno(event.target.value)} fullWidth required />
             <TextField label="Apellido materno" value={apellidoMaterno} onChange={(event) => setApellidoMaterno(event.target.value)} fullWidth />
-            <TextField label="Email" type="email" value={email} onChange={(event) => setEmail(event.target.value)} fullWidth required />
-            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-              <Chip
-                label={emailVerificado ? 'Verificado' : 'Pendiente'}
-                size="small"
-                color={emailVerificado ? 'success' : 'warning'}
-                variant="outlined"
-              />
-              {!emailVerificado && (
-                <AsyncButton
-                  size="small"
-                  variant="outlined"
-                  onClick={handleEnviarCodigo}
-                  loading={enviandoCodigo}
-                  loadingText="Enviando..."
-                  disabled={!email.trim()}
-                >
-                  Verificar email
-                </AsyncButton>
-              )}
-            </Box>
+            <TextField
+              label="Email"
+              type="email"
+              value={email}
+              onChange={(event) => setEmail(event.target.value)}
+              fullWidth
+              required
+              disabled={openVerificarEmail}
+              slotProps={{
+                input: {
+                  endAdornment: (
+                    <InputAdornment position="end">
+                      <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
+                        <Tooltip
+                          title={emailVerificado ? 'Correo verificado' : 'Correo pendiente de verificación'}
+                          arrow
+                        >
+                          <Box
+                            sx={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              width: 30,
+                              height: 30,
+                              borderRadius: '50%',
+                              color: emailVerificado ? 'success.main' : 'warning.main',
+                              bgcolor: emailVerificado ? 'success.50' : 'warning.50',
+                              border: '1px solid',
+                              borderColor: emailVerificado ? 'success.light' : 'warning.light',
+                              cursor: 'help',
+                            }}
+                          >
+                            {emailVerificado ? (
+                              <CheckCircleOutlinedIcon sx={{ fontSize: 18 }} />
+                            ) : (
+                              <WarningAmberOutlinedIcon sx={{ fontSize: 18 }} />
+                            )}
+                          </Box>
+                        </Tooltip>
+                        {!emailVerificado && (
+                          <AsyncButton
+                            size="small"
+                            variant="text"
+                            onClick={handleEnviarCodigo}
+                            loading={enviandoCodigo}
+                            loadingText="Enviando..."
+                            disabled={!email.trim()}
+                            sx={{ minWidth: 0, px: 0.75 }}
+                          >
+                            Verificar
+                          </AsyncButton>
+                        )}
+                      </Box>
+                    </InputAdornment>
+                  ),
+                },
+              }}
+            />
             {!editMode && (
-              <TextField label="Contrasena" type="password" value={password} onChange={(event) => setPassword(event.target.value)} fullWidth required />
+              <PasswordField label="Contrasena" value={password} onChange={(event) => setPassword(event.target.value)} fullWidth required />
             )}
             <TextField select label="Rol" value={role} onChange={(event) => setRole(event.target.value as Role)} fullWidth required disabled={isAdmin}>
               {!isAdmin && <MenuItem value="SUPERADMIN">Super Administrador</MenuItem>}
@@ -551,16 +708,33 @@ export function UsuariosView() {
         </DialogActions>
       </Dialog>
 
-      <Dialog open={openVerificarEmail} onClose={() => setOpenVerificarEmail(false)} maxWidth="xs" fullWidth>
+      <Dialog
+        open={openVerificarEmail}
+        onClose={() => {
+          if (verificandoEmail) return;
+          setOpenVerificarEmail(false);
+          setCodigoVerificacion('');
+        }}
+        maxWidth="xs"
+        fullWidth
+      >
         <DialogTitle sx={{ fontWeight: 600 }}>Verificar correo</DialogTitle>
         <DialogContent sx={{ display: 'flex', flexDirection: 'column', gap: 2, pt: 2 }}>
           <Typography variant="body2" color="text.secondary" sx={{ textAlign: 'center' }}>
             Se envió un código de 6 dígitos a <strong>{email}</strong>. Ingrésalo aquí:
           </Typography>
-          <OtpInput value={codigoVerificacion} onChange={setCodigoVerificacion} autoFocus />
+          <OtpInput value={codigoVerificacion} onChange={setCodigoVerificacion} autoFocus disabled={verificandoEmail} />
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => setOpenVerificarEmail(false)}>Cancelar</Button>
+          <Button
+            onClick={() => {
+              setOpenVerificarEmail(false);
+              setCodigoVerificacion('');
+            }}
+            disabled={verificandoEmail}
+          >
+            Cancelar
+          </Button>
           <AsyncButton
             variant="contained"
             onClick={handleVerificarCodigo}
@@ -585,6 +759,97 @@ export function UsuariosView() {
           if (deleteTarget) return handleDelete(deleteTarget.id);
         }}
       />
+
+      <Dialog open={Boolean(accesosUsuario)} onClose={() => setAccesosUsuario(null)} maxWidth="sm" fullWidth>
+        <DialogTitle sx={{ fontWeight: 600, pb: 1 }}>
+          Sucursales autorizadas — {accesosUsuario?.nombre ?? ''}
+        </DialogTitle>
+        <Divider />
+        <DialogContent sx={{ display: 'flex', flexDirection: 'column', gap: 2, pt: 2 }}>
+          {cargandoAccesos ? (
+            <Box sx={{ display: 'flex', justifyContent: 'center', py: 3 }}>
+              <CircularProgress size={28} />
+            </Box>
+          ) : accesos.length === 0 ? (
+            <Typography color="text.secondary">
+              Este usuario no tiene sucursales adicionales autorizadas. Solo puede iniciar sesión en su sucursal asignada.
+            </Typography>
+          ) : (
+            <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
+              {accesos.map((acceso) => (
+                <Box
+                  key={acceso.sucursalId}
+                  sx={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 1,
+                    p: 1.5,
+                    borderRadius: 2,
+                    border: '1px solid',
+                    borderColor: 'divider',
+                  }}
+                >
+                  <Box sx={{ minWidth: 0 }}>
+                    <Typography variant="body2" sx={{ fontWeight: 700 }} noWrap>
+                      {acceso.sucursalNombre}
+                    </Typography>
+                    <Typography variant="caption" color="text.secondary">
+                      Autorizado por {acceso.autorizadoPorNombre || acceso.autorizadoPor} · {acceso.creadoEn}
+                    </Typography>
+                  </Box>
+                  <Tooltip title="Revocar acceso">
+                    <span>
+                      <IconButton
+                        color="error"
+                        size="small"
+                        onClick={() => void handleRevocar(acceso)}
+                        disabled={Boolean(revocandoId) || otorgando}
+                      >
+                        {revocandoId === acceso.sucursalId ? <CircularProgress size={18} /> : <DeleteIcon fontSize="small" />}
+                      </IconButton>
+                    </span>
+                  </Tooltip>
+                </Box>
+              ))}
+            </Box>
+          )}
+          <Divider />
+          <Box sx={{ display: 'flex', gap: 1, alignItems: 'flex-end' }}>
+            <TextField
+              select
+              label="Sucursal adicional"
+              value={sucursalAutorizar}
+              onChange={(event) => setSucursalAutorizar(event.target.value)}
+              fullWidth
+            >
+              {sucursales
+                .filter((sucursal) => sucursal.id !== accesosUsuario?.sucursalId)
+                .filter((sucursal) => !accesos.some((acceso) => acceso.sucursalId === sucursal.id))
+                .map((sucursal) => (
+                  <MenuItem key={sucursal.id} value={sucursal.id}>
+                    {sucursal.nombre}
+                  </MenuItem>
+                ))}
+            </TextField>
+            <AsyncButton
+              variant="contained"
+              disableElevation
+              onClick={handleOtorgar}
+              disabled={!sucursalAutorizar || otorgando}
+              loading={otorgando}
+              loadingText="Otorgando..."
+            >
+              Autorizar
+            </AsyncButton>
+          </Box>
+        </DialogContent>
+        <DialogActions sx={{ p: 3, pt: 1 }}>
+          <Button onClick={() => setAccesosUsuario(null)} disabled={otorgando} sx={{ borderRadius: '8px' }}>
+            Cerrar
+          </Button>
+        </DialogActions>
+      </Dialog>
     </Box>
   );
 }

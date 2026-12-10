@@ -1,7 +1,9 @@
 use crate::errors::{map_write_error, AppError};
 use crate::ids::generate_uuid_like;
+use crate::money::{canonical_money, cents_to_money, try_money_to_cents, round_money, sum_money_cents};
+use crate::{iva_rate_from_porcentaje, normalize_iva_porcentaje, DEFAULT_IVA_PORCENTAJE};
 use crate::validation::{
-    cents_to_money, money_to_cents, normalize_upper_trim, round_money, sum_money_cents,
+    normalize_upper_trim,
     validate_codigo_postal_sat, validate_regimen_fiscal_sat, validate_rfc_sat,
 };
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
@@ -55,6 +57,7 @@ pub struct CfdiTaxTransfer {
     pub impuesto: String,
     pub tipo_factor: String,
     pub tasa_o_cuota: String,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub importe: f64,
 }
 
@@ -68,7 +71,9 @@ pub struct CfdiConcept {
     pub clave_unidad: String,
     pub unidad: String,
     pub descripcion: String,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub valor_unitario: f64,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub importe: f64,
     pub objeto_imp: String,
     pub impuestos: Vec<CfdiTaxTransfer>,
@@ -334,6 +339,19 @@ pub fn build_invoice_payload(
     validate_regimen_fiscal_sat(receiver.regimen_fiscal.trim())?;
     validate_codigo_postal_sat(receiver.domicilio_fiscal_receptor.trim())?;
 
+    let iva_porcentaje: f64 = tx
+        .query_row(
+            "SELECT COALESCE(iva_porcentaje, ?2) FROM configuracion_general WHERE sucursal_id = ?1",
+            params![branch_id, DEFAULT_IVA_PORCENTAJE],
+            |row| row.get(0),
+        )
+        .optional()?
+        .map(normalize_iva_porcentaje)
+        .unwrap_or(DEFAULT_IVA_PORCENTAJE);
+    let iva_rate = iva_rate_from_porcentaje(iva_porcentaje);
+    let iva_factor = 1.0 + iva_rate;
+    let tasa_o_cuota = format!("{iva_rate:.6}");
+
     let concepts = {
         let mut stmt = tx.prepare(
             "
@@ -350,7 +368,7 @@ pub fn build_invoice_payload(
         let rows = stmt.query_map([sale_id], |row| {
             let quantity: f64 = row.get(6)?;
             let net_unit_price: f64 = row.get(7)?;
-            let unit_value = round_money(net_unit_price / 1.16);
+            let unit_value = round_money(net_unit_price / iva_factor);
             let amount = round_money(quantity * unit_value);
             let line_total = round_money(quantity * net_unit_price);
             Ok(CfdiConcept {
@@ -368,7 +386,7 @@ pub fn build_invoice_payload(
                     base: amount,
                     impuesto: "002".to_string(),
                     tipo_factor: "Tasa".to_string(),
-                    tasa_o_cuota: "0.160000".to_string(),
+                    tasa_o_cuota: tasa_o_cuota.clone(),
                     importe: round_money(line_total - amount),
                 }],
             })
@@ -395,8 +413,14 @@ pub fn build_invoice_payload(
             .flat_map(|concept| concept.impuestos.iter())
             .map(|tax| tax.importe),
     );
-    let calculated_total_cents = money_to_cents(subtotal) + money_to_cents(transferred_taxes);
-    let paid_total_cents = money_to_cents(paid_total);
+    let calculated_total_cents = try_money_to_cents(subtotal)?
+        .checked_add(try_money_to_cents(transferred_taxes)?)
+        .ok_or_else(|| {
+            AppError::Validation(
+                "El total fiscal de la factura excede el rango monetario permitido.".to_string(),
+            )
+        })?;
+    let (total, paid_total_cents) = canonical_money(paid_total)?;
     if calculated_total_cents != paid_total_cents {
         return Err(AppError::Conflict(format!(
             "La venta tiene una inconsistencia fiscal: los conceptos suman ${:.2}, pero caja registró ${:.2}.",
@@ -404,7 +428,6 @@ pub fn build_invoice_payload(
             cents_to_money(paid_total_cents)
         )));
     }
-    let total = cents_to_money(paid_total_cents);
     let payload = InvoicePayload {
         version: "4.0".to_string(),
         serie: "POS".to_string(),
@@ -439,7 +462,7 @@ pub fn build_invoice_payload(
             format!("FAC-{sale_id}"),
             sale_id,
             payload.receptor.rfc,
-            payload.total,
+            total,
             sale_date,
             generate_uuid_like()
         ],

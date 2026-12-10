@@ -2,6 +2,7 @@ use rusqlite::{params, Transaction};
 
 use crate::errors::AppError;
 use crate::ids::generate_uuid_like;
+use crate::money::round_money;
 
 pub(crate) struct InventoryMovement<'a> {
     pub product_id: &'a str,
@@ -20,6 +21,10 @@ pub(crate) fn insert_inventory_movement(
     movement: InventoryMovement<'_>,
 ) -> Result<(), AppError> {
     validate_inventory_movement(&movement)?;
+    let unit_cost = match movement.unit_cost {
+        Some(value) => Some(round_money(value)),
+        None => None,
+    };
     tx.execute(
         "
         INSERT INTO movimientos_inventario (
@@ -36,7 +41,7 @@ pub(crate) fn insert_inventory_movement(
             movement.reference_type,
             movement.reference_id,
             movement.quantity,
-            movement.unit_cost,
+            unit_cost,
             movement.user_id,
             movement.occurred_at
         ],

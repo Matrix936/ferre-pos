@@ -8,6 +8,7 @@ import {
   Checkbox,
   Chip,
   Dialog,
+  Paper,
   DialogActions,
   DialogContent,
   DialogTitle,
@@ -16,8 +17,10 @@ import {
   InputAdornment,
   MenuItem,
   Stack,
+  Table,
   TableBody,
   TableCell,
+  TableHead,
   TableRow,
   TextField,
   Typography,
@@ -26,11 +29,14 @@ import {
   Add as AddIcon,
   Delete as DeleteIcon,
   Save as SaveIcon,
+  LocalOfferOutlined,
+  Search as SearchIcon,
 } from '@mui/icons-material';
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { AsyncButton } from '../../shared/components/AsyncButton';
-import { BusinessTable } from '../../shared/components/BusinessTable';
+import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
+import { EmptyState } from '../../shared/components/EmptyState';
 import { ConfirmActionDialog } from '../../shared/components/ConfirmActionDialog';
 import { TablePager } from '../../shared/components/TablePager';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
@@ -38,10 +44,34 @@ import { useDirty } from '../../shared/hooks/useDirty';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
+import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
+import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
+import { formatMoney } from '../../utils/money';
 
 
 type TipoDescuento = 'PORCENTAJE' | 'MONTO_FIJO';
 type TipoAlcance = '' | 'PRODUCTO' | 'CATEGORIA' | 'MARCA';
+
+interface PromocionWarning {
+  productoId: string;
+  sucursalId: string;
+  descripcion: string;
+  sucursal: string;
+  precioOriginal: number;
+  precioFinal: number;
+  costo: number;
+  precioMinimo: number;
+  motivo: string;
+}
+
+interface PromocionGuardarResult {
+  warnings: PromocionWarning[];
+}
+
+interface PromocionPerdidaTargetInput {
+  productoId: string;
+  sucursalId: string;
+}
 
 interface Promocion {
   id: string;
@@ -76,6 +106,7 @@ interface ProductoPromocionPrecio {
   precioVentaMin: number;
   precioVentaMax: number;
   sucursalesConPrecio: number;
+  precioMinimoVenta: number;
 }
 
 const toLocalInput = (value: string) => {
@@ -87,15 +118,24 @@ const toLocalInput = (value: string) => {
 };
 
 const fromLocalInput = (value: string) => (value ? new Date(value).toISOString() : '');
+const warningKey = (warning: Pick<PromocionWarning, 'productoId' | 'sucursalId'>) =>
+  `${warning.productoId}|${warning.sucursalId}`;
 
 export function PromocionesView() {
   const { user } = useAuth();
   const { sucursales } = useCatalogos();
   const [promociones, setPromociones] = useState<Promocion[]>([]);
+  const [searchText, setSearchText] = useState('');
+  const [filterFechaInicio, setFilterFechaInicio] = useState('');
+  const [filterFechaFin, setFilterFechaFin] = useState('');
   const [productos, setProductos] = useState<ProductoPromocionPrecio[]>([]);
   const [open, setOpen] = useState(false);
-  const [error, setError] = useState('');
+  const [, setError] = useState('');
   const [saving, setSaving] = useState(false);
+  const [openWarningDialog, setOpenWarningDialog] = useState(false);
+  const [warnings, setWarnings] = useState<PromocionWarning[]>([]);
+  const [warningSelections, setWarningSelections] = useState<Record<string, boolean>>({});
+  const [forceSaving, setForceSaving] = useState(false);
   const [currentId, setCurrentId] = useState('');
   const [nombre, setNombre] = useState('');
   const [tipoDescuento, setTipoDescuento] = useState<TipoDescuento>('PORCENTAJE');
@@ -111,6 +151,8 @@ export function PromocionesView() {
   const [marcaInput, setMarcaInput] = useState('');
   const [tipoAlcance, setTipoAlcance] = useState<TipoAlcance>('');
   const [valorError, setValorError] = useState('');
+  const [bajoCostoInfo, setBajoCostoInfo] = useState('');
+  const [permiteBajoCostoGeneral, setPermiteBajoCostoGeneral] = useState(false);
   const [alcanceError, setAlcanceError] = useState('');
   const [fechaError, setFechaError] = useState('');
   const [sucursalesError, setSucursalesError] = useState('');
@@ -127,6 +169,10 @@ export function PromocionesView() {
     ? sucursales
     : sucursales.filter((sucursal) => sucursal.id === user?.sucursalId);
   const allSelected = sucursalesDisponibles.length > 0 && sucursalIds.length === sucursalesDisponibles.length;
+  const allWarningsSelected =
+    warnings.length > 0 && warnings.every((warning) => warningSelections[warningKey(warning)]);
+  const someWarningsSelected =
+    warnings.some((warning) => warningSelections[warningKey(warning)]) && !allWarningsSelected;
 
   const categorias = useMemo(
     () => {
@@ -179,6 +225,32 @@ export function PromocionesView() {
     return ids;
   };
 
+  useEffect(() => {
+    let active = true;
+    const ids = getScopedSucursalIds();
+    if (ids.length === 0) {
+      setPermiteBajoCostoGeneral(false);
+      return () => {
+        active = false;
+      };
+    }
+    Promise.all(
+      ids.map((sucursalId) =>
+        invoke<{ permitirVentaBajoCostoGeneral?: boolean }>('get_configuracion_general', { sucursalId }),
+      ),
+    )
+      .then((configs) => {
+        if (active) setPermiteBajoCostoGeneral(configs.some((c) => Boolean(c?.permitirVentaBajoCostoGeneral)));
+      })
+      .catch(() => {
+        if (active) setPermiteBajoCostoGeneral(false);
+      });
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sucursalIds, user?.sucursalId, isSuperAdmin]);
+
   const fetchProductosPromociones = async (ids: string[] = sucursalIds, options?: { active?: () => boolean }) => {
     const requestId = ++dataRequestRef.current;
     const data = await invoke<ProductoPromocionPrecio[]>('get_productos_para_promociones', {
@@ -206,12 +278,15 @@ export function PromocionesView() {
   useEffect(() => {
     let active = true;
     fetchData({ active: () => active }).catch((err) => {
-      if (active) setError(String(err));
+      if (active) {
+        setError(String(err));
+        showFeedback(String(err), 'error');
+      }
     });
     return () => {
       active = false;
     };
-  }, [user?.role, user?.sucursalId]);
+  }, [showFeedback, user?.role, user?.sucursalId]);
 
   const resetForm = () => {
     const defaultInicio = new Date();
@@ -232,10 +307,14 @@ export function PromocionesView() {
     setMarcaInput('');
     setTipoAlcance('');
     setValorError('');
+    setBajoCostoInfo('');
     setAlcanceError('');
     setFechaError('');
     setSucursalesError('');
     setSucursalIds(isSuperAdmin ? [] : user?.sucursalId ? [user.sucursalId] : []);
+    setWarnings([]);
+    setWarningSelections({});
+    setOpenWarningDialog(false);
     setError('');
   };
 
@@ -256,6 +335,7 @@ export function PromocionesView() {
       setMarcaInput(productos.find((p) => p.marcaId === promo.marca)?.marca ?? promo.marca ?? '');
       setTipoAlcance(promo.productoId ? 'PRODUCTO' : promo.categoriaId ? 'CATEGORIA' : promo.marca ? 'MARCA' : '');
       setValorError('');
+      setBajoCostoInfo('');
       setAlcanceError('');
       setFechaError('');
       setSucursalesError('');
@@ -274,11 +354,17 @@ export function PromocionesView() {
         tipoAlcance: promo.productoId ? 'PRODUCTO' : promo.categoriaId ? 'CATEGORIA' : promo.marca ? 'MARCA' : '',
         sucursalIds: isSuperAdmin ? promo.sucursalIds : user?.sucursalId ? [user.sucursalId] : [],
       });
-      fetchProductosPromociones(isSuperAdmin ? promo.sucursalIds : user?.sucursalId ? [user.sucursalId] : []).catch((err) => setError(String(err)));
+      fetchProductosPromociones(isSuperAdmin ? promo.sucursalIds : user?.sucursalId ? [user.sucursalId] : []).catch((err) => {
+        setError(String(err));
+        showFeedback(String(err), 'error');
+      });
     } else {
       resetForm();
       setInitialSnapshot(null);
-      fetchProductosPromociones(isSuperAdmin ? [] : user?.sucursalId ? [user.sucursalId] : []).catch((err) => setError(String(err)));
+      fetchProductosPromociones(isSuperAdmin ? [] : user?.sucursalId ? [user.sucursalId] : []).catch((err) => {
+        setError(String(err));
+        showFeedback(String(err), 'error');
+      });
     }
     setOpen(true);
   };
@@ -288,14 +374,20 @@ export function PromocionesView() {
     const next = allSelected ? [] : sucursalesDisponibles.map((sucursal) => sucursal.id);
     setSucursalesError('');
     setSucursalIds(next);
-    fetchProductosPromociones(next).catch((err) => setError(String(err)));
+    fetchProductosPromociones(next).catch((err) => {
+      setError(String(err));
+      showFeedback(String(err), 'error');
+    });
   };
 
   const toggleSucursal = (id: string) => {
     if (!isSuperAdmin) return;
     setSucursalIds((prev) => {
       const next = prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id];
-      fetchProductosPromociones(next).catch((err) => setError(String(err)));
+      fetchProductosPromociones(next).catch((err) => {
+        setError(String(err));
+        showFeedback(String(err), 'error');
+      });
       return next;
     });
   };
@@ -325,13 +417,23 @@ export function PromocionesView() {
     if (tipoDescuento === 'MONTO_FIJO' && productoSeleccionado && numericValue > productoSeleccionado.precioVenta) {
       return 'El descuento no puede superar el precio de venta del producto.';
     }
-    if (tipoAlcance === 'PRODUCTO' && productoSeleccionado) {
+if (tipoAlcance === 'PRODUCTO' && productoSeleccionado) {
       const descuento = tipoDescuento === 'PORCENTAJE'
         ? productoSeleccionado.precioVenta * (numericValue / 100)
         : numericValue;
       const precioFinal = productoSeleccionado.precioVenta - descuento;
       const costo = productoSeleccionado.precioCosto || 0;
-      if (costo > 0 && precioFinal < costo) {
+      const precioMinimo = productoSeleccionado.precioMinimoVenta || 0;
+      setBajoCostoInfo('');
+      const piso = Math.max(costo, precioMinimo);
+      if (piso > 0 && precioFinal < piso) {
+        if (precioMinimo > 0 && precioMinimo >= costo) {
+          return 'Este descuento dejaría el producto por debajo del precio mínimo de venta configurado.';
+        }
+        if (permiteBajoCostoGeneral) {
+          setBajoCostoInfo('Este descuento deja el precio de venta por debajo del costo. El interruptor "venta bajo costo" está activo, por lo que puedes continuar, pero el backend confirmará cada sucursal.');
+          return '';
+        }
         return '¡Cuidado! Este descuento supera tu margen de ganancia y venderás este producto perdiendo dinero.';
       }
     }
@@ -385,6 +487,53 @@ export function PromocionesView() {
     setSaving(true);
     setError('');
     try {
+      const result = await invoke<PromocionGuardarResult>('guardar_promocion', {
+        promocion: {
+          id: currentId,
+          nombre,
+          tipoDescuento,
+          valor: Number(valor || 0),
+          fechaInicio: fromLocalInput(fechaInicio),
+          fechaFin: fromLocalInput(fechaFin),
+          activo,
+          productoId: productoId || null,
+          categoriaId: categoriaId || null,
+          marca: marcaId || null,
+          sucursalIds: finalSucursalIds,
+          perdidaPermitidaTargets: [],
+        },
+        force: false,
+      });
+      if (result.warnings.length > 0) {
+        setWarnings(result.warnings);
+        setWarningSelections(
+          Object.fromEntries(result.warnings.map((warning) => [warningKey(warning), false])),
+        );
+        setOpenWarningDialog(true);
+        setSaving(false);
+        return;
+      }
+      setOpen(false);
+      await fetchData();
+      showFeedback('Promoción guardada correctamente.');
+    } catch (err) {
+      setError(String(err));
+      showFeedback(String(err), 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleForceSave = async () => {
+    const finalSucursalIds = isSuperAdmin ? sucursalIds : user?.sucursalId ? [user.sucursalId] : [];
+    const perdidaPermitidaTargets: PromocionPerdidaTargetInput[] = warnings
+      .filter((warning) => warningSelections[warningKey(warning)])
+      .map((warning) => ({
+        productoId: warning.productoId,
+        sucursalId: warning.sucursalId,
+      }));
+    setForceSaving(true);
+    try {
       await invoke('guardar_promocion', {
         promocion: {
           id: currentId,
@@ -398,17 +547,33 @@ export function PromocionesView() {
           categoriaId: categoriaId || null,
           marca: marcaId || null,
           sucursalIds: finalSucursalIds,
+          perdidaPermitidaTargets,
         },
+        force: true,
       });
+      setOpenWarningDialog(false);
+      setWarnings([]);
+      setWarningSelections({});
       setOpen(false);
       await fetchData();
-      showFeedback('Promoción guardada correctamente.');
+      showFeedback('Promoción guardada con pérdida autorizada.');
     } catch (err) {
-      setError(String(err));
       showFeedback(String(err), 'error');
     } finally {
-      setSaving(false);
+      setForceSaving(false);
     }
+  };
+
+  const toggleWarningSelection = (warning: PromocionWarning) => {
+    const key = warningKey(warning);
+    setWarningSelections((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  const toggleAllWarnings = () => {
+    const nextValue = !allWarningsSelected;
+    setWarningSelections(
+      Object.fromEntries(warnings.map((warning) => [warningKey(warning), nextValue])),
+    );
   };
 
   const handleDelete = async (id: string) => {
@@ -429,7 +594,7 @@ export function PromocionesView() {
   const getSucursalNombre = (id: string) => sucursales.find((sucursal) => sucursal.id === id)?.nombre || id;
   const getProductoNombre = (id?: string | null) => productos.find((producto) => producto.id === id)?.descripcion || id || '-';
   const formatRange = (min: number, max: number) => (
-    Math.abs(min - max) < 0.005 ? `$${min.toFixed(2)}` : `$${min.toFixed(2)} - $${max.toFixed(2)}`
+    Math.abs(min - max) < 0.005 ? formatMoney(min) : `${formatMoney(min)} - ${formatMoney(max)}`
   );
 
   const getAlcanceLabel = (promo: Promocion) => {
@@ -455,7 +620,25 @@ export function PromocionesView() {
     return { label: 'Vigente', color: 'success' as const };
   };
 
-  const promocionesPager = useLocalPagination(promociones);
+  const promocionesFiltradas = useMemo(() => {
+    const q = searchText.trim().toLowerCase();
+    const fi = filterFechaInicio ? new Date(`${filterFechaInicio}T00:00:00`).getTime() : null;
+    const ff = filterFechaFin ? new Date(`${filterFechaFin}T23:59:59`).getTime() : null;
+    return promociones.filter((promo) => {
+      if (q && !promo.nombre.toLowerCase().includes(q) && !getAlcanceLabel(promo).toLowerCase().includes(q)) return false;
+      if (fi) {
+        const fin = new Date(promo.fechaFin).getTime();
+        if (fin < fi) return false;
+      }
+      if (ff) {
+        const inicio = new Date(promo.fechaInicio).getTime();
+        if (inicio > ff) return false;
+      }
+      return true;
+    });
+  }, [promociones, searchText, filterFechaInicio, filterFechaFin]);
+
+  const promocionesPager = useLocalPagination(promocionesFiltradas);
   const isEditingPromotion = promociones.some((promo) => promo.id === currentId);
   const hasChanges = useDirty({ nombre, tipoDescuento, valor, fechaInicio, fechaFin, activo, productoId, categoriaId, marcaId, tipoAlcance, sucursalIds }, initialSnapshot);
   const saveDisabled = saving || !nombre || !valor || !fechaInicio || !fechaFin || !tipoAlcance || (isSuperAdmin && sucursalIds.length === 0) || (isEditingPromotion && !hasChanges);
@@ -479,14 +662,58 @@ export function PromocionesView() {
             Administra descuentos por producto, categoría o marca con alcance por sucursal.
           </Typography>
         </Box>
-        <Button variant="contained" startIcon={<AddIcon />} onClick={() => handleOpen()} disableElevation sx={{ borderRadius: '10px' }}>
-          Nueva promoción
-        </Button>
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+          <ModuleHelpButton moduleId="promociones" />
+          <Button variant="contained" startIcon={<AddIcon />} onClick={() => handleOpen()} disableElevation sx={{ borderRadius: '10px' }}>
+            Nueva promoción
+          </Button>
+        </Box>
       </Box>
 
-      {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
+      <Paper elevation={0} sx={{ p: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider', mb: 2 }}>
+        <Box sx={{ display: 'flex', gap: 2, flexWrap: 'wrap' }}>
+          <TextField
+            label="Buscar promoción"
+            value={searchText}
+            onChange={(e) => { setSearchText(e.target.value); promocionesPager.resetPage(); }}
+            placeholder="Nombre o alcance..."
+            slotProps={{ input: { startAdornment: <InputAdornment position="start"><SearchIcon /></InputAdornment> } }}
+            sx={{ flex: '3 1 320px', minWidth: { xs: '100%', sm: 260 } }}
+          />
+          <TextField
+            label="Vigencia desde"
+            type="date"
+            value={filterFechaInicio}
+            onChange={(e) => { setFilterFechaInicio(e.target.value); promocionesPager.resetPage(); }}
+            slotProps={{ inputLabel: { shrink: true } }}
+            sx={{ flex: '0 1 160px', minWidth: { xs: '100%', sm: 140 } }}
+          />
+          <TextField
+            label="Vigencia hasta"
+            type="date"
+            value={filterFechaFin}
+            onChange={(e) => { setFilterFechaFin(e.target.value); promocionesPager.resetPage(); }}
+            slotProps={{ inputLabel: { shrink: true } }}
+            sx={{ flex: '0 1 160px', minWidth: { xs: '100%', sm: 140 } }}
+          />
+          {(searchText || filterFechaInicio || filterFechaFin) && (
+            <Button
+              variant="text"
+              color="error"
+              size="small"
+              onClick={() => { setSearchText(''); setFilterFechaInicio(''); setFilterFechaFin(''); promocionesPager.resetPage(); }}
+              sx={{ alignSelf: 'center', whiteSpace: 'nowrap' }}
+            >
+              Limpiar filtros
+            </Button>
+          )}
+        </Box>
+      </Paper>
 
       <BusinessTable
+        showRowNumber
+        rowNumberPage={promocionesPager.page}
+        rowNumberPageSize={promocionesPager.pageSize}
         headers={[
           { label: 'Promoción' },
           { label: 'Alcance' },
@@ -498,10 +725,11 @@ export function PromocionesView() {
         ]}
       >
         <TableBody>
-              {promocionesPager.paginatedRows.map((promo) => {
+              {promocionesPager.paginatedRows.map((promo, index) => {
                 const estado = getEstadoPromo(promo);
                 return (
                 <TableRow key={promo.id} hover>
+                  <RowNumberCell index={index} />
                   <TableCell sx={{ minWidth: 220 }}>
                     <Typography variant="body2" sx={{ fontWeight: 800 }}>{promo.nombre}</Typography>
                   </TableCell>
@@ -515,7 +743,7 @@ export function PromocionesView() {
                   </TableCell>
                   <TableCell>
                     <Chip
-                      label={promo.tipoDescuento === 'PORCENTAJE' ? `${promo.valor}% OFF` : `$${promo.valor.toFixed(2)} OFF`}
+                      label={promo.tipoDescuento === 'PORCENTAJE' ? `${promo.valor}% OFF` : `${formatMoney(promo.valor)} OFF`}
                       color="primary"
                       variant="outlined"
                       size="small"
@@ -555,10 +783,10 @@ export function PromocionesView() {
                 </TableRow>
                 );
               })}
-              {promociones.length === 0 && (
+              {promocionesFiltradas.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={7} align="center" sx={{ py: 4, color: 'text.secondary' }}>
-                    No hay promociones configuradas.
+                  <TableCell colSpan={8} align="center">
+                    <EmptyState icon={<LocalOfferOutlined />} title={promociones.length === 0 ? 'No hay promociones configuradas.' : 'No se encontraron promociones con los filtros aplicados.'} />
                   </TableCell>
                 </TableRow>
               )}
@@ -581,7 +809,7 @@ export function PromocionesView() {
 
       <Dialog open={open} onClose={saving ? undefined : () => setOpen(false)} maxWidth="md" fullWidth>
         <DialogTitle sx={{ pb: 1 }}>
-          {currentId ? 'Promoción' : 'Nueva promoción'}
+          {isEditingPromotion ? 'Editar promoción' : 'Nueva promoción'}
           <Typography variant="body2" color="text.secondary">
             Define descuento, alcance, vigencia y sucursales.
           </Typography>
@@ -598,6 +826,7 @@ export function PromocionesView() {
                 <TextField select label="Tipo" value={tipoDescuento} onChange={(e) => {
                   setTipoDescuento(e.target.value as TipoDescuento);
                   setValorError('');
+                  setBajoCostoInfo('');
                 }}>
                   <MenuItem value="PORCENTAJE">Porcentaje</MenuItem>
                   <MenuItem value="MONTO_FIJO">Monto fijo</MenuItem>
@@ -609,10 +838,11 @@ export function PromocionesView() {
                   onChange={(e) => {
                     setValor(e.target.value);
                     setValorError('');
+                    setBajoCostoInfo('');
                   }}
                   required
                   error={Boolean(valorError)}
-                  helperText={valorError || (tipoDescuento === 'PORCENTAJE' ? 'Entre 1 y 100.' : 'Monto neto a descontar.')}
+                  helperText={valorError || bajoCostoInfo || (tipoDescuento === 'PORCENTAJE' ? 'Entre 1 y 100.' : 'Monto neto a descontar.')}
                   slotProps={{
                     htmlInput: { min: tipoDescuento === 'PORCENTAJE' ? 1 : 0.01, max: tipoDescuento === 'PORCENTAJE' ? 100 : undefined, step: '0.01' },
                     input: {
@@ -667,7 +897,33 @@ export function PromocionesView() {
                     isOptionEqualToValue={(option, value) => option.id === value.id}
                     filterOptions={(options) => options}
                     noOptionsText="Escribe al menos 2 letras para buscar productos"
-                    renderInput={(params) => (
+                    renderOption={(props, option) => {
+                      const { key, ...boxProps } = props;
+                      return (
+                        <Box component="li" key={key} {...boxProps} sx={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+                        <AvatarProductoTruper
+                          codigo={option.codigoProveedor || option.id}
+                          descripcion={option.descripcion}
+                          sx={{ width: 40, height: 40 }}
+                          hoverZoom
+                        />
+                        <Box sx={{ display: 'flex', justifyContent: 'space-between', width: '100%', gap: 2, alignItems: 'center' }}>
+                          <Box sx={{ minWidth: 0 }}>
+                            <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                              {option.descripcion}
+                            </Typography>
+                            <Typography variant="caption" color="text.secondary" noWrap>
+                              {[option.marca, option.codigoProveedor || option.claveProducto || option.id].filter(Boolean).join(' · ')}
+                            </Typography>
+                          </Box>
+                          <Typography variant="body2" sx={{ fontWeight: 700, whiteSpace: 'nowrap' }}>
+                            {formatMoney(option.precioVenta)}
+                          </Typography>
+                        </Box>
+                      </Box>
+                    );
+                  }}
+                  renderInput={(params) => (
                       <TextField
                         {...params}
                         label="Producto"
@@ -675,7 +931,7 @@ export function PromocionesView() {
                         helperText={
                           alcanceError
                           || (productoSeleccionado
-                            ? `Venta: ${formatRange(productoSeleccionado.precioVentaMin, productoSeleccionado.precioVentaMax)} · Costo: ${formatRange(productoSeleccionado.precioCostoMin, productoSeleccionado.precioCostoMax)}`
+                            ? `Venta: ${formatRange(productoSeleccionado.precioVentaMin, productoSeleccionado.precioVentaMax)} · Costo: ${formatRange(productoSeleccionado.precioCostoMin, productoSeleccionado.precioCostoMax)} · Mínimo: ${productoSeleccionado.precioMinimoVenta > 0 ? formatMoney(productoSeleccionado.precioMinimoVenta) : 'No aplica'}`
                             : '')
                         }
                       />
@@ -770,9 +1026,9 @@ export function PromocionesView() {
               Sucursales
             </Typography>
             {sucursalesError && (
-              <Alert severity="error" sx={{ mb: 1 }}>
+              <Typography variant="caption" color="error.main" sx={{ display: 'block', mb: 1 }}>
                 {sucursalesError}
-              </Alert>
+              </Typography>
             )}
             {isSuperAdmin && (
               <FormControlLabel
@@ -815,6 +1071,82 @@ export function PromocionesView() {
           </AsyncButton>
         </DialogActions>
       </Dialog>
+      <Dialog
+        open={openWarningDialog}
+        onClose={() => {
+          setOpenWarningDialog(false);
+          setWarningSelections({});
+        }}
+        maxWidth="md"
+        fullWidth
+      >
+        <DialogTitle sx={{ fontWeight: 700, color: 'warning.main' }}>
+          ⚠ Productos que quedarán por debajo del costo o mínimo
+        </DialogTitle>
+        <DialogContent>
+          <Alert severity="warning" sx={{ mb: 2 }}>
+            {warnings.length} producto{warnings.length !== 1 ? 's' : ''} quedar{warnings.length !== 1 ? 'án' : 'á'} por debajo del costo o precio mínimo configurado. Activa solo los productos en los que sí quieres permitir pérdida.
+          </Alert>
+          <Table size="small">
+            <TableHead>
+              <TableRow>
+                <TableCell padding="checkbox" align="center">
+                  <Checkbox
+                    checked={allWarningsSelected}
+                    indeterminate={someWarningsSelected}
+                    onChange={toggleAllWarnings}
+                  />
+                </TableCell>
+                <TableCell sx={{ fontWeight: 600 }}>Producto</TableCell>
+                <TableCell sx={{ fontWeight: 600 }}>Sucursal</TableCell>
+                <TableCell sx={{ fontWeight: 600 }} align="right">Precio actual</TableCell>
+                <TableCell sx={{ fontWeight: 600 }} align="right">Precio final</TableCell>
+                <TableCell sx={{ fontWeight: 600 }} align="right">Costo</TableCell>
+                <TableCell sx={{ fontWeight: 600 }}>Motivo</TableCell>
+              </TableRow>
+            </TableHead>
+            <TableBody>
+              {warnings.map((w, i) => (
+                <TableRow key={i}>
+                  <TableCell padding="checkbox" align="center">
+                    <Checkbox
+                      checked={Boolean(warningSelections[warningKey(w)])}
+                      onChange={() => toggleWarningSelection(w)}
+                    />
+                  </TableCell>
+                  <TableCell>{w.descripcion}</TableCell>
+                  <TableCell>{w.sucursal}</TableCell>
+                  <TableCell align="right">{formatMoney(w.precioOriginal)}</TableCell>
+                  <TableCell align="right" sx={{ color: 'error.main', fontWeight: 600 }}>{formatMoney(w.precioFinal)}</TableCell>
+                  <TableCell align="right">{formatMoney(w.costo)}</TableCell>
+                  <TableCell>{w.motivo}</TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </DialogContent>
+        <DialogActions>
+          <Button
+            onClick={() => {
+              setOpenWarningDialog(false);
+              setWarningSelections({});
+            }}
+            color="inherit"
+          >
+            Cancelar
+          </Button>
+          <AsyncButton
+            variant="contained"
+            color="warning"
+            onClick={handleForceSave}
+            loading={forceSaving}
+            loadingText="Guardando..."
+          >
+            Guardar selección
+          </AsyncButton>
+        </DialogActions>
+      </Dialog>
+
       <ConfirmActionDialog
         open={Boolean(deleteTarget)}
         title="Eliminar promoción"

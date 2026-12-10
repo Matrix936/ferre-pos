@@ -15,12 +15,22 @@ import {
   TextField,
   Typography,
 } from '@mui/material';
-import { ShoppingCart as ReabastecerIcon } from '@mui/icons-material';
+import {
+  PointOfSale as PointOfSaleIcon,
+  ReceiptLong as ReceiptLongIcon,
+  ShoppingCart as ReabastecerIcon,
+  TimelineOutlined,
+  WarningAmberOutlined,
+} from '@mui/icons-material';
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { SimpleBarChart, SimpleDonutChart } from '../../shared/components/LazySimpleCharts';
-import { BusinessTable } from '../../shared/components/BusinessTable';
+import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
+import { EmptyState } from '../../shared/components/EmptyState';
 import { TablePager } from '../../shared/components/TablePager';
+import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
+import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
+import { formatMoney } from '../../utils/money';
 
 interface DashboardStats {
   totalVendido: number;
@@ -32,6 +42,7 @@ interface DashboardStats {
 
 interface ProductoBajoStock {
   productoId: string;
+  codigoProveedor: string;
   descripcion: string;
   marca: string;
   sucursalId: string;
@@ -48,6 +59,7 @@ interface ProductosBajoStockPage {
 
 interface ProductoMasVendido {
   productoId: string;
+  codigoProveedor: string;
   descripcion: string;
   marca: string;
   unidadesVendidas: number;
@@ -69,13 +81,63 @@ interface IndicadorFinancieroResumen {
   ventasTarjeta: number;
   ventasTransferencia: number;
   ventasCredito: number;
+  ventasApartado: number;
   compras: number;
   cuentasPorCobrar: number;
+  cuentasPorPagar: number;
   flujoNetoEstimado: number;
 }
 
-const money = (value: number) => `$${Number(value || 0).toFixed(2)}`;
+interface CajaSesion {
+  id: string;
+  usuarioId: string;
+  sucursalId: string;
+  fechaApertura: string;
+  montoInicial: number;
+  fechaCierre: string | null;
+  montoFinalReal: number | null;
+  montoEsperado: number;
+  estado: 'ABIERTA' | 'CERRADA';
+}
+
+interface CajaActualResumen {
+  sesion: CajaSesion;
+  ventasEfectivo: number;
+  ingresos: number;
+  egresos: number;
+  montoEsperadoActual: number;
+}
+
+interface HistorialVenta {
+  id: string;
+  fecha: string;
+  total: number;
+  metodoPago: string;
+  estado: string;
+  sucursalId: string;
+  sucursalNombre: string;
+  usuarioId: string;
+  usuarioNombre: string;
+  clienteId?: string;
+  clienteNombre?: string;
+  efectivoRecibido?: number | null;
+  cambioEntregado?: number | null;
+}
+
+interface HistorialVentasPage {
+  rows: HistorialVenta[];
+  total: number;
+}
+
+const money = (value: number) => formatMoney(value);
 const numberText = (value: number) => Number(value || 0).toLocaleString('es-MX');
+const dateTimeText = (value?: string | null) =>
+  value
+    ? new Date(value).toLocaleString('es-MX', {
+        dateStyle: 'short',
+        timeStyle: 'short',
+      })
+    : '-';
 
 export function DashboardView() {
   const { user } = useAuth();
@@ -100,9 +162,14 @@ export function DashboardView() {
   const [bajoStockPage, setBajoStockPage] = useState(0);
   const [bajoStockPageSize, setBajoStockPageSizeState] = useState(10);
   const [bajoStockTotalRows, setBajoStockTotalRows] = useState(0);
+  const [cajaActual, setCajaActual] = useState<CajaActualResumen | null>(null);
+  const [actividadReciente, setActividadReciente] = useState<HistorialVenta[]>([]);
+  const [loadingOperativo, setLoadingOperativo] = useState(false);
+  const [errorOperativo, setErrorOperativo] = useState('');
 
   const isSuperAdmin = user?.role === 'SUPERADMIN';
-  const canViewDashboard = user?.role === 'SUPERADMIN' || user?.role === 'ADMIN';
+  const canViewAnalyticalDashboard = user?.role === 'SUPERADMIN' || user?.role === 'ADMIN';
+  const isOperationalUser = user?.role === 'USUARIO';
 
   const filtro = useMemo(
     () => ({
@@ -118,7 +185,7 @@ export function DashboardView() {
   }, [selectedSucursalId, fechaInicio, fechaFin]);
 
   useEffect(() => {
-    if (!canViewDashboard) return;
+    if (!canViewAnalyticalDashboard) return;
     let active = true;
     setLoading(true);
     setError('');
@@ -154,7 +221,45 @@ export function DashboardView() {
     return () => {
       active = false;
     };
-  }, [canViewDashboard, filtro, bajoStockPage, bajoStockPageSize]);
+  }, [canViewAnalyticalDashboard, filtro, bajoStockPage, bajoStockPageSize]);
+
+  useEffect(() => {
+    if (!isOperationalUser || !user?.id || !user?.sucursalId) return;
+    let active = true;
+    setLoadingOperativo(true);
+    setErrorOperativo('');
+
+    Promise.all([
+      invoke<CajaActualResumen | null>('get_caja_actual', {
+        usuarioId: user.id,
+        sucursalId: user.sucursalId,
+      }),
+      invoke<HistorialVentasPage>('get_historial_ventas_page', {
+        filtro: {
+          usuarioId: user.id,
+          sucursalId: user.sucursalId,
+        },
+        page: 0,
+        pageSize: 5,
+      }),
+    ])
+      .then(([cajaData, ventasData]) => {
+        if (!active) return;
+        setCajaActual(cajaData);
+        setActividadReciente(ventasData.rows);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setErrorOperativo(String(err));
+      })
+      .finally(() => {
+        if (active) setLoadingOperativo(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [isOperationalUser, user?.id, user?.sucursalId]);
 
   const bajoStockTotalPages = Math.max(1, Math.ceil(bajoStockTotalRows / bajoStockPageSize));
   const bajoStockFromRow = bajoStockTotalRows === 0 ? 0 : bajoStockPage * bajoStockPageSize + 1;
@@ -164,14 +269,139 @@ export function DashboardView() {
     setBajoStockPage(0);
   };
 
-  if (!canViewDashboard) {
+  if (isOperationalUser) {
     return (
       <Box sx={{ width: '100%', mt: 2 }}>
-        <Typography variant="h5" sx={{ fontWeight: 700, mb: 1 }}>
-          Panel principal
-        </Typography>
+        <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 2, mb: 3 }}>
+          <Box>
+            <Typography variant="h5" sx={{ fontWeight: 700 }}>
+              Panel principal
+            </Typography>
+            <Typography variant="body2" color="text.secondary">
+              Resumen operativo de tu caja y tu actividad reciente de mostrador.
+            </Typography>
+          </Box>
+          <ModuleHelpButton moduleId="dashboard" />
+        </Box>
+
+        {errorOperativo && <Alert severity="error" sx={{ mb: 2 }}>{errorOperativo}</Alert>}
+
+        {loadingOperativo && (
+          <Paper elevation={1} sx={{ p: 1.5, borderRadius: 2, mb: 2, display: 'flex', alignItems: 'center', gap: 1.5 }}>
+            <CircularProgress size={18} />
+            <Typography variant="body2" color="text.secondary">Cargando estado operativo...</Typography>
+          </Paper>
+        )}
+
+        <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', xl: '1.05fr 0.95fr' } }}>
+          <Paper elevation={1} sx={{ borderRadius: 2, overflow: 'hidden' }}>
+            <Box sx={{ p: 2, display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 2, flexWrap: 'wrap' }}>
+              <Box>
+                <Typography variant="subtitle1" sx={{ fontWeight: 800 }}>
+                  Caja actual
+                </Typography>
+                <Typography variant="body2" color="text.secondary">
+                  Estado de tu sesión de caja en esta sucursal.
+                </Typography>
+              </Box>
+              <Button size="small" variant="contained" startIcon={<PointOfSaleIcon />} onClick={() => navigate('/caja')}>
+                Ir a caja
+              </Button>
+            </Box>
+
+            {cajaActual ? (
+              <Box sx={{ px: 2, pb: 2 }}>
+                <Box sx={{ display: 'grid', gap: 1.5, gridTemplateColumns: { xs: '1fr', sm: 'repeat(2, 1fr)' }, mb: 2 }}>
+                  <OperationalMetric label="Estado" value={cajaActual.sesion.estado} highlight={cajaActual.sesion.estado === 'ABIERTA' ? 'success' : 'warning'} />
+                  <OperationalMetric label="Apertura" value={dateTimeText(cajaActual.sesion.fechaApertura)} />
+                  <OperationalMetric label="Monto inicial" value={money(cajaActual.sesion.montoInicial)} />
+                  <OperationalMetric label="Monto esperado" value={money(cajaActual.montoEsperadoActual)} />
+                  <OperationalMetric label="Ventas en efectivo" value={money(cajaActual.ventasEfectivo)} />
+                  <OperationalMetric label="Ingresos / egresos" value={`${money(cajaActual.ingresos)} / ${money(cajaActual.egresos)}`} />
+                </Box>
+              </Box>
+            ) : (
+              <Box sx={{ px: 2, pb: 2 }}>
+                <Alert severity="info" sx={{ borderRadius: 2 }}>
+                  No tienes una caja abierta en este momento.
+                </Alert>
+              </Box>
+            )}
+          </Paper>
+
+          <Paper elevation={1} sx={{ borderRadius: 2, overflow: 'hidden' }}>
+            <Box sx={{ p: 2, display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 2, flexWrap: 'wrap' }}>
+              <Box>
+                <Typography variant="subtitle1" sx={{ fontWeight: 800 }}>
+                  Actividad reciente
+                </Typography>
+                <Typography variant="body2" color="text.secondary">
+                  Tus últimas ventas registradas en el sistema.
+                </Typography>
+              </Box>
+              <Button size="small" variant="outlined" startIcon={<ReceiptLongIcon />} onClick={() => navigate('/ventas/historial')}>
+                Ver historial
+              </Button>
+            </Box>
+
+            <BusinessTable
+              headers={[
+                { label: 'Folio', align: 'center' },
+                { label: 'Fecha', align: 'center' },
+                { label: 'Pago', align: 'center' },
+                { label: 'Total', align: 'center' },
+                { label: 'Estado', align: 'center' },
+              ]}
+              showRowNumber
+              sx={{ borderTop: '1px solid', borderColor: 'divider' }}
+            >
+              <TableBody>
+                {actividadReciente.map((venta, index) => (
+                  <TableRow key={venta.id} hover>
+                    <RowNumberCell index={index} />
+                    <TableCell align="center" sx={{ fontWeight: 700 }}>
+                      {venta.id.slice(0, 8).toUpperCase()}
+                    </TableCell>
+                    <TableCell align="center">{dateTimeText(venta.fecha)}</TableCell>
+                    <TableCell align="center">{venta.metodoPago}</TableCell>
+                    <TableCell align="center">{money(venta.total)}</TableCell>
+                    <TableCell align="center">
+                      <Chip
+                        size="small"
+                        label={venta.estado}
+                        color={venta.estado === 'COMPLETADA' ? 'success' : venta.estado === 'CANCELADA' ? 'error' : 'default'}
+                        variant="outlined"
+                        sx={{ borderRadius: '8px', fontWeight: 700 }}
+                      />
+                    </TableCell>
+                  </TableRow>
+                ))}
+                {!actividadReciente.length && (
+                  <TableRow>
+                    <TableCell colSpan={6} align="center">
+                      <EmptyState icon={<TimelineOutlined />} title="Aún no tienes ventas registradas recientemente." />
+                    </TableCell>
+                  </TableRow>
+                )}
+              </TableBody>
+            </BusinessTable>
+          </Paper>
+        </Box>
+      </Box>
+    );
+  }
+
+  if (!canViewAnalyticalDashboard) {
+    return (
+      <Box sx={{ width: '100%', mt: 2 }}>
+        <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 2, mb: 1 }}>
+          <Typography variant="h5" sx={{ fontWeight: 700 }}>
+            Panel principal
+          </Typography>
+          <ModuleHelpButton moduleId="dashboard" />
+        </Box>
         <Typography color="text.secondary">
-          Bienvenido. Este panel analítico está disponible para administradores.
+          Bienvenido. Este panel está disponible según el rol activo del sistema.
         </Typography>
       </Box>
     );
@@ -179,17 +409,21 @@ export function DashboardView() {
 
   return (
     <Box sx={{ width: '100%', mt: 2 }}>
-      <Typography variant="h5" sx={{ fontWeight: 700, mb: 3 }}>
-        Dashboard Analítico
-      </Typography>
+      <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 2, mb: 3 }}>
+        <Typography variant="h5" sx={{ fontWeight: 700 }}>
+          Dashboard Analítico
+        </Typography>
+        <ModuleHelpButton moduleId="dashboard" />
+      </Box>
 
       {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
 
-      <Paper elevation={0} sx={{ p: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider', mb: 2 }}>
+      <Paper elevation={1} sx={{ p: 2, borderRadius: 2, mb: 2 }}>
         <Box sx={{ display: 'flex', gap: 2, flexWrap: 'wrap' }}>
           {isSuperAdmin ? (
             <TextField
               select
+              size="small"
               label="Sucursal"
               value={selectedSucursalId}
               onChange={(event) => setSelectedSucursalId(event.target.value)}
@@ -204,6 +438,7 @@ export function DashboardView() {
             </TextField>
           ) : (
             <TextField
+              size="small"
               label="Sucursal"
               value={sucursales.find((sucursal) => sucursal.id === user?.sucursalId)?.nombre ?? 'Mi sucursal'}
               sx={{ minWidth: 220 }}
@@ -211,6 +446,7 @@ export function DashboardView() {
             />
           )}
           <TextField
+            size="small"
             label="Fecha inicio"
             type="date"
             value={fechaInicio}
@@ -218,6 +454,7 @@ export function DashboardView() {
             slotProps={{ inputLabel: { shrink: true } }}
           />
           <TextField
+            size="small"
             label="Fecha fin"
             type="date"
             value={fechaFin}
@@ -228,7 +465,7 @@ export function DashboardView() {
       </Paper>
 
       {loading && (
-        <Paper elevation={0} sx={{ p: 1.5, borderRadius: 2, border: '1px solid', borderColor: 'divider', mb: 2, display: 'flex', alignItems: 'center', gap: 1.5 }}>
+        <Paper elevation={1} sx={{ p: 1.5, borderRadius: 2, mb: 2, display: 'flex', alignItems: 'center', gap: 1.5 }}>
           <CircularProgress size={18} />
           <Typography variant="body2" color="text.secondary">Actualizando métricas...</Typography>
         </Paper>
@@ -241,6 +478,7 @@ export function DashboardView() {
         <ExecutiveCard label="Inventario valuado" value={money(inventario?.valorInventario ?? 0)} helper={`${numberText(inventario?.stockTotal ?? 0)} piezas`} onClick={() => navigate('/indicadores/inventario')} />
         <ExecutiveCard label="Ticket promedio" value={money(stats.ticketPromedio)} helper="Venta promedio por ticket" onClick={() => navigate('/indicadores/ventas')} />
         <ExecutiveCard label="Cuentas por cobrar" value={money(financiero?.cuentasPorCobrar ?? 0)} helper="Crédito pendiente" onClick={() => navigate('/clientes')} />
+        <ExecutiveCard label="Cuentas por pagar" value={money(financiero?.cuentasPorPagar ?? 0)} helper="Compromisos con proveedores" onClick={() => navigate('/cuentas')} />
         <ExecutiveCard label="Stock bajo" value={numberText(inventario?.stockBajo ?? bajoStock.length)} helper={`${numberText(inventario?.sinStock ?? 0)} sin stock`} onClick={() => navigate('/indicadores/inventario')} />
         <ExecutiveCard label="Sobreinventario" value={numberText(inventario?.sobreStock ?? 0)} helper="Capital detenido" onClick={() => navigate('/indicadores/inventario')} />
       </Box>
@@ -263,32 +501,43 @@ export function DashboardView() {
             { label: 'Tarjeta', value: financiero?.ventasTarjeta ?? 0, color: '#1976D2' },
             { label: 'Transferencia', value: financiero?.ventasTransferencia ?? 0, color: '#00897B' },
             { label: 'Crédito', value: financiero?.ventasCredito ?? 0, color: '#ED6C02' },
+            { label: 'Apartado', value: financiero?.ventasApartado ?? 0, color: '#7B1FA2' },
           ]}
           formatValue={money}
         />
       </Box>
 
-      <Paper elevation={0} sx={{ p: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider', mb: 2 }}>
+      <Paper elevation={1} sx={{ p: 2, borderRadius: 2, mb: 2 }}>
         <Typography variant="subtitle1" sx={{ fontWeight: 800, mb: 1 }}>
           Alertas gerenciales
         </Typography>
         <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1 }}>
           <Chip
+            size="small"
             label={`${numberText(inventario?.stockBajo ?? bajoStock.length)} productos en bajo stock`}
             color={(inventario?.stockBajo ?? bajoStock.length) > 0 ? 'warning' : 'success'}
             variant="outlined"
           />
           <Chip
+            size="small"
             label={`${numberText(inventario?.sinStock ?? 0)} productos sin stock`}
             color={(inventario?.sinStock ?? 0) > 0 ? 'error' : 'success'}
             variant="outlined"
           />
           <Chip
+            size="small"
             label={`${money(financiero?.cuentasPorCobrar ?? 0)} por cobrar`}
             color={(financiero?.cuentasPorCobrar ?? 0) > 0 ? 'warning' : 'success'}
             variant="outlined"
           />
           <Chip
+            size="small"
+            label={`${money(financiero?.cuentasPorPagar ?? 0)} por pagar`}
+            color={(financiero?.cuentasPorPagar ?? 0) > 0 ? 'warning' : 'success'}
+            variant="outlined"
+          />
+          <Chip
+            size="small"
             label={`Margen ${stats.margenPorcentaje.toFixed(2)}%`}
             color={stats.margenPorcentaje < 15 && stats.totalVendido > 0 ? 'warning' : 'success'}
             variant="outlined"
@@ -301,9 +550,11 @@ export function DashboardView() {
           <Box sx={{ p: 2, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 2, flexWrap: 'wrap' }}>
             <Box>
               <Typography variant="subtitle1" sx={{ fontWeight: 800 }}>Productos bajo stock</Typography>
-              <Typography variant="body2" color="text.secondary">Alertas activas por inventario mínimo</Typography>
+              <Typography variant="body2" color="text.secondary">
+                Detecta faltantes y envíalos al flujo de reabasto para convertirlos en compra al recibir mercancía.
+              </Typography>
             </Box>
-            <Button size="small" variant="contained" startIcon={<ReabastecerIcon />} onClick={() => navigate('/compras')}>
+            <Button size="small" variant="contained" startIcon={<ReabastecerIcon />} onClick={() => navigate('/reabasto')}>
               Reabastecer
             </Button>
           </Box>
@@ -315,12 +566,27 @@ export function DashboardView() {
               { label: 'Stock', align: 'right' },
               { label: 'Mín.', align: 'right' },
             ]}
+            showRowNumber
+            rowNumberPage={bajoStockPage}
+            rowNumberPageSize={bajoStockPageSize}
             sx={{ borderTop: '1px solid', borderColor: 'divider' }}
           >
             <TableBody>
-              {bajoStock.map((item) => (
+              {bajoStock.map((item, index) => (
                 <TableRow key={`${item.productoId}-${item.sucursalId}`} hover>
-                  <TableCell>{item.descripcion}</TableCell>
+                  <RowNumberCell index={index} />
+                  <TableCell>
+                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.25, minWidth: 0 }}>
+                      <AvatarProductoTruper
+                        codigo={item.codigoProveedor || item.productoId}
+                        descripcion={item.descripcion}
+                        sx={{ width: 34, height: 34, flexShrink: 0 }}
+                      />
+                      <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                        {item.descripcion}
+                      </Typography>
+                    </Box>
+                  </TableCell>
                   <TableCell>{item.marca || '-'}</TableCell>
                   <TableCell>{item.sucursalNombre}</TableCell>
                   <TableCell align="right">{item.stock} {item.unidad}</TableCell>
@@ -329,8 +595,8 @@ export function DashboardView() {
               ))}
               {bajoStock.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={5} align="center" sx={{ py: 3, color: 'text.secondary' }}>
-                    Sin alertas de bajo stock.
+                  <TableCell colSpan={6} align="center">
+                    <EmptyState icon={<WarningAmberOutlined />} title="Sin alertas de bajo stock." />
                   </TableCell>
                 </TableRow>
               )}
@@ -352,7 +618,7 @@ export function DashboardView() {
           />
         </Box>
 
-        <Paper elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider', overflow: 'hidden' }}>
+        <Paper elevation={1} sx={{ borderRadius: 2, overflow: 'hidden' }}>
           <Box sx={{ p: 2, borderBottom: '1px solid', borderColor: 'divider' }}>
             <Typography variant="subtitle1" sx={{ fontWeight: 800 }}>Top 5 más vendidos</Typography>
             <Typography variant="body2" color="text.secondary">Movimiento principal del periodo actual</Typography>
@@ -367,10 +633,19 @@ export function DashboardView() {
                   borderColor: 'divider',
                 }}
               >
-                <Typography variant="body2" sx={{ fontWeight: 600 }}>{item.descripcion}</Typography>
-                <Typography variant="caption" color="text.secondary">
-                  {item.marca || 'Sin marca'} · {item.unidadesVendidas} unidades
-                </Typography>
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.25 }}>
+                  <AvatarProductoTruper
+                    codigo={item.codigoProveedor || item.productoId}
+                    descripcion={item.descripcion}
+                    sx={{ width: 34, height: 34, flexShrink: 0 }}
+                  />
+                  <Box sx={{ minWidth: 0 }}>
+                    <Typography variant="body2" sx={{ fontWeight: 600 }}>{item.descripcion}</Typography>
+                    <Typography variant="caption" color="text.secondary">
+                      {item.marca || 'Sin marca'} · {item.unidadesVendidas} unidades
+                    </Typography>
+                  </Box>
+                </Box>
               </Box>
             ))}
             {topVendidos.length === 0 && (
@@ -382,6 +657,35 @@ export function DashboardView() {
           </Box>
         </Paper>
       </Box>
+    </Box>
+  );
+}
+
+function OperationalMetric({
+  label,
+  value,
+  highlight,
+}: {
+  label: string;
+  value: string;
+  highlight?: 'success' | 'warning';
+}) {
+  return (
+    <Box
+      sx={{
+        p: 1.5,
+        borderRadius: 2,
+        border: '1px solid',
+        borderColor: highlight === 'success' ? 'success.light' : highlight === 'warning' ? 'warning.light' : 'divider',
+        bgcolor: highlight === 'success' ? 'success.50' : highlight === 'warning' ? 'warning.50' : 'background.default',
+      }}
+    >
+      <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 0.5 }}>
+        {label}
+      </Typography>
+      <Typography variant="body1" sx={{ fontWeight: 800 }}>
+        {value}
+      </Typography>
     </Box>
   );
 }
@@ -400,15 +704,14 @@ function ExecutiveCard({
   return (
     <Paper
       onClick={onClick}
+      elevation={1}
       sx={{
-        border: '1px solid',
-        borderColor: 'divider',
         borderRadius: 2,
         cursor: 'pointer',
-        transition: 'transform 160ms ease, border-color 160ms ease, background-color 160ms ease',
+        transition: 'box-shadow 160ms ease, background-color 160ms ease',
         '&:hover': {
-          transform: 'translateY(-1px)',
-          borderColor: 'primary.main',
+          elevation: 3,
+          boxShadow: (t) => t.shadows[3],
           bgcolor: 'action.hover',
         },
       }}

@@ -102,32 +102,31 @@ pub(crate) fn update_sync_runtime_status(
     conn: &Connection,
     error: Option<&str>,
 ) -> Result<(), AppError> {
-    let now = current_sqlite_timestamp(conn)?;
     if let Some(error) = error {
         let error = error.chars().take(700).collect::<String>();
         conn.execute(
             "
             INSERT INTO sync_runtime_status (id, ultimo_intento_at, ultimo_error_at, ultimo_error)
-            VALUES (1, ?1, ?1, ?2)
+            VALUES (1, datetime('now', 'localtime'), datetime('now', 'localtime'), ?1)
             ON CONFLICT(id) DO UPDATE SET
               ultimo_intento_at = excluded.ultimo_intento_at,
               ultimo_error_at = excluded.ultimo_error_at,
               ultimo_error = excluded.ultimo_error
             ",
-            params![now, error],
+            params![error],
         )?;
     } else {
         conn.execute(
             "
             INSERT INTO sync_runtime_status (id, ultimo_intento_at, ultimo_exito_at, ultimo_error_at, ultimo_error)
-            VALUES (1, ?1, ?1, NULL, NULL)
+            VALUES (1, datetime('now', 'localtime'), datetime('now', 'localtime'), NULL, NULL)
             ON CONFLICT(id) DO UPDATE SET
               ultimo_intento_at = excluded.ultimo_intento_at,
               ultimo_exito_at = excluded.ultimo_exito_at,
               ultimo_error_at = NULL,
               ultimo_error = NULL
             ",
-            params![now],
+            [],
         )?;
     }
     Ok(())

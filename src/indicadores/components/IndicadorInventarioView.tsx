@@ -1,17 +1,21 @@
 import { useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Alert, Box, Button, TableBody, TableCell, TableRow } from '@mui/material';
+import { Alert, Box, Button, TableBody, TableCell, TableRow, Typography } from '@mui/material';
 import DownloadIcon from '@mui/icons-material/Download';
+import WarningAmberOutlined from '@mui/icons-material/WarningAmberOutlined';
 import { useAuth } from '../../auth/context/AuthContext';
 import { IndicadorFiltro, IndicadorFiltros, IndicadorLoadingBanner, IndicadorPage, MetricCard, MetricGrid, emptyIndicadorFiltro, money, numberText, toBackendFiltro } from './IndicadoresCommon';
 import { SimpleDonutChart } from '../../shared/components/LazySimpleCharts';
-import { BusinessTable } from '../../shared/components/BusinessTable';
+import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
+import { EmptyState } from '../../shared/components/EmptyState';
 import { TablePager } from '../../shared/components/TablePager';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { downloadCsv } from '../../shared/utils/csv';
+import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
 
 interface ProductoBajoStock {
   productoId: string;
+  codigoProveedor: string;
   descripcion: string;
   marca: string;
   sucursalNombre: string;
@@ -64,7 +68,7 @@ export function IndicadorInventarioView() {
   }, [backendFiltro]);
 
   return (
-    <IndicadorPage title="Indicador de inventario" subtitle="Valor del inventario, riesgo de agotados y mercancía con exceso.">
+    <IndicadorPage title="Indicador de inventario" subtitle="Valor del inventario, riesgo de agotados y mercancía con exceso." helpModuleId="indicador_inventario">
       <IndicadorFiltros filtro={filtro} onChange={setFiltro} showDates={false} showCatalogFilters />
       <IndicadorLoadingBanner visible={loading} />
       {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
@@ -93,6 +97,12 @@ export function IndicadorInventarioView() {
           formatValue={numberText}
         />
       </Box>
+      <Box sx={{ mb: 1.5 }}>
+        <Typography variant="h6" sx={{ fontWeight: 700 }}>Productos con stock bajo</Typography>
+        <Typography variant="body2" color="text.secondary">
+          Solo aparecen los productos de la consulta con existencia igual o menor a su stock mínimo (alertas de reabastecimiento). Si necesitas el listado completo de la sede, usa Inventario por sucursal.
+        </Typography>
+      </Box>
       <Box sx={{ display: 'flex', justifyContent: 'flex-end', mb: 1.5 }}>
         <Button
           size="small"
@@ -111,6 +121,7 @@ export function IndicadorInventarioView() {
         </Button>
       </Box>
       <BusinessTable
+        showRowNumber rowNumberPage={pager.page} rowNumberPageSize={pager.pageSize}
         headers={[
           { label: 'Producto' },
           { label: 'Marca' },
@@ -120,15 +131,38 @@ export function IndicadorInventarioView() {
         ]}
       >
         <TableBody>
-              {pager.paginatedRows.map((item) => (
+              {pager.paginatedRows.map((item, index) => (
                 <TableRow key={`${item.productoId}-${item.sucursalNombre}`} hover>
-                  <TableCell>{item.descripcion}</TableCell>
+                  <RowNumberCell index={index} />
+                  <TableCell>
+                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.25, minWidth: 0 }}>
+                      <AvatarProductoTruper
+                        codigo={item.codigoProveedor || item.productoId}
+                        descripcion={item.descripcion}
+                        sx={{ width: 34, height: 34, flexShrink: 0 }}
+                      />
+                      <Box sx={{ minWidth: 0 }}>
+                        {item.descripcion}
+                      </Box>
+                    </Box>
+                  </TableCell>
                   <TableCell>{item.marca || '-'}</TableCell>
                   <TableCell>{item.sucursalNombre}</TableCell>
                   <TableCell>{item.stock}</TableCell>
                   <TableCell>{item.stockMinimo}</TableCell>
                 </TableRow>
               ))}
+              {data && pager.paginatedRows.length === 0 && (
+                <TableRow>
+                  <TableCell colSpan={6} align="center">
+                    <EmptyState
+                      icon={<WarningAmberOutlined />}
+                      title="No hay productos con stock bajo"
+                      message="Todos los productos de la consulta están por encima de su stock mínimo."
+                    />
+                  </TableCell>
+                </TableRow>
+              )}
         </TableBody>
       </BusinessTable>
       <TablePager {...pagerProps(pager, 'alertas')}       />

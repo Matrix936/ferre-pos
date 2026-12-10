@@ -18,6 +18,7 @@ import {
 } from "@mui/material";
 import { Business, CloudUpload, CorporateFare, PersonAdd, Save } from "@mui/icons-material";
 import { AsyncButton } from '../../shared/components/AsyncButton';
+import { PasswordField } from '../../shared/components/PasswordField';
 import { Role } from "../types";
 import { Usuario } from "../../usuarios/types";
 import { Sucursal } from "../../sucursales/types";
@@ -32,6 +33,14 @@ interface InitialSetupDialogProps {
 
 const steps = ["Empresa", "Sucursal", "Primer administrador"];
 
+function createClientUuid() {
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    return globalThis.crypto.randomUUID();
+  }
+
+  return `tmp-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+}
+
 function buildFullName(nombres: string, apellidoPaterno: string, apellidoMaterno: string) {
   return [nombres, apellidoPaterno, apellidoMaterno]
     .map((value) => value.trim())
@@ -44,7 +53,7 @@ export function InitialSetupDialog({ open, onClose, onComplete }: InitialSetupDi
   const [activeStep, setActiveStep] = useState(0);
   const [empresaNombre, setEmpresaNombre] = useState(systemName === "Ferre-POS" ? "" : systemName);
   const [empresaLogo, setEmpresaLogo] = useState<string | null>(logo);
-  const [sucursalId] = useState(() => crypto.randomUUID());
+  const [sucursalId] = useState(() => createClientUuid());
   const [sucursalNombre, setSucursalNombre] = useState("");
   const [direccion, setDireccion] = useState("");
   const [telefono, setTelefono] = useState("");
@@ -109,7 +118,7 @@ export function InitialSetupDialog({ open, onClose, onComplete }: InitialSetupDi
     setSaving(true);
 
     const usuario: Usuario = {
-      id: crypto.randomUUID(),
+      id: createClientUuid(),
       nombre: buildFullName(nombres, apellidoPaterno, apellidoMaterno),
       email: email.trim(),
       role,
@@ -123,6 +132,8 @@ export function InitialSetupDialog({ open, onClose, onComplete }: InitialSetupDi
         usuario,
         password,
       });
+      localStorage.setItem("defaultSucursalId", sucursalPreview.id);
+      localStorage.setItem("defaultSucursalName", sucursalPreview.nombre);
       setSystemName(empresaNombre.trim());
       setLogo(empresaLogo);
       onComplete(usuario.email);
@@ -349,9 +360,8 @@ export function InitialSetupDialog({ open, onClose, onComplete }: InitialSetupDi
               required
               fullWidth
             />
-            <TextField
+            <PasswordField
               label="Contraseña"
-              type="password"
               value={password}
               onChange={(event) => setPassword(event.target.value)}
               required

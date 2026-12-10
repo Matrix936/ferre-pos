@@ -10,6 +10,17 @@ import React, {
 import { invoke } from '@tauri-apps/api/core';
 import { User, AuthState } from '../types';
 
+const PERSISTED_UI_KEYS = [
+  'systemName',
+  'systemLogo',
+  'logoAnimationEnabled',
+  'themeMode',
+  'defaultSucursalId',
+  'defaultSucursalName',
+  'sidebar-collapsed-groups',
+  'ferre-pos:last-login-user',
+] as const;
+
 interface AuthContextType extends AuthState {
   login: (user: User) => void;
   updateUser: (user: User) => void;
@@ -65,11 +76,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const logout = useCallback(async () => {
     sessionRequestIdRef.current += 1;
-    try {
-      await invoke('cerrar_sesion_local');
-    } catch (error) {
-      console.error('Error al cerrar sesión local:', error);
-    }
+    await invoke('cerrar_sesion_local');
 
     try {
       const maybeSupabase = (globalThis as { supabase?: { auth?: { signOut?: () => Promise<unknown> } } }).supabase;
@@ -78,7 +85,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       console.error('Error al cerrar sesión de Supabase:', error);
     }
 
+    const preservedEntries = PERSISTED_UI_KEYS
+      .map((key) => [key, localStorage.getItem(key)] as const)
+      .filter(([, value]) => value !== null);
+
     localStorage.clear();
+    for (const [key, value] of preservedEntries) {
+      if (value !== null) {
+        localStorage.setItem(key, value);
+      }
+    }
     sessionStorage.clear();
     setState({ user: null, isAuthenticated: false, isLoading: false });
   }, []);

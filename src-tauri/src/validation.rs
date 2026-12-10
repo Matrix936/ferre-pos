@@ -44,6 +44,59 @@ pub(crate) fn normalize_plain_trim(value: &str) -> String {
     normalize_spaces(value)
 }
 
+pub(crate) fn normalize_business_datetime_input(
+    value: &str,
+    field_name: &str,
+) -> Result<String, AppError> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err(AppError::Validation(format!("La {} es obligatoria.", field_name)));
+    }
+    if value.chars().all(|ch| ch.is_ascii_digit()) {
+        return Err(AppError::Validation(format!(
+            "La {} debe enviarse en formato ISO 8601, no como número suelto.",
+            field_name
+        )));
+    }
+    if value.len() < 10
+        || value.as_bytes().get(4) != Some(&b'-')
+        || value.as_bytes().get(7) != Some(&b'-')
+    {
+        return Err(AppError::Validation(format!(
+            "La {} debe tener formato ISO 8601 válido.",
+            field_name
+        )));
+    }
+
+    let year = value
+        .get(0..4)
+        .and_then(|text| text.parse::<i32>().ok())
+        .ok_or_else(|| {
+            AppError::Validation(format!("La {} debe iniciar con un año válido.", field_name))
+        })?;
+    let month = value
+        .get(5..7)
+        .and_then(|text| text.parse::<u32>().ok())
+        .ok_or_else(|| {
+            AppError::Validation(format!("La {} debe incluir un mes válido.", field_name))
+        })?;
+    let day = value
+        .get(8..10)
+        .and_then(|text| text.parse::<u32>().ok())
+        .ok_or_else(|| {
+            AppError::Validation(format!("La {} debe incluir un día válido.", field_name))
+        })?;
+
+    if !(2000..=2200).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return Err(AppError::Validation(format!(
+            "La {} está fuera del rango válido para el sistema.",
+            field_name
+        )));
+    }
+
+    Ok(value.to_string())
+}
+
 pub(crate) fn validate_exact_len(
     value: &str,
     expected: usize,
@@ -111,44 +164,8 @@ pub(crate) fn validate_uuid_sat_like(uuid: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-pub(crate) fn normalize_money(
-    value: f64,
-    field_name: &str,
-    allow_zero: bool,
-) -> Result<f64, AppError> {
-    if !value.is_finite() {
-        return Err(AppError::Validation(format!(
-            "{field_name} debe ser un número válido."
-        )));
-    }
-    if value < 0.0 || (!allow_zero && value <= 0.0) {
-        let message = if allow_zero {
-            format!("{field_name} no puede ser negativo.")
-        } else {
-            format!("{field_name} debe ser mayor que cero.")
-        };
-        return Err(AppError::Validation(message));
-    }
-    Ok((value * 100.0).round() / 100.0)
-}
-
-pub(crate) fn round_money(value: f64) -> f64 {
-    (value * 100.0).round() / 100.0
-}
-
-pub(crate) fn money_to_cents(value: f64) -> i64 {
-    (value * 100.0).round() as i64
-}
-
-pub(crate) fn cents_to_money(value: i64) -> f64 {
-    value as f64 / 100.0
-}
-
-pub(crate) fn sum_money_cents<I>(values: I) -> f64
-where
-    I: IntoIterator<Item = f64>,
-{
-    cents_to_money(values.into_iter().map(money_to_cents).sum::<i64>())
+pub(crate) fn round_quantity(value: f64) -> f64 {
+    (value * 1000.0).round() / 1000.0
 }
 
 pub(crate) fn normalize_page_args(page: i64, page_size: i64) -> (i64, i64) {

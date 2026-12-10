@@ -83,6 +83,36 @@ Debe terminar sin errores. El comando valida TypeScript, compila Rust con `cargo
 - Restaurar desde nube debe sobrescribir local solo con confirmacion del usuario.
 - Subir respaldo a nube debe advertir que reemplazara datos remotos.
 
+### Escenarios dirigidos de sync
+
+1. **Supabase vacia y local llena**
+   - Crear o importar catalogos, inventario, clientes y al menos una venta en local.
+   - Vaciar las tablas remotas en entorno de prueba.
+   - Ejecutar `Subir local a la nube`.
+   - Esperado:
+     - primero suben tablas padre;
+     - despues suben inventario, detalle de ventas, promociones y demas hijas;
+     - no deben quedar errores `23503` por productos/ventas inexistentes;
+     - `get_sync_status` debe bajar progresivamente a cero.
+
+2. **Supabase rehecha con esquema nuevo**
+   - Aplicar nuevamente `supabase/schema_ferre_pos_completo.sql` sobre una base remota limpia.
+   - Mantener la base local con datos ya sincronizados antes.
+   - Forzar resincronizacion o usar `Subir local a la nube`.
+   - Esperado:
+     - el sistema debe reconstruir la nube sin asumir que el remoto ya conserva datos;
+     - si una tabla hija falla por FK en la primera pasada, debe reintentarse despues de padres;
+     - no debe congelarse la UI durante el proceso.
+
+3. **Dos sucursales offline y reconexion**
+   - En Sucursal A y B registrar cambios distintos: ventas, movimientos de caja, clientes o inventario.
+   - Dejar ambas sin internet y luego reconectar.
+   - Esperado:
+     - cada sucursal conserva operacion local;
+     - el worker sube sus pendientes sin duplicar registros;
+     - los cambios descargados no deben pisar cambios locales pendientes mas nuevos;
+     - si hay conflicto, debe prevalecer el local pendiente y quedar notificacion de sincronizacion.
+
 ## Permisos
 
 - ADMIN solo ve ventas, movimientos, caja, facturas e inventario de su sucursal.
