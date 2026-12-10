@@ -1,5 +1,0 @@
-C:\Users\freea\Proyectos\ferre-pos\target/check-compras-origen\debug\build\serde-de27166715aa633a\build_script_build-de27166715aa633a.d: C:\Users\freea\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.228\build.rs
-
-C:\Users\freea\Proyectos\ferre-pos\target/check-compras-origen\debug\build\serde-de27166715aa633a\build_script_build-de27166715aa633a.exe: C:\Users\freea\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.228\build.rs
-
-C:\Users\freea\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.228\build.rs:

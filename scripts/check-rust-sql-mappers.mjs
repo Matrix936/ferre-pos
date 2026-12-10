@@ -89,25 +89,53 @@ if (missingMappings.length > 0) {
   process.exit(1);
 }
 
+function extractFunctionBody(source, functionName) {
+  const start = source.indexOf(`fn ${functionName}`);
+  if (start < 0) return null;
+  const delimiters = [
+    '\nfn ',
+    '\npub fn ',
+    '\npub(crate) fn ',
+    '\n#[tauri::command]',
+    '\n#[cfg(test)]',
+  ];
+  const candidates = delimiters
+    .map((delimiter) => source.indexOf(delimiter, start + 3))
+    .filter((index) => index > start);
+  const end = candidates.length > 0 ? Math.min(...candidates) : source.length;
+  return source.slice(start, end);
+}
+
+const queryHelperBody = extractFunctionBody(
+  productsSource,
+  'query_producto_con_stock',
+);
+const queryHelperUsesCentralMapper =
+  queryHelperBody !== null &&
+  queryHelperBody.includes('map_producto_con_stock');
+
 const queriesUsingMapper = [
-  [commandsSource, 'buscar_productos_para_compra_blocking'],
-  [commandsSource, 'buscar_productos_por_sucursal_blocking'],
-  [commandsSource, 'get_productos_por_sucursal_page_blocking'],
-  [salesSource, 'register_sale'],
+  [commandsSource, 'buscar_productos_para_compra_blocking', false],
+  [commandsSource, 'buscar_productos_por_sucursal_blocking', false],
+  [commandsSource, 'get_productos_por_sucursal_page_blocking', false],
+  [salesSource, 'register_sale', true],
 ];
 
-const missingUsages = queriesUsingMapper.filter(([source, functionName]) => {
-  const start = source.indexOf(`fn ${functionName}`);
-  if (start < 0) return true;
-  const nextFunction = source.indexOf('\nfn ', start + 3);
-  const nextPublicFunction = source.indexOf('\npub fn ', start + 3);
-  const nextCommand = source.indexOf('\n#[tauri::command]', start + 3);
-  const candidates = [nextFunction, nextPublicFunction, nextCommand].filter(
-    (index) => index > start,
-  );
-  const end = candidates.length > 0 ? Math.min(...candidates) : source.length;
-  return !source.slice(start, end).includes('map_producto_con_stock');
-});
+const missingUsages = queriesUsingMapper.filter(
+  ([source, functionName, allowQueryHelper]) => {
+    const body = extractFunctionBody(source, functionName);
+    if (body === null) return true;
+    if (body.includes('map_producto_con_stock')) return false;
+    if (
+      allowQueryHelper &&
+      queryHelperUsesCentralMapper &&
+      body.includes('query_producto_con_stock')
+    ) {
+      return false;
+    }
+    return true;
+  },
+);
 
 if (missingUsages.length > 0) {
   console.error(
