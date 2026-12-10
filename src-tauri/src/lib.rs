@@ -27775,10 +27775,9 @@ fn pull_delta_table(
     let attempts = SYNC_NETWORK_RETRY_ATTEMPTS.max(1);
 
     loop {
-        let endpoint = if cursor_col.is_some() && cursor_ts.is_some() && cursor_id.is_some() {
-            let ts = cursor_ts.as_ref().unwrap();
-            let id = cursor_id.as_ref().unwrap();
-            let col = cursor_col.unwrap();
+        let endpoint = if let (Some(col), Some(ts), Some(id)) =
+            (cursor_col, cursor_ts.as_deref(), cursor_id.as_deref())
+        {
             // Páginas siguientes: cursor compuesto (updated_at, col)
             let cursor_filter = format!(
                 "or=(updated_at.gt.{},and(updated_at.eq.{},{}.gt.{}))",

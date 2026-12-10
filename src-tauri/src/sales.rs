@@ -757,26 +757,31 @@ pub fn cancel_sale(
         )?;
     }
 
-    if input.devolver_dinero && payment_method == "EFECTIVO" {
-        let affected_cash = tx.execute(
-            "
-            UPDATE cajas_sesiones
-            SET monto_esperado = ROUND(monto_esperado - ?1, 2),
-                sincronizado = 0,
-                updated_at = datetime('now')
-            WHERE id = ?2 AND estado = 'ABIERTA'
-            ",
-            params![total, cash_session_id.as_deref().unwrap()],
-        )?;
-        if affected_cash != 1 {
-            return Err(AppError::Conflict(
-                "La caja cambió de estado durante la cancelación.".to_string(),
-            ));
-        }
-    }
-
     if input.devolver_dinero {
-        let session_id = cash_session_id.as_deref().unwrap();
+        let session_id = cash_session_id.as_deref().ok_or_else(|| {
+            AppError::Conflict(
+                "No se puede devolver dinero sin caja ABIERTA para el usuario en sesión."
+                    .to_string(),
+            )
+        })?;
+        if payment_method == "EFECTIVO" {
+            let affected_cash = tx.execute(
+                "
+                UPDATE cajas_sesiones
+                SET monto_esperado = ROUND(monto_esperado - ?1, 2),
+                    sincronizado = 0,
+                    updated_at = datetime('now')
+                WHERE id = ?2 AND estado = 'ABIERTA'
+                ",
+                params![total, session_id],
+            )?;
+            if affected_cash != 1 {
+                return Err(AppError::Conflict(
+                    "La caja cambió de estado durante la cancelación.".to_string(),
+                ));
+            }
+        }
+
         let effective_method = input.metodo_devolucion.as_deref().unwrap_or(&payment_method);
         let movement_reason = if effective_method == "EFECTIVO" {
             format!("DEVOLUCIÓN EN VENTA #{} - {}", input.sale_id, input.reason)
@@ -2252,6 +2257,48 @@ mod tests {
             .map_err(|error| error.to_string())?;
         assert_eq!(status, "CANCELADA");
         assert_eq!(movement_count_after, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_with_refund_fails_without_open_cash_session() -> Result<(), String> {
+        let mut conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        create_sale_test_schema(&conn)?;
+        insert_diverse_only_sale(&conn, "VENTA-SIN-CAJA-1", 25.0)?;
+        conn.execute("UPDATE cajas_sesiones SET estado = 'CERRADA'", [])
+            .map_err(|error| error.to_string())?;
+
+        let mut cancellation = valid_cancellation();
+        cancellation.sale_id = "VENTA-SIN-CAJA-1".to_string();
+        cancellation.devolver_dinero = true;
+        cancellation.reintegrar_stock = false;
+
+        let err = match cancel_sale(&mut conn, &test_actor(), cancellation) {
+            Ok(()) => {
+                return Err(
+                    "Se esperaba AppError::Conflict al cancelar con devolución sin caja ABIERTA"
+                        .to_string(),
+                )
+            }
+            Err(error) => error,
+        };
+        assert!(
+            matches!(
+                err,
+                AppError::Conflict(ref message)
+                    if message == "No se puede devolver dinero sin caja ABIERTA para el usuario en sesión."
+            ),
+            "Se esperaba AppError::Conflict por falta de caja abierta, se recibió: {err:?}"
+        );
+
+        let status: String = conn
+            .query_row(
+                "SELECT estado FROM ventas WHERE id = 'VENTA-SIN-CAJA-1'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        assert_eq!(status, "COMPLETADA");
         Ok(())
     }
 }
