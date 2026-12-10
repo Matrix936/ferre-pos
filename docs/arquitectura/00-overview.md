@@ -11,9 +11,9 @@ Sistema POS (Point of Sale) diseñado para ferreterías. Ejecuta localmente en u
 │                     ferre-pos (Tauri v2 App)                      │
 │  ┌────────────────┐  ┌────────────────┐  ┌──────────────────┐   │
 │  │ Frontend        │  │ Rust Backend   │  │ SQLite Local DB  │   │
-│  │ (Webview)       │◄─┤ (lib.rs +     │◄─┤ (ferre_pos.db,   │   │
-│  │ React + Vite    │  │  ~28 módulos) │  │  cifrado SQLCipher)│  │
-│  │ MUI + Tailwind  │  │ Tauri CMDS    │  │  ~53 tablas       │   │
+│  │ (Webview)       │◄─┤ (lib.rs +     │◄─┤ (ferreteria.db,  │   │
+│  │ React + Vite    │  │  30 módulos)  │  │  cifrado SQLCipher)│  │
+│  │ MUI + Tailwind  │  │ Tauri CMDS    │  │  57 tablas        │   │
 │  │                 │  │ Sync Engine   │  │                   │   │
 │  └────────────────┘  └──────┬─────────┘  └──────────────────┘   │
 │                              │                                    │
@@ -43,7 +43,7 @@ Sistema POS (Point of Sale) diseñado para ferreterías. Ejecuta localmente en u
 | Documento                                          | Descripción                                    |
 |----------------------------------------------------|------------------------------------------------|
 | [01-stack-tecnologico.md](01-stack-tecnologico.md) | Stack detallado: dependencias, versiones, rol  |
-| [02-modelo-datos.md](02-modelo-datos.md)           | Modelo de datos: 53 tablas, convenciones, IDs  |
+| [02-modelo-datos.md](02-modelo-datos.md)           | Modelo de datos: 57 tablas locales (44 sincronizadas), convenciones, IDs |
 | [03-sincronizacion.md](03-sincronizacion.md)       | Arquitectura de sincronización local-remota    |
 | [04-seguridad.md](04-seguridad.md)                 | Permisos, roles, integridad de precios         |
 | [05-flujos-principales.md](05-flujos-principales.md)| Flujos de negocio: venta, compra, traspaso, etc|

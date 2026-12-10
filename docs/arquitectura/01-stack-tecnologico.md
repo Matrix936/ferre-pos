@@ -14,7 +14,7 @@
 | Aspecto         | Detalle                                              |
 |-----------------|------------------------------------------------------|
 | Lenguaje        | Rust (edition 2021)                                  |
-| Entry point     | `src-tauri/src/lib.rs` (~30,700 líneas) + ~27 módulos auxiliares (`sales.rs`, `billing.rs`, `stock_operations.rs`, `traceability.rs`, `printing.rs`, `backup.rs`, `cash.rs`, `credit.rs`, `notifications.rs`, `warranties.rs`, `legacy_import.rs`, `validation.rs`, `authorization.rs`, `db_crypto.rs`, etc. — ~43,900 líneas Rust en total) |
+| Entry point     | `src-tauri/src/lib.rs` (34,070 líneas al 2026-12-09) + 30 módulos auxiliares (`sales.rs`, `billing.rs`, `stock_operations.rs`, `traceability.rs`, `printing.rs`, `backup.rs`, `cash.rs`, `credit.rs`, `notifications.rs`, `warranties.rs`, `legacy_import.rs`, `validation.rs`, `authorization.rs`, `db_crypto.rs`, etc. — 32 archivos `.rs` en `src-tauri/src/`, 47,683 líneas Rust en total al 2026-12-09) |
 | Tauri           | v2 (`tauri = "2"`, `tauri-plugin-dialog`, `tauri-plugin-opener`) |
 | Base de datos   | `rusqlite` (bundled SQLCipher) con `r2d2`/`r2d2_sqlite` para pool de conexiones, sin ORM |
 | HTTP client     | `reqwest` (blocking, rustls-tls) para comunicación con Supabase |
@@ -26,19 +26,19 @@
 | Logging         | `log`                                                 |
 | Importación legacy | `csv`, `encoding_rs` (catálogos Truper y similares)|
 | Diálogos nativos| `rfd` (selección de archivos)                         |
-| Backups         | Backup en JSON comprimido (local y remoto), `backup.rs` |
+| Backups         | Backup en JSON (sin compresión, `ferre_pos_backup_<timestamp>.json`), `backup.rs` (41 tablas en `BACKUP_TABLES` + 2 en `LOCAL_ONLY_BACKUP_TABLES`) |
 
 ## Base de Datos Local
 
 - **SQLite cifrada (SQLCipher)** vía `rusqlite` con feature `bundled-sqlcipher-vendored-openssl`.
 - La llave de cifrado se genera/almacena vía `keyring` en el gestor de credenciales del SO (`db_crypto.rs`), no vive en texto plano en disco.
-- Archivo único: `ferre_pos.db` en el directorio de datos de la app.
-- ~53 tablas, todas con `sync_metadata` (updated_at, sincronizado, deleted_at).
+- Archivo único: `ferreteria.db` en el directorio de datos de la app (`Ferre-POS/ferreteria.db`).
+- 57 tablas locales; 44 en `SYNC_TABLES` con columnas `updated_at` y `sincronizado`, y 25 en `SOFT_DELETE_TABLES` con borrado lógico vía `eliminado` (`INTEGER` 0/1).
 
 ## Base de Datos Remota
 
 - **PostgreSQL** vía Supabase.
-- Espejo del esquema local (mismas tablas, mismo naming).
+- Espejo de las tablas sincronizadas del esquema local: 45 tablas en `supabase/schema_ferre_pos_completo.sql` (las 44 de `SYNC_TABLES` más `perifericos_config`; excluye tablas solo locales como `supabase_config`, `sync_*`, `notificaciones`, `tickets_espera`, `codigos_verificacion`, `tokens_recuperacion`, `requisiciones`, `requisicion_detalles` y `schema_migrations`).
 - Solo contiene datos subidos desde las instancias locales (no hay escritura remota directa).
 
 ## Build & Deploy
@@ -48,7 +48,7 @@
 | `npm run dev` | Desarrollo del frontend (Vite, hot-reload)               |
 | `npm run build` | `tsc` + `vite build` — compila frontend a estático     |
 | `cargo check` / `cargo test` | Verificación y tests del backend Rust    |
-| `npm run qa`  | Corre todos los checks del repo (sync-schema, panics, mappers SQL, lifecycle frontend, backend) + build |
+| `npm run qa`  | Corre los 10 pasos de verificación del repo (`sync-schema`, `rust-panics`, `rust-sql-mappers`, `tauri-blocking-work`, `frontend-lifecycle`, `frontend-heavy-imports`, `frontend`, `backend`, `backend-tests` y `build`) |
 | `tauri dev`   | Desarrollo con hot-reload de frontend + backend Rust      |
 | `tauri build` | Empaquetado en instalador (msi/nsis)                     |
 
