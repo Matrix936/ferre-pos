@@ -49,6 +49,35 @@ pub(crate) fn user_can_access_branch_with_scope(
     Ok(authorized)
 }
 
+pub(crate) fn authorized_branch_ids(
+    conn: &Connection,
+    user_id: &str,
+) -> Result<Option<Vec<String>>, AppError> {
+    let scope = load_active_user_scope(conn, user_id)?;
+    if scope.is_superadmin() {
+        return Ok(None);
+    }
+
+    let mut branches = vec![scope.branch_id];
+    let mut stmt = conn.prepare(
+        "
+        SELECT DISTINCT sucursal_id
+        FROM usuarios_sucursales_autorizadas
+        WHERE usuario_id = ?1
+          AND COALESCE(eliminado, 0) = 0
+        ORDER BY sucursal_id
+        ",
+    )?;
+    let rows = stmt.query_map([user_id], |row| row.get::<_, String>(0))?;
+    for row in rows {
+        let branch_id = row?;
+        if !branches.contains(&branch_id) {
+            branches.push(branch_id);
+        }
+    }
+    Ok(Some(branches))
+}
+
 pub(crate) fn load_active_user_scope(
     conn: &Connection,
     user_id: &str,
@@ -237,6 +266,44 @@ mod tests {
         assert!(user_can_access_branch(&conn, "ADMIN-1", "SUC-2").unwrap() == false);
         assert!(require_active_user_in_branch(&conn, "ADMIN-1", "SUC-2").is_err());
         assert!(user_can_access_branch(&conn, "ADMIN-1", "SUC-1").unwrap());
+        Ok(())
+    }
+
+    #[test]
+    fn authorized_branch_ids_returns_none_for_superadmin_and_grants_for_admin() -> Result<(), String> {
+        let conn = connection()?;
+
+        assert_eq!(
+            authorized_branch_ids(&conn, "SUPER-1").map_err(|error| error.to_string())?,
+            None
+        );
+        assert_eq!(
+            authorized_branch_ids(&conn, "ADMIN-1").map_err(|error| error.to_string())?,
+            Some(vec!["SUC-1".to_string()])
+        );
+
+        conn.execute(
+            "INSERT INTO usuarios_sucursales_autorizadas (usuario_id, sucursal_id, autorizado_por) VALUES ('ADMIN-1', 'SUC-2', 'SUPER-1')",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+        assert_eq!(
+            authorized_branch_ids(&conn, "ADMIN-1").map_err(|error| error.to_string())?,
+            Some(vec!["SUC-1".to_string(), "SUC-2".to_string()])
+        );
+
+        conn.execute(
+            "UPDATE usuarios_sucursales_autorizadas SET eliminado = 1 WHERE usuario_id = 'ADMIN-1' AND sucursal_id = 'SUC-2'",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+        assert_eq!(
+            authorized_branch_ids(&conn, "ADMIN-1").map_err(|error| error.to_string())?,
+            Some(vec!["SUC-1".to_string()])
+        );
+
+        assert!(authorized_branch_ids(&conn, "BLOCKED-1").is_err());
+        assert!(authorized_branch_ids(&conn, "DELETED-1").is_err());
         Ok(())
     }
 }
