@@ -1,0 +1,95 @@
+# TASKS_BOARD.md — Tablero de coordinación
+
+Última actualización: 2026-12-09. Rama base: `main` (commit `c0480906`).
+
+## Bloqueo de archivos calientes
+| Archivo | Bloqueado por | Desde |
+|---|---|---|
+| src-tauri/src/lib.rs | libre | — |
+| src-tauri/src/sales.rs | libre | — |
+| src/ventas/components/NuevaVenta.tsx | libre | — |
+| src/compras/components/NuevaCompra.tsx | libre | — |
+| src/App.tsx | libre | — |
+| src/shared/moduleHelp/moduleHelpContent.ts | libre | — |
+| supabase/schema_ferre_pos_completo.sql | libre | — |
+| scripts/check-sync-schema.mjs | libre | — |
+| scripts/check-rust-panics.mjs | libre | — |
+| scripts/check-rust-sql-mappers.mjs | libre | — |
+| package.json, package-lock.json | libre | — |
+
+## Línea base (T-01, 2026-12-09)
+| Paso | Resultado |
+|---|---|
+| check:sync-schema | OK |
+| check:rust-panics | FALLA: 54 hallazgos (incluye código de prueba, H-002) |
+| check:rust-sql-mappers | FALLA: "consultas sin mapper central: register_sale" |
+| check:tauri-blocking-work | OK (deuda 0) |
+| check:frontend-lifecycle | OK |
+| check:frontend-heavy-imports | OK |
+| check:frontend (tsc) | OK |
+| check:backend (cargo check) | OK |
+| check:backend-tests (cargo test) | OK: 145 pruebas, 0 fallidas |
+| build | OK |
+Nota: `npm run qa` se detiene en el primer fallo (check:rust-panics). Los pasos de la lista se corrieron por separado.
+
+## Sprint 1 — Base y coordinación
+| Id | Tarea | Responsable | Estado | Archivos permitidos |
+|---|---|---|---|---|
+| T-01 | Línea base | Dev 1 | Hecho (ver tabla de línea base) | ninguno |
+| T-02 | Corregir cifras y referencias en docs/arquitectura/00-overview.md, 01-stack-tecnologico.md y 04-seguridad.md | Antigravity | Hecho y auditado 2026-12-09 (3 archivos, condiciones 1-5 cumplidas). Pendiente: alinear cajas ASCII de 00-overview.md | docs/arquitectura/00-overview.md, docs/arquitectura/01-stack-tecnologico.md, docs/arquitectura/04-seguridad.md |
+| T-03 | Higiene: .ai/planes/ en .gitignore | Dev 1 | Hecho en el árbol, sin commit | .gitignore |
+| T-04 | Hallazgo I: restringir consolidado y stock crítico por sucursal | Antigravity | Bloqueada: decisión de negocio (opción A o B) | src-tauri/src/lib.rs |
+| T-05 | Checker anti-panic: excluir código de prueba (#[cfg(test)] y #[test]) | Antigravity | Build hecho y verificado 2026-12-09. Quedan 5 hallazgos de producción (ver T-06) | scripts/check-rust-panics.mjs |
+| T-06 | Eliminar unwrap/expect/panic! de producción que queden tras T-05 | Antigravity | Hecho 2026-12-10: check-rust-panics pasa (código 0). Pendiente de Dev 1: cargo test (146) y npm run qa en Windows, luego commit | según conteo tras T-05 |
+| T-07 | target/ rastreado por git (48,428 archivos) | Dev 1 (decisión) | Recomendada: commit aparte. Lo ejecuta Dev 1 (H-001) | .gitignore, índice de git |
+| T-08 | check:rust-sql-mappers: "register_sale" sin mapper central. Investigar si es falso positivo del checker o consulta real sin mapper | Antigravity (plan primero) | Build hecho y verificado 2026-12-09: check:rust-sql-mappers pasa (exit 0). Cerrar H-003 | scripts/check-rust-sql-mappers.mjs o src-tauri/src/sales.rs, según diagnóstico |
+
+## Plan aprobado (T-02, 2026-12-09) con estas decisiones
+1. Módulos Rust: el grep de Antigravity da 30 declaraciones en `lib.rs:17-46`, pero `grep -c '^mod \|^pub mod '` da 31. Antes de editar, identifica la línea extra y reporta ambas cifras. La cifra del documento debe ser la verificada tras esa explicación.
+2. Cifras de líneas Rust en 01-stack-tecnologico.md: usar cifras exactas con fecha de referencia ("al 2026-12-09"), no aproximadas.
+3. 02-modelo-datos.md queda fuera de T-02 y pasa al backlog como T-09.
+4. 04-seguridad.md: al documentar el revert, cita solo el commit `c0480906`. Antes de escribir que el bloqueo se introdujo en `0e3a0108`, verifícalo con `git show --stat 0e3a0108` (solo lectura).
+5. Antes de editar, confirma con grep en supabase/schema_ferre_pos_completo.sql el número de CREATE TABLE (45), que el plan usa.
+
+## Backlog
+- T-09: alinear docs/arquitectura/02-modelo-datos.md (53 tablas, deleted_at, SOFT_DELETE_TABLES, BACKUP_TABLES). Hay que revisar también 03, 05, 06 y 07.
+- Dividir lib.rs por dominio (requiere ADR antes de empezar).
+- Dividir NuevaVenta.tsx por subcomponentes.
+- Decidir sobre ROL_ARQUITECTA.md: ignorar o mover fuera del repo.
+- Revisar si catalogo.csv (rastreado) debe seguir en el repo.
+- Agregar pruebas al frontend (hoy no hay vitest ni jest).
+
+## Decisiones
+- 2026-12-09: el bloqueo por inactividad se mantiene revertido (decisión del cliente, commit c0480906).
+
+## Historial de PR
+| PR | Rama | Título | Estado |
+|---|---|---|---|
+| — | — | (sin registros todavía) | — |
+
+## Plan aprobado (T-05, 2026-12-09) con estas decisiones
+1. Corregir en .ai/planes/T-05.md la frase "16 bloques #[cfg(test)] mod tests". La grep de referencia cuenta 16 archivos con #[cfg(test)], no bloques. Cuenta los bloques y reporta ambas cifras.
+2. Corregir la línea "sales.rs y sales.rs" de la lista de hallazgos de producción.
+3. El criterio de alcance debe contar llaves, no solo líneas. Ignorar llaves dentro de cadenas y comentarios. Si el parser no puede resolver un caso, el checker debe fallar con mensaje explícito, no excluir en silencio.
+4. Mantener la lista de hallazgos de producción restantes como entrega para T-06.
+
+## Plan aprobado (T-08, 2026-12-09) con estas decisiones
+1. Opción A: falso positivo. Cambio en scripts/check-rust-sql-mappers.mjs, no en sales.rs.
+2. El checker debe aceptar la delegación register_sale → query_producto_con_stock (sales.rs:325, products.rs:469) solo si query_producto_con_stock contiene map_producto_con_stock. No basta con relajar la regla: si la función delegada no contiene el mapper, el checker sigue fallando.
+3. Las demás consultas de queriesUsingMapper deben seguir validándose igual.
+
+## Hallazgos cerrados por auditoría
+- H-003 (register_sale): falso positivo confirmado. Cierre tras build de T-08.
+- H-002 (checker sin exclusión de pruebas): confirmado en código. Cierre tras build de T-05.
+
+## Plan aprobado (T-06, 2026-12-09) con estas decisiones
+1. lib.rs (pull_delta_table): antes de escribir el if let, verifica el tipo de cursor_col (Option<&str> u Option<String>) y revisa el bloque else que sigue. Si cursor_col se mueve al desempaquetar y el else lo usa después, el build debe usar cursor_col.as_deref() o pasar a referencia. No aceptes el compilador como prueba de equivalencia: lee el código y explica por qué el comportamiento es idéntico.
+2. sales.rs (cancel_sale): el mensaje del AppError::Conflict debe ser idéntico al del guard de la línea 636. Conserva el orden: UPDATE cajas_sesiones (solo EFECTIVO) antes del INSERT en caja_movimientos.
+3. Incluir la prueba mínima cancellation_with_refund_fails_without_open_cash_session. Cubre el guard de la línea 636, del que depende el unwrap eliminado. Con eso son 146 pruebas.
+4. Bloqueos: lib.rs y sales.rs quedan bajo T-06 hasta cerrar. T-04 no inicia mientras tanto.
+5. Verificación: check-rust-panics debe dar código 0; cargo check; cargo test con 146 pruebas en verde; check-rust-sql-mappers y check-tauri-blocking-work en verde.
+
+## Corrección de T-06 (2026-12-09): fin de línea
+- lib.rs y sales.rs quedaron con CRLF en el árbol. HEAD tiene LF (0 CR). Sin autocrlf, `git diff --stat` marca el archivo completo (lib.rs +68139/-68139 en esta vista). Con `--ignore-cr-at-eol` el cambio real es lib.rs +3/-4 y sales.rs con el bloque de cancel_sale y la prueba nueva.
+- Acción: normalizar lib.rs y sales.rs a LF sin tocar nada más. Verificar que `git diff --stat` coincida con el cambio semántico. T-06 no cierra hasta que se cumpla.
+- .gitignore tiene 2 líneas con CR por el Add-Content de Dev 1 (T-03). Se corrige en el commit de T-03.
