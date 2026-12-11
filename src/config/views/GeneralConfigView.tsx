@@ -44,7 +44,7 @@ interface ConfigGeneral {
   smtpHost: string;
   smtpPort: string;
   smtpUsuario: string;
-  smtpPassword: string;
+  smtpPasswordConfigured: boolean;
   emailOrigen: string;
   emailNombreRemitente: string;
   updatedAt: string;
@@ -74,6 +74,7 @@ export function GeneralConfigView() {
   const [smtpPort, setSmtpPort] = useState('587');
   const [smtpUsuario, setSmtpUsuario] = useState('');
   const [smtpPassword, setSmtpPassword] = useState('');
+  const [smtpPasswordConfigured, setSmtpPasswordConfigured] = useState(false);
   const [emailOrigen, setEmailOrigen] = useState('');
   const [emailNombreRemitente, setEmailNombreRemitente] = useState('');
   const [terminalSucursalId, setTerminalSucursalId] = useState(localStorage.getItem('defaultSucursalId') || '');
@@ -145,7 +146,7 @@ export function GeneralConfigView() {
     smtpHost: smtpHost || null,
     smtpPort: smtpPort || null,
     smtpUsuario: smtpUsuario || null,
-    smtpPassword: smtpPassword || null,
+    smtpPassword: smtpPassword.trim() ? smtpPassword.trim() : null,
     emailOrigen: emailOrigen || null,
     emailNombreRemitente: emailNombreRemitente || null,
   });
@@ -175,7 +176,7 @@ export function GeneralConfigView() {
         const smtpHostCargado = config.smtpHost || 'smtp.gmail.com';
         const smtpPortCargado = config.smtpPort || '587';
         const smtpUsuarioCargado = config.smtpUsuario || '';
-        const smtpPasswordCargado = config.smtpPassword || '';
+        const smtpPasswordConfiguredCargado = Boolean(config.smtpPasswordConfigured);
         const emailOrigenCargado = config.emailOrigen || '';
         const emailNombreRemitenteCargado = config.emailNombreRemitente || '';
 
@@ -194,7 +195,8 @@ export function GeneralConfigView() {
         setSmtpHost(smtpHostCargado);
         setSmtpPort(smtpPortCargado);
         setSmtpUsuario(smtpUsuarioCargado);
-        setSmtpPassword(smtpPasswordCargado);
+        setSmtpPassword('');
+        setSmtpPasswordConfigured(smtpPasswordConfiguredCargado);
         setEmailOrigen(emailOrigenCargado);
         setEmailNombreRemitente(emailNombreRemitenteCargado);
 
@@ -218,7 +220,7 @@ export function GeneralConfigView() {
           smtpHost: smtpHostCargado,
           smtpPort: smtpPortCargado,
           smtpUsuario: smtpUsuarioCargado,
-          smtpPassword: smtpPasswordCargado,
+          smtpPassword: '',
           emailOrigen: emailOrigenCargado,
           emailNombreRemitente: emailNombreRemitenteCargado,
         });
@@ -278,10 +280,14 @@ export function GeneralConfigView() {
   const handleSaveCorreo = async () => {
     setSavingCorreo(true);
     try {
-      await invoke('guardar_configuracion_general', {
+      const updated = await invoke<ConfigGeneral>('guardar_configuracion_general', {
         config: buildCorreoPayload(),
       });
-      correoBaselineRef.current = buildCorreoSnapshot();
+      setSmtpPasswordConfigured(Boolean(updated.smtpPasswordConfigured));
+      setSmtpPassword('');
+      correoBaselineRef.current = JSON.stringify({
+        smtpHost, smtpPort, smtpUsuario, smtpPassword: '', emailOrigen, emailNombreRemitente,
+      });
       showFeedback('Configuración de correo guardada.', 'success');
     } catch (error) {
       showFeedback(`Error al guardar: ${error}`, 'error');
@@ -805,7 +811,12 @@ export function GeneralConfigView() {
             label="Contraseña SMTP"
             value={smtpPassword}
             onChange={(e) => setSmtpPassword(e.target.value.replace(/\s+/g, ''))}
-            helperText="Contraseña de aplicación"
+            placeholder={smtpPasswordConfigured ? 'Contraseña guardada (dejar vacío para conservar)' : ''}
+            helperText={
+              smtpPasswordConfigured
+                ? 'Ya hay una contraseña guardada. Escribe una nueva solo si deseas reemplazarla.'
+                : 'Contraseña de aplicación'
+            }
           />
           <TextField
             label="Email remitente"

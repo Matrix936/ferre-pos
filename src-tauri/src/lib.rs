@@ -1533,7 +1533,7 @@ pub struct ConfiguracionGeneral {
     smtp_host: String,
     smtp_port: String,
     smtp_usuario: String,
-    smtp_password: String,
+    smtp_password_configured: bool,
     email_origen: String,
     email_nombre_remitente: String,
     updated_at: String,
@@ -20027,7 +20027,7 @@ async fn get_configuracion_general(
                         smtp_host: row.get(13)?,
                         smtp_port: row.get(14)?,
                         smtp_usuario: row.get(15)?,
-                        smtp_password: row.get(16)?,
+                        smtp_password_configured: !row.get::<_, String>(16)?.trim().is_empty(),
                         email_origen: row.get(17)?,
                         email_nombre_remitente: row.get(18)?,
                         updated_at: row.get(19)?,
@@ -20054,7 +20054,7 @@ async fn get_configuracion_general(
             smtp_host: String::new(),
             smtp_port: String::new(),
             smtp_usuario: String::new(),
-            smtp_password: String::new(),
+            smtp_password_configured: false,
             email_origen: String::new(),
             email_nombre_remitente: String::new(),
             updated_at: String::new(),
@@ -20149,7 +20149,10 @@ async fn guardar_configuracion_general(
         push_config_column!("smtp_usuario", Value::Text(v));
     }
     if let Some(v) = config.smtp_password {
-        push_config_column!("smtp_password", Value::Text(v));
+        let trimmed = v.trim().to_string();
+        if !trimmed.is_empty() {
+            push_config_column!("smtp_password", Value::Text(trimmed));
+        }
     }
     if let Some(v) = config.email_origen {
         push_config_column!("email_origen", Value::Text(v));
@@ -20224,7 +20227,7 @@ async fn guardar_configuracion_general(
                     smtp_host: row.get(13)?,
                     smtp_port: row.get(14)?,
                     smtp_usuario: row.get(15)?,
-                    smtp_password: row.get(16)?,
+                    smtp_password_configured: !row.get::<_, String>(16)?.trim().is_empty(),
                     email_origen: row.get(17)?,
                     email_nombre_remitente: row.get(18)?,
                     updated_at: row.get(19)?,
@@ -27658,7 +27661,13 @@ fn apply_remote_delta_rows(
         let update_columns: Vec<String> = columns
             .iter()
             .filter(|column| !conflict_columns.iter().any(|key| key == &column.as_str()))
-            .map(|column| format!("{column} = excluded.{column}"))
+            .map(|column| {
+                if table == "configuracion_general" && column == "smtp_password" {
+                    "smtp_password = CASE WHEN TRIM(COALESCE(excluded.smtp_password, '')) = '' THEN configuracion_general.smtp_password ELSE excluded.smtp_password END".to_string()
+                } else {
+                    format!("{column} = excluded.{column}")
+                }
+            })
             .collect();
         let conflict_target = conflict_columns.join(", ");
         let sql = if update_columns.is_empty() {
@@ -28940,7 +28949,7 @@ fn sync_upload_plans(
                        COALESCE(smtp_host, '') AS smtp_host,
                        COALESCE(smtp_port, '587') AS smtp_port,
                        COALESCE(smtp_usuario, '') AS smtp_usuario,
-                       COALESCE(smtp_password, '') AS smtp_password,
+                       '' AS smtp_password,
                        COALESCE(email_origen, '') AS email_origen,
                        COALESCE(email_nombre_remitente, '') AS email_nombre_remitente,
                        1 AS sincronizado, updated_at
