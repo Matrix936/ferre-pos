@@ -1,11 +1,13 @@
 # TASKS_BOARD.md — Tablero de coordinación
 
-Última actualización: 2026-12-09. Rama base: `main` (commit `c0480906`).
+Última actualización: 2026-12-10. Rama base: `main` (commit `c0480906`).
 
 ## Bloqueo de archivos calientes
 | Archivo | Bloqueado por | Desde |
 |---|---|---|
-| src-tauri/src/lib.rs | libre | — |
+| src-tauri/src/lib.rs | T-12 | 2026-12-11 |
+| src-tauri/src/backup.rs | T-12 | 2026-12-11 |
+| src/config/views/GeneralConfigView.tsx | T-12 | 2026-12-11 |
 | src-tauri/src/sales.rs | libre | — |
 | src/ventas/components/NuevaVenta.tsx | libre | — |
 | src/compras/components/NuevaCompra.tsx | libre | — |
@@ -38,11 +40,13 @@ Nota: `npm run qa` se detiene en el primer fallo (check:rust-panics). Los pasos 
 | T-01 | Línea base | Dev 1 | Hecho (ver tabla de línea base) | ninguno |
 | T-02 | Corregir cifras y referencias en docs/arquitectura/00-overview.md, 01-stack-tecnologico.md y 04-seguridad.md | Antigravity | Hecho y auditado 2026-12-09 (3 archivos, condiciones 1-5 cumplidas). Pendiente: alinear cajas ASCII de 00-overview.md | docs/arquitectura/00-overview.md, docs/arquitectura/01-stack-tecnologico.md, docs/arquitectura/04-seguridad.md |
 | T-03 | Higiene: .ai/planes/ en .gitignore | Dev 1 | Hecho en el árbol, sin commit | .gitignore |
-| T-04 | Hallazgo I: restringir consolidado y stock crítico por sucursal | Antigravity | Bloqueada: decisión de negocio (opción A o B) | src-tauri/src/lib.rs |
+| T-04 | Hallazgo I: restringir consolidado y stock crítico por sucursal | Antigravity | Cerrado 2026-12-10: mergeado en main por PR #3 (merge ea178a01; commit 9bf0fa00). En Windows: cargo test 149 pruebas OK y npm run qa OK (incluido build). Pendiente operativo, fuera de este tablero: respaldo de ferreteria.db en las tres sucursales, verificar grants de ADMIN, instalador de respaldo y prueba en matriz antes de instalar | src-tauri/src/lib.rs (get_inventario_consolidado: línea ~24297; get_stock_critico_sucursales: ~24361) |
 | T-05 | Checker anti-panic: excluir código de prueba (#[cfg(test)] y #[test]) | Antigravity | Build hecho y verificado 2026-12-09. Quedan 5 hallazgos de producción (ver T-06) | scripts/check-rust-panics.mjs |
 | T-06 | Eliminar unwrap/expect/panic! de producción que queden tras T-05 | Antigravity | Hecho 2026-12-10: check-rust-panics pasa (código 0). Pendiente de Dev 1: cargo test (146) y npm run qa en Windows, luego commit | según conteo tras T-05 |
 | T-07 | target/ rastreado por git (48,428 archivos) | Dev 1 (decisión) | Recomendada: commit aparte. Lo ejecuta Dev 1 (H-001) | .gitignore, índice de git |
 | T-08 | check:rust-sql-mappers: "register_sale" sin mapper central. Investigar si es falso positivo del checker o consulta real sin mapper | Antigravity (plan primero) | Build hecho y verificado 2026-12-09: check:rust-sql-mappers pasa (exit 0). Cerrar H-003 | scripts/check-rust-sql-mappers.mjs o src-tauri/src/sales.rs, según diagnóstico |
+| T-11 | Auditoría completa del proyecto (solo lectura, sin cambios de código) | Antigravity | Pendiente de ejecutar. Prompt en .ai/planes/T-11.md | todo el repo; resultado en .ai/planes/T-11-resultado.md |
+| T-12 | Críticos de seguridad parte 1: credenciales SMTP y respaldos versionados (A-01, A-11) | Antigravity (plan) / Dev 1 (rotación y git) | Build hecho 2026-12-11 y revisado por la Arquitecta (diff de 4 archivos). Pendiente: Dev 1 corre cargo test (150) y npm run qa en Windows, commit y PR. Luego: instalar en Matriz y Centro, la dueña rota la contraseña SMTP y la reingresa, y limpieza de Supabase con UPDATE aprobado. Lock de lib.rs, backup.rs y GeneralConfigView.tsx se libera al merge. Ver .ai/planes/T-12.md | .gitignore, src-tauri/src/backup.rs, src-tauri/src/email.rs, src/config/views/SincronizacionConfigView.tsx |
 
 ## Plan aprobado (T-02, 2026-12-09) con estas decisiones
 1. Módulos Rust: el grep de Antigravity da 30 declaraciones en `lib.rs:17-46`, pero `grep -c '^mod \|^pub mod '` da 31. Antes de editar, identifica la línea extra y reporta ambas cifras. La cifra del documento debe ser la verificada tras esa explicación.
@@ -93,3 +97,10 @@ Nota: `npm run qa` se detiene en el primer fallo (check:rust-panics). Los pasos 
 - lib.rs y sales.rs quedaron con CRLF en el árbol. HEAD tiene LF (0 CR). Sin autocrlf, `git diff --stat` marca el archivo completo (lib.rs +68139/-68139 en esta vista). Con `--ignore-cr-at-eol` el cambio real es lib.rs +3/-4 y sales.rs con el bloque de cancel_sale y la prueba nueva.
 - Acción: normalizar lib.rs y sales.rs a LF sin tocar nada más. Verificar que `git diff --stat` coincida con el cambio semántico. T-06 no cierra hasta que se cumpla.
 - .gitignore tiene 2 líneas con CR por el Add-Content de Dev 1 (T-03). Se corrige en el commit de T-03.
+
+## Plan aprobado (T-04, 2026-12-10) con estas decisiones
+1. Archivos permitidos de T-04: src-tauri/src/lib.rs y src-tauri/src/authorization.rs (el helper authorized_branch_ids va en authorization.rs).
+2. Comportamiento de SUPERADMIN con sucursal_id = None en get_stock_critico_sucursales: ve todas las sucursales. Cambia el comportamiento actual (hoy solo ve la suya). Aprobado: es coherente con la decisión "SUPERADMIN ve todas" y con el nombre del comando.
+3. Regla de sucursal propia: un ADMIN siempre ve su propia sucursal además de los grants vigentes. Verificado en authorization.rs::user_can_access_branch_with_scope.
+4. Fuera de T-04: el texto "en todas las sucursales" de InventarioConsolidadoView.tsx:197 y la guarda eliminado = 0 en la subconsulta de desglose. Se registran en backlog como T-10 si se decide tocarlos.
+5. Antes de editar, verifica que inventario_sucursal tenga la columna eliminado, porque el plan la usa en el filtro.
