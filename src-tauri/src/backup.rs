@@ -87,6 +87,9 @@ fn export_table(conn: &Connection, table: &str) -> Result<Vec<JsonValue>, AppErr
     let rows = stmt.query_map([], |row| {
         let mut object = JsonMap::new();
         for (index, name) in column_names.iter().enumerate() {
+            if table == "configuracion_general" && name == "smtp_password" {
+                continue;
+            }
             let value = if name == "sincronizado" || name == "eliminado" {
                 match row.get_ref(index)? {
                     ValueRef::Integer(value) => JsonValue::Bool(value != 0),
@@ -479,4 +482,59 @@ fn describe_foreign_key_violations(
     }
 
     Ok((total, details))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backup_excludes_smtp_password_and_restores_configuracion_general() -> Result<(), String> {
+        let mut conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        crate::init_db(&conn).map_err(|error| error.to_string())?;
+
+        conn.execute(
+            "INSERT INTO sucursales (id, nombre, direccion, eliminado, sincronizado, updated_at) VALUES ('SUC-1', 'Matriz', 'Centro', 0, 0, datetime('now'))",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+        conn.execute(
+            "INSERT INTO configuracion_general (sucursal_id, mayoreo_global, smtp_host, smtp_port, smtp_usuario, smtp_password, email_origen, email_nombre_remitente, sincronizado, updated_at)
+             VALUES ('SUC-1', 0, 'smtp.gmail.com', '587', 'correo@ejemplo.com', 'clave-no-exportable', 'correo@ejemplo.com', 'Ferre-POS', 0, datetime('now'))",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+
+        let backup = build_backup(&conn).map_err(|error| error.to_string())?;
+        let config_rows = backup
+            .tablas
+            .get("configuracion_general")
+            .ok_or_else(|| "El respaldo debe incluir configuracion_general".to_string())?;
+        assert_eq!(config_rows.len(), 1);
+        let row_obj = config_rows[0]
+            .as_object()
+            .ok_or_else(|| "La fila de configuracion_general debe ser un objeto JSON".to_string())?;
+        assert!(
+            !row_obj.contains_key("smtp_password"),
+            "El respaldo JSON no debe emitir smtp_password"
+        );
+        assert_eq!(
+            row_obj.get("smtp_usuario").and_then(|v| v.as_str()),
+            Some("correo@ejemplo.com")
+        );
+
+        apply_backup_to_conn(&mut conn, backup).map_err(|error| error.to_string())?;
+
+        let (restored_host, restored_user, restored_pass): (String, String, String) = conn
+            .query_row(
+                "SELECT COALESCE(smtp_host, ''), COALESCE(smtp_usuario, ''), COALESCE(smtp_password, '') FROM configuracion_general WHERE sucursal_id = 'SUC-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|error| error.to_string())?;
+        assert_eq!(restored_host, "smtp.gmail.com");
+        assert_eq!(restored_user, "correo@ejemplo.com");
+        assert_eq!(restored_pass, "");
+        Ok(())
+    }
 }
