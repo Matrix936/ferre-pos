@@ -32,6 +32,7 @@ mod notifications;
 mod printing;
 mod process;
 mod products;
+mod reconciliation;
 mod runtime;
 mod sales;
 mod schema;
@@ -34413,6 +34414,7 @@ fn try_run() -> Result<(), String> {
             despachar_requisicion,
             get_inventario_consolidado,
             get_stock_critico_sucursales,
+            reconciliation::get_conciliacion_inventario,
             create_cotizacion,
             registrar_cotizacion_venta,
             get_cotizaciones,

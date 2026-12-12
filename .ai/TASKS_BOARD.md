@@ -114,10 +114,10 @@ Fuente: `docs/arquitectura/02-roadmap.md` y `03-plan-de-trabajo.md`; órdenes en
 
 | OT | Título | Ejecutor | Estado | Rama |
 |---|---|---|---|---|
-| OT-001 | Logs a archivo | Hydrogen · Medium | APROBADO tras revisión 1 (2026-12-11); pendiente prueba manual y merge | feat/OT-001-logs-archivo |
+| OT-001 | Logs a archivo | Hydrogen · Medium | Fusionada (PR #8) | feat/OT-001-logs-archivo |
 | OT-002 | Versión visible | Hydrogen · Low | Fusionada (PR #6) | feat/OT-002-version-visible |
-| OT-003 | Pruebas de caracterización | Neon · High | APROBADO tras revisión 1 (2026-12-11): 8 pruebas sobre init_db, 158 en verde; pendiente merge | test/OT-003-caracterizacion |
-| OT-004 | Conciliación kárdex vs. stock | Neon · Medium | Pendiente | feat/OT-004-conciliacion-inventario |
+| OT-003 | Pruebas de caracterización | Neon · High | Fusionada (PR #9) | test/OT-003-caracterizacion |
+| OT-004 | Conciliación kárdex vs. stock | Neon · Medium | APROBADO con condición (quitar índice redundante idx_mov_inv_prod_suc); pendiente merge | feat/OT-004-conciliacion-inventario |
 | OT-005 | Sync compare-and-set | Neon · High | Pendiente | fix/OT-005-sync-cas-marcado |
 | OT-006 | Pull sin pérdidas | Neon · High | Pendiente | fix/OT-006-pull-sin-perdidas |
 | OT-007 | Restauración segura | Neon · High | Pendiente | fix/OT-007-restauracion-segura |
