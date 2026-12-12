@@ -39,6 +39,7 @@ const SucursalesView = lazy(() => import("./sucursales/components/SucursalesView
 const UsuariosView = lazy(() => import("./usuarios/components/UsuariosView").then((module) => ({ default: module.UsuariosView })));
 const ConfiguracionView = lazy(() => import("./config/components/ConfiguracionView").then((module) => ({ default: module.ConfiguracionView })));
 const InventarioConsolidadoView = lazy(() => import("./inventario/components/InventarioConsolidadoView").then((module) => ({ default: module.InventarioConsolidadoView })));
+const ConciliacionInventarioView = lazy(() => import("./inventario/components/ConciliacionInventarioView").then((module) => ({ default: module.ConciliacionInventarioView })));
 function RouteFallback() {
   return (
     <Box sx={{ minHeight: 220, display: "grid", placeItems: "center", color: "text.secondary" }}>
@@ -138,6 +139,11 @@ function Root() {
             <Route path="/inventario/consolidado" element={
               <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
                 <InventarioConsolidadoView />
+              </RoleGuard>
+            } />
+            <Route path="/inventario/conciliacion" element={
+              <RoleGuard allowedRoles={["SUPERADMIN", "ADMIN"]}>
+                <ConciliacionInventarioView />
               </RoleGuard>
             } />
             <Route path="/inventario/mermas" element={

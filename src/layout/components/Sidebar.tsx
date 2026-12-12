@@ -91,6 +91,7 @@ const navGroups: NavGroup[] = [
       { label: "Traspasos", tooltip: "Traspasos entre sucursales", to: "/traspasos", icon: <IconifyIcon icon="solar:round-transfer-horizontal-line-duotone" />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
       { label: "Mermas y Ajustes", tooltip: "Mermas y ajustes de inventario", to: "/inventario/mermas", icon: <IconifyIcon icon="solar:danger-triangle-line-duotone" />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
       { label: "Consolidado", tooltip: "Inventario consolidado multi-sucursal", to: "/inventario/consolidado", icon: <IconifyIcon icon="solar:layers-line-duotone" />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
+      { label: "Conciliación", tooltip: "Conciliación kárdex vs. stock", to: "/inventario/conciliacion", icon: <IconifyIcon icon="solar:scale-line-duotone" />, allowedRoles: ["SUPERADMIN", "ADMIN"] },
     ],
   },
   {
