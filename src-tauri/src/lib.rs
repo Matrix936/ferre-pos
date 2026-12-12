@@ -5522,6 +5522,273 @@ mod tests {
     }
 
     #[test]
+    fn upload_error_classification_matches_ot016_rules() {
+        assert_eq!(
+            classify_upload_http_error(
+                reqwest::StatusCode::CONFLICT,
+                r#"{"code":"23505","message":"duplicate key","details":"Key (codigo_barras)=(7501) already exists."}"#,
+            ),
+            UploadErrorAction::QuarantineDataError {
+                code: "23505".to_string()
+            }
+        );
+        assert_eq!(
+            classify_upload_http_error(
+                reqwest::StatusCode::BAD_REQUEST,
+                r#"{"code":"23502","message":"null value in column"}"#,
+            ),
+            UploadErrorAction::QuarantineDataError {
+                code: "23502".to_string()
+            }
+        );
+        assert_eq!(
+            classify_upload_http_error(
+                reqwest::StatusCode::BAD_REQUEST,
+                r#"{"code":"22P02","message":"invalid input syntax"}"#,
+            ),
+            UploadErrorAction::QuarantineDataError {
+                code: "22P02".to_string()
+            }
+        );
+        assert_eq!(
+            classify_upload_http_error(
+                reqwest::StatusCode::BAD_REQUEST,
+                r#"{"code":"23514","message":"check constraint violated"}"#,
+            ),
+            UploadErrorAction::QuarantineDataError {
+                code: "23514".to_string()
+            }
+        );
+        assert_eq!(
+            classify_upload_http_error(
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                "internal server error",
+            ),
+            UploadErrorAction::RetryableBatchError
+        );
+        assert_eq!(
+            classify_upload_http_error(
+                reqwest::StatusCode::CONFLICT,
+                r#"{"code":"23503","message":"insert or update violates foreign key constraint"}"#,
+            ),
+            UploadErrorAction::ForeignKeyRepairThenQuarantine
+        );
+    }
+
+    #[test]
+    fn upload_bisection_isolates_single_409_row_in_batch_of_50() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        seed_cas_sync_db(&conn)?;
+        conn.execute("UPDATE productos SET sincronizado = 1 WHERE id = 'PROD-1'", [])
+            .map_err(|e| e.to_string())?;
+
+        for idx in 0..50 {
+            let id = format!("P-{idx:02}");
+            let barcode = format!("7500000100{idx:02}");
+            let desc = format!("Producto {idx}");
+            conn.execute(
+                "
+                INSERT INTO productos (
+                    id, codigo_barras, codigo_proveedor, proveedor_id, clave_producto,
+                    descripcion, marca_id, categoria_id, unidad_id, eliminado,
+                    sincronizado, updated_at
+                ) VALUES (
+                    ?1, ?2, ?1, 'PROV-1', ?1,
+                    ?3, 'MARCA-1', 'CAT-1', 'UNI-1', 0,
+                    0, '2026-06-14 08:00:00'
+                )
+                ",
+                params![id, barcode, desc],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        let (_, _, sql) = sync_upload_plan_for_table("productos", Some(50), true)
+            .ok_or_else(|| "No se encontró plan de subida para productos".to_string())?;
+        let rows_with_ids =
+            query_json_rows_with_local_ids(&conn, &sql).map_err(|e| e.to_string())?;
+        assert_eq!(rows_with_ids.len(), 50);
+
+        let ids: Vec<String> = rows_with_ids.iter().map(|(id, _)| id.clone()).collect();
+        let rows: Vec<JsonValue> = rows_with_ids.iter().map(|(_, row)| row.clone()).collect();
+        let now_epoch = unix_seconds();
+
+        let report = process_upload_chunk_with_bisection(
+            &conn,
+            "productos",
+            &ids,
+            &rows,
+            false,
+            now_epoch,
+            &mut |batch_ids, _batch_rows| {
+                if batch_ids.iter().any(|id| id == "P-23") {
+                    ChunkAttemptOutcome::HttpError {
+                        status: reqwest::StatusCode::CONFLICT,
+                        body: r#"{"code":"23505","message":"duplicate key value violates unique constraint \"productos_codigo_barras_key\"","details":"Key (codigo_barras)=(750000010023) already exists."}"#.to_string(),
+                    }
+                } else {
+                    ChunkAttemptOutcome::Uploaded(Vec::new())
+                }
+            },
+        )?;
+
+        assert_eq!(report.uploaded, 49);
+        assert_eq!(report.quarantined, 1);
+
+        let synced_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM productos WHERE id LIKE 'P-%' AND sincronizado = 1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(synced_count, 49);
+
+        let p23_sync: i64 = conn
+            .query_row(
+                "SELECT sincronizado FROM productos WHERE id = 'P-23'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(p23_sync, 0);
+
+        let quarantined = get_sync_cuarentena_conn(&conn).map_err(|e| e.to_string())?;
+        assert_eq!(quarantined.len(), 1);
+        assert_eq!(quarantined[0].tabla, "productos");
+        assert_eq!(quarantined[0].id_local, "P-23");
+        assert_eq!(quarantined[0].descripcion.as_deref(), Some("Producto 23"));
+        assert_eq!(quarantined[0].codigo, "23505");
+        assert!(quarantined[0]
+            .error
+            .contains("Key (codigo_barras)=(750000010023)"));
+
+        let notif_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM notificaciones WHERE event_key = 'sync:cuarentena:productos:P-23' AND categoria = 'SINCRONIZACION' AND severidad = 'CRITICAL'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(notif_count, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn quarantined_row_excluded_from_next_cycle_until_updated_at_changes() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        seed_cas_sync_db(&conn)?;
+        conn.execute(
+            "UPDATE productos SET sincronizado = 0, updated_at = '2026-06-14 08:00:00' WHERE id = 'PROD-1'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        let local_updated_at: String = conn
+            .query_row(
+                "SELECT updated_at FROM productos WHERE id = 'PROD-1'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+
+        record_sync_quarantine(
+            &conn,
+            "productos",
+            "PROD-1",
+            &local_updated_at,
+            "23505",
+            "duplicate barcode",
+            unix_seconds(),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let (_, _, sql) = sync_upload_plan_for_table("productos", Some(50), true)
+            .ok_or_else(|| "No se encontró plan de subida para productos".to_string())?;
+
+        let next_cycle_rows =
+            query_json_rows_with_local_ids(&conn, &sql).map_err(|e| e.to_string())?;
+        assert!(
+            next_cycle_rows.is_empty(),
+            "fila en cuarentena no debe seleccionarse en el siguiente ciclo"
+        );
+
+        // Se corrige el código de barras localmente: el trigger cambia updated_at y la fila vuelve a elegirse.
+        conn.execute(
+            "UPDATE productos SET codigo_barras = '750000009999' WHERE id = 'PROD-1'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        let retry_rows =
+            query_json_rows_with_local_ids(&conn, &sql).map_err(|e| e.to_string())?;
+        assert_eq!(retry_rows.len(), 1);
+        assert_eq!(retry_rows[0].0, "PROD-1");
+        Ok(())
+    }
+
+    #[test]
+    fn child_of_quarantined_parent_enters_quarantine_with_parent_reason() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        seed_cas_sync_db(&conn)?;
+        conn.execute("UPDATE ventas SET sincronizado = 1 WHERE id = 'VENTA-CAS-1'", [])
+            .map_err(|e| e.to_string())?;
+
+        record_sync_quarantine(
+            &conn,
+            "productos",
+            "PROD-1",
+            "2026-06-14 08:00:00",
+            "23505",
+            "duplicate barcode",
+            unix_seconds(),
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.execute(
+            "
+            INSERT INTO detalle_ventas (
+                id, venta_id, producto_id, cantidad, precio_venta_pactado,
+                costo_unitario_pactado, tipo_precio_vendido, precio_original,
+                descuento_aplicado, producto_descripcion, sync_uuid, sincronizado, updated_at
+            ) VALUES (
+                'DET-CHILD-1', 'VENTA-CAS-1', 'PROD-1', 1.0, 50.0,
+                30.0, 'MOSTRADOR', 50.0, 0.0, 'Producto CAS', 'uuid-det-child-1', 0, '2026-06-14 09:00:00'
+            )
+            ",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        let (_, _, sql) = sync_upload_plan_for_table("detalle_ventas", Some(50), true)
+            .ok_or_else(|| "No se encontró plan de subida para detalle_ventas".to_string())?;
+        let pending_children =
+            query_json_rows_with_local_ids(&conn, &sql).map_err(|e| e.to_string())?;
+        assert_eq!(pending_children.len(), 1);
+
+        let (ready, quarantined_count) = filter_rows_with_quarantined_parents(
+            &conn,
+            "detalle_ventas",
+            pending_children,
+            unix_seconds(),
+        )
+        .map_err(|e| e.to_string())?;
+        assert!(ready.is_empty());
+        assert_eq!(quarantined_count, 1);
+
+        let (error, codigo): (String, String) = conn
+            .query_row(
+                "SELECT error, codigo FROM sync_cuarentena WHERE tabla = 'detalle_ventas' AND id_local = 'DET-CHILD-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(error, "padre en cuarentena: productos/PROD-1");
+        assert_eq!(codigo, "23503");
+        Ok(())
+    }
+
+    #[test]
     fn should_skip_pull_respects_fail_open_and_overrides() {
         // Sin watermark disponible (RPC falló) => NUNCA se saltea (fallback = pulear todo).
         assert!(!should_skip_pull(false, false, false, false, false));
@@ -7250,6 +7517,19 @@ fn init_db(conn: &Connection) -> Result<(), AppError> {
             fallos INTEGER NOT NULL,
             reintentar_despues_epoch INTEGER NOT NULL,
             ultimo_error TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_cuarentena (
+            tabla TEXT NOT NULL,
+            id_local TEXT NOT NULL,
+            error TEXT NOT NULL,
+            codigo TEXT NOT NULL DEFAULT '',
+            intentos INTEGER NOT NULL DEFAULT 1,
+            primer_error TEXT NOT NULL DEFAULT (datetime('now')),
+            ultimo_error TEXT NOT NULL DEFAULT (datetime('now')),
+            local_updated_at TEXT NOT NULL DEFAULT '',
+            reintentar_despues_epoch INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (tabla, id_local)
         );
 
         CREATE TABLE IF NOT EXISTS sync_pull_cursor (
@@ -9273,6 +9553,19 @@ fn migrate_sync_runtime_status(conn: &Connection) -> Result<(), AppError> {
             fallos INTEGER NOT NULL,
             reintentar_despues_epoch INTEGER NOT NULL,
             ultimo_error TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_cuarentena (
+            tabla TEXT NOT NULL,
+            id_local TEXT NOT NULL,
+            error TEXT NOT NULL,
+            codigo TEXT NOT NULL DEFAULT '',
+            intentos INTEGER NOT NULL DEFAULT 1,
+            primer_error TEXT NOT NULL DEFAULT (datetime('now')),
+            ultimo_error TEXT NOT NULL DEFAULT (datetime('now')),
+            local_updated_at TEXT NOT NULL DEFAULT '',
+            reintentar_despues_epoch INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (tabla, id_local)
         );
 
         CREATE TABLE IF NOT EXISTS sync_pull_cursor (
@@ -29353,9 +29646,10 @@ fn sync_upload_plans(
     limit: Option<usize>,
     only_pending: bool,
 ) -> Vec<(&'static str, &'static str, String)> {
-    let limit_clause = limit
+    let outer_limit_clause = limit
         .map(|value| format!("LIMIT {value}"))
         .unwrap_or_default();
+    let limit_clause = "";
     let pending = if only_pending {
         "WHERE sincronizado = 0"
     } else {
@@ -29789,7 +30083,7 @@ fn sync_upload_plans(
     } else {
         ""
     };
-    vec![
+    let plans = vec![
         (
             "sucursales",
             "id",
@@ -30549,7 +30843,19 @@ fn sync_upload_plans(
                 "
             ),
         ),
-    ]
+    ];
+
+    plans
+        .into_iter()
+        .map(|(table, conflict_target, inner_sql)| {
+            let wrapped_sql = wrap_upload_sql_excluding_quarantine(
+                table,
+                &inner_sql,
+                &outer_limit_clause,
+            );
+            (table, conflict_target, wrapped_sql)
+        })
+        .collect()
 }
 
 fn full_pull_cursorless(
@@ -30970,6 +31276,566 @@ fn run_auto_pull_once(pool: &DbPool) -> AppResult<usize> {
     Ok(total)
 }
 
+const QUARANTINE_RETRY_INTERVAL_SECS: i64 = 21_600;
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncCuarentenaRow {
+    pub tabla: String,
+    pub id_local: String,
+    pub descripcion: Option<String>,
+    pub error: String,
+    pub codigo: String,
+    pub intentos: i64,
+    pub primer_error: String,
+    pub ultimo_error: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UploadErrorAction {
+    QuarantineDataError { code: String },
+    ForeignKeyRepairThenQuarantine,
+    RetryableBatchError,
+    FatalCycleError,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UploadChunkReport {
+    uploaded: usize,
+    quarantined: usize,
+}
+
+enum ChunkAttemptOutcome {
+    Uploaded(Vec<JsonValue>),
+    HttpError {
+        status: reqwest::StatusCode,
+        body: String,
+    },
+    TransportError(String),
+}
+
+fn wrap_upload_sql_excluding_quarantine(
+    table: &str,
+    inner_sql: &str,
+    outer_limit_clause: &str,
+) -> String {
+    format!(
+        "
+        SELECT * FROM (
+            {inner_sql}
+        ) AS __upload_src
+        WHERE NOT EXISTS (
+            SELECT 1
+            FROM sync_cuarentena sc
+            WHERE sc.tabla = '{table}'
+              AND sc.id_local = CAST(__upload_src.__local_id AS TEXT)
+              AND sc.local_updated_at = COALESCE(__upload_src.updated_at, '')
+              AND CAST(strftime('%s', 'now') AS INTEGER) < sc.reintentar_despues_epoch
+        )
+        {outer_limit_clause}
+        "
+    )
+}
+
+fn extract_postgres_error_code(body: &str) -> Option<String> {
+    if let Ok(json) = serde_json::from_str::<JsonValue>(body) {
+        if let Some(code) = json.get("code").and_then(JsonValue::as_str) {
+            let trimmed = code.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    for known in ["23505", "23502", "22P02", "23514", "23503"] {
+        if body.contains(known) {
+            return Some(known.to_string());
+        }
+    }
+    None
+}
+
+fn format_supabase_error_detail(body: &str) -> String {
+    if let Ok(json) = serde_json::from_str::<JsonValue>(body) {
+        let message = json.get("message").and_then(JsonValue::as_str).unwrap_or("");
+        let details = json.get("details").and_then(JsonValue::as_str).unwrap_or("");
+        let combined = match (message.trim().is_empty(), details.trim().is_empty()) {
+            (false, false) => format!("{} — {}", message.trim(), details.trim()),
+            (false, true) => message.trim().to_string(),
+            (true, false) => details.trim().to_string(),
+            (true, true) => body.trim().to_string(),
+        };
+        if !combined.is_empty() {
+            return combined.chars().take(400).collect();
+        }
+    }
+    body.trim().chars().take(400).collect()
+}
+
+fn classify_upload_http_error(status: reqwest::StatusCode, body: &str) -> UploadErrorAction {
+    let pg_code = extract_postgres_error_code(body);
+    if pg_code.as_deref() == Some("23503") || is_foreign_key_sync_error_message(body) {
+        return UploadErrorAction::ForeignKeyRepairThenQuarantine;
+    }
+    if is_retryable_supabase_batch_error(status, body) {
+        return UploadErrorAction::RetryableBatchError;
+    }
+    let is_data_pg_code = matches!(
+        pg_code.as_deref(),
+        Some("23505" | "23502" | "22P02" | "23514")
+    );
+    if status == reqwest::StatusCode::CONFLICT
+        || (status == reqwest::StatusCode::BAD_REQUEST && is_data_pg_code)
+        || is_data_pg_code
+    {
+        return UploadErrorAction::QuarantineDataError {
+            code: pg_code.unwrap_or_else(|| status.as_u16().to_string()),
+        };
+    }
+    UploadErrorAction::FatalCycleError
+}
+
+fn parent_fk_references(table: &str) -> &'static [(&'static str, &'static str)] {
+    match table {
+        "productos" => &[
+            ("proveedores", "proveedor_id"),
+            ("marcas", "marca_id"),
+            ("categorias", "categoria_id"),
+            ("unidades", "unidad_id"),
+        ],
+        "inventario_sucursal" => &[("productos", "producto_id"), ("sucursales", "sucursal_id")],
+        "usuarios" => &[("sucursales", "sucursal_id")],
+        "usuarios_sucursales_autorizadas" => {
+            &[("usuarios", "usuario_id"), ("sucursales", "sucursal_id")]
+        }
+        "configuracion_general" => &[("sucursales", "sucursal_id")],
+        "promocion_sucursales" => &[("promociones", "promocion_id"), ("sucursales", "sucursal_id")],
+        "promociones_perdida_permitida" => &[
+            ("promociones", "promocion_id"),
+            ("productos", "producto_id"),
+            ("sucursales", "sucursal_id"),
+        ],
+        "clientes_datos_fiscales" => &[("clientes", "cliente_id")],
+        "compras" => &[("proveedores", "proveedor_id"), ("sucursales", "sucursal_id")],
+        "detalle_compras" => &[("compras", "compra_id"), ("productos", "producto_id")],
+        "pagos_compras" => &[("compras", "compra_id")],
+        "ordenes_compra_sugeridas" => &[("sucursales", "sucursal_id")],
+        "detalle_ordenes_compra_sugeridas" => &[
+            ("ordenes_compra_sugeridas", "orden_id"),
+            ("productos", "producto_id"),
+        ],
+        "producto_trazabilidad" => &[("productos", "producto_id"), ("sucursales", "sucursal_id")],
+        "ventas" => &[("usuarios", "usuario_id"), ("sucursales", "sucursal_id")],
+        "detalle_ventas" => &[("ventas", "venta_id"), ("productos", "producto_id")],
+        "creditos_abonos" => &[("clientes", "cliente_id")],
+        "cajas_sesiones" => &[("usuarios", "usuario_id"), ("sucursales", "sucursal_id")],
+        "caja_movimientos" => &[("cajas_sesiones", "sesion_id")],
+        "traspasos" => &[
+            ("sucursales", "sucursal_origen_id"),
+            ("sucursales", "sucursal_destino_id"),
+            ("usuarios", "usuario_id"),
+        ],
+        "detalle_traspasos" => &[("traspasos", "traspaso_id"), ("productos", "producto_id")],
+        "mermas_ajustes" => &[("productos", "producto_id"), ("sucursales", "sucursal_id")],
+        "facturas_emitidas" => &[("ventas", "venta_id")],
+        "movimientos_inventario" => &[("productos", "producto_id"), ("sucursales", "sucursal_id")],
+        "devoluciones" => &[("ventas", "venta_id"), ("sucursales", "sucursal_id")],
+        "detalle_devoluciones" => &[
+            ("devoluciones", "devolucion_id"),
+            ("detalle_ventas", "detalle_venta_id"),
+            ("ventas", "venta_id"),
+            ("productos", "producto_id"),
+        ],
+        "garantias" => &[("ventas", "venta_id"), ("productos", "producto_id")],
+        "apartados" => &[("sucursales", "sucursal_id"), ("usuarios", "usuario_id")],
+        "detalle_apartados" => &[("apartados", "apartado_id"), ("productos", "producto_id")],
+        "apartados_pagos" => &[("apartados", "apartado_id")],
+        "presupuestos_obra" => &[("proyectos", "proyecto_id")],
+        "cotizaciones" => &[("sucursales", "sucursal_id"), ("usuarios", "usuario_id")],
+        "cotizacion_detalles" => &[("cotizaciones", "cotizacion_id"), ("productos", "producto_id")],
+        _ => &[],
+    }
+}
+
+fn find_quarantined_parent(
+    conn: &Connection,
+    table: &str,
+    row: &JsonValue,
+) -> Result<Option<(String, String)>, AppError> {
+    let Some(object) = row.as_object() else {
+        return Ok(None);
+    };
+    for (parent_table, fk_column) in parent_fk_references(table) {
+        let Some(parent_id) = object
+            .get(*fk_column)
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        let exists: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sync_cuarentena WHERE tabla = ?1 AND id_local = ?2",
+            params![parent_table, parent_id],
+            |row| row.get(0),
+        )?;
+        if exists > 0 {
+            return Ok(Some(((*parent_table).to_string(), parent_id.to_string())));
+        }
+    }
+    Ok(None)
+}
+
+fn record_sync_quarantine(
+    conn: &Connection,
+    table: &str,
+    id_local: &str,
+    local_updated_at: &str,
+    code: &str,
+    error_detail: &str,
+    now_epoch: i64,
+) -> Result<(), AppError> {
+    let retry_after = now_epoch.saturating_add(QUARANTINE_RETRY_INTERVAL_SECS);
+    conn.execute(
+        "
+        INSERT INTO sync_cuarentena (
+            tabla, id_local, error, codigo, intentos,
+            primer_error, ultimo_error, local_updated_at, reintentar_despues_epoch
+        )
+        VALUES (?1, ?2, ?3, ?4, 1, datetime('now'), datetime('now'), ?5, ?6)
+        ON CONFLICT(tabla, id_local) DO UPDATE SET
+            error = excluded.error,
+            codigo = excluded.codigo,
+            intentos = sync_cuarentena.intentos + 1,
+            ultimo_error = datetime('now'),
+            local_updated_at = excluded.local_updated_at,
+            reintentar_despues_epoch = excluded.reintentar_despues_epoch
+        ",
+        params![table, id_local, error_detail, code, local_updated_at, retry_after],
+    )?;
+
+    log::error!(
+        "[sync-worker] fila enviada a cuarentena (tabla={table}, id={id_local}, codigo={code}): {error_detail}"
+    );
+
+    if let Err(notify_error) = upsert_notification(
+        conn,
+        "SINCRONIZACION",
+        "CRITICAL",
+        "Registro en cuarentena de sincronización",
+        &format!("Se aisló {table} ({id_local}) por error {code}: {error_detail}"),
+        Some(table),
+        Some(id_local),
+        &format!("sync:cuarentena:{table}:{id_local}"),
+    ) {
+        log::error!(
+            "[sync-worker] no se pudo registrar notificación de cuarentena para {table}/{id_local}: {notify_error}"
+        );
+    }
+    Ok(())
+}
+
+fn clear_quarantined_rows(conn: &Connection, table: &str, ids: &[String]) -> Result<(), AppError> {
+    for id in ids {
+        conn.execute(
+            "DELETE FROM sync_cuarentena WHERE tabla = ?1 AND id_local = ?2",
+            params![table, id],
+        )?;
+    }
+    Ok(())
+}
+
+fn filter_rows_with_quarantined_parents(
+    conn: &Connection,
+    table: &str,
+    rows_with_ids: Vec<(String, JsonValue)>,
+    now_epoch: i64,
+) -> Result<(Vec<(String, JsonValue)>, usize), AppError> {
+    let mut ready = Vec::with_capacity(rows_with_ids.len());
+    let mut quarantined = 0usize;
+    for (id, row) in rows_with_ids {
+        if let Some((parent_table, parent_id)) = find_quarantined_parent(conn, table, &row)? {
+            let local_updated_at = remote_row_updated_at(&row).unwrap_or_default();
+            let reason = format!("padre en cuarentena: {parent_table}/{parent_id}");
+            record_sync_quarantine(
+                conn,
+                table,
+                &id,
+                &local_updated_at,
+                "23503",
+                &reason,
+                now_epoch,
+            )?;
+            quarantined += 1;
+        } else {
+            ready.push((id, row));
+        }
+    }
+    Ok((ready, quarantined))
+}
+
+fn process_upload_chunk_with_bisection<F>(
+    conn: &Connection,
+    table: &str,
+    ids: &[String],
+    rows: &[JsonValue],
+    allow_fk_quarantine: bool,
+    now_epoch: i64,
+    send_batch: &mut F,
+) -> AppResult<UploadChunkReport>
+where
+    F: FnMut(&[String], &[JsonValue]) -> ChunkAttemptOutcome,
+{
+    if rows.is_empty() {
+        return Ok(UploadChunkReport {
+            uploaded: 0,
+            quarantined: 0,
+        });
+    }
+
+    match send_batch(ids, rows) {
+        ChunkAttemptOutcome::Uploaded(remote_rows) => {
+            mark_uploaded_rows_synced(conn, table, ids, rows, &remote_rows)
+                .map_err(to_command_error)?;
+            clear_quarantined_rows(conn, table, ids).map_err(to_command_error)?;
+            Ok(UploadChunkReport {
+                uploaded: rows.len(),
+                quarantined: 0,
+            })
+        }
+        ChunkAttemptOutcome::TransportError(error) => Err(error),
+        ChunkAttemptOutcome::HttpError { status, body } => {
+            match classify_upload_http_error(status, &body) {
+                UploadErrorAction::QuarantineDataError { code } => {
+                    if rows.len() > 1 {
+                        let mid = rows.len() / 2;
+                        log::warn!(
+                            "[sync-worker] Supabase rechazó lote de {table} con {count} registros ({status}, {code}); dividiendo en {left} y {right} para aislar la fila culpable.",
+                            count = rows.len(),
+                            left = mid,
+                            right = rows.len() - mid
+                        );
+                        let left = process_upload_chunk_with_bisection(
+                            conn,
+                            table,
+                            &ids[..mid],
+                            &rows[..mid],
+                            allow_fk_quarantine,
+                            now_epoch,
+                            send_batch,
+                        )?;
+                        let right = process_upload_chunk_with_bisection(
+                            conn,
+                            table,
+                            &ids[mid..],
+                            &rows[mid..],
+                            allow_fk_quarantine,
+                            now_epoch,
+                            send_batch,
+                        )?;
+                        return Ok(UploadChunkReport {
+                            uploaded: left.uploaded + right.uploaded,
+                            quarantined: left.quarantined + right.quarantined,
+                        });
+                    }
+                    let id_local = &ids[0];
+                    let local_updated_at = remote_row_updated_at(&rows[0]).unwrap_or_default();
+                    let detail = format_supabase_error_detail(&body);
+                    record_sync_quarantine(
+                        conn,
+                        table,
+                        id_local,
+                        &local_updated_at,
+                        &code,
+                        &detail,
+                        now_epoch,
+                    )
+                    .map_err(to_command_error)?;
+                    Ok(UploadChunkReport {
+                        uploaded: 0,
+                        quarantined: 1,
+                    })
+                }
+                UploadErrorAction::ForeignKeyRepairThenQuarantine => {
+                    if !allow_fk_quarantine {
+                        let id_hint = if ids.len() == 1 {
+                            format!(" Registro local: {}.", ids[0])
+                        } else {
+                            String::new()
+                        };
+                        return Err(format!(
+                            "Supabase rechazó el lote de {table}. Código HTTP: {status}.{id_hint} {body}"
+                        ));
+                    }
+                    if rows.len() > 1 {
+                        let mid = rows.len() / 2;
+                        let left = process_upload_chunk_with_bisection(
+                            conn,
+                            table,
+                            &ids[..mid],
+                            &rows[..mid],
+                            true,
+                            now_epoch,
+                            send_batch,
+                        )?;
+                        let right = process_upload_chunk_with_bisection(
+                            conn,
+                            table,
+                            &ids[mid..],
+                            &rows[mid..],
+                            true,
+                            now_epoch,
+                            send_batch,
+                        )?;
+                        return Ok(UploadChunkReport {
+                            uploaded: left.uploaded + right.uploaded,
+                            quarantined: left.quarantined + right.quarantined,
+                        });
+                    }
+                    let id_local = &ids[0];
+                    let local_updated_at = remote_row_updated_at(&rows[0]).unwrap_or_default();
+                    let reason = match find_quarantined_parent(conn, table, &rows[0])
+                        .map_err(to_command_error)?
+                    {
+                        Some((parent_table, parent_id)) => {
+                            format!("padre en cuarentena: {parent_table}/{parent_id}")
+                        }
+                        None => {
+                            format!("padre faltante: {}", format_supabase_error_detail(&body))
+                        }
+                    };
+                    record_sync_quarantine(
+                        conn,
+                        table,
+                        id_local,
+                        &local_updated_at,
+                        "23503",
+                        &reason,
+                        now_epoch,
+                    )
+                    .map_err(to_command_error)?;
+                    Ok(UploadChunkReport {
+                        uploaded: 0,
+                        quarantined: 1,
+                    })
+                }
+                UploadErrorAction::RetryableBatchError => {
+                    if rows.len() > 1 {
+                        let mid = rows.len() / 2;
+                        log::warn!(
+                            "[sync-worker] Supabase rechazó lote de {table} con {count} registros ({status}); reintentando en lotes de {left} y {right}.",
+                            count = rows.len(),
+                            left = mid,
+                            right = rows.len() - mid
+                        );
+                        let left = process_upload_chunk_with_bisection(
+                            conn,
+                            table,
+                            &ids[..mid],
+                            &rows[..mid],
+                            allow_fk_quarantine,
+                            now_epoch,
+                            send_batch,
+                        )?;
+                        let right = process_upload_chunk_with_bisection(
+                            conn,
+                            table,
+                            &ids[mid..],
+                            &rows[mid..],
+                            allow_fk_quarantine,
+                            now_epoch,
+                            send_batch,
+                        )?;
+                        return Ok(UploadChunkReport {
+                            uploaded: left.uploaded + right.uploaded,
+                            quarantined: left.quarantined + right.quarantined,
+                        });
+                    }
+                    let id_hint = if ids.len() == 1 {
+                        format!(" Registro local: {}.", ids[0])
+                    } else {
+                        String::new()
+                    };
+                    Err(format!(
+                        "Supabase rechazó el lote de {table}. Código HTTP: {status}.{id_hint} {body}"
+                    ))
+                }
+                UploadErrorAction::FatalCycleError => {
+                    let id_hint = if ids.len() == 1 {
+                        format!(" Registro local: {}.", ids[0])
+                    } else {
+                        String::new()
+                    };
+                    Err(format!(
+                        "Supabase rechazó el lote de {table}. Código HTTP: {status}.{id_hint} {body}"
+                    ))
+                }
+            }
+        }
+    }
+}
+
+#[tauri::command]
+async fn get_sync_cuarentena(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+) -> AppResult<Vec<SyncCuarentenaRow>> {
+    let _user = require_admin_or_superadmin(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de cuarentena de sincronización", move || {
+        let conn = pool
+            .get()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        get_sync_cuarentena_conn(&conn).map_err(to_command_error)
+    })
+    .await
+}
+
+fn get_sync_cuarentena_conn(conn: &Connection) -> Result<Vec<SyncCuarentenaRow>, AppError> {
+    let mut stmt = conn.prepare(
+        "
+        SELECT
+            sc.tabla,
+            sc.id_local,
+            CASE
+                WHEN sc.tabla = 'productos' THEN (
+                    SELECT p.descripcion FROM productos p WHERE p.id = sc.id_local LIMIT 1
+                )
+                WHEN sc.tabla = 'inventario_sucursal' AND instr(sc.id_local, '|') > 1 THEN (
+                    SELECT p.descripcion FROM productos p
+                    WHERE p.id = substr(sc.id_local, 1, instr(sc.id_local, '|') - 1)
+                    LIMIT 1
+                )
+                ELSE NULL
+            END AS descripcion,
+            sc.error,
+            sc.codigo,
+            sc.intentos,
+            sc.primer_error,
+            sc.ultimo_error
+        FROM sync_cuarentena sc
+        ORDER BY sc.ultimo_error DESC, sc.tabla ASC, sc.id_local ASC
+        ",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(SyncCuarentenaRow {
+            tabla: row.get(0)?,
+            id_local: row.get(1)?,
+            descripcion: row.get(2)?,
+            error: row.get(3)?,
+            codigo: row.get(4)?,
+            intentos: row.get(5)?,
+            primer_error: row.get(6)?,
+            ultimo_error: row.get(7)?,
+        })
+    })?;
+    let mut result = Vec::new();
+    for row in rows {
+        result.push(row?);
+    }
+    Ok(result)
+}
+
 fn upload_rows_batch_table(
     conn: &Connection,
     client: &reqwest::blocking::Client,
@@ -30980,7 +31846,15 @@ fn upload_rows_batch_table(
     batch_size: usize,
     return_representation: bool,
 ) -> AppResult<usize> {
-    let rows_with_ids = query_json_rows_with_local_ids(conn, sql).map_err(to_command_error)?;
+    let raw_rows_with_ids = query_json_rows_with_local_ids(conn, sql).map_err(to_command_error)?;
+    if raw_rows_with_ids.is_empty() {
+        return Ok(0);
+    }
+
+    let now_epoch = unix_seconds();
+    let (rows_with_ids, _quarantined_by_parent) =
+        filter_rows_with_quarantined_parents(conn, table, raw_rows_with_ids, now_epoch)
+            .map_err(to_command_error)?;
     if rows_with_ids.is_empty() {
         return Ok(0);
     }
@@ -31006,14 +31880,12 @@ fn upload_rows_batch_table(
             &ids,
             &rows,
             return_representation,
+            false,
         );
         match upload_result {
             Ok(uploaded) => uploaded_total += uploaded,
             Err(error) if is_foreign_key_sync_error_message(&error) => {
-                let repaired = repair_remote_parent_dependencies(conn, client, config, table)?;
-                if repaired == 0 {
-                    return Err(error);
-                }
+                let _repaired = repair_remote_parent_dependencies(conn, client, config, table)?;
                 uploaded_total += upload_rows_chunk_with_retry(
                     conn,
                     client,
@@ -31023,6 +31895,7 @@ fn upload_rows_batch_table(
                     &ids,
                     &rows,
                     return_representation,
+                    true,
                 )?;
             }
             Err(error) => return Err(error),
@@ -31051,66 +31924,50 @@ fn upload_rows_chunk_with_retry(
     ids: &[String],
     rows: &[JsonValue],
     return_representation: bool,
+    allow_fk_quarantine: bool,
 ) -> AppResult<usize> {
-    let response = supabase_upsert_builder(client, endpoint, anon_key, return_representation)
-        .json(rows)
-        .send()
-        .map_err(|error| format!("No se pudo subir lote de {table}: {error}"))?;
+    let now_epoch = unix_seconds();
+    let report = process_upload_chunk_with_bisection(
+        conn,
+        table,
+        ids,
+        rows,
+        allow_fk_quarantine,
+        now_epoch,
+        &mut |_batch_ids, batch_rows| {
+            let response =
+                match supabase_upsert_builder(client, endpoint, anon_key, return_representation)
+                    .json(batch_rows)
+                    .send()
+                {
+                    Ok(resp) => resp,
+                    Err(error) => {
+                        return ChunkAttemptOutcome::TransportError(format!(
+                            "No se pudo subir lote de {table}: {error}"
+                        ));
+                    }
+                };
 
-    if !response.status().is_success() {
-        let status = response.status();
-        let body = response.text().unwrap_or_default();
-        if rows.len() > 1 && is_retryable_supabase_batch_error(status, &body) {
-            let mid = rows.len() / 2;
-            log::warn!(
-                "[sync-worker] Supabase rechazó lote de {table} con {count} registros ({status}); reintentando en lotes de {left} y {right}.",
-                count = rows.len(),
-                left = mid,
-                right = rows.len() - mid
-            );
-            let uploaded_left = upload_rows_chunk_with_retry(
-                conn,
-                client,
-                endpoint,
-                anon_key,
-                table,
-                &ids[..mid],
-                &rows[..mid],
-                return_representation,
-            )?;
-            let uploaded_right = upload_rows_chunk_with_retry(
-                conn,
-                client,
-                endpoint,
-                anon_key,
-                table,
-                &ids[mid..],
-                &rows[mid..],
-                return_representation,
-            )?;
-            return Ok(uploaded_left + uploaded_right);
-        }
+            if !response.status().is_success() {
+                let status = response.status();
+                let body = response.text().unwrap_or_default();
+                return ChunkAttemptOutcome::HttpError { status, body };
+            }
 
-        let id_hint = if ids.len() == 1 {
-            format!(" Registro local: {}.", ids[0])
-        } else {
-            String::new()
-        };
-        return Err(format!(
-            "Supabase rechazó el lote de {table}. Código HTTP: {status}.{id_hint} {body}"
-        ));
-    }
+            if return_representation {
+                match response.json::<Vec<JsonValue>>() {
+                    Ok(remote_rows) => ChunkAttemptOutcome::Uploaded(remote_rows),
+                    Err(error) => ChunkAttemptOutcome::TransportError(format!(
+                        "Supabase confirmó {table}, pero no devolvió JSON válido: {error}"
+                    )),
+                }
+            } else {
+                ChunkAttemptOutcome::Uploaded(Vec::new())
+            }
+        },
+    )?;
 
-    if return_representation {
-        let remote_rows: Vec<JsonValue> = response.json().map_err(|error| {
-            format!("Supabase confirmó {table}, pero no devolvió JSON válido: {error}")
-        })?;
-        mark_uploaded_rows_synced(conn, table, ids, rows, &remote_rows).map_err(to_command_error)?;
-    } else {
-        mark_uploaded_rows_synced(conn, table, ids, rows, &[]).map_err(to_command_error)?;
-    }
-
-    Ok(rows.len())
+    Ok(report.uploaded)
 }
 
 fn run_auto_sync_once_inner(pool: &DbPool) -> AppResult<usize> {
@@ -35301,6 +36158,7 @@ fn try_run() -> Result<(), String> {
             subir_base_local_completa_a_nube,
             sincronizar_desde_nube,
             get_sync_status,
+            get_sync_cuarentena,
             forzar_resincronizacion_tablas,
             get_notificaciones,
             marcar_notificacion_leida,
