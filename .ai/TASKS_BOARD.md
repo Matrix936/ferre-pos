@@ -117,9 +117,9 @@ Fuente: `docs/arquitectura/02-roadmap.md` y `03-plan-de-trabajo.md`; órdenes en
 | OT-001 | Logs a archivo | Hydrogen · Medium | Fusionada (PR #8) | feat/OT-001-logs-archivo |
 | OT-002 | Versión visible | Hydrogen · Low | Fusionada (PR #6) | feat/OT-002-version-visible |
 | OT-003 | Pruebas de caracterización | Neon · High | Fusionada (PR #9) | test/OT-003-caracterizacion |
-| OT-004 | Conciliación kárdex vs. stock | Neon · Medium | APROBADO con condición (quitar índice redundante idx_mov_inv_prod_suc); pendiente merge | feat/OT-004-conciliacion-inventario |
-| OT-005 | Sync compare-and-set | Neon · High | Pendiente | fix/OT-005-sync-cas-marcado |
-| OT-006 | Pull sin pérdidas | Neon · High | Pendiente | fix/OT-006-pull-sin-perdidas |
+| OT-004 | Conciliación kárdex vs. stock | Neon · Medium | Fusionada | feat/OT-004-conciliacion-inventario |
+| OT-005 | Sync compare-and-set | Neon · High | APROBADO tras revisión 1 (2026-12-12): CAS + trigger con milisegundos; sale en 0.3.0 junto con OT-006 | fix/OT-005-sync-cas-marcado |
+| OT-006 | Pull sin pérdidas + regla D-7 | Neon · High | Siguiente | fix/OT-006-pull-sin-perdidas |
 | OT-007 | Restauración segura | Neon · High | Pendiente | fix/OT-007-restauracion-segura |
 | OT-008 | Autorización de usuarios y sesión | Neon · Medium | Pendiente | fix/OT-008-autorizacion-usuarios-sesion |
 | OT-009 | Pago a proveedor en la caja correcta | Neon · High | Pendiente | fix/OT-009-pago-proveedor-caja |
