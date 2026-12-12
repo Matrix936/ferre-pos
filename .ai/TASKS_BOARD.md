@@ -115,7 +115,7 @@ Fuente: `docs/arquitectura/02-roadmap.md` y `03-plan-de-trabajo.md`; órdenes en
 | OT | Título | Ejecutor | Estado | Rama |
 |---|---|---|---|---|
 | OT-001 | Logs a archivo | Hydrogen · Medium | Pendiente | feat/OT-001-logs-archivo |
-| OT-002 | Versión visible | Hydrogen · Low | Pendiente (primera) | feat/OT-002-version-visible |
+| OT-002 | Versión visible | Hydrogen · Low | APROBADO por la Arquitecta 2026-12-11 (pendiente: commit, prueba manual y merge) | feat/OT-002-version-visible |
 | OT-003 | Pruebas de caracterización | Neon · High | Pendiente | test/OT-003-caracterizacion |
 | OT-004 | Conciliación kárdex vs. stock | Neon · Medium | Pendiente | feat/OT-004-conciliacion-inventario |
 | OT-005 | Sync compare-and-set | Neon · High | Pendiente | fix/OT-005-sync-cas-marcado |
