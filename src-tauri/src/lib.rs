@@ -8719,6 +8719,7 @@ fn init_db(conn: &Connection) -> Result<(), AppError> {
     migrate_detalle_ordenes_compra_sugeridas_origen(conn)?;
     migrate_empresa_config_fiscal_sync_columns(conn)?;
     migrate_caja_movimientos_origen(conn)?;
+    migrate_ot010_regla_caja_d1(conn)?;
     migrate_empresa_config_fiscal_actualizado_at_default(conn)?;
 migrate_fix_cotizaciones_fechas_invalidas(conn)?;
     migrate_fix_apartados_fechas_invalidas(conn)?;
@@ -9383,17 +9384,211 @@ fn migrate_caja_movimientos_afecta_efectivo(conn: &Connection) -> Result<(), App
         "afecta_efectivo",
         "INTEGER NOT NULL DEFAULT 1 CHECK(afecta_efectivo IN (0, 1))",
     )?;
+    // OT-010: aquí había un UPDATE que ponía afecta_efectivo = 0 a las devoluciones en
+    // efectivo en cada arranque. Con la regla D-1 esas devoluciones restan del efectivo;
+    // la corrección de históricos está en migrate_ot010_regla_caja_d1.
+    Ok(())
+}
+
+// Fecha de instalación de `metodo_devolucion` (commit 43006051). Antes de esta fecha el
+// motivo `DEVOLUCIÓN EN VENTA #` se grababa para cualquier método de pago (OT-010 §4.1, P-6).
+const OT010_CORTE_METODO_DEVOLUCION: &str = "2026-06-18";
+
+/// OT-010, regla D-1: corrige una sola vez los movimientos históricos de caja.
+/// A: devolución en efectivo de venta en efectivo; B: devolución en efectivo de venta
+/// electrónica cancelada desde el corte → afecta_efectivo = 1 y motivo con el prefijo nuevo.
+/// C: retención por cancelación sin reembolso → afecta_efectivo = 0.
+/// Respalda los valores previos en `caja_movimientos_backup_ot010`. Las sesiones CERRADA
+/// conservan su `monto_esperado` almacenado (P-9).
+fn migrate_ot010_regla_caja_d1(conn: &Connection) -> Result<(), AppError> {
+    use std::io::Write;
     conn.execute(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            migration TEXT PRIMARY KEY,
+            applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )",
+        [],
+    )?;
+    let ya_ejecutado: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM schema_migrations WHERE migration = 'ot010_regla_caja_d1'",
+        [],
+        |row| row.get(0),
+    )?;
+    if ya_ejecutado > 0 {
+        return Ok(());
+    }
+
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS caja_movimientos_backup_ot010 (
+            id TEXT PRIMARY KEY,
+            sesion_id TEXT NOT NULL,
+            categoria TEXT NOT NULL,
+            afecta_efectivo_anterior INTEGER,
+            motivo_anterior TEXT NOT NULL,
+            sincronizado_anterior INTEGER,
+            updated_at_anterior TEXT,
+            migrado_en TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        ",
+    )?;
+
+    tx.execute(
+        "
+        INSERT OR IGNORE INTO caja_movimientos_backup_ot010 (
+            id, sesion_id, categoria, afecta_efectivo_anterior, motivo_anterior,
+            sincronizado_anterior, updated_at_anterior
+        )
+        SELECT id, sesion_id, categoria, afecta_efectivo, motivo, sincronizado, updated_at
+        FROM (
+            SELECT m.id, m.sesion_id, m.afecta_efectivo, m.motivo, m.sincronizado, m.updated_at,
+                   CASE
+                     WHEN m.tipo = 'EGRESO' AND COALESCE(m.afecta_efectivo, 1) = 0
+                          AND m.venta_ref IS NOT NULL AND v.metodo_pago = 'EFECTIVO' THEN 'A'
+                     WHEN m.tipo = 'EGRESO' AND COALESCE(m.afecta_efectivo, 1) = 0
+                          AND m.venta_ref IS NOT NULL AND v.metodo_pago <> 'EFECTIVO'
+                          AND v.fecha_cancelacion >= ?1 THEN 'B'
+                     WHEN m.tipo = 'INGRESO' AND COALESCE(m.afecta_efectivo, 1) = 1
+                          AND (m.origen = 'CANCELACION_SIN_REEMBOLSO'
+                               OR m.motivo LIKE 'RETENCIÓN POR CANCELACIÓN SIN REEMBOLSO%') THEN 'C'
+                   END AS categoria
+            FROM (
+                SELECT cm.*,
+                       CASE WHEN cm.motivo LIKE 'DEVOLUCIÓN EN VENTA #%'
+                            THEN substr(cm.motivo, 22, instr(substr(cm.motivo, 22), ' - ') - 1)
+                       END AS venta_ref
+                FROM caja_movimientos cm
+            ) m
+            LEFT JOIN ventas v ON v.id = m.venta_ref
+        )
+        WHERE categoria IS NOT NULL
+        ",
+        [OT010_CORTE_METODO_DEVOLUCION],
+    )?;
+
+    let migrados_ab = tx.execute(
         "
         UPDATE caja_movimientos
-        SET afecta_efectivo = 0,
-            sincronizado = CASE WHEN COALESCE(sincronizado, 0) = 1 THEN 0 ELSE sincronizado END,
-            updated_at = datetime('now')
-        WHERE motivo LIKE 'DEVOLUCIÓN EN VENTA #%'
-          AND afecta_efectivo <> 0
+        SET afecta_efectivo = 1,
+            motivo = 'DEVOLUCIÓN EN EFECTIVO EN VENTA #' || substr(motivo, 22),
+            sincronizado = 0,
+            updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')
+        WHERE id IN (SELECT id FROM caja_movimientos_backup_ot010 WHERE categoria IN ('A', 'B'))
+          AND motivo LIKE 'DEVOLUCIÓN EN VENTA #%'
         ",
         [],
     )?;
+    let migrados_c = tx.execute(
+        "
+        UPDATE caja_movimientos
+        SET afecta_efectivo = 0,
+            sincronizado = 0,
+            updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')
+        WHERE id IN (SELECT id FROM caja_movimientos_backup_ot010 WHERE categoria = 'C')
+          AND COALESCE(afecta_efectivo, 1) = 1
+        ",
+        [],
+    )?;
+
+    let mut conteos = serde_json::Map::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT categoria, COUNT(*), COALESCE(SUM(cm.monto), 0)
+             FROM caja_movimientos_backup_ot010 b
+             LEFT JOIN caja_movimientos cm ON cm.id = b.id
+             GROUP BY categoria",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, f64>(2)?))
+        })?;
+        for row in rows {
+            let (categoria, movimientos, monto) = row?;
+            conteos.insert(
+                categoria,
+                serde_json::json!({ "movimientos": movimientos, "monto": round_money(monto) }),
+            );
+        }
+    }
+
+    // Q3 (P-7): ventas en efectivo canceladas sin ningún movimiento de devolución. Se aceptan
+    // y solo se reportan.
+    let mut ventas_sin_movimiento = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "
+            SELECT v.id, v.usuario_id, v.sucursal_id, v.fecha, v.fecha_cancelacion, v.total
+            FROM ventas v
+            WHERE v.metodo_pago = 'EFECTIVO'
+              AND v.estado = 'CANCELADA'
+              AND NOT EXISTS (
+                SELECT 1 FROM caja_movimientos cm
+                WHERE cm.motivo LIKE '%VENTA #' || v.id || ' %'
+              )
+            ORDER BY v.fecha_cancelacion DESC
+            ",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(serde_json::json!({
+                "venta_id": row.get::<_, String>(0)?,
+                "usuario_id": row.get::<_, String>(1)?,
+                "sucursal_id": row.get::<_, String>(2)?,
+                "fecha": row.get::<_, String>(3)?,
+                "fecha_cancelacion": row.get::<_, Option<String>>(4)?,
+                "total": round_money(row.get::<_, f64>(5)?),
+            }))
+        })?;
+        for row in rows {
+            ventas_sin_movimiento.push(row?);
+        }
+    }
+
+    if !conteos.is_empty() || !ventas_sin_movimiento.is_empty() {
+        // bitacora_auditoria.usuario_id es obligatorio y referencia a usuarios: se usa un
+        // SUPERADMIN activo si existe, si no cualquier usuario. Sin usuarios no hay datos que reportar.
+        let usuario_bitacora: Option<String> = tx
+            .query_row(
+                "
+                SELECT id FROM usuarios
+                ORDER BY CASE WHEN UPPER(role) = 'SUPERADMIN' THEN 0 ELSE 1 END,
+                         COALESCE(eliminado, 0), id
+                LIMIT 1
+                ",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(usuario_id) = usuario_bitacora {
+            let metadata = serde_json::json!({
+                "corte_metodo_devolucion": OT010_CORTE_METODO_DEVOLUCION,
+                "categorias": conteos,
+                "movimientos_actualizados": { "A_B": migrados_ab, "C": migrados_c },
+                "ventas_efectivo_canceladas_sin_movimiento": ventas_sin_movimiento,
+            });
+            audit::record(
+                &tx,
+                "CAJA",
+                "OT-010",
+                "MIGRACION_OT010",
+                "Migración de movimientos de caja a la regla D-1 (OT-010).",
+                &usuario_id,
+                None,
+                &metadata.to_string(),
+            )?;
+        }
+    }
+
+    tx.execute(
+        "INSERT INTO schema_migrations (migration) VALUES ('ot010_regla_caja_d1')",
+        [],
+    )?;
+    tx.commit()?;
+    let _ = writeln!(
+        std::io::stdout(),
+        "[migracion] OT-010 regla D-1: {} devoluciones en efectivo y {} retenciones corregidas",
+        migrados_ab,
+        migrados_c
+    );
     Ok(())
 }
 
@@ -20446,10 +20641,7 @@ fn registrar_pago_compra_blocking(pool: DbPool, input: PagoCompraInput, actor: &
             params![movimiento_id, sesion_id, input.monto, motivo, generate_uuid_like()],
         ).map_err(AppError::from).map_err(to_command_error)?;
 
-        tx.execute(
-            "UPDATE cajas_sesiones SET monto_esperado = ROUND(monto_esperado - ?1, 2), sincronizado = 0, updated_at = datetime('now') WHERE id = ?2 AND estado = 'ABIERTA'",
-            params![input.monto, sesion_id],
-        ).map_err(AppError::from).map_err(to_command_error)?;
+        cash::refresh_open_session_expected(&tx, &sesion_id).map_err(to_command_error)?;
     }
 
     let saldo_restante = pendiente - input.monto;
@@ -20696,7 +20888,7 @@ fn get_turnos_page_blocking(
             WHERE v.usuario_id = cs.usuario_id
               AND v.sucursal_id = cs.sucursal_id
               AND v.metodo_pago = 'EFECTIVO'
-              AND v.estado = 'COMPLETADA'
+              AND v.estado IN ('COMPLETADA', 'CANCELADA')
               AND v.fecha >= cs.fecha_apertura
               AND (cs.fecha_cierre IS NULL OR v.fecha <= cs.fecha_cierre)
           ), 0) AS ventas_efectivo,
@@ -33365,26 +33557,27 @@ fn registrar_devolucion_blocking(
         return Err("Solo se pueden devolver productos de ventas completadas.".to_string());
     }
 
-    let caja_id = if metodo_pago == "EFECTIVO" {
-        Some(
-            tx.query_row(
-                "
-                SELECT id
-                FROM cajas_sesiones
-                WHERE sucursal_id = ?1 AND usuario_id = ?2 AND estado = 'ABIERTA'
-                ORDER BY fecha_apertura DESC
-                LIMIT 1
-                ",
-                params![&sucursal_id, &actor.id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(AppError::from)
-            .map_err(to_command_error)?
-            .ok_or_else(|| {
-                "No se puede devolver efectivo sin caja ABIERTA del usuario en sesión.".to_string()
-            })?,
+    // Regla D-1 (P-4): la devolución en efectivo exige caja abierta de quien la registra; la
+    // electrónica no la exige, pero si hay caja abierta se graba un EGRESO informativo.
+    let caja_abierta_actor: Option<String> = tx
+        .query_row(
+            "
+            SELECT id
+            FROM cajas_sesiones
+            WHERE sucursal_id = ?1 AND usuario_id = ?2 AND estado = 'ABIERTA'
+            ORDER BY fecha_apertura DESC
+            LIMIT 1
+            ",
+            params![&sucursal_id, &actor.id],
+            |row| row.get::<_, String>(0),
         )
+        .optional()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let caja_id = if metodo_pago == "EFECTIVO" {
+        Some(caja_abierta_actor.clone().ok_or_else(|| {
+            "No se puede devolver efectivo sin caja ABIERTA del usuario en sesión.".to_string()
+        })?)
     } else {
         None
     };
@@ -33726,6 +33919,36 @@ fn registrar_devolucion_blocking(
                     .to_string(),
             );
         }
+    } else if matches!(metodo_pago.as_str(), "TARJETA" | "TRANSFERENCIA") {
+        if let Some(ref sesion_id) = caja_abierta_actor {
+            tx.execute(
+                "
+                INSERT INTO caja_movimientos (
+                    id, sesion_id, tipo, monto, motivo, origen, afecta_efectivo,
+                    sync_uuid, sincronizado, updated_at
+                ) VALUES (?1, ?2, 'EGRESO', ?3, ?4, ?5, 0, ?6, 0, datetime('now'))
+                ",
+                params![
+                    generate_uuid_like(),
+                    sesion_id,
+                    total_devuelto,
+                    format!(
+                        "DEVOLUCIÓN PARCIAL CONTABLE EN VENTA #{} ({}) - {}",
+                        devolucion.venta_id,
+                        metodo_pago,
+                        normalize_plain_trim(&devolucion.motivo)
+                    ),
+                    "DEVOLUCION",
+                    generate_uuid_like()
+                ],
+            )
+            .map_err(|error| map_write_error(error, "movimiento de caja"))
+            .map_err(to_command_error)?;
+        }
+    }
+
+    if let Some(ref sesion_id) = caja_abierta_actor {
+        cash::refresh_open_session_expected(&tx, sesion_id).map_err(to_command_error)?;
     }
 
     if !is_admin_role(&actor.role) && actor.id == devolucion.usuario_autorizo_id {
@@ -34506,6 +34729,599 @@ mod registrar_cambio_tests {
     }
 }
 
+#[cfg(test)]
+mod ot010_regla_caja_tests {
+    use super::{
+        cancelar_apartado_blocking, create_sqlite_pool, get_turnos_page_blocking, init_db,
+        registrar_devolucion_blocking, registrar_pago_apartado_blocking,
+        registrar_pago_compra_blocking, unix_millis, CancelarApartadoInput, DbPool,
+        DevolucionDetalleInput, PagoApartadoInput, PagoCompraInput, RegistrarDevolucionInput,
+        Usuario,
+    };
+    use rusqlite::{params, Connection};
+
+    const SEED_BASE: &str = "
+        INSERT INTO sucursales (id, nombre, direccion, sincronizado)
+        VALUES ('SUC-1', 'Sucursal Uno', 'Calle 1', 1);
+        INSERT INTO usuarios (
+            id, email, nombre, role, sucursal_id, password_hash,
+            activo, eliminado, sincronizado
+        ) VALUES ('USR-1', 'usr1@test.local', 'Usuario Prueba', 'ADMIN', 'SUC-1', '1234', 1, 0, 1);
+    ";
+
+    fn actor() -> Usuario {
+        Usuario {
+            id: "USR-1".to_string(),
+            email: "usr1@test.local".to_string(),
+            nombre: "Usuario Prueba".to_string(),
+            role: "ADMIN".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            activo: true,
+            email_verificado: true,
+        }
+    }
+
+    fn file_pool(tag: &str, seed: &str) -> Result<(DbPool, std::path::PathBuf), String> {
+        let temp_path = std::env::temp_dir().join(format!(
+            "ferre_pos_ot010_{tag}_{}.db",
+            unix_millis()
+        ));
+        let temp_path_str = temp_path.to_string_lossy().to_string();
+        let test_key = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2";
+        let pool = create_sqlite_pool(&temp_path_str, test_key).map_err(|e| e.to_string())?;
+        {
+            let conn = pool.get().map_err(|e| e.to_string())?;
+            init_db(&conn).map_err(|e| e.to_string())?;
+            conn.execute_batch(SEED_BASE).map_err(|e| e.to_string())?;
+            conn.execute_batch(seed).map_err(|e| e.to_string())?;
+        }
+        Ok((pool, temp_path))
+    }
+
+    fn cleanup(pool: DbPool, path: std::path::PathBuf) {
+        drop(pool);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn load_session(conn: &Connection, id: &str) -> Result<crate::cash::CashSession, String> {
+        conn.query_row(
+            "
+            SELECT id, usuario_id, sucursal_id, fecha_apertura, monto_inicial,
+                   fecha_cierre, monto_final_real, monto_esperado, estado
+            FROM cajas_sesiones WHERE id = ?1
+            ",
+            [id],
+            |row| {
+                Ok(crate::cash::CashSession {
+                    id: row.get(0)?,
+                    usuario_id: row.get(1)?,
+                    sucursal_id: row.get(2)?,
+                    fecha_apertura: row.get(3)?,
+                    monto_inicial: row.get(4)?,
+                    fecha_cierre: row.get(5)?,
+                    monto_final_real: row.get(6)?,
+                    monto_esperado: row.get(7)?,
+                    estado: row.get(8)?,
+                })
+            },
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    fn live_expected(conn: &Connection, id: &str) -> Result<f64, String> {
+        let session = load_session(conn, id)?;
+        crate::cash::calculate_cash_summary(conn, &session)
+            .map(|summary| summary.monto_esperado_actual)
+            .map_err(|e| e.to_string())
+    }
+
+    // ---------- Fórmula única: Turnos == resumen de caja ----------
+
+    #[test]
+    fn turnos_y_resumen_de_caja_dan_el_mismo_esperado() -> Result<(), String> {
+        let (pool, path) = file_pool(
+            "turnos",
+            "
+            INSERT INTO cajas_sesiones (
+                id, usuario_id, sucursal_id, fecha_apertura, monto_inicial,
+                fecha_cierre, monto_final_real, monto_esperado, estado, sync_uuid, sincronizado
+            ) VALUES
+                ('CAJA-C', 'USR-1', 'SUC-1', '2026-06-13T08:00:00', 300, '2026-06-13T18:00:00', 360, 360, 'CERRADA', 'S-CAJA-C', 1),
+                ('CAJA-A', 'USR-1', 'SUC-1', '2026-06-14T08:00:00', 500, NULL, NULL, 500, 'ABIERTA', 'S-CAJA-A', 1);
+            INSERT INTO ventas (id, usuario_id, sucursal_id, fecha, total, metodo_pago, estado, sincronizado) VALUES
+                ('V-C1', 'USR-1', 'SUC-1', '2026-06-13T10:00:00', 60, 'EFECTIVO', 'CANCELADA', 1),
+                ('V-A1', 'USR-1', 'SUC-1', '2026-06-14T10:00:00', 100, 'EFECTIVO', 'COMPLETADA', 1),
+                ('V-A2', 'USR-1', 'SUC-1', '2026-06-14T11:00:00', 40, 'EFECTIVO', 'CANCELADA', 1),
+                ('V-A3', 'USR-1', 'SUC-1', '2026-06-14T12:00:00', 70, 'TARJETA', 'CANCELADA', 1);
+            INSERT INTO caja_movimientos (
+                id, sesion_id, tipo, monto, motivo, origen, afecta_efectivo, sync_uuid, sincronizado
+            ) VALUES
+                ('M-1', 'CAJA-A', 'EGRESO', 40, 'DEVOLUCIÓN EN EFECTIVO EN VENTA #V-A2 - x', 'CANCELACION_VENTA', 1, 'S-M-1', 1),
+                ('M-2', 'CAJA-A', 'EGRESO', 70, 'DEVOLUCIÓN CONTABLE EN VENTA #V-A3 (TARJETA) - x', 'CANCELACION_VENTA', 0, 'S-M-2', 1),
+                ('M-3', 'CAJA-A', 'INGRESO', 10.5, 'Fondo', 'MANUAL', 1, 'S-M-3', 1);
+            ",
+        )?;
+        let page = get_turnos_page_blocking(
+            pool.clone(),
+            actor(),
+            "2026-06-01T00:00:00".to_string(),
+            "2026-06-30T23:59:59".to_string(),
+            None,
+            None,
+            None,
+            50,
+            0,
+        )?;
+        let conn = pool.get().map_err(|e| e.to_string())?;
+        assert_eq!(page.rows.len(), 2);
+        for row in &page.rows {
+            let summary = crate::cash::calculate_cash_summary(&conn, &load_session(&conn, &row.id)?)
+                .map_err(|e| e.to_string())?;
+            assert_eq!(row.ventas_efectivo, summary.ventas_efectivo, "ventas {}", row.id);
+            assert_eq!(row.ingresos, summary.ingresos, "ingresos {}", row.id);
+            assert_eq!(row.egresos, summary.egresos, "egresos {}", row.id);
+            assert_eq!(row.monto_esperado, summary.monto_esperado_actual, "esperado {}", row.id);
+        }
+        let abierta = page
+            .rows
+            .iter()
+            .find(|row| row.id == "CAJA-A")
+            .ok_or_else(|| "Falta CAJA-A".to_string())?;
+        // 500 + (100 + 40) + 10.5 - 40 = 610.5
+        assert_eq!(abierta.monto_esperado, 610.5);
+        drop(conn);
+        cleanup(pool, path);
+        Ok(())
+    }
+
+    // ---------- Devolución parcial ----------
+
+    const SEED_DEVOLUCION: &str = "
+        INSERT INTO proveedores (id, nombre, sincronizado) VALUES ('PROV-1', 'Proveedor', 1);
+        INSERT INTO marcas (id, nombre, sincronizado) VALUES ('MARCA-TEST', 'Marca', 1);
+        INSERT INTO categorias (id, nombre, sincronizado) VALUES ('CAT-TEST', 'Herramientas', 1);
+        INSERT INTO unidades (id, nombre, sincronizado) VALUES ('UNI-TEST', 'Pieza', 1);
+        INSERT INTO productos (
+            id, codigo_barras, descripcion, marca_id, categoria_id, unidad_id, proveedor_id,
+            precio_venta, factor_conversion, eliminado, sincronizado
+        ) VALUES ('PROD-1', '750000000001', 'Martillo', 'MARCA-TEST', 'CAT-TEST', 'UNI-TEST', 'PROV-1', 50, 1, 0, 1);
+        INSERT INTO inventario_sucursal (
+            producto_id, sucursal_id, stock, stock_minimo, costo_promedio, precio_venta,
+            eliminado, sincronizado, updated_at
+        ) VALUES ('PROD-1', 'SUC-1', 3, 1, 30, 50, 0, 1, '2026-06-14 08:00:00');
+    ";
+
+    fn seed_devolucion(metodo_pago: &str, con_caja: bool) -> String {
+        let caja = if con_caja {
+            "INSERT INTO cajas_sesiones (
+                id, usuario_id, sucursal_id, fecha_apertura, monto_inicial, monto_esperado,
+                estado, sync_uuid, sincronizado
+            ) VALUES ('CAJA-1', 'USR-1', 'SUC-1', '2026-06-14T08:00:00', 500, 500, 'ABIERTA', 'S-CAJA-1', 1);"
+        } else {
+            ""
+        };
+        format!(
+            "{SEED_DEVOLUCION}
+            {caja}
+            INSERT INTO ventas (id, usuario_id, sucursal_id, fecha, total, metodo_pago, estado, sincronizado)
+            VALUES ('V-1', 'USR-1', 'SUC-1', '2026-06-14T10:00:00', 100, '{metodo_pago}', 'COMPLETADA', 1);
+            INSERT INTO detalle_ventas (id, venta_id, producto_id, cantidad, precio_venta_pactado, costo_unitario_pactado)
+            VALUES ('DET-1', 'V-1', 'PROD-1', 2, 50, 30);
+            "
+        )
+    }
+
+    fn devolucion_un_articulo() -> RegistrarDevolucionInput {
+        RegistrarDevolucionInput {
+            id: "DEV-1".to_string(),
+            venta_id: "V-1".to_string(),
+            usuario_solicito_id: "USR-1".to_string(),
+            usuario_autorizo_id: "USR-1".to_string(),
+            usuario_autorizo_clave: "1234".to_string(),
+            motivo: "No le quedó".to_string(),
+            fecha: "2026-06-14T11:00:00".to_string(),
+            detalles: vec![DevolucionDetalleInput {
+                id: "DEV-DET-1".to_string(),
+                detalle_venta_id: "DET-1".to_string(),
+                producto_id: "PROD-1".to_string(),
+                cantidad: 1.0,
+                reintegrar_stock: true,
+                motivo: String::new(),
+            }],
+        }
+    }
+
+    #[test]
+    fn devolucion_parcial_en_efectivo_recalcula_el_esperado_almacenado() -> Result<(), String> {
+        // El almacenado inicial (500) no incluye la venta: el recálculo lo corrige a 500 + 100 - 50.
+        let (pool, path) = file_pool("dev_efectivo", &seed_devolucion("EFECTIVO", true))?;
+        registrar_devolucion_blocking(pool.clone(), actor(), devolucion_un_articulo())?;
+        let conn = pool.get().map_err(|e| e.to_string())?;
+        let (stored, afecta): (f64, i64) = conn
+            .query_row(
+                "SELECT c.monto_esperado, m.afecta_efectivo
+                 FROM cajas_sesiones c
+                 INNER JOIN caja_movimientos m ON m.sesion_id = c.id
+                 WHERE c.id = 'CAJA-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(afecta, 1);
+        assert_eq!(stored, 550.0);
+        assert_eq!(live_expected(&conn, "CAJA-1")?, stored);
+        drop(conn);
+        cleanup(pool, path);
+        Ok(())
+    }
+
+    #[test]
+    fn devolucion_parcial_electronica_con_caja_graba_egreso_informativo() -> Result<(), String> {
+        let (pool, path) = file_pool("dev_tarjeta_caja", &seed_devolucion("TARJETA", true))?;
+        registrar_devolucion_blocking(pool.clone(), actor(), devolucion_un_articulo())?;
+        let conn = pool.get().map_err(|e| e.to_string())?;
+        let (tipo, monto, afecta, motivo): (String, f64, i64, String) = conn
+            .query_row(
+                "SELECT tipo, monto, afecta_efectivo, motivo FROM caja_movimientos WHERE sesion_id = 'CAJA-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(tipo, "EGRESO");
+        assert_eq!(monto, 50.0);
+        assert_eq!(afecta, 0);
+        assert!(motivo.contains("V-1"));
+        let stored: f64 = conn
+            .query_row("SELECT monto_esperado FROM cajas_sesiones WHERE id = 'CAJA-1'", [], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        assert_eq!(stored, 500.0);
+        assert_eq!(live_expected(&conn, "CAJA-1")?, stored);
+        drop(conn);
+        cleanup(pool, path);
+        Ok(())
+    }
+
+    #[test]
+    fn devolucion_parcial_electronica_sin_caja_no_la_exige() -> Result<(), String> {
+        let (pool, path) = file_pool("dev_tarjeta_sin_caja", &seed_devolucion("TRANSFERENCIA", false))?;
+        registrar_devolucion_blocking(pool.clone(), actor(), devolucion_un_articulo())?;
+        let conn = pool.get().map_err(|e| e.to_string())?;
+        let (movimientos, devoluciones): (i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM caja_movimientos), (SELECT COUNT(*) FROM devoluciones)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(movimientos, 0);
+        assert_eq!(devoluciones, 1);
+        drop(conn);
+        cleanup(pool, path);
+        Ok(())
+    }
+
+    fn assert_stored_matches_live(pool: &DbPool, expected: f64) -> Result<(), String> {
+        let conn = pool.get().map_err(|e| e.to_string())?;
+        let stored: f64 = conn
+            .query_row("SELECT monto_esperado FROM cajas_sesiones WHERE id = 'CAJA-1'", [], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        assert_eq!(stored, live_expected(&conn, "CAJA-1")?);
+        assert_eq!(stored, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn esperado_almacenado_igual_al_calculado_en_devolucion_pago_proveedor_y_apartado(
+    ) -> Result<(), String> {
+        let seed = format!(
+            "{}
+            INSERT INTO compras (
+                id, proveedor_id, sucursal_id, fecha, total, condicion_pago,
+                estado_pago, sincronizado, updated_at
+            ) VALUES ('CMP-1', 'PROV-1', 'SUC-1', '2026-06-14T09:00:00', 300.0, 'CREDITO', 'PENDIENTE', 1, '2026-06-14 09:00:00');
+            INSERT INTO apartados (
+                id, sucursal_id, usuario_id, fecha, total, anticipo_total, saldo_pendiente,
+                estado, sync_uuid, sincronizado
+            ) VALUES ('APA-1', 'SUC-1', 'USR-1', '2026-06-14T09:30:00', 200, 0, 200, 'ABIERTO', '00000000-0000-4000-8000-0000000000f1', 1);
+            ",
+            seed_devolucion("EFECTIVO", true)
+        );
+        let (pool, path) = file_pool("invariante", &seed)?;
+
+        // 500 + venta 100 - devolución parcial 50
+        registrar_devolucion_blocking(pool.clone(), actor(), devolucion_un_articulo())?;
+        assert_stored_matches_live(&pool, 550.0)?;
+
+        registrar_pago_compra_blocking(
+            pool.clone(),
+            PagoCompraInput {
+                compra_id: "CMP-1".to_string(),
+                monto: 30.0,
+                metodo_pago: "EFECTIVO".to_string(),
+                afecta_caja: true,
+            },
+            &actor(),
+        )?;
+        assert_stored_matches_live(&pool, 520.0)?;
+
+        registrar_pago_apartado_blocking(
+            pool.clone(),
+            actor(),
+            PagoApartadoInput {
+                id: "PAGO-APA-1".to_string(),
+                apartado_id: "APA-1".to_string(),
+                usuario_id: "USR-1".to_string(),
+                fecha: "2026-06-14T12:00:00".to_string(),
+                monto: 40.0,
+                metodo_pago: "EFECTIVO".to_string(),
+            },
+            40.0,
+            "EFECTIVO".to_string(),
+        )?;
+        assert_stored_matches_live(&pool, 560.0)?;
+
+        cancelar_apartado_blocking(
+            pool.clone(),
+            actor(),
+            CancelarApartadoInput {
+                apartado_id: "APA-1".to_string(),
+                usuario_id: "USR-1".to_string(),
+                fecha: "2026-06-14T13:00:00".to_string(),
+                motivo: "Cliente desistió".to_string(),
+                devolver_anticipo: true,
+                authorized_user_id: "USR-1".to_string(),
+                authorization_secret: "1234".to_string(),
+            },
+            "Cliente desistió".to_string(),
+        )?;
+        assert_stored_matches_live(&pool, 520.0)?;
+
+        cleanup(pool, path);
+        Ok(())
+    }
+
+    // ---------- Migración ot010_regla_caja_d1 ----------
+
+    const SEED_LEGADO: &str = "
+        INSERT INTO cajas_sesiones (
+            id, usuario_id, sucursal_id, fecha_apertura, monto_inicial,
+            fecha_cierre, monto_final_real, monto_esperado, estado, sync_uuid, sincronizado, updated_at
+        ) VALUES
+            ('CAJA-OLD', 'USR-1', 'SUC-1', '2026-06-10T08:00:00', 500, '2026-06-10T18:00:00', 480, 123.45, 'CERRADA', '00000000-0000-4000-8000-000000000001', 1, '2026-06-10 18:00:00');
+        INSERT INTO ventas (id, usuario_id, sucursal_id, fecha, total, metodo_pago, estado, fecha_cancelacion, sincronizado) VALUES
+            ('V-A', 'USR-1', 'SUC-1', '2026-06-10T10:00:00', 100, 'EFECTIVO', 'CANCELADA', '2026-06-10T11:00:00', 1),
+            ('V-B', 'USR-1', 'SUC-1', '2026-06-20T10:00:00', 80, 'TARJETA', 'CANCELADA', '2026-06-20T11:00:00', 1),
+            ('V-R', 'USR-1', 'SUC-1', '2026-06-01T10:00:00', 70, 'TARJETA', 'CANCELADA', '2026-06-01T11:00:00', 1),
+            ('V-C', 'USR-1', 'SUC-1', '2026-06-10T12:00:00', 60, 'EFECTIVO', 'CANCELADA', '2026-06-10T13:00:00', 1),
+            ('V-Q3', 'USR-1', 'SUC-1', '2026-06-10T14:00:00', 55, 'EFECTIVO', 'CANCELADA', '2026-06-10T15:00:00', 1);
+        INSERT INTO caja_movimientos (
+            id, sesion_id, tipo, monto, motivo, origen, afecta_efectivo, sync_uuid, sincronizado, updated_at
+        ) VALUES
+            ('M-A', 'CAJA-OLD', 'EGRESO', 100, 'DEVOLUCIÓN EN VENTA #V-A - Error', 'CANCELACION_VENTA', 0, '00000000-0000-4000-8000-00000000000a', 1, '2026-06-10 11:00:00'),
+            ('M-B', 'CAJA-OLD', 'EGRESO', 80, 'DEVOLUCIÓN EN VENTA #V-B - Error', 'CANCELACION_VENTA', 0, '00000000-0000-4000-8000-00000000000b', 1, '2026-06-20 11:00:00'),
+            ('M-R', 'CAJA-OLD', 'EGRESO', 70, 'DEVOLUCIÓN EN VENTA #V-R - Error', 'CANCELACION_VENTA', 0, '00000000-0000-4000-8000-00000000000c', 1, '2026-06-01 11:00:00'),
+            ('M-C', 'CAJA-OLD', 'INGRESO', 60, 'RETENCIÓN POR CANCELACIÓN SIN REEMBOLSO - VENTA #V-C - x', 'CANCELACION_SIN_REEMBOLSO', 1, '00000000-0000-4000-8000-00000000000d', 1, '2026-06-10 13:00:00'),
+            ('M-K', 'CAJA-OLD', 'EGRESO', 70, 'DEVOLUCIÓN CONTABLE EN VENTA #V-R (TARJETA) - x', 'CANCELACION_VENTA', 0, '00000000-0000-4000-8000-00000000000e', 1, '2026-06-01 11:00:00');
+    ";
+
+    /// Siembra datos legados en una base ya inicializada y vuelve a correr la migración
+    /// como si fuera el primer arranque con OT-010.
+    fn legacy_db_migrated() -> Result<Connection, String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        init_db(&conn).map_err(|e| e.to_string())?;
+        conn.execute_batch(SEED_BASE).map_err(|e| e.to_string())?;
+        conn.execute_batch(SEED_LEGADO).map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM schema_migrations WHERE migration = 'ot010_regla_caja_d1'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        init_db(&conn).map_err(|e| e.to_string())?;
+        Ok(conn)
+    }
+
+    fn movimiento(conn: &Connection, id: &str) -> Result<(i64, String, i64), String> {
+        conn.query_row(
+            "SELECT afecta_efectivo, motivo, sincronizado FROM caja_movimientos WHERE id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn migracion_ot010_clasifica_a_b_c_y_respeta_el_resto() -> Result<(), String> {
+        let conn = legacy_db_migrated()?;
+
+        assert_eq!(
+            movimiento(&conn, "M-A")?,
+            (1, "DEVOLUCIÓN EN EFECTIVO EN VENTA #V-A - Error".to_string(), 0)
+        );
+        assert_eq!(
+            movimiento(&conn, "M-B")?,
+            (1, "DEVOLUCIÓN EN EFECTIVO EN VENTA #V-B - Error".to_string(), 0)
+        );
+        // R: tarjeta cancelada antes del corte: no se migra.
+        assert_eq!(
+            movimiento(&conn, "M-R")?,
+            (0, "DEVOLUCIÓN EN VENTA #V-R - Error".to_string(), 1)
+        );
+        let (c_afecta, _, c_sync) = movimiento(&conn, "M-C")?;
+        assert_eq!((c_afecta, c_sync), (0, 0));
+        assert_eq!(
+            movimiento(&conn, "M-K")?,
+            (0, "DEVOLUCIÓN CONTABLE EN VENTA #V-R (TARJETA) - x".to_string(), 1)
+        );
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, categoria, afecta_efectivo_anterior, motivo_anterior, sincronizado_anterior
+                 FROM caja_movimientos_backup_ot010 ORDER BY id",
+            )
+            .map_err(|e| e.to_string())?;
+        let backup = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            backup,
+            vec![
+                ("M-A".to_string(), "A".to_string(), 0, "DEVOLUCIÓN EN VENTA #V-A - Error".to_string(), 1),
+                ("M-B".to_string(), "B".to_string(), 0, "DEVOLUCIÓN EN VENTA #V-B - Error".to_string(), 1),
+                (
+                    "M-C".to_string(),
+                    "C".to_string(),
+                    1,
+                    "RETENCIÓN POR CANCELACIÓN SIN REEMBOLSO - VENTA #V-C - x".to_string(),
+                    1
+                ),
+            ]
+        );
+
+        let metadata: String = conn
+            .query_row(
+                "SELECT metadata_json FROM bitacora_auditoria WHERE accion = 'MIGRACION_OT010'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let metadata: serde_json::Value =
+            serde_json::from_str(&metadata).map_err(|e| e.to_string())?;
+        assert_eq!(metadata["categorias"]["A"]["movimientos"], 1);
+        assert_eq!(metadata["categorias"]["B"]["movimientos"], 1);
+        assert_eq!(metadata["categorias"]["C"]["movimientos"], 1);
+        assert_eq!(metadata["categorias"]["A"]["monto"], 100.0);
+        let q3 = metadata["ventas_efectivo_canceladas_sin_movimiento"]
+            .as_array()
+            .ok_or_else(|| "Falta la lista Q3".to_string())?;
+        let q3_ids: Vec<&str> = q3.iter().filter_map(|venta| venta["venta_id"].as_str()).collect();
+        assert_eq!(q3_ids, vec!["V-Q3"]);
+        Ok(())
+    }
+
+    #[test]
+    fn migracion_ot010_conserva_el_esperado_almacenado_de_sesiones_cerradas() -> Result<(), String> {
+        let conn = legacy_db_migrated()?;
+        let (stored, sincronizado, updated_at): (f64, i64, String) = conn
+            .query_row(
+                "SELECT monto_esperado, sincronizado, updated_at FROM cajas_sesiones WHERE id = 'CAJA-OLD'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(stored, 123.45);
+        assert_eq!(sincronizado, 1);
+        assert_eq!(updated_at, "2026-06-10 18:00:00");
+        Ok(())
+    }
+
+    #[test]
+    fn migracion_ot010_es_idempotente() -> Result<(), String> {
+        let conn = legacy_db_migrated()?;
+        let snapshot = |conn: &Connection| -> Result<(Vec<(String, i64, String, i64, String)>, i64, i64), String> {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, afecta_efectivo, motivo, sincronizado, updated_at
+                     FROM caja_movimientos ORDER BY id",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+                })
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            let (backup, bitacora): (i64, i64) = conn
+                .query_row(
+                    "SELECT (SELECT COUNT(*) FROM caja_movimientos_backup_ot010),
+                            (SELECT COUNT(*) FROM bitacora_auditoria WHERE accion = 'MIGRACION_OT010')",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(|e| e.to_string())?;
+            Ok((rows, backup, bitacora))
+        };
+        let before = snapshot(&conn)?;
+        init_db(&conn).map_err(|e| e.to_string())?;
+        let after = snapshot(&conn)?;
+        assert_eq!(before, after);
+        assert_eq!(after.1, 3);
+        assert_eq!(after.2, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn reversion_7_3_restaura_exactamente_los_valores_respaldados() -> Result<(), String> {
+        let conn = legacy_db_migrated()?;
+        // Script de §7.3 ajustado por §9 (sin paso de cajas_sesiones).
+        conn.execute_batch(
+            "
+            BEGIN;
+            UPDATE caja_movimientos
+            SET afecta_efectivo = (SELECT b.afecta_efectivo_anterior FROM caja_movimientos_backup_ot010 b WHERE b.id = caja_movimientos.id),
+                motivo          = (SELECT b.motivo_anterior          FROM caja_movimientos_backup_ot010 b WHERE b.id = caja_movimientos.id),
+                sincronizado = 0,
+                updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')
+            WHERE id IN (SELECT id FROM caja_movimientos_backup_ot010);
+            DELETE FROM schema_migrations WHERE migration = 'ot010_regla_caja_d1';
+            COMMIT;
+            ",
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(
+            movimiento(&conn, "M-A")?,
+            (0, "DEVOLUCIÓN EN VENTA #V-A - Error".to_string(), 0)
+        );
+        assert_eq!(
+            movimiento(&conn, "M-B")?,
+            (0, "DEVOLUCIÓN EN VENTA #V-B - Error".to_string(), 0)
+        );
+        assert_eq!(
+            movimiento(&conn, "M-C")?,
+            (
+                1,
+                "RETENCIÓN POR CANCELACIÓN SIN REEMBOLSO - VENTA #V-C - x".to_string(),
+                0
+            )
+        );
+        assert_eq!(
+            movimiento(&conn, "M-R")?,
+            (0, "DEVOLUCIÓN EN VENTA #V-R - Error".to_string(), 1)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn migracion_antigua_ya_no_revierte_devoluciones_en_efectivo() -> Result<(), String> {
+        let conn = legacy_db_migrated()?;
+        // Una fila con el motivo viejo y afecta_efectivo = 1 (como las que corrigió la
+        // categoría A): antes el UPDATE de arranque la regresaba a 0 en cada init_db.
+        conn.execute(
+            "INSERT INTO caja_movimientos (
+                id, sesion_id, tipo, monto, motivo, origen, afecta_efectivo, sync_uuid, sincronizado
+            ) VALUES ('M-A2', 'CAJA-OLD', 'EGRESO', 100, 'DEVOLUCIÓN EN VENTA #V-A - Otra', 'CANCELACION_VENTA', 1, '00000000-0000-4000-8000-0000000000a2', 1)",
+            params![],
+        )
+        .map_err(|e| e.to_string())?;
+        init_db(&conn).map_err(|e| e.to_string())?;
+        let (afecta, _, _) = movimiento(&conn, "M-A2")?;
+        assert_eq!(afecta, 1);
+        let (afecta_a, _, _) = movimiento(&conn, "M-A")?;
+        assert_eq!(afecta_a, 1);
+        Ok(())
+    }
+}
+
 #[tauri::command]
 async fn get_garantias(
     state_db: tauri::State<'_, DbState>,
@@ -34929,6 +35745,7 @@ fn crear_apartado_blocking(
         )
         .map_err(|error| map_write_error(error, "pago de apartado"))
         .map_err(to_command_error)?;
+        cash::refresh_open_session_expected(&tx, &sesion_id).map_err(to_command_error)?;
     }
 
     registrar_bitacora_tx(
@@ -35054,6 +35871,7 @@ fn registrar_pago_apartado_blocking(
     )
     .map_err(|error| map_write_error(error, "pago de apartado"))
     .map_err(to_command_error)?;
+    cash::refresh_open_session_expected(&tx, &sesion_id).map_err(to_command_error)?;
     let affected = tx
         .execute(
             "
@@ -35322,6 +36140,7 @@ fn cancelar_apartado_blocking(
             .map_err(|error| map_write_error(error, "movimiento de caja"))
             .map_err(to_command_error)?;
         }
+        cash::refresh_open_session_expected(&tx, &sesion_id).map_err(to_command_error)?;
     }
     let affected = tx
         .execute(
