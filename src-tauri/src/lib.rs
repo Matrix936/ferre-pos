@@ -5833,6 +5833,130 @@ mod tests {
     }
 
     #[test]
+    fn ensure_can_manage_usuario_rejects_operational_user_and_allows_admin_in_own_branch()
+        -> Result<(), String>
+    {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        init_db(&conn).map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO sucursales (id, nombre, direccion, sincronizado) VALUES ('SUC-1', 'Matriz', 'Centro', 1)",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        let cajero = Usuario {
+            id: "USR-CAJA".to_string(),
+            email: "caja@test.local".to_string(),
+            nombre: "Cajero".to_string(),
+            role: "USUARIO".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            activo: true,
+            email_verificado: true,
+        };
+        let admin = Usuario {
+            id: "USR-ADMIN".to_string(),
+            email: "admin@test.local".to_string(),
+            nombre: "Admin".to_string(),
+            role: "ADMIN".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            activo: true,
+            email_verificado: true,
+        };
+        let nuevo_cajero = Usuario {
+            id: "USR-NEW".to_string(),
+            email: "nuevo@test.local".to_string(),
+            nombre: "Nuevo Cajero".to_string(),
+            role: "USUARIO".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            activo: true,
+            email_verificado: true,
+        };
+
+        let err = match ensure_can_manage_usuario(&conn, &cajero, None, Some(&nuevo_cajero)) {
+            Ok(()) => {
+                return Err("Se esperaba error cuando un USUARIO intenta crear un usuario".to_string())
+            }
+            Err(message) => message,
+        };
+        assert_eq!(err, "Solo un administrador puede gestionar usuarios.");
+
+        ensure_can_manage_usuario(&conn, &admin, None, Some(&nuevo_cajero))?;
+        Ok(())
+    }
+
+    #[test]
+    fn crear_producto_rapido_pos_blocking_rejects_user_from_other_branch() -> Result<(), String> {
+        let temp_path = std::env::temp_dir().join(format!(
+            "ferre_pos_ot008_test_{}.db",
+            unix_millis()
+        ));
+        let temp_path_str = temp_path.to_string_lossy().to_string();
+        let test_key = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2";
+        let pool = create_sqlite_pool(&temp_path_str, test_key).map_err(|e| e.to_string())?;
+        {
+            let conn = pool.get().map_err(|e| e.to_string())?;
+            init_db(&conn).map_err(|e| e.to_string())?;
+            conn.execute_batch(
+                "
+                INSERT INTO sucursales (id, nombre, direccion, sincronizado) VALUES
+                    ('SUC-A', 'Sucursal A', 'Calle A', 1),
+                    ('SUC-B', 'Sucursal B', 'Calle B', 1);
+                INSERT INTO usuarios (
+                    id, email, nombre, role, sucursal_id, password_hash,
+                    activo, eliminado, sincronizado
+                ) VALUES (
+                    'USR-A', 'usra@test.local', 'Cajero A', 'USUARIO', 'SUC-A', '1234', 1, 0, 1
+                );
+                INSERT INTO proveedores (id, nombre, sincronizado)
+                VALUES ('PROV-1', 'Proveedor Test', 1);
+                ",
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        let actor_a = Usuario {
+            id: "USR-A".to_string(),
+            email: "usra@test.local".to_string(),
+            nombre: "Cajero A".to_string(),
+            role: "USUARIO".to_string(),
+            sucursal_id: "SUC-A".to_string(),
+            activo: true,
+            email_verificado: true,
+        };
+        let input = CrearProductoRapidoInput {
+            id: None,
+            codigo_barras: "7509998887771".to_string(),
+            descripcion: "Pinza rápida".to_string(),
+            precio_venta: 120.0,
+            stock: 5.0,
+            proveedor_id: Some("PROV-1".to_string()),
+            costo_sin_iva: Some(80.0),
+            categoria_id: None,
+            marca_id: None,
+            unidad_id: None,
+            sucursal_id: "SUC-B".to_string(),
+        };
+
+        let result = crear_producto_rapido_pos_blocking(pool.clone(), actor_a, input);
+        assert!(
+            result.is_err(),
+            "Un usuario de SUC-A no debe poder dar de alta un producto rápido en SUC-B"
+        );
+
+        {
+            let conn = pool.get().map_err(|e| e.to_string())?;
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM productos", [], |row| row.get(0))
+                .map_err(|e| e.to_string())?;
+            assert_eq!(count, 0);
+        }
+
+        drop(pool);
+        let _ = fs::remove_file(&temp_path);
+        Ok(())
+    }
+
+    #[test]
     fn should_skip_pull_respects_fail_open_and_overrides() {
         // Sin watermark disponible (RPC falló) => NUNCA se saltea (fallback = pulear todo).
         assert!(!should_skip_pull(false, false, false, false, false));
@@ -7447,6 +7571,10 @@ fn ensure_can_manage_usuario(
     target: Option<&Usuario>,
     nuevo_usuario: Option<&Usuario>,
 ) -> AppResult<()> {
+    if !is_admin_or_superadmin_role(&actor.role) {
+        return Err("Solo un administrador puede gestionar usuarios.".to_string());
+    }
+
     if let Some(target_user) = target {
         if actor.id == target_user.id {
             return Err(
@@ -13125,11 +13253,12 @@ fn buscar_catalogo_precios_pos_blocking(
 }
 
 #[tauri::command]
-#[allow(dead_code)]
 async fn buscar_producto_global(
     state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     codigo: String,
 ) -> AppResult<Option<ProductoConStock>> {
+    let _user = current_session_user(&state_sesion)?;
     let codigo = codigo.trim().to_string();
     if codigo.is_empty() {
         return Ok(None);
@@ -13141,7 +13270,6 @@ async fn buscar_producto_global(
     .await
 }
 
-#[allow(dead_code)]
 fn buscar_producto_global_blocking(pool: DbPool, codigo: String) -> AppResult<Option<ProductoConStock>> {
     let conn = pool
         .get()
@@ -13902,7 +14030,6 @@ fn find_unidad_id_default(tx: &Transaction) -> Result<String, AppError> {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
-#[allow(dead_code)]
 struct CrearProductoRapidoInput {
     id: Option<String>,
     codigo_barras: String,
@@ -13925,23 +14052,36 @@ struct ProductoRapidoResult {
 }
 
 #[tauri::command]
-#[allow(dead_code)]
 async fn crear_producto_rapido_pos(
     state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     input: CrearProductoRapidoInput,
 ) -> AppResult<ProductoRapidoResult> {
+    let actor = current_session_user(&state_sesion)?;
     let pool = state_db.0.clone();
     run_blocking_task("El registro rápido de producto desde POS", move || {
-        crear_producto_rapido_pos_blocking(pool, input)
+        crear_producto_rapido_pos_blocking(pool, actor, input)
     })
     .await
 }
 
-#[allow(dead_code)]
-fn crear_producto_rapido_pos_blocking(pool: DbPool, input: CrearProductoRapidoInput) -> AppResult<ProductoRapidoResult> {
+fn crear_producto_rapido_pos_blocking(
+    pool: DbPool,
+    actor: Usuario,
+    input: CrearProductoRapidoInput,
+) -> AppResult<ProductoRapidoResult> {
     let mut conn = pool
         .get()
         .map_err(AppError::from)
+        .map_err(to_command_error)?;
+
+    let target_branch = input.sucursal_id.trim();
+    if target_branch.is_empty() {
+        return Err(to_command_error(AppError::Validation(
+            "Debes especificar una sucursal válida.".to_string(),
+        )));
+    }
+    authorization::require_active_user_in_branch(&conn, &actor.id, target_branch)
         .map_err(to_command_error)?;
 
     let producto_id = if let Some(ref id) = input.id {
@@ -14287,9 +14427,11 @@ pub struct StockOtraSucursal {
 #[tauri::command]
 async fn obtener_stock_otras_sucursales(
     state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
     producto_id: String,
     sucursal_id: String,
 ) -> Result<Vec<StockOtraSucursal>, String> {
+    let _user = current_session_user(&state_sesion)?;
     let pool = state_db.0.clone();
     run_blocking_task("Consulta de stock en otras sucursales", move || {
         let conn = pool.get().map_err(|e| e.to_string())?;
