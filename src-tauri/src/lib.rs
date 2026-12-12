@@ -13072,7 +13072,7 @@ fn crear_producto_rapido_pos_blocking(pool: DbPool, input: CrearProductoRapidoIn
         match row {
             Ok((mid, cid, uid, cp)) => (mid, cid, uid, cp),
             Err(_) => {
-                eprintln!("[crear_producto_rapido_pos] producto_id {} no encontrado en BD — todos los campos del catálogo quedarán vacíos", producto_id);
+                log::warn!("[crear_producto_rapido_pos] producto_id {} no encontrado en BD — todos los campos del catálogo quedarán vacíos", producto_id);
                 (String::new(), String::new(), String::new(), String::new())
             }
         }
@@ -14605,7 +14605,7 @@ fn importar_catalogo_truper_blocking(
                 };
                 let exists = check_stmt.query_row(params![&code], |_| Ok(()),).is_ok();
                 if let Err(e) = dun_stmt.execute(params![&code, inner, master]) {
-                    println!("[sync-worker] error guardando DUN: {e}");
+                    log::warn!("[sync-worker] error guardando DUN: {e}");
                 }
                 if exists {
                     dun_actualizados += 1;
@@ -15465,7 +15465,7 @@ fn importar_dun_truper(
             };
             let exists = check_stmt.query_row(params![&code], |_| Ok(())).is_ok();
             if let Err(e) = dun_stmt.execute(params![&code, inner, master]) {
-                println!("[sync-worker] error guardando DUN: {e}");
+                log::warn!("[sync-worker] error guardando DUN: {e}");
             }
             if exists {
                 dun_actualizados += 1;
@@ -19695,7 +19695,7 @@ fn validate_printer_name(printer_name: &str) -> Result<&str, String> {
 
 fn cleanup_temp_print_file(path: &std::path::Path) {
     if let Err(error) = fs::remove_file(path) {
-        eprintln!(
+        log::error!(
             "[printing] no se pudo eliminar el archivo temporal {}: {error}",
             path.display()
         );
@@ -24772,7 +24772,7 @@ fn ensure_cotizacion_cliente_publico(tx: &Transaction<'_>) -> AppResult<String> 
         "UPDATE clientes SET eliminado = 0, sincronizado = 0, updated_at = datetime('now') WHERE id = ?1",
         params![cliente_id.as_str()],
     )
-    .map_err(|e| { eprintln!("error reactivando cliente: {e}"); e }).ok();
+    .map_err(|e| { log::error!("error reactivando cliente: {e}"); e }).ok();
 
     Ok(cliente_id)
 }
@@ -28027,7 +28027,7 @@ where
         match operation() {
             Ok(value) => return Ok(value),
             Err(error) if attempt < attempts && is_sqlite_busy_message(&error) => {
-                eprintln!(
+                log::warn!(
                     "[sync-worker] {context} encontró SQLite ocupado; reintentando ({attempt}/{attempts})..."
                 );
                 std::thread::sleep(retry_delay(attempt));
@@ -28154,7 +28154,7 @@ fn pull_delta_table(
                         let status = response.status();
                         let body = response.text().unwrap_or_default();
                         if attempt < attempts && is_retryable_pull_status(status, &body) {
-                            eprintln!(
+                            log::warn!(
                                 "[sync-worker] bajada incremental de {table} devolvió {status}; reintentando ({attempt}/{attempts})..."
                             );
                             std::thread::sleep(retry_delay(attempt));
@@ -28178,7 +28178,7 @@ fn pull_delta_table(
                 }
                 Err(error) => {
                     if attempt < attempts && is_retryable_transport_error(&error) {
-                        eprintln!(
+                        log::warn!(
                             "[sync-worker] bajada incremental de {table} falló por red/transporte; reintentando ({attempt}/{attempts}): {error}"
                         );
                         std::thread::sleep(retry_delay(attempt));
@@ -28254,7 +28254,7 @@ fn pull_delta_table(
             }
             None => {
                 if cursor_col.is_some() {
-                    eprintln!(
+                    log::warn!(
                         "[sync-worker] tabla {table}: no se pudo extraer cursor de la última fila (updated_at o {cursor_col_name} ausentes)"
                     );
                 }
@@ -28330,7 +28330,7 @@ fn download_full_table_rows(
                             let status = response.status();
                             let body = response.text().unwrap_or_default();
                             if attempt < attempts && is_retryable_pull_status(status, &body) {
-                                eprintln!(
+                                log::warn!(
                                     "[sync-worker] descarga completa de {table} devolvió {status}; reintentando ({attempt}/{attempts})..."
                                 );
                                 std::thread::sleep(retry_delay(attempt));
@@ -28349,7 +28349,7 @@ fn download_full_table_rows(
                     }
                     Err(error) => {
                         if attempt < attempts && is_retryable_transport_error(&error) {
-                            eprintln!(
+                            log::warn!(
                                 "[sync-worker] descarga completa de {table} falló por red/transporte; reintentando ({attempt}/{attempts}): {error}"
                             );
                             std::thread::sleep(retry_delay(attempt));
@@ -30120,7 +30120,7 @@ fn upload_rows_chunk_with_retry(
         let body = response.text().unwrap_or_default();
         if rows.len() > 1 && is_retryable_supabase_batch_error(status, &body) {
             let mid = rows.len() / 2;
-            eprintln!(
+            log::warn!(
                 "[sync-worker] Supabase rechazó lote de {table} con {count} registros ({status}); reintentando en lotes de {left} y {right}.",
                 count = rows.len(),
                 left = mid,
@@ -30227,7 +30227,7 @@ fn run_auto_sync_once_inner(pool: &DbPool) -> AppResult<usize> {
         }) {
             Ok(uploaded) => total += uploaded,
             Err(error) => {
-                println!("[sync-worker] subida de {table} pospuesta: {error}");
+                log::error!("[sync-worker] subida de {table} pospuesta: {error}");
                 errors.push(format!("{table}: {error}"));
             }
         }
@@ -30309,7 +30309,7 @@ fn start_sync_worker(pool: DbPool) {
                         // Éxito parcial: se subió/bajó al menos algo pese a errores
                         let error = errors.join(" | ");
                         record_sync_worker_status(&pool, Some(&error));
-                        println!(
+                        log::warn!(
                             "[sync-worker] éxito parcial (subida: {uploaded}, bajada: {downloaded}): {error}"
                         );
                         Ok((uploaded, downloaded))
@@ -30325,20 +30325,20 @@ fn start_sync_worker(pool: DbPool) {
 
                 match cycle_result {
                     Ok(Ok((uploaded, downloaded))) if uploaded > 0 || downloaded > 0 => {
-                        println!(
+                        log::info!(
                             "[sync-worker] subida: {uploaded} registros, bajada: {downloaded} registros"
                         );
                         // Se propaga si hubo actividad real para el backoff adaptativo.
                         Ok::<_, String>(true)
                     }
                     Ok(Ok(_)) => {
-                        println!(
+                        log::debug!(
                             "[sync-worker] sin cambios pendientes (0/0)"
                         );
                         Ok(false)
                     },
                     Ok(Err(error)) => {
-                        println!("[sync-worker] sincronización pospuesta: {error}");
+                        log::error!("[sync-worker] sincronización pospuesta: {error}");
                         Err(error)
                     }
                     Err(panic) => {
@@ -30347,7 +30347,7 @@ fn start_sync_worker(pool: DbPool) {
                             .copied()
                             .or_else(|| panic.downcast_ref::<String>().map(|s| s.as_str()))
                             .unwrap_or("desconocido");
-                        println!("[sync-worker] error catastrófico: {msg}");
+                        log::error!("[sync-worker] error catastrófico: {msg}");
                         Err(format!("error catastrófico: {msg}"))
                     }
                 }
@@ -30378,9 +30378,15 @@ fn start_sync_worker(pool: DbPool) {
                 consecutive_idle_cycles,
             );
 
-            println!(
-                "[sync-worker] fallos consecutivos: {consecutive_failures}, ciclos idle consecutivos: {consecutive_idle_cycles}, durmiendo: {sleep_secs}s"
-            );
+            if consecutive_failures > 0 {
+                log::warn!(
+                    "[sync-worker] fallos consecutivos: {consecutive_failures}, ciclos idle consecutivos: {consecutive_idle_cycles}, durmiendo: {sleep_secs}s"
+                );
+            } else {
+                log::debug!(
+                    "[sync-worker] fallos consecutivos: {consecutive_failures}, ciclos idle consecutivos: {consecutive_idle_cycles}, durmiendo: {sleep_secs}s"
+                );
+            }
 
             tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
         }
@@ -34157,6 +34163,7 @@ fn delete_sucursal_blocking(pool: DbPool, id: String) -> AppResult<()> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     if let Err(error) = try_run() {
+        log::error!("[startup] Ferre-POS no pudo iniciar: {error}");
         eprintln!("[startup] Ferre-POS no pudo iniciar: {error}");
     }
 }
@@ -34178,12 +34185,32 @@ fn try_run() -> Result<(), String> {
     }
 
     let worker_pool = pool.clone();
+    let db_path_for_log = db_path;
 
     tauri::Builder::default()
+        .plugin(
+            tauri_plugin_log::Builder::new()
+                .targets([
+                    tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::LogDir {
+                        file_name: Some("ferre-pos".into()),
+                    }),
+                    tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Stdout),
+                ])
+                .level(log::LevelFilter::Info)
+                .max_file_size(5_000_000)
+                .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepSome(10))
+                .timezone_strategy(tauri_plugin_log::TimezoneStrategy::UseLocal)
+                .build(),
+        )
         .plugin(tauri_plugin_dialog::init())
         .manage(DbState(pool))
         .manage(SesionActual(Mutex::new(None)))
         .setup(move |_| {
+            log::info!(
+                "[startup] Ferre-POS v{} iniciado; BD: {}",
+                env!("CARGO_PKG_VERSION"),
+                db_path_for_log
+            );
             start_sync_worker(worker_pool.clone());
             Ok(())
         })
