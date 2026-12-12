@@ -5956,6 +5956,258 @@ mod tests {
         Ok(())
     }
 
+    fn seed_pago_compra_pool(tag: &str) -> Result<(DbPool, std::path::PathBuf), String> {
+        let temp_path = std::env::temp_dir().join(format!(
+            "ferre_pos_ot009_{tag}_{}.db",
+            unix_millis()
+        ));
+        let temp_path_str = temp_path.to_string_lossy().to_string();
+        let test_key = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2";
+        let pool = create_sqlite_pool(&temp_path_str, test_key).map_err(|e| e.to_string())?;
+        {
+            let conn = pool.get().map_err(|e| e.to_string())?;
+            init_db(&conn).map_err(|e| e.to_string())?;
+            conn.execute_batch(
+                "
+                INSERT INTO sucursales (id, nombre, direccion, sincronizado) VALUES
+                    ('SUC-1', 'Matriz', 'Calle 1', 1),
+                    ('SUC-2', 'Centro', 'Calle 2', 1);
+                INSERT INTO usuarios (
+                    id, email, nombre, role, sucursal_id, password_hash,
+                    activo, eliminado, sincronizado
+                ) VALUES
+                    ('USR-A', 'cajeroa@test.local', 'Cajero A', 'USUARIO', 'SUC-1', '1234', 1, 0, 1),
+                    ('USR-B', 'adminb@test.local', 'Admin B', 'ADMIN', 'SUC-1', '1234', 1, 0, 1);
+                INSERT INTO proveedores (id, nombre, sincronizado)
+                VALUES ('PROV-1', 'Truper', 1);
+                INSERT INTO compras (
+                    id, proveedor_id, sucursal_id, fecha, total, condicion_pago,
+                    estado_pago, sincronizado, updated_at
+                ) VALUES
+                    ('CMP-1', 'PROV-1', 'SUC-1', '2026-06-14T09:00:00', 300.0, 'CREDITO', 'PENDIENTE', 1, '2026-06-14 09:00:00'),
+                    ('CMP-2', 'PROV-1', 'SUC-2', '2026-06-14T09:00:00', 300.0, 'CREDITO', 'PENDIENTE', 1, '2026-06-14 09:00:00');
+                ",
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok((pool, temp_path))
+    }
+
+    fn test_admin_b() -> Usuario {
+        Usuario {
+            id: "USR-B".to_string(),
+            email: "adminb@test.local".to_string(),
+            nombre: "Admin B".to_string(),
+            role: "ADMIN".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            activo: true,
+            email_verificado: true,
+        }
+    }
+
+    #[test]
+    fn pago_compra_efectivo_affects_only_actor_open_cash_session() -> Result<(), String> {
+        let (pool, temp_path) = seed_pago_compra_pool("two_sessions")?;
+        {
+            let conn = pool.get().map_err(|e| e.to_string())?;
+            conn.execute_batch(
+                "
+                INSERT INTO cajas_sesiones (
+                    id, usuario_id, sucursal_id, fecha_apertura, monto_inicial,
+                    monto_esperado, estado, sync_uuid, sincronizado, updated_at
+                ) VALUES
+                    ('CAJA-A', 'USR-A', 'SUC-1', '2026-06-14T08:00:00', 500.0, 500.0, 'ABIERTA', 'SYNC-CAJA-A', 1, '2026-06-14 08:00:00'),
+                    ('CAJA-B', 'USR-B', 'SUC-1', '2026-06-14T07:00:00', 800.0, 800.0, 'ABIERTA', 'SYNC-CAJA-B', 1, '2026-06-14 07:00:00');
+                ",
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        let admin_b = test_admin_b();
+        registrar_pago_compra_blocking(
+            pool.clone(),
+            PagoCompraInput {
+                compra_id: "CMP-1".to_string(),
+                monto: 150.0,
+                metodo_pago: "Efectivo".to_string(),
+                afecta_caja: true,
+            },
+            &admin_b,
+        )?;
+
+        {
+            let conn = pool.get().map_err(|e| e.to_string())?;
+            let esperado_a: f64 = conn
+                .query_row("SELECT monto_esperado FROM cajas_sesiones WHERE id = 'CAJA-A'", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            let (esperado_b, sync_b): (f64, i64) = conn
+                .query_row("SELECT monto_esperado, sincronizado FROM cajas_sesiones WHERE id = 'CAJA-B'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| e.to_string())?;
+            let movs_a: i64 = conn
+                .query_row("SELECT COUNT(*) FROM caja_movimientos WHERE sesion_id = 'CAJA-A'", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            let movs_b: i64 = conn
+                .query_row("SELECT COUNT(*) FROM caja_movimientos WHERE sesion_id = 'CAJA-B' AND tipo = 'EGRESO' AND afecta_efectivo = 1 AND sincronizado = 0", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            let estado_compra: String = conn
+                .query_row("SELECT estado_pago FROM compras WHERE id = 'CMP-1'", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+
+            assert_eq!(esperado_a, 500.0);
+            assert_eq!(movs_a, 0);
+            assert_eq!(esperado_b, 650.0);
+            assert_eq!(sync_b, 0);
+            assert_eq!(movs_b, 1);
+            assert_eq!(estado_compra, "PARCIAL");
+        }
+
+        drop(pool);
+        let _ = fs::remove_file(&temp_path);
+        Ok(())
+    }
+
+    #[test]
+    fn pago_compra_transferencia_does_not_touch_cash_drawer() -> Result<(), String> {
+        let (pool, temp_path) = seed_pago_compra_pool("transfer")?;
+        {
+            let conn = pool.get().map_err(|e| e.to_string())?;
+            conn.execute(
+                "
+                INSERT INTO cajas_sesiones (
+                    id, usuario_id, sucursal_id, fecha_apertura, monto_inicial,
+                    monto_esperado, estado, sync_uuid, sincronizado, updated_at
+                ) VALUES (
+                    'CAJA-B', 'USR-B', 'SUC-1', '2026-06-14T08:00:00', 800.0,
+                    800.0, 'ABIERTA', 'SYNC-CAJA-B', 1, '2026-06-14 08:00:00'
+                )
+                ",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        let admin_b = test_admin_b();
+        registrar_pago_compra_blocking(
+            pool.clone(),
+            PagoCompraInput {
+                compra_id: "CMP-1".to_string(),
+                monto: 300.0,
+                metodo_pago: "Transferencia".to_string(),
+                afecta_caja: true,
+            },
+            &admin_b,
+        )?;
+
+        {
+            let conn = pool.get().map_err(|e| e.to_string())?;
+            let esperado_b: f64 = conn
+                .query_row("SELECT monto_esperado FROM cajas_sesiones WHERE id = 'CAJA-B'", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            let movs_efectivo: i64 = conn
+                .query_row("SELECT COUNT(*) FROM caja_movimientos WHERE afecta_efectivo = 1", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            let pagos_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM pagos_compras WHERE compra_id = 'CMP-1' AND sincronizado = 0", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            let estado_compra: String = conn
+                .query_row("SELECT estado_pago FROM compras WHERE id = 'CMP-1'", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+
+            assert_eq!(esperado_b, 800.0);
+            assert_eq!(movs_efectivo, 0);
+            assert_eq!(pagos_count, 1);
+            assert_eq!(estado_compra, "PAGADO");
+        }
+
+        drop(pool);
+        let _ = fs::remove_file(&temp_path);
+        Ok(())
+    }
+
+    #[test]
+    fn pago_compra_rejects_admin_from_unauthorized_branch() -> Result<(), String> {
+        let (pool, temp_path) = seed_pago_compra_pool("unauth_branch")?;
+        let admin_b = test_admin_b();
+
+        let result = registrar_pago_compra_blocking(
+            pool.clone(),
+            PagoCompraInput {
+                compra_id: "CMP-2".to_string(),
+                monto: 100.0,
+                metodo_pago: "Transferencia".to_string(),
+                afecta_caja: false,
+            },
+            &admin_b,
+        );
+        assert!(result.is_err());
+
+        {
+            let conn = pool.get().map_err(|e| e.to_string())?;
+            let pagos_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM pagos_compras WHERE compra_id = 'CMP-2'", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            assert_eq!(pagos_count, 0);
+        }
+
+        drop(pool);
+        let _ = fs::remove_file(&temp_path);
+        Ok(())
+    }
+
+    #[test]
+    fn pago_compra_efectivo_without_actor_open_cash_returns_clear_error() -> Result<(), String> {
+        let (pool, temp_path) = seed_pago_compra_pool("no_open_cash")?;
+        {
+            let conn = pool.get().map_err(|e| e.to_string())?;
+            // Solo Cajero A tiene caja abierta; Admin B no tiene caja abierta.
+            conn.execute(
+                "
+                INSERT INTO cajas_sesiones (
+                    id, usuario_id, sucursal_id, fecha_apertura, monto_inicial,
+                    monto_esperado, estado, sync_uuid, sincronizado, updated_at
+                ) VALUES (
+                    'CAJA-A', 'USR-A', 'SUC-1', '2026-06-14T08:00:00', 500.0,
+                    500.0, 'ABIERTA', 'SYNC-CAJA-A', 1, '2026-06-14 08:00:00'
+                )
+                ",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        let admin_b = test_admin_b();
+        let err = match registrar_pago_compra_blocking(
+            pool.clone(),
+            PagoCompraInput {
+                compra_id: "CMP-1".to_string(),
+                monto: 100.0,
+                metodo_pago: "EFECTIVO".to_string(),
+                afecta_caja: true,
+            },
+            &admin_b,
+        ) {
+            Ok(()) => return Err("Se esperaba error cuando el actor no tiene caja abierta".to_string()),
+            Err(message) => message,
+        };
+        assert_eq!(err, "Abre tu caja o registra el pago como externo.");
+
+        {
+            let conn = pool.get().map_err(|e| e.to_string())?;
+            let esperado_a: f64 = conn
+                .query_row("SELECT monto_esperado FROM cajas_sesiones WHERE id = 'CAJA-A'", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            let pagos_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM pagos_compras WHERE compra_id = 'CMP-1'", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            assert_eq!(esperado_a, 500.0);
+            assert_eq!(pagos_count, 0);
+        }
+
+        drop(pool);
+        let _ = fs::remove_file(&temp_path);
+        Ok(())
+    }
+
     #[test]
     fn should_skip_pull_respects_fail_open_and_overrides() {
         // Sin watermark disponible (RPC falló) => NUNCA se saltea (fallback = pulear todo).
@@ -20141,7 +20393,7 @@ async fn registrar_pago_compra(
     .await
 }
 
-fn registrar_pago_compra_blocking(pool: DbPool, input: PagoCompraInput, _actor: &Usuario) -> AppResult<()> {
+fn registrar_pago_compra_blocking(pool: DbPool, input: PagoCompraInput, actor: &Usuario) -> AppResult<()> {
     let mut conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
     let tx = conn
         .transaction()
@@ -20154,6 +20406,9 @@ fn registrar_pago_compra_blocking(pool: DbPool, input: PagoCompraInput, _actor: 
         [&input.compra_id],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     ).map_err(AppError::from).map_err(to_command_error)?;
+
+    authorization::require_active_admin_in_branch(&tx, &actor.id, &sucursal_id)
+        .map_err(to_command_error)?;
 
     let total_pagado: f64 = tx.query_row(
         "SELECT COALESCE(SUM(monto), 0) FROM pagos_compras WHERE compra_id = ?1 AND eliminado = 0",
@@ -20171,23 +20426,17 @@ fn registrar_pago_compra_blocking(pool: DbPool, input: PagoCompraInput, _actor: 
 
     let pago_id = generate_uuid_like();
     let metodo = if input.metodo_pago.trim().is_empty() { "EFECTIVO".to_string() } else { input.metodo_pago.trim().to_string() };
+    let is_cash = metodo.eq_ignore_ascii_case("EFECTIVO");
+    let affects_cash_drawer = input.afecta_caja && is_cash;
 
     tx.execute(
         "INSERT INTO pagos_compras (id, compra_id, monto, fecha, metodo_pago, afecta_caja, sync_uuid, sincronizado, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, datetime('now'))",
-        params![pago_id, input.compra_id, input.monto, fecha, metodo, input.afecta_caja as i64, generate_uuid_like()],
+        params![pago_id, input.compra_id, input.monto, fecha, metodo, affects_cash_drawer as i64, generate_uuid_like()],
     ).map_err(AppError::from).map_err(to_command_error)?;
 
-    if input.afecta_caja {
-        let sesion_id: Option<String> = tx.query_row(
-            "SELECT id FROM cajas_sesiones WHERE sucursal_id = ?1 AND estado = 'ABIERTA' ORDER BY fecha_apertura DESC LIMIT 1",
-            [&sucursal_id],
-            |row| row.get(0),
-        ).optional().map_err(AppError::from).map_err(to_command_error)?
-        .filter(|s: &String| !s.is_empty());
-
-        let sesion_id = sesion_id.ok_or_else(|| {
-            "No hay caja abierta en esta sucursal. Abre caja primero o selecciona 'Pago externo'.".to_string()
-        })?;
+    if affects_cash_drawer {
+        let sesion_id = caja_abierta_id_for_user(&tx, &actor.id, &sucursal_id)
+            .map_err(|_| "Abre tu caja o registra el pago como externo.".to_string())?;
 
         let movimiento_id = generate_uuid_like();
         let motivo = format!("Pago a proveedor {} - {}", proveedor_nombre, condicion_pago);

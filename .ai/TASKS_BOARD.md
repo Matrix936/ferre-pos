@@ -121,8 +121,8 @@ Fuente: `docs/arquitectura/02-roadmap.md` y `03-plan-de-trabajo.md`; órdenes en
 | OT-005 | Sync compare-and-set | Neon · High | APROBADO tras revisión 1 (2026-12-12): CAS + trigger con milisegundos; sale en 0.3.0 junto con OT-006 | fix/OT-005-sync-cas-marcado |
 | OT-006 | Pull sin pérdidas + regla D-7 | Neon · High | Fusionada (sale en 0.3.0) | fix/OT-006-pull-sin-perdidas |
 | OT-007 | Restauración segura | Neon · High | Fusionada (cierra 0.3.0) | fix/OT-007-restauracion-segura |
-| OT-008 | Autorización de usuarios y sesión | Neon · Medium | APROBADO (2026-12-12); sale en 0.4.0 | fix/OT-008-autorizacion-usuarios-sesion |
-| OT-009 | Pago a proveedor en la caja correcta | Neon · High | Siguiente | fix/OT-009-pago-proveedor-caja |
+| OT-008 | Autorización de usuarios y sesión | Neon · Medium | Fusionada (sale en 0.4.0) | fix/OT-008-autorizacion-usuarios-sesion |
+| OT-009 | Pago a proveedor en la caja correcta | Neon · High | Técnicamente APROBADO (2026-12-12); merge en espera de confirmar el flujo real de pago a proveedores | fix/OT-009-pago-proveedor-caja |
 | OT-010 | Devoluciones y caja (plan primero) | Neon · Extra High | Pendiente | fix/OT-010-devoluciones-caja |
 | OT-011 | Parser de montos | Neon · Medium | Pendiente | fix/OT-011-parser-montos |
 | OT-012 | Cambio físico atómico | Neon · Medium | Pendiente | fix/OT-012-cambio-atomico |
