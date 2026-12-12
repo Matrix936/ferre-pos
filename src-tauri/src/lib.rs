@@ -26863,6 +26863,87 @@ fn vincular_cotizacion_conn(
     }
 }
 
+#[cfg(test)]
+mod sync_dirty_trigger_tests {
+    use super::{vincular_cotizacion_conn, SYNC_TABLES};
+    use rusqlite::Connection;
+
+    fn setup_db() -> Result<Connection, String> {
+        let conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        crate::init_db(&conn).map_err(|error| error.to_string())?;
+        conn.execute_batch(
+            "
+            INSERT INTO sucursales (id, nombre, direccion, sincronizado)
+            VALUES ('SUC-1', 'Sucursal Uno', 'Calle 1', 1);
+            INSERT INTO usuarios (
+                id, email, nombre, role, sucursal_id, password_hash,
+                activo, eliminado, sincronizado
+            ) VALUES ('USR-1', 'usr1@test.local', 'Usuario Prueba', 'ADMIN', 'SUC-1', '1234', 1, 0, 1);
+            INSERT INTO clientes (
+                id, nombre, nombres, apellido_paterno, apellido_materno, telefono, direccion,
+                limite_credito, saldo_deudor, tipo_cliente, dias_credito, sincronizado
+            ) VALUES ('CLI-1', 'PUBLICO GENERAL', 'PUBLICO', 'GENERAL', '', '', '', 0, 0, 'CONSUMIDOR', 0, 1);
+            INSERT INTO ventas (id, usuario_id, sucursal_id, fecha, total, metodo_pago, estado, sincronizado)
+            VALUES ('V-1', 'USR-1', 'SUC-1', '2026-06-14T10:00:00', 50, 'EFECTIVO', 'COMPLETADA', 1);
+            INSERT INTO cotizaciones (
+                id, cliente_id, sucursal_id, usuario_id, fecha, fecha_vencimiento,
+                estado, sync_uuid, sincronizado, updated_at
+            ) VALUES (
+                'COT-1', 'CLI-1', 'SUC-1', 'USR-1', '2026-06-14T09:00:00', '2099-01-01T00:00:00',
+                'ENVIADA', 'SYNC-COT-1', 1, '2026-06-14 09:00:00'
+            );
+            ",
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(conn)
+    }
+
+    #[test]
+    fn init_db_crea_trigger_mark_dirty_para_cada_tabla_sincronizada() -> Result<(), String> {
+        let conn = setup_db()?;
+        let mut faltantes = Vec::new();
+        for table in SYNC_TABLES {
+            let existe: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name = ?1 AND tbl_name = ?2",
+                    [format!("trg_{table}_mark_dirty"), table.to_string()],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())?;
+            if existe == 0 {
+                faltantes.push(*table);
+            }
+        }
+        assert!(faltantes.is_empty(), "tablas sin trigger mark_dirty: {faltantes:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn aceptar_cotizacion_sin_sincronizado_explicito_queda_pendiente_de_subir() -> Result<(), String> {
+        let conn = setup_db()?;
+
+        // La sentencia de vincular_cotizacion_conn no escribe sincronizado = 0:
+        // el trigger trg_cotizaciones_mark_dirty es el que marca la fila para subida.
+        let res = vincular_cotizacion_conn(&conn, "COT-1", "V-1", "SUC-1", false)?;
+        assert!(res.vinculada);
+
+        let (estado, venta_id, sincronizado, updated_at): (String, Option<String>, i64, String) = conn
+            .query_row(
+                "SELECT estado, venta_id, sincronizado, updated_at FROM cotizaciones WHERE id = 'COT-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .map_err(|error| error.to_string())?;
+
+        assert_eq!(estado, "ACEPTADA");
+        assert_eq!(venta_id.as_deref(), Some("V-1"));
+        assert_eq!(sincronizado, 0);
+        // El trigger reescribe updated_at con milisegundos (strftime '%f').
+        assert!(updated_at.contains('.'), "updated_at sin milisegundos: {updated_at}");
+        Ok(())
+    }
+}
+
 #[tauri::command]
 async fn get_historial_ventas(
     state_db: tauri::State<'_, DbState>,
