@@ -4849,8 +4849,13 @@ mod tests {
 
         // --- Subida propia: Supabase devuelve un updated_at FUTURO para A ---
         let sello_futuro = "2026-09-02T15:35:35.14364+00:00";
-        mark_table_ids_synced(&conn, "ventas", &["A".to_string()], sello_futuro)
-            .map_err(|e| e.to_string())?;
+        mark_table_ids_synced(
+            &conn,
+            "ventas",
+            &[("A".to_string(), Some("2026-08-31T12:00:00+00:00".to_string()))],
+            sello_futuro,
+        )
+        .map_err(|e| e.to_string())?;
 
         // (1) La subida NO tocó el cursor de pull.
         assert_eq!(
@@ -4889,6 +4894,324 @@ mod tests {
             read_pull_cursor(&conn_mut, "ventas").map_err(|e| e.to_string())?,
             ("2026-09-01T18:00:00+00:00".to_string(), "uuid-B".to_string())
         );
+        Ok(())
+    }
+
+    fn seed_cas_sync_db(conn: &Connection) -> Result<(), String> {
+        init_db(conn).map_err(|e| e.to_string())?;
+        conn.execute_batch(
+            "
+            INSERT INTO sucursales (id, nombre, direccion, sincronizado)
+            VALUES ('SUC-1', 'Matriz', 'Calle 1', 1);
+            INSERT INTO usuarios (
+                id, email, nombre, role, sucursal_id, password_hash,
+                activo, eliminado, sincronizado
+            ) VALUES (
+                'USR-1', 'cas@test.local', 'Admin CAS', 'ADMIN', 'SUC-1', '1234', 1, 0, 1
+            );
+            INSERT INTO proveedores (id, nombre, sincronizado)
+            VALUES ('PROV-1', 'Proveedor CAS', 1);
+            INSERT INTO marcas (id, nombre, sincronizado)
+            VALUES ('MARCA-1', 'Marca CAS', 1);
+            INSERT INTO categorias (id, nombre, sincronizado)
+            VALUES ('CAT-1', 'Cat CAS', 1);
+            INSERT INTO unidades (id, nombre, sincronizado)
+            VALUES ('UNI-1', 'Pieza', 1);
+            INSERT INTO productos (
+                id, codigo_barras, codigo_proveedor, proveedor_id, clave_producto,
+                descripcion, marca_id, categoria_id, unidad_id, eliminado, sincronizado
+            ) VALUES (
+                'PROD-1', '750000009901', 'P-CAS', 'PROV-1', 'CAS-1',
+                'Producto CAS', 'MARCA-1', 'CAT-1', 'UNI-1', 0, 1
+            );
+            INSERT INTO inventario_sucursal (
+                producto_id, sucursal_id, stock, stock_minimo, eliminado,
+                sincronizado, updated_at
+            ) VALUES (
+                'PROD-1', 'SUC-1', 10.0, 1.0, 0,
+                0, '2026-06-14 08:00:00'
+            );
+            INSERT INTO ventas (
+                id, usuario_id, sucursal_id, fecha, total, metodo_pago, estado,
+                sync_uuid, sincronizado, updated_at
+            ) VALUES (
+                'VENTA-CAS-1', 'USR-1', 'SUC-1', '2026-06-14T08:00:00', 100.0,
+                'EFECTIVO', 'COMPLETADA', 'uuid-venta-cas-1', 0, '2026-06-14 08:00:00'
+            );
+            ",
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn mark_synced_cas_preserves_dirty_inventario_sucursal_on_concurrent_sale()
+        -> Result<(), String>
+    {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        seed_cas_sync_db(&conn)?;
+
+        let t1: String = conn
+            .query_row(
+                "SELECT updated_at FROM inventario_sucursal WHERE producto_id = 'PROD-1' AND sucursal_id = 'SUC-1'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let uploaded_rows = vec![serde_json::json!({
+            "producto_id": "PROD-1",
+            "sucursal_id": "SUC-1",
+            "stock": 10.0,
+            "updated_at": t1,
+        })];
+        let remote_rows = vec![serde_json::json!({
+            "producto_id": "PROD-1",
+            "sucursal_id": "SUC-1",
+            "updated_at": "2026-06-14T12:00:00+00:00",
+        })];
+
+        // Simula una venta concurrente durante la petición HTTP: el trigger trg_inventario_sucursal_mark_dirty
+        // reescribe updated_at = datetime('now') y mantiene sincronizado = 0.
+        conn.execute(
+            "UPDATE inventario_sucursal SET stock = 9.0 WHERE producto_id = 'PROD-1' AND sucursal_id = 'SUC-1'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        mark_uploaded_rows_synced(
+            &conn,
+            "inventario_sucursal",
+            &["PROD-1|SUC-1".to_string()],
+            &uploaded_rows,
+            &remote_rows,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let (stock, sincronizado): (f64, i64) = conn
+            .query_row(
+                "SELECT stock, sincronizado FROM inventario_sucursal WHERE producto_id = 'PROD-1' AND sucursal_id = 'SUC-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(stock, 9.0);
+        assert_eq!(sincronizado, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn mark_synced_cas_marks_inventario_sucursal_when_unchanged() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        seed_cas_sync_db(&conn)?;
+
+        let t1: String = conn
+            .query_row(
+                "SELECT updated_at FROM inventario_sucursal WHERE producto_id = 'PROD-1' AND sucursal_id = 'SUC-1'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let uploaded_rows = vec![serde_json::json!({
+            "producto_id": "PROD-1",
+            "sucursal_id": "SUC-1",
+            "stock": 10.0,
+            "updated_at": t1,
+        })];
+        let remote_ts = "2026-06-14T12:00:00+00:00";
+        let remote_rows = vec![serde_json::json!({
+            "producto_id": "PROD-1",
+            "sucursal_id": "SUC-1",
+            "updated_at": remote_ts,
+        })];
+
+        mark_uploaded_rows_synced(
+            &conn,
+            "inventario_sucursal",
+            &["PROD-1|SUC-1".to_string()],
+            &uploaded_rows,
+            &remote_rows,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let (stock, sincronizado, updated_at): (f64, i64, String) = conn
+            .query_row(
+                "SELECT stock, sincronizado, updated_at FROM inventario_sucursal WHERE producto_id = 'PROD-1' AND sucursal_id = 'SUC-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(stock, 10.0);
+        assert_eq!(sincronizado, 1);
+        assert_eq!(updated_at, remote_ts);
+        Ok(())
+    }
+
+    #[test]
+    fn mark_synced_cas_preserves_dirty_ventas_on_concurrent_update() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        seed_cas_sync_db(&conn)?;
+
+        let t1: String = conn
+            .query_row(
+                "SELECT updated_at FROM ventas WHERE id = 'VENTA-CAS-1'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let uploaded_rows = vec![serde_json::json!({
+            "id": "VENTA-CAS-1",
+            "updated_at": t1,
+        })];
+        let remote_rows = vec![serde_json::json!({
+            "id": "VENTA-CAS-1",
+            "updated_at": "2026-06-14T12:00:00+00:00",
+        })];
+
+        // Simula una cancelación concurrente durante la petición HTTP: el trigger trg_ventas_mark_dirty
+        // reescribe updated_at = datetime('now') y mantiene sincronizado = 0.
+        conn.execute(
+            "UPDATE ventas SET estado = 'CANCELADA' WHERE id = 'VENTA-CAS-1'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        mark_uploaded_rows_synced(
+            &conn,
+            "ventas",
+            &["VENTA-CAS-1".to_string()],
+            &uploaded_rows,
+            &remote_rows,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let (estado, sincronizado): (String, i64) = conn
+            .query_row(
+                "SELECT estado, sincronizado FROM ventas WHERE id = 'VENTA-CAS-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(estado, "CANCELADA");
+        assert_eq!(sincronizado, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn mark_synced_cas_marks_ventas_when_unchanged() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        seed_cas_sync_db(&conn)?;
+
+        let t1: String = conn
+            .query_row(
+                "SELECT updated_at FROM ventas WHERE id = 'VENTA-CAS-1'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let uploaded_rows = vec![serde_json::json!({
+            "id": "VENTA-CAS-1",
+            "updated_at": t1,
+        })];
+        let remote_ts = "2026-06-14T12:00:00+00:00";
+        let remote_rows = vec![serde_json::json!({
+            "id": "VENTA-CAS-1",
+            "updated_at": remote_ts,
+        })];
+
+        mark_uploaded_rows_synced(
+            &conn,
+            "ventas",
+            &["VENTA-CAS-1".to_string()],
+            &uploaded_rows,
+            &remote_rows,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let (estado, sincronizado, updated_at): (String, i64, String) = conn
+            .query_row(
+                "SELECT estado, sincronizado, updated_at FROM ventas WHERE id = 'VENTA-CAS-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(estado, "COMPLETADA");
+        assert_eq!(sincronizado, 1);
+        assert_eq!(updated_at, remote_ts);
+        Ok(())
+    }
+
+    #[test]
+    fn mark_synced_cas_preserves_dirty_row_on_same_second_update() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        seed_cas_sync_db(&conn)?;
+
+        // Reemplaza la fila con updated_at en el segundo actual (sin milisegundos, 19 chars),
+        // simulando una fila leída justo antes de la subida en el mismo segundo que una venta.
+        conn.execute(
+            "DELETE FROM inventario_sucursal WHERE producto_id = 'PROD-1' AND sucursal_id = 'SUC-1'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "
+            INSERT INTO inventario_sucursal (
+                producto_id, sucursal_id, stock, stock_minimo, eliminado,
+                sincronizado, updated_at
+            ) VALUES (
+                'PROD-1', 'SUC-1', 10.0, 1.0, 0,
+                0, strftime('%Y-%m-%d %H:%M:%S', 'now')
+            )
+            ",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        let t1: String = conn
+            .query_row(
+                "SELECT updated_at FROM inventario_sucursal WHERE producto_id = 'PROD-1' AND sucursal_id = 'SUC-1'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(t1.len(), 19, "T1 debe tener resolución de segundos: {t1}");
+
+        let uploaded_rows = vec![serde_json::json!({
+            "producto_id": "PROD-1",
+            "sucursal_id": "SUC-1",
+            "stock": 10.0,
+            "updated_at": t1,
+        })];
+        let remote_rows = vec![serde_json::json!({
+            "producto_id": "PROD-1",
+            "sucursal_id": "SUC-1",
+            "updated_at": "2026-06-14T12:00:00+00:00",
+        })];
+
+        // UPDATE inmediato en el mismo segundo: el trigger escribe strftime('%Y-%m-%d %H:%M:%f', 'now').
+        conn.execute(
+            "UPDATE inventario_sucursal SET stock = 9.0 WHERE producto_id = 'PROD-1' AND sucursal_id = 'SUC-1'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        mark_uploaded_rows_synced(
+            &conn,
+            "inventario_sucursal",
+            &["PROD-1|SUC-1".to_string()],
+            &uploaded_rows,
+            &remote_rows,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let (stock, sincronizado, updated_at_after): (f64, i64, String) = conn
+            .query_row(
+                "SELECT stock, sincronizado, updated_at FROM inventario_sucursal WHERE producto_id = 'PROD-1' AND sucursal_id = 'SUC-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(stock, 9.0);
+        assert_eq!(sincronizado, 0);
+        assert_ne!(updated_at_after, t1);
         Ok(())
     }
 
@@ -8178,7 +8501,7 @@ fn create_sync_dirty_triggers(conn: &Connection) -> Result<(), AppError> {
             BEGIN
                 UPDATE {table}
                 SET sincronizado = 0,
-                    updated_at = datetime('now')
+                    updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')
                 WHERE {predicate};
             END;
             "
@@ -26782,104 +27105,194 @@ fn eliminar_ticket_espera_blocking(pool: DbPool, id: i64) -> AppResult<()> {
 fn mark_table_ids_synced(
     conn: &Connection,
     table: &str,
-    ids: &[String],
+    entries: &[(String, Option<String>)],
     synced_at: &str,
 ) -> Result<(), AppError> {
-    if ids.is_empty() {
+    if entries.is_empty() {
         return Ok(());
     }
 
+    let tx = conn.unchecked_transaction()?;
+
     if table == "inventario_sucursal" {
-        for id in ids {
+        for (id, expected_updated_at) in entries {
             let Some((producto_id, sucursal_id)) = id.split_once('|') else {
                 continue;
             };
-            conn.execute(
-                "
-                UPDATE inventario_sucursal
-                SET sincronizado = 1,
-                    updated_at = ?1
-                WHERE producto_id = ?2 AND sucursal_id = ?3
-                ",
-                params![synced_at, producto_id, sucursal_id],
-            )?;
+            let affected = if let Some(expected_ts) = expected_updated_at.as_deref() {
+                tx.execute(
+                    "
+                    UPDATE inventario_sucursal
+                    SET sincronizado = 1,
+                        updated_at = ?1
+                    WHERE producto_id = ?2 AND sucursal_id = ?3 AND updated_at = ?4
+                    ",
+                    params![synced_at, producto_id, sucursal_id, expected_ts],
+                )?
+            } else {
+                tx.execute(
+                    "
+                    UPDATE inventario_sucursal
+                    SET sincronizado = 1,
+                        updated_at = ?1
+                    WHERE producto_id = ?2 AND sucursal_id = ?3
+                    ",
+                    params![synced_at, producto_id, sucursal_id],
+                )?
+            };
+            if affected == 0 {
+                log::info!(
+                    "[sync-worker] fila modificada durante subida; se mantiene sincronizado = 0 (tabla={table}, id={id})"
+                );
+            }
         }
+        tx.commit()?;
         return Ok(());
     }
-if table == "promocion_sucursales" {
-        for id in ids {
+    if table == "promocion_sucursales" {
+        for (id, expected_updated_at) in entries {
             let Some((promocion_id, sucursal_id)) = id.split_once('|') else {
                 continue;
             };
-            conn.execute(
-                "
-                UPDATE promocion_sucursales
-                SET sincronizado = 1,
-                    updated_at = ?1
-                WHERE promocion_id = ?2 AND sucursal_id = ?3
-                ",
-                params![synced_at, promocion_id, sucursal_id],
-            )?;
+            let affected = if let Some(expected_ts) = expected_updated_at.as_deref() {
+                tx.execute(
+                    "
+                    UPDATE promocion_sucursales
+                    SET sincronizado = 1,
+                        updated_at = ?1
+                    WHERE promocion_id = ?2 AND sucursal_id = ?3 AND updated_at = ?4
+                    ",
+                    params![synced_at, promocion_id, sucursal_id, expected_ts],
+                )?
+            } else {
+                tx.execute(
+                    "
+                    UPDATE promocion_sucursales
+                    SET sincronizado = 1,
+                        updated_at = ?1
+                    WHERE promocion_id = ?2 AND sucursal_id = ?3
+                    ",
+                    params![synced_at, promocion_id, sucursal_id],
+                )?
+            };
+            if affected == 0 {
+                log::info!(
+                    "[sync-worker] fila modificada durante subida; se mantiene sincronizado = 0 (tabla={table}, id={id})"
+                );
+            }
         }
+        tx.commit()?;
         return Ok(());
     }
     if table == "usuarios_sucursales_autorizadas" {
-        for id in ids {
+        for (id, expected_updated_at) in entries {
             let Some((usuario_id, sucursal_id)) = id.split_once('|') else {
                 continue;
             };
-            conn.execute(
-                "
-                UPDATE usuarios_sucursales_autorizadas
-                SET sincronizado = 1,
-                    updated_at = ?1
-                WHERE usuario_id = ?2 AND sucursal_id = ?3
-                ",
-                params![synced_at, usuario_id, sucursal_id],
-            )?;
+            let affected = if let Some(expected_ts) = expected_updated_at.as_deref() {
+                tx.execute(
+                    "
+                    UPDATE usuarios_sucursales_autorizadas
+                    SET sincronizado = 1,
+                        updated_at = ?1
+                    WHERE usuario_id = ?2 AND sucursal_id = ?3 AND updated_at = ?4
+                    ",
+                    params![synced_at, usuario_id, sucursal_id, expected_ts],
+                )?
+            } else {
+                tx.execute(
+                    "
+                    UPDATE usuarios_sucursales_autorizadas
+                    SET sincronizado = 1,
+                        updated_at = ?1
+                    WHERE usuario_id = ?2 AND sucursal_id = ?3
+                    ",
+                    params![synced_at, usuario_id, sucursal_id],
+                )?
+            };
+            if affected == 0 {
+                log::info!(
+                    "[sync-worker] fila modificada durante subida; se mantiene sincronizado = 0 (tabla={table}, id={id})"
+                );
+            }
         }
+        tx.commit()?;
         return Ok(());
     }
     if table == "promociones_perdida_permitida" {
-        for id in ids {
+        for (id, expected_updated_at) in entries {
             let mut parts = id.split('|');
             let (Some(promocion_id), Some(producto_id), Some(sucursal_id)) =
                 (parts.next(), parts.next(), parts.next())
             else {
                 continue;
             };
-            conn.execute(
-                "
-                UPDATE promociones_perdida_permitida
-                SET sincronizado = 1,
-                    updated_at = ?1
-                WHERE promocion_id = ?2 AND producto_id = ?3 AND sucursal_id = ?4
-                ",
-                params![synced_at, promocion_id, producto_id, sucursal_id],
-            )?;
+            let affected = if let Some(expected_ts) = expected_updated_at.as_deref() {
+                tx.execute(
+                    "
+                    UPDATE promociones_perdida_permitida
+                    SET sincronizado = 1,
+                        updated_at = ?1
+                    WHERE promocion_id = ?2 AND producto_id = ?3 AND sucursal_id = ?4 AND updated_at = ?5
+                    ",
+                    params![synced_at, promocion_id, producto_id, sucursal_id, expected_ts],
+                )?
+            } else {
+                tx.execute(
+                    "
+                    UPDATE promociones_perdida_permitida
+                    SET sincronizado = 1,
+                        updated_at = ?1
+                    WHERE promocion_id = ?2 AND producto_id = ?3 AND sucursal_id = ?4
+                    ",
+                    params![synced_at, promocion_id, producto_id, sucursal_id],
+                )?
+            };
+            if affected == 0 {
+                log::info!(
+                    "[sync-worker] fila modificada durante subida; se mantiene sincronizado = 0 (tabla={table}, id={id})"
+                );
+            }
         }
+        tx.commit()?;
         return Ok(());
     }
     if matches!(
         table,
         "ordenes_compra_sugeridas" | "detalle_ordenes_compra_sugeridas" | "producto_trazabilidad"
     ) {
-        for id in ids {
+        let sql_with_cas = format!(
+            "
+            UPDATE {table}
+            SET sincronizado = 1,
+                updated_at = ?1
+            WHERE id = ?2 AND sucursal_id = ?3 AND updated_at = ?4
+            "
+        );
+        let sql_without_cas = format!(
+            "
+            UPDATE {table}
+            SET sincronizado = 1,
+                updated_at = ?1
+            WHERE id = ?2 AND sucursal_id = ?3
+            "
+        );
+        for (id, expected_updated_at) in entries {
             let Some((row_id, sucursal_id)) = id.split_once('|') else {
                 continue;
             };
-            conn.execute(
-                &format!(
-                    "
-                    UPDATE {table}
-                    SET sincronizado = 1,
-                        updated_at = ?1
-                    WHERE id = ?2 AND sucursal_id = ?3
-                    "
-                ),
-                params![synced_at, row_id, sucursal_id],
-            )?;
+            let affected = if let Some(expected_ts) = expected_updated_at.as_deref() {
+                tx.execute(&sql_with_cas, params![synced_at, row_id, sucursal_id, expected_ts])?
+            } else {
+                tx.execute(&sql_without_cas, params![synced_at, row_id, sucursal_id])?
+            };
+            if affected == 0 {
+                log::info!(
+                    "[sync-worker] fila modificada durante subida; se mantiene sincronizado = 0 (tabla={table}, id={id})"
+                );
+            }
         }
+        tx.commit()?;
         return Ok(());
     }
 
@@ -26891,13 +27304,25 @@ if table == "promocion_sucursales" {
         "catalogo_dun" => "codigo",
         _ => "id",
     };
-    let placeholders = vec!["?"; ids.len()].join(", ");
-    let sql = format!(
-        "UPDATE {table} SET sincronizado = 1, updated_at = ? WHERE {key_column} IN ({placeholders})"
+    let sql_with_cas = format!(
+        "UPDATE {table} SET sincronizado = 1, updated_at = ?1 WHERE {key_column} = ?2 AND updated_at = ?3"
     );
-    let mut params_values: Vec<Value> = vec![Value::Text(synced_at.to_string())];
-    params_values.extend(ids.iter().cloned().map(Value::Text));
-    conn.execute(&sql, params_from_iter(params_values.iter()))?;
+    let sql_without_cas = format!(
+        "UPDATE {table} SET sincronizado = 1, updated_at = ?1 WHERE {key_column} = ?2"
+    );
+    for (id, expected_updated_at) in entries {
+        let affected = if let Some(expected_ts) = expected_updated_at.as_deref() {
+            tx.execute(&sql_with_cas, params![synced_at, id, expected_ts])?
+        } else {
+            tx.execute(&sql_without_cas, params![synced_at, id])?
+        };
+        if affected == 0 {
+            log::info!(
+                "[sync-worker] fila modificada durante subida; se mantiene sincronizado = 0 (tabla={table}, id={id})"
+            );
+        }
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -28437,10 +28862,20 @@ fn mark_uploaded_rows_synced(
     conn: &Connection,
     table: &str,
     ids: &[String],
+    uploaded_rows: &[JsonValue],
     remote_rows: &[JsonValue],
 ) -> Result<(), AppError> {
     let fallback_synced_at = current_sqlite_timestamp(conn)?;
     let remote_timestamps: HashMap<String, String> = remote_rows
+        .iter()
+        .filter_map(|row| {
+            Some((
+                remote_row_local_id(table, row)?,
+                remote_row_updated_at(row)?,
+            ))
+        })
+        .collect();
+    let local_timestamps: HashMap<String, String> = uploaded_rows
         .iter()
         .filter_map(|row| {
             Some((
@@ -28455,7 +28890,13 @@ fn mark_uploaded_rows_synced(
             .get(id)
             .map(String::as_str)
             .unwrap_or(&fallback_synced_at);
-        mark_table_ids_synced(conn, table, std::slice::from_ref(id), synced_at)?;
+        let expected_local_updated_at = local_timestamps.get(id).cloned();
+        mark_table_ids_synced(
+            conn,
+            table,
+            &[(id.clone(), expected_local_updated_at)],
+            synced_at,
+        )?;
     }
     Ok(())
 }
@@ -30164,9 +30605,9 @@ fn upload_rows_chunk_with_retry(
         let remote_rows: Vec<JsonValue> = response.json().map_err(|error| {
             format!("Supabase confirmó {table}, pero no devolvió JSON válido: {error}")
         })?;
-        mark_uploaded_rows_synced(conn, table, ids, &remote_rows).map_err(to_command_error)?;
+        mark_uploaded_rows_synced(conn, table, ids, rows, &remote_rows).map_err(to_command_error)?;
     } else {
-        mark_uploaded_rows_synced(conn, table, ids, &[]).map_err(to_command_error)?;
+        mark_uploaded_rows_synced(conn, table, ids, rows, &[]).map_err(to_command_error)?;
     }
 
     Ok(rows.len())
