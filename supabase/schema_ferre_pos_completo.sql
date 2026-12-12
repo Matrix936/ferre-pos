@@ -131,6 +131,7 @@ create table if not exists public.configuracion_general (
   monto_max_devolucion_usuario numeric(12,2) not null default 0,
   permitir_cancelacion_usuario boolean not null default false,
   monto_max_cancelacion_usuario numeric(12,2) not null default 0,
+  precio_nivel_roles text not null default 'USUARIO,ADMIN,SUPERADMIN',
   smtp_host text not null default '',
   smtp_port text not null default '587',
   smtp_usuario text not null default '',

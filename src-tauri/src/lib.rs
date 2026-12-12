@@ -1531,6 +1531,7 @@ pub struct ConfiguracionGeneral {
     monto_max_devolucion_usuario: f64,
     permitir_cancelacion_usuario: bool,
     monto_max_cancelacion_usuario: f64,
+    precio_nivel_roles: String,
     smtp_host: String,
     smtp_port: String,
     smtp_usuario: String,
@@ -1556,6 +1557,7 @@ pub struct ConfiguracionGeneralInput {
     monto_max_devolucion_usuario: Option<f64>,
     permitir_cancelacion_usuario: Option<bool>,
     monto_max_cancelacion_usuario: Option<f64>,
+    precio_nivel_roles: Option<String>,
     smtp_host: Option<String>,
     smtp_port: Option<String>,
     smtp_usuario: Option<String>,
@@ -3983,6 +3985,21 @@ mod tests {
     #[test]
     fn cotizacion_precargada_honra_precio_historico_bajo_minimo_y_costo() -> Result<(), String> {
         let pool = cotizacion_test_pool(false, false)?;
+        // OT-015: el precio precargado solo se honra si viene de una cotización vigente de la
+        // misma sucursal con el mismo precio.
+        {
+            let conn = pool.get().map_err(|error| error.to_string())?;
+            conn.execute_batch(
+                "
+                ALTER TABLE cotizaciones ADD COLUMN estado TEXT NOT NULL DEFAULT 'BORRADOR';
+                INSERT INTO cotizaciones (id, sucursal_id, usuario_id, fecha, fecha_vencimiento, estado)
+                VALUES ('COT-ORIGEN', 'S-1', 'U-1', '2026-09-01T09:00:00', '2999-01-01 00:00:00', 'ENVIADA');
+                INSERT INTO cotizacion_detalles (id, cotizacion_id, sucursal_id, producto_id, cantidad, tipo_precio, precio_unitario)
+                VALUES ('COT-ORIGEN-1', 'COT-ORIGEN', 'S-1', 'P-1', 1, 'MOSTRADOR', 3.0);
+                ",
+            )
+            .map_err(|error| error.to_string())?;
+        }
         let (subtotal, total) = guardar_cotizacion(
             pool.clone(),
             vec![cotizacion_detalle_input("P-1", 3.0, "MOSTRADOR", Some("PRECARGADO"))],
@@ -10768,6 +10785,12 @@ fn migrate_configuracion_general(conn: &Connection) -> Result<(), AppError> {
         "configuracion_general",
         "monto_max_devolucion_usuario",
         "REAL NOT NULL DEFAULT 0",
+    )?;
+    add_column_if_missing(
+        conn,
+        "configuracion_general",
+        "precio_nivel_roles",
+        "TEXT NOT NULL DEFAULT 'USUARIO,ADMIN,SUPERADMIN'",
     )?;
     Ok(())
 }
@@ -21568,7 +21591,8 @@ async fn get_configuracion_general(
                          COALESCE(monto_max_devolucion_usuario, 0),
                          COALESCE(permitir_cancelacion_usuario, 0),
                          COALESCE(monto_max_cancelacion_usuario, 0),
-                         COALESCE(smtp_host, 'smtp.gmail.com'), COALESCE(smtp_port, ''), COALESCE(smtp_usuario, ''), COALESCE(smtp_password, ''), COALESCE(email_origen, ''), COALESCE(email_nombre_remitente, ''), updated_at
+                         COALESCE(smtp_host, 'smtp.gmail.com'), COALESCE(smtp_port, ''), COALESCE(smtp_usuario, ''), COALESCE(smtp_password, ''), COALESCE(email_origen, ''), COALESCE(email_nombre_remitente, ''), updated_at,
+                         COALESCE(precio_nivel_roles, 'USUARIO,ADMIN,SUPERADMIN')
                  FROM configuracion_general
                  WHERE sucursal_id = ?1
                 ",
@@ -21595,6 +21619,7 @@ async fn get_configuracion_general(
                         email_origen: row.get(17)?,
                         email_nombre_remitente: row.get(18)?,
                         updated_at: row.get(19)?,
+                        precio_nivel_roles: row.get(20)?,
                     })
                 },
             )
@@ -21615,6 +21640,7 @@ async fn get_configuracion_general(
             monto_max_devolucion_usuario: 0.0,
             permitir_cancelacion_usuario: false,
             monto_max_cancelacion_usuario: 0.0,
+            precio_nivel_roles: sales::DEFAULT_PRECIO_NIVEL_ROLES.to_string(),
             smtp_host: String::new(),
             smtp_port: String::new(),
             smtp_usuario: String::new(),
@@ -21625,6 +21651,19 @@ async fn get_configuracion_general(
         }))
     })
     .await
+}
+
+/// OT-015: deja solo roles válidos, sin duplicados, en orden fijo; SUPERADMIN siempre se incluye.
+fn normalize_precio_nivel_roles(value: &str) -> String {
+    let requested: Vec<String> = value
+        .split(',')
+        .map(|role| role.trim().to_ascii_uppercase())
+        .collect();
+    ["USUARIO", "ADMIN", "SUPERADMIN"]
+        .into_iter()
+        .filter(|role| *role == "SUPERADMIN" || requested.iter().any(|item| item == role))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 #[tauri::command]
@@ -21650,6 +21689,11 @@ async fn guardar_configuracion_general(
     if config.permitir_devolucion_usuario.is_some() && !is_superadmin(&actor) {
         return Err(
             "Solo SUPERADMIN puede modificar la configuración de auto-autorización de devoluciones.".to_string(),
+        );
+    }
+    if config.precio_nivel_roles.is_some() && !is_superadmin(&actor) {
+        return Err(
+            "Solo SUPERADMIN puede modificar qué roles venden a precio de mayoreo o distribuidor.".to_string(),
         );
     }
     if config.permitir_cancelacion_usuario.is_some() && !is_superadmin(&actor) {
@@ -21702,6 +21746,9 @@ async fn guardar_configuracion_general(
     }
     if let Some(v) = config.monto_max_cancelacion_usuario {
         push_config_column!("monto_max_cancelacion_usuario", Value::Real(v.max(0.0)));
+    }
+    if let Some(v) = config.precio_nivel_roles.as_deref() {
+        push_config_column!("precio_nivel_roles", Value::Text(normalize_precio_nivel_roles(v)));
     }
     if let Some(v) = config.smtp_host {
         push_config_column!("smtp_host", Value::Text(v));
@@ -21771,7 +21818,7 @@ async fn guardar_configuracion_general(
             .map_err(to_command_error)?;
         let updated = conn
             .query_row(
-            "SELECT sucursal_id, mayoreo_global, COALESCE(stock_minimo_default, 5), COALESCE(iva_porcentaje, 16), COALESCE(articulo_diverso_tope_linea, 0), COALESCE(articulo_diverso_tope_venta, 0), COALESCE(promociones_acumulables, 0), COALESCE(permitir_precio_manual_todos, 1), COALESCE(permitir_venta_bajo_costo_general, 0), COALESCE(permitir_devolucion_usuario, 0), COALESCE(monto_max_devolucion_usuario, 0), COALESCE(permitir_cancelacion_usuario, 0), COALESCE(monto_max_cancelacion_usuario, 0), COALESCE(smtp_host, 'smtp.gmail.com'), COALESCE(smtp_port, ''), COALESCE(smtp_usuario, ''), COALESCE(smtp_password, ''), COALESCE(email_origen, ''), COALESCE(email_nombre_remitente, ''), updated_at FROM configuracion_general WHERE sucursal_id = ?1",
+            "SELECT sucursal_id, mayoreo_global, COALESCE(stock_minimo_default, 5), COALESCE(iva_porcentaje, 16), COALESCE(articulo_diverso_tope_linea, 0), COALESCE(articulo_diverso_tope_venta, 0), COALESCE(promociones_acumulables, 0), COALESCE(permitir_precio_manual_todos, 1), COALESCE(permitir_venta_bajo_costo_general, 0), COALESCE(permitir_devolucion_usuario, 0), COALESCE(monto_max_devolucion_usuario, 0), COALESCE(permitir_cancelacion_usuario, 0), COALESCE(monto_max_cancelacion_usuario, 0), COALESCE(smtp_host, 'smtp.gmail.com'), COALESCE(smtp_port, ''), COALESCE(smtp_usuario, ''), COALESCE(smtp_password, ''), COALESCE(email_origen, ''), COALESCE(email_nombre_remitente, ''), updated_at, COALESCE(precio_nivel_roles, 'USUARIO,ADMIN,SUPERADMIN') FROM configuracion_general WHERE sucursal_id = ?1",
             [&config.sucursal_id],
             |row| {
                 Ok(ConfiguracionGeneral {
@@ -21795,6 +21842,7 @@ async fn guardar_configuracion_general(
                     email_origen: row.get(17)?,
                     email_nombre_remitente: row.get(18)?,
                     updated_at: row.get(19)?,
+                    precio_nivel_roles: row.get(20)?,
                 })
             },
             )
@@ -26375,6 +26423,39 @@ fn generate_cotizacion_folio(tx: &Transaction<'_>, sucursal_id: &str) -> AppResu
     Ok(format!("COT-{:03}-{}", (count + 1), sucursal_id.trim().chars().take(3).collect::<String>().to_uppercase()))
 }
 
+/// OT-015: una línea PRECARGADO solo es válida si existe una cotización vigente (no vencida,
+/// no cancelada) de la misma sucursal con ese producto al mismo precio, comparado en centavos.
+/// `excluir_cotizacion_id` evita que una cotización en captura se valide contra sí misma.
+fn precargado_tiene_cotizacion_vigente(
+    conn: &Connection,
+    sucursal_id: &str,
+    producto_id: &str,
+    precio: f64,
+    excluir_cotizacion_id: &str,
+) -> Result<bool, AppError> {
+    let Ok(precio_centavos) = crate::money::try_money_to_cents(precio) else {
+        return Ok(false);
+    };
+    let existe: i64 = conn.query_row(
+        "
+        SELECT EXISTS (
+            SELECT 1
+            FROM cotizacion_detalles d
+            INNER JOIN cotizaciones c ON c.id = d.cotizacion_id
+            WHERE c.sucursal_id = ?1
+              AND d.producto_id = ?2
+              AND c.id <> ?3
+              AND c.estado IN ('BORRADOR', 'ENVIADA', 'ACEPTADA')
+              AND datetime(c.fecha_vencimiento) >= datetime('now')
+              AND CAST(ROUND(d.precio_unitario * 100) AS INTEGER) = ?4
+        )
+        ",
+        params![sucursal_id, producto_id, excluir_cotizacion_id, precio_centavos],
+        |row| row.get(0),
+    )?;
+    Ok(existe == 1)
+}
+
 fn insert_cotizacion_with_details(
     tx: &Transaction<'_>,
     cot_id: &str,
@@ -26416,6 +26497,8 @@ fn insert_cotizacion_with_details(
         .map_err(AppError::from)
         .map_err(to_command_error)?
         .unwrap_or((true, false));
+    let price_level_roles =
+        sales::load_price_level_roles(tx, sucursal_id.trim()).map_err(to_command_error)?;
 
     for det in detalles {
         let producto_id = det.producto_id.trim();
@@ -26439,6 +26522,20 @@ fn insert_cotizacion_with_details(
 
         let costo = product.costo_promedio;
         let is_diverse_product = product.clave_producto.eq_ignore_ascii_case("VENTA_DIVERSA");
+        // OT-015: PRECARGADO solo honra el precio si viene de una cotización vigente; si no,
+        // la línea se valida como MANUAL.
+        let precargado_valido = !is_diverse_product
+            && det.origen_precio_base.as_deref() == Some("PRECARGADO")
+            && precargado_tiene_cotizacion_vigente(
+                tx,
+                sucursal_id.trim(),
+                producto_id,
+                det.precio_unitario,
+                cot_id,
+            )
+            .map_err(to_command_error)?;
+        let tratar_como_manual = !precargado_valido
+            && matches!(det.origen_precio_base.as_deref(), Some("MANUAL") | Some("PRECARGADO"));
 
         let descripcion_snapshot = if is_diverse_product {
             normalize_title_trim(det.producto_descripcion.as_deref().unwrap_or(&product.descripcion))
@@ -26460,7 +26557,7 @@ fn insert_cotizacion_with_details(
         ) = if is_diverse_product {
             let p = round_money(det.precio_unitario);
             (p, p, 0.0, String::new(), String::new(), String::new(), "0".to_string())
-        } else if det.origen_precio_base.as_deref() == Some("MANUAL") {
+        } else if tratar_como_manual {
             let p = round_money(det.precio_unitario);
             if !permitir_precio_manual_todos && !is_admin_role(user_role) {
                 return Err("No tienes permiso para aplicar precios personalizados en la cotización.".to_string());
@@ -26472,14 +26569,15 @@ fn insert_cotizacion_with_details(
                 ));
             }
             (p, p, 0.0, String::new(), String::new(), String::new(), "0".to_string())
-        } else if det.origen_precio_base.as_deref() == Some("PRECARGADO") {
+        } else if precargado_valido {
             // Semántica intencional (Hallazgo E): una línea precargada viene de una
-            // cotización previa y debe honrar el precio histórico pactado, sin
-            // revalidarlo contra el precio mínimo o el costo actuales del catálogo.
-            // El flujo de precarga (precioYaResuelto) es quien marca esta línea.
+            // cotización vigente de la misma sucursal con el mismo precio (OT-015) y
+            // honra el precio pactado, sin revalidarlo contra el mínimo o el costo actuales.
             let p = round_money(det.precio_unitario);
             (p, p, 0.0, String::new(), String::new(), String::new(), "0".to_string())
         } else {
+            sales::ensure_price_level_allowed(&price_level_roles, user_role, &tipo_precio_norm)
+                .map_err(to_command_error)?;
             let (base_price, _) = precio_por_tipo_cliente(&product, &tipo_precio_norm);
             if base_price <= 0.0 {
                 return Err(format!("El producto {} no tiene precio configurado para la lista {}.", product.descripcion, tipo_precio_norm));
@@ -30838,6 +30936,7 @@ fn sync_upload_plans(
                        COALESCE(monto_max_devolucion_usuario, 0) AS monto_max_devolucion_usuario,
                        COALESCE(permitir_cancelacion_usuario, 0) AS permitir_cancelacion_usuario,
                        COALESCE(monto_max_cancelacion_usuario, 0) AS monto_max_cancelacion_usuario,
+                       precio_nivel_roles,
                        COALESCE(smtp_host, '') AS smtp_host,
                        COALESCE(smtp_port, '587') AS smtp_port,
                        COALESCE(smtp_usuario, '') AS smtp_usuario,
@@ -35322,6 +35421,217 @@ mod ot010_regla_caja_tests {
     }
 }
 
+#[cfg(test)]
+mod ot015_precio_nivel_tests {
+    use super::{
+        init_db, insert_cotizacion_with_details, normalize_precio_nivel_roles,
+        CotizacionDetalleInput,
+    };
+    use rusqlite::Connection;
+
+    /// PROD-1: costo 30, público 50, distribuidor 40, sin mínimo.
+    fn setup_db() -> Result<Connection, String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        init_db(&conn).map_err(|e| e.to_string())?;
+        conn.execute_batch(
+            "
+            INSERT INTO sucursales (id, nombre, direccion, sincronizado) VALUES
+                ('SUC-1', 'Sucursal Uno', 'Calle 1', 1),
+                ('SUC-2', 'Sucursal Dos', 'Calle 2', 1);
+            INSERT INTO usuarios (
+                id, email, nombre, role, sucursal_id, password_hash, activo, eliminado, sincronizado
+            ) VALUES
+                ('USR-U', 'u@test.local', 'Cajero', 'USUARIO', 'SUC-1', '1234', 1, 0, 1),
+                ('USR-A', 'a@test.local', 'Admin', 'ADMIN', 'SUC-1', '1234', 1, 0, 1);
+            INSERT INTO clientes (id, nombre, sincronizado) VALUES ('CLI-1', 'PUBLICO GENERAL', 1);
+            INSERT INTO configuracion_general (sucursal_id, sincronizado) VALUES ('SUC-1', 1), ('SUC-2', 1);
+            INSERT INTO proveedores (id, nombre, sincronizado) VALUES ('PROV-1', 'Proveedor', 1);
+            INSERT INTO marcas (id, nombre, sincronizado) VALUES ('MARCA-TEST', 'Marca', 1);
+            INSERT INTO categorias (id, nombre, sincronizado) VALUES ('CAT-TEST', 'Herramientas', 1);
+            INSERT INTO unidades (id, nombre, sincronizado) VALUES ('UNI-TEST', 'Pieza', 1);
+            INSERT INTO productos (
+                id, codigo_barras, descripcion, marca_id, categoria_id, unidad_id, proveedor_id,
+                costo_promedio, precio_costo, precio_venta, precio_minimo_venta,
+                precio_distribuidor_con_iva, factor_conversion, eliminado, sincronizado
+            ) VALUES (
+                'PROD-1', '750000000001', 'Martillo', 'MARCA-TEST', 'CAT-TEST', 'UNI-TEST', 'PROV-1',
+                30, 30, 50, 0, 40, 1, 0, 1
+            );
+            INSERT INTO inventario_sucursal (
+                producto_id, sucursal_id, stock, stock_minimo, costo_promedio, precio_venta,
+                eliminado, sincronizado, updated_at
+            ) VALUES ('PROD-1', 'SUC-1', 10, 1, 30, 50, 0, 1, '2026-06-14 08:00:00');
+            ",
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(conn)
+    }
+
+    fn seed_cotizacion_origen(
+        conn: &Connection,
+        sucursal_id: &str,
+        estado: &str,
+        fecha_vencimiento: &str,
+        precio: f64,
+    ) -> Result<(), String> {
+        conn.execute(
+            "INSERT INTO cotizaciones (id, cliente_id, sucursal_id, usuario_id, fecha, fecha_vencimiento, estado)
+             VALUES ('COT-ORIGEN', 'CLI-1', ?1, 'USR-A', '2026-06-01T10:00:00', ?2, ?3)",
+            rusqlite::params![sucursal_id, fecha_vencimiento, estado],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO cotizacion_detalles (id, cotizacion_id, producto_id, cantidad, precio_unitario, tipo_precio, sucursal_id)
+             VALUES ('COT-ORIGEN-1', 'COT-ORIGEN', 'PROD-1', 1, ?1, 'MOSTRADOR', ?2)",
+            rusqlite::params![precio, sucursal_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn linea(precio: f64, tipo_precio: &str, origen: Option<&str>) -> CotizacionDetalleInput {
+        CotizacionDetalleInput {
+            id: None,
+            producto_id: "PROD-1".to_string(),
+            cantidad: 1.0,
+            precio_unitario: precio,
+            producto_descripcion: None,
+            tipo_precio: tipo_precio.to_string(),
+            origen_precio_base: origen.map(str::to_string),
+        }
+    }
+
+    fn cotizar(
+        conn: &mut Connection,
+        cot_id: &str,
+        usuario_id: &str,
+        role: &str,
+        detalle: CotizacionDetalleInput,
+    ) -> Result<(f64, f64), String> {
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let result = insert_cotizacion_with_details(
+            &tx,
+            cot_id,
+            "CLI-1",
+            "SUC-1",
+            usuario_id,
+            role,
+            "2026-06-14T10:00:00",
+            15,
+            "",
+            &[detalle],
+            "",
+            "",
+            "POS",
+        )?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(result)
+    }
+
+    const ERROR_COSTO: &str = "no puede ser menor al costo";
+
+    #[test]
+    fn precargado_sin_cotizacion_vigente_se_valida_como_manual() -> Result<(), String> {
+        let mut conn = setup_db()?;
+        let error = cotizar(&mut conn, "COT-1", "USR-U", "USUARIO", linea(20.0, "MOSTRADOR", Some("PRECARGADO")))
+            .err()
+            .ok_or_else(|| "Se esperaba rechazo por costo".to_string())?;
+        assert!(error.contains(ERROR_COSTO), "{error}");
+
+        // Las validaciones de MANUAL incluyen el permiso de precio personalizado.
+        conn.execute(
+            "UPDATE configuracion_general SET permitir_precio_manual_todos = 0 WHERE sucursal_id = 'SUC-1'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        let error = cotizar(&mut conn, "COT-2", "USR-U", "USUARIO", linea(60.0, "MOSTRADOR", Some("PRECARGADO")))
+            .err()
+            .ok_or_else(|| "Se esperaba rechazo por permiso".to_string())?;
+        assert!(error.contains("No tienes permiso para aplicar precios personalizados"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn precargado_con_cotizacion_vencida_otra_sucursal_o_precio_distinto_se_valida_como_manual(
+    ) -> Result<(), String> {
+        for (sucursal, estado, vence, precio) in [
+            ("SUC-1", "ENVIADA", "2000-01-01 00:00:00", 20.0),
+            ("SUC-1", "CANCELADA", "2999-01-01 00:00:00", 20.0),
+            ("SUC-2", "ENVIADA", "2999-01-01 00:00:00", 20.0),
+            ("SUC-1", "ENVIADA", "2999-01-01 00:00:00", 20.01),
+        ] {
+            let mut conn = setup_db()?;
+            seed_cotizacion_origen(&conn, sucursal, estado, vence, precio)?;
+            let error = cotizar(&mut conn, "COT-1", "USR-U", "USUARIO", linea(20.0, "MOSTRADOR", Some("PRECARGADO")))
+                .err()
+                .ok_or_else(|| format!("Se esperaba rechazo con origen {sucursal}/{estado}/{vence}/{precio}"))?;
+            assert!(error.contains(ERROR_COSTO), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn precargado_con_cotizacion_vigente_y_mismo_precio_se_acepta() -> Result<(), String> {
+        let mut conn = setup_db()?;
+        seed_cotizacion_origen(&conn, "SUC-1", "ENVIADA", "2999-01-01 00:00:00", 20.0)?;
+        let (subtotal, total) =
+            cotizar(&mut conn, "COT-1", "USR-U", "USUARIO", linea(20.0, "MOSTRADOR", Some("PRECARGADO")))?;
+        assert_eq!((subtotal, total), (20.0, 20.0));
+        let precio: f64 = conn
+            .query_row(
+                "SELECT precio_unitario FROM cotizacion_detalles WHERE cotizacion_id = 'COT-1'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(precio, 20.0);
+        Ok(())
+    }
+
+    #[test]
+    fn cotizacion_nivel_distribuidor_respeta_precio_nivel_roles() -> Result<(), String> {
+        let mut conn = setup_db()?;
+        // Valor por defecto: el USUARIO puede cotizar a distribuidor.
+        cotizar(&mut conn, "COT-DEF", "USR-U", "USUARIO", linea(40.0, "DISTRIBUIDOR", None))?;
+
+        conn.execute(
+            "UPDATE configuracion_general SET precio_nivel_roles = 'ADMIN,SUPERADMIN' WHERE sucursal_id = 'SUC-1'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        let error = cotizar(&mut conn, "COT-U", "USR-U", "USUARIO", linea(40.0, "DISTRIBUIDOR", None))
+            .err()
+            .ok_or_else(|| "Se esperaba rechazo por nivel de precio".to_string())?;
+        assert!(error.contains("Tu usuario no tiene permiso para vender a precio de distribuidor."), "{error}");
+        cotizar(&mut conn, "COT-A", "USR-A", "ADMIN", linea(40.0, "DISTRIBUIDOR", None))?;
+        // El precio público no requiere permiso.
+        cotizar(&mut conn, "COT-P", "USR-U", "USUARIO", linea(50.0, "MOSTRADOR", None))?;
+        Ok(())
+    }
+
+    #[test]
+    fn init_db_agrega_precio_nivel_roles_con_valor_que_conserva_la_operacion() -> Result<(), String> {
+        let conn = setup_db()?;
+        init_db(&conn).map_err(|e| e.to_string())?;
+        let roles: String = conn
+            .query_row(
+                "SELECT precio_nivel_roles FROM configuracion_general WHERE sucursal_id = 'SUC-1'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(roles, "USUARIO,ADMIN,SUPERADMIN");
+        Ok(())
+    }
+
+    #[test]
+    fn normaliza_precio_nivel_roles_y_siempre_incluye_superadmin() {
+        assert_eq!(normalize_precio_nivel_roles(""), "SUPERADMIN");
+        assert_eq!(normalize_precio_nivel_roles("admin"), "ADMIN,SUPERADMIN");
+        assert_eq!(normalize_precio_nivel_roles(" usuario,ADMIN,CAJERO "), "USUARIO,ADMIN,SUPERADMIN");
+    }
+}
+
 #[tauri::command]
 async fn get_garantias(
     state_db: tauri::State<'_, DbState>,
@@ -35469,6 +35779,8 @@ fn crear_apartado_blocking(
         .map_err(to_command_error)?
         .unwrap_or((0.0, true, false));
     let user_role = &actor.role;
+    let price_level_roles =
+        sales::load_price_level_roles(&tx, &apartado.sucursal_id).map_err(to_command_error)?;
 
     let mut detalles_calculados: Vec<(String, String, String, f64, f64, f64)> = Vec::new();
     let mut total = 0.0_f64;
@@ -35490,6 +35802,20 @@ fn crear_apartado_blocking(
             .map(|value| normalize_title_trim(value))
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| product.descripcion.clone());
+        // OT-015: PRECARGADO solo honra el precio si viene de una cotización vigente; si no,
+        // la línea se valida como MANUAL.
+        let precargado_valido = !es_diverso
+            && detalle.origen_precio_base.as_deref() == Some("PRECARGADO")
+            && precargado_tiene_cotizacion_vigente(
+                &tx,
+                &apartado.sucursal_id,
+                &detalle.producto_id,
+                detalle.precio_venta_pactado,
+                "",
+            )
+            .map_err(to_command_error)?;
+        let tratar_como_manual = !precargado_valido
+            && matches!(detalle.origen_precio_base.as_deref(), Some("MANUAL") | Some("PRECARGADO"));
 
         let precio = if es_diverso {
             if detalle.precio_venta_pactado <= 0.0 {
@@ -35504,7 +35830,7 @@ fn crear_apartado_blocking(
                 );
             }
             round_money(detalle.precio_venta_pactado)
-        } else if detalle.origen_precio_base.as_deref() == Some("MANUAL") {
+        } else if tratar_como_manual {
             if detalle.precio_venta_pactado <= 0.0 {
                 return Err(
                     "El precio personalizado debe ser mayor a cero.".to_string(),
@@ -35523,12 +35849,11 @@ fn crear_apartado_blocking(
                 ));
             }
             manual_price
-        } else if detalle.origen_precio_base.as_deref() == Some("PRECARGADO") {
+        } else if precargado_valido {
             // Semántica intencional (Hallazgo E de la auditoría 2026-09-01): las
-            // líneas precargadas provienen de una cotización anterior y deben
-            // honrar el precio histórico pactado sin revalidarlo contra el precio
-            // mínimo o el costo actuales. El frontend solo envía 'PRECARGADO'
-            // cuando la fila viene de la precarga (precioYaResuelto).
+            // líneas precargadas provienen de una cotización vigente de la misma
+            // sucursal con el mismo precio (OT-015) y honran el precio pactado sin
+            // revalidarlo contra el precio mínimo o el costo actuales.
             if detalle.precio_venta_pactado <= 0.0 {
                 return Err("El precio precargado debe ser mayor a cero.".to_string());
             }
@@ -35543,6 +35868,8 @@ fn crear_apartado_blocking(
                     }
                 });
                 if let Some(tier) = tier_from_line {
+                    sales::ensure_price_level_allowed(&price_level_roles, user_role, tier)
+                        .map_err(to_command_error)?;
                     precio_por_tipo_cliente(&product, tier)
                 } else {
                     precio_base_por_cantidad(&product, detalle.cantidad, mayoreo_global)

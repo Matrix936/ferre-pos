@@ -41,6 +41,7 @@ interface ConfigGeneral {
   montoMaxDevolucionUsuario: number;
   permitirCancelacionUsuario: boolean;
   montoMaxCancelacionUsuario: number;
+  precioNivelRoles: string;
   smtpHost: string;
   smtpPort: string;
   smtpUsuario: string;
@@ -70,6 +71,9 @@ export function GeneralConfigView() {
   const [montoMaxDevolucionUsuario, setMontoMaxDevolucionUsuario] = useState(0);
   const [permitirCancelacionUsuario, setPermitirCancelacionUsuario] = useState(false);
   const [montoMaxCancelacionUsuario, setMontoMaxCancelacionUsuario] = useState(0);
+  // OT-015: roles que pueden vender a precio de mayoreo/distribuidor (SUPERADMIN siempre puede).
+  const [precioNivelUsuario, setPrecioNivelUsuario] = useState(true);
+  const [precioNivelAdmin, setPrecioNivelAdmin] = useState(true);
   const [smtpHost, setSmtpHost] = useState('smtp.gmail.com');
   const [smtpPort, setSmtpPort] = useState('587');
   const [smtpUsuario, setSmtpUsuario] = useState('');
@@ -97,6 +101,7 @@ export function GeneralConfigView() {
     permitirDevolucionUsuario, montoMaxDevolucionUsuario,
     permitirCancelacionUsuario, montoMaxCancelacionUsuario,
     articuloDiversoTopeLinea, articuloDiversoTopeVenta,
+    precioNivelUsuario, precioNivelAdmin,
   });
   const buildCorreoSnapshot = () => JSON.stringify({
     smtpHost, smtpPort, smtpUsuario, smtpPassword, emailOrigen, emailNombreRemitente,
@@ -139,7 +144,14 @@ export function GeneralConfigView() {
     montoMaxDevolucionUsuario: Math.max(0, Number(montoMaxDevolucionUsuario || 0)),
     articuloDiversoTopeLinea: Math.max(0, Number(articuloDiversoTopeLinea || 0)),
     articuloDiversoTopeVenta: Math.max(0, Number(articuloDiversoTopeVenta || 0)),
+    ...(esSuperadmin ? { precioNivelRoles: buildPrecioNivelRoles() } : {}),
   });
+
+  function buildPrecioNivelRoles() {
+    return [precioNivelUsuario ? 'USUARIO' : '', precioNivelAdmin ? 'ADMIN' : '', 'SUPERADMIN']
+      .filter(Boolean)
+      .join(',');
+  }
 
   const buildCorreoPayload = () => ({
     sucursalId,
@@ -173,6 +185,11 @@ export function GeneralConfigView() {
         const montoMaxDevolucionUsuarioCargado = Number(config.montoMaxDevolucionUsuario || 0);
         const permitirCancelacionUsuarioCargado = Boolean(config.permitirCancelacionUsuario);
         const montoMaxCancelacionUsuarioCargado = Number(config.montoMaxCancelacionUsuario || 0);
+        const precioNivelRolesCargado = (config.precioNivelRoles ?? 'USUARIO,ADMIN,SUPERADMIN')
+          .split(',')
+          .map((role) => role.trim().toUpperCase());
+        const precioNivelUsuarioCargado = precioNivelRolesCargado.includes('USUARIO');
+        const precioNivelAdminCargado = precioNivelRolesCargado.includes('ADMIN');
         const smtpHostCargado = config.smtpHost || 'smtp.gmail.com';
         const smtpPortCargado = config.smtpPort || '587';
         const smtpUsuarioCargado = config.smtpUsuario || '';
@@ -192,6 +209,8 @@ export function GeneralConfigView() {
         setMontoMaxDevolucionUsuario(montoMaxDevolucionUsuarioCargado);
         setPermitirCancelacionUsuario(permitirCancelacionUsuarioCargado);
         setMontoMaxCancelacionUsuario(montoMaxCancelacionUsuarioCargado);
+        setPrecioNivelUsuario(precioNivelUsuarioCargado);
+        setPrecioNivelAdmin(precioNivelAdminCargado);
         setSmtpHost(smtpHostCargado);
         setSmtpPort(smtpPortCargado);
         setSmtpUsuario(smtpUsuarioCargado);
@@ -215,6 +234,8 @@ export function GeneralConfigView() {
           montoMaxCancelacionUsuario: montoMaxCancelacionUsuarioCargado,
           articuloDiversoTopeLinea: articuloDiversoTopeLineaCargado,
           articuloDiversoTopeVenta: articuloDiversoTopeVentaCargado,
+          precioNivelUsuario: precioNivelUsuarioCargado,
+          precioNivelAdmin: precioNivelAdminCargado,
         });
         correoBaselineRef.current = JSON.stringify({
           smtpHost: smtpHostCargado,
@@ -582,6 +603,25 @@ export function GeneralConfigView() {
               )}
             </Box>
           </Box>
+
+          {esSuperadmin && (
+            <Box sx={{ p: 2, border: '1px solid', borderColor: 'divider', borderRadius: 2 }}>
+              <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 0.5 }}>
+                Puede vender a precio de mayoreo/distribuidor
+              </Typography>
+              <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
+                Aplica a los niveles mayoreo, medio mayoreo y distribuidor en ventas, apartados y cotizaciones. SUPERADMIN siempre puede.
+              </Typography>
+              <FormControlLabel
+                control={<Checkbox checked={precioNivelUsuario} onChange={(e) => setPrecioNivelUsuario(e.target.checked)} />}
+                label="USUARIO"
+              />
+              <FormControlLabel
+                control={<Checkbox checked={precioNivelAdmin} onChange={(e) => setPrecioNivelAdmin(e.target.checked)} />}
+                label="ADMIN"
+              />
+            </Box>
+          )}
 
           {esSuperadmin && (
             <Box

@@ -316,6 +316,7 @@ pub fn register_sale(
         )
         .optional()?
         .unwrap_or((0.0, 0.0, 0.0, true, false));
+    let price_level_roles = load_price_level_roles(&tx, &sale.sucursal_id)?;
 
     let mut articulo_diverso_max_linea = 0.0_f64;
     let mut articulo_diverso_total = 0.0_f64;
@@ -399,6 +400,7 @@ pub fn register_sale(
                     }
                 });
                 if let Some(tier) = tier_from_line {
+                    ensure_price_level_allowed(&price_level_roles, &user_role, tier)?;
                     precio_por_tipo_cliente(&product, tier)
                 } else {
                     match &cliente_tipo {
@@ -1335,6 +1337,71 @@ fn decrease_inventory(
 
 pub(crate) fn is_admin_role(role: &str) -> bool {
     matches!(role.to_ascii_uppercase().as_str(), "ADMIN" | "SUPERADMIN")
+}
+
+/// D-4 (OT-015): valor por defecto de `configuracion_general.precio_nivel_roles`. Conserva la
+/// operación previa: todos los roles pueden vender a mayoreo, medio mayoreo o distribuidor.
+pub(crate) const DEFAULT_PRECIO_NIVEL_ROLES: &str = "USUARIO,ADMIN,SUPERADMIN";
+
+/// Roles autorizados para niveles de precio distintos de público en la sucursal. Sin fila de
+/// configuración, sin la columna (esquema anterior) o con la columna en NULL aplica el valor
+/// por defecto.
+pub(crate) fn load_price_level_roles(conn: &Connection, branch_id: &str) -> Result<String, AppError> {
+    let has_column: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('configuracion_general') WHERE name = 'precio_nivel_roles'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_column == 0 {
+        return Ok(DEFAULT_PRECIO_NIVEL_ROLES.to_string());
+    }
+    let roles: Option<Option<String>> = conn
+        .query_row(
+            "SELECT precio_nivel_roles FROM configuracion_general WHERE sucursal_id = ?1",
+            [branch_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(roles
+        .flatten()
+        .unwrap_or_else(|| DEFAULT_PRECIO_NIVEL_ROLES.to_string()))
+}
+
+/// Nivel de precio que exige permiso (sin el sufijo `+PROMO`); `None` para público/mostrador.
+pub(crate) fn restricted_price_level(price_type: &str) -> Option<&str> {
+    let base = price_type.strip_suffix("+PROMO").unwrap_or(price_type);
+    match base {
+        "MAYOREO" | "MEDIO_MAYOREO" | "DISTRIBUIDOR" => Some(base),
+        _ => None,
+    }
+}
+
+/// Rechaza un nivel distinto de público si el rol no está en `precio_nivel_roles`.
+/// SUPERADMIN siempre puede.
+pub(crate) fn ensure_price_level_allowed(
+    allowed_roles: &str,
+    role: &str,
+    price_type: &str,
+) -> Result<(), AppError> {
+    let Some(level) = restricted_price_level(price_type) else {
+        return Ok(());
+    };
+    let role = role.trim().to_ascii_uppercase();
+    if role == "SUPERADMIN"
+        || allowed_roles
+            .split(',')
+            .any(|allowed| allowed.trim().eq_ignore_ascii_case(&role))
+    {
+        return Ok(());
+    }
+    let level_label = match level {
+        "MEDIO_MAYOREO" => "medio mayoreo",
+        "DISTRIBUIDOR" => "distribuidor",
+        _ => "mayoreo",
+    };
+    Err(AppError::Auth(format!(
+        "Tu usuario no tiene permiso para vender a precio de {level_label}."
+    )))
 }
 
 fn validate_optional_money(value: Option<f64>, message: &str) -> Result<(), AppError> {
@@ -3149,6 +3216,171 @@ mod tests {
             .map_err(|error| error.to_string())?;
         assert!(motivo.starts_with("DEVOLUCIÓN EN EFECTIVO EN VENTA #VENTA-INV-1 - "));
         Ok(())
+    }
+
+    /// OT-015: agrega un cajero USUARIO con caja abierta, quita el mínimo de PROD-1 para que el
+    /// precio distribuidor (40) sea vendible y fija `precio_nivel_roles` si se indica.
+    fn ot015_setup_price_levels(conn: &Connection, roles: Option<&str>) -> Result<(), String> {
+        conn.execute_batch(
+            "
+            INSERT INTO usuarios (
+                id, email, nombre, role, sucursal_id, password_hash,
+                activo, eliminado, sincronizado
+            ) VALUES ('USR-2', 'usr2@test.local', 'Cajero', 'USUARIO', 'SUC-1', '1234', 1, 0, 1);
+            INSERT INTO cajas_sesiones (
+                id, usuario_id, sucursal_id, fecha_apertura, monto_inicial,
+                monto_esperado, estado, sync_uuid, sincronizado, updated_at
+            ) VALUES (
+                'CAJA-USR-2', 'USR-2', 'SUC-1', '2026-06-14T08:00:00', 0,
+                0, 'ABIERTA', 'SYNC-CAJA-USR-2', 1, '2026-06-14 08:00:00'
+            );
+            UPDATE productos SET precio_minimo_venta = 0 WHERE id = 'PROD-1';
+            ",
+        )
+        .map_err(|error| error.to_string())?;
+        if let Some(roles) = roles {
+            conn.execute(
+                "UPDATE configuracion_general SET precio_nivel_roles = ?1 WHERE sucursal_id = 'SUC-1'",
+                [roles],
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn ot015_distributor_sale(sale_id: &str, user_id: &str) -> RegisterSaleInput {
+        let mut sale = valid_sale();
+        sale.id = sale_id.to_string();
+        sale.usuario_id = user_id.to_string();
+        sale.metodo_pago = "TARJETA".to_string();
+        sale.efectivo_recibido = None;
+        sale.cambio_entregado = None;
+        sale.detalles[0].id = format!("DET-{sale_id}");
+        sale.detalles[0].tipo_precio_vendido = Some("DISTRIBUIDOR".to_string());
+        sale
+    }
+
+    fn ot015_actor(user_id: &str, role: &str) -> SaleActor {
+        SaleActor {
+            id: user_id.to_string(),
+            branch_id: "SUC-1".to_string(),
+            role: role.to_string(),
+        }
+    }
+
+    fn ot015_sale_total(conn: &Connection, sale_id: &str) -> Result<(f64, String), String> {
+        conn.query_row(
+            "
+            SELECT v.total, d.tipo_precio_vendido
+            FROM ventas v INNER JOIN detalle_ventas d ON d.venta_id = v.id
+            WHERE v.id = ?1
+            ",
+            [sale_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn ot015_restricted_roles_reject_user_distributor_price_and_allow_admin() -> Result<(), String> {
+        let mut conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        create_characterization_db_real(&conn)?;
+        ot015_setup_price_levels(&conn, Some("ADMIN,SUPERADMIN"))?;
+
+        let error = match register_sale(
+            &mut conn,
+            &ot015_actor("USR-2", "USUARIO"),
+            ot015_distributor_sale("VENTA-OT015-U", "USR-2"),
+        ) {
+            Ok(_) => return Err("Se esperaba rechazo por nivel de precio".to_string()),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("Tu usuario no tiene permiso para vender a precio de distribuidor."));
+        let rejected: i64 = conn
+            .query_row("SELECT COUNT(*) FROM ventas WHERE id = 'VENTA-OT015-U'", [], |row| row.get(0))
+            .map_err(|error| error.to_string())?;
+        assert_eq!(rejected, 0);
+
+        register_sale(
+            &mut conn,
+            &ot015_actor("USR-1", "ADMIN"),
+            ot015_distributor_sale("VENTA-OT015-A", "USR-1"),
+        )
+        .map_err(|error| error.to_string())?;
+        assert_eq!(
+            ot015_sale_total(&conn, "VENTA-OT015-A")?,
+            (40.0, "DISTRIBUIDOR".to_string())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ot015_restricted_roles_keep_public_price_and_superadmin() -> Result<(), String> {
+        let mut conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        create_characterization_db_real(&conn)?;
+        ot015_setup_price_levels(&conn, Some(""))?;
+        conn.execute("UPDATE usuarios SET role = 'SUPERADMIN' WHERE id = 'USR-1'", [])
+            .map_err(|error| error.to_string())?;
+
+        // Precio público: no requiere permiso.
+        let mut public_sale = ot015_distributor_sale("VENTA-OT015-PUB", "USR-2");
+        public_sale.detalles[0].tipo_precio_vendido = None;
+        register_sale(&mut conn, &ot015_actor("USR-2", "USUARIO"), public_sale)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(ot015_sale_total(&conn, "VENTA-OT015-PUB")?.0, 50.0);
+
+        // SUPERADMIN siempre puede, aunque no esté en la lista.
+        register_sale(
+            &mut conn,
+            &ot015_actor("USR-1", "SUPERADMIN"),
+            ot015_distributor_sale("VENTA-OT015-SA", "USR-1"),
+        )
+        .map_err(|error| error.to_string())?;
+        assert_eq!(ot015_sale_total(&conn, "VENTA-OT015-SA")?.0, 40.0);
+        Ok(())
+    }
+
+    #[test]
+    fn ot015_default_roles_keep_current_behavior_for_user() -> Result<(), String> {
+        let mut conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        create_characterization_db_real(&conn)?;
+        ot015_setup_price_levels(&conn, None)?;
+        let roles: String = conn
+            .query_row(
+                "SELECT precio_nivel_roles FROM configuracion_general WHERE sucursal_id = 'SUC-1'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        assert_eq!(roles, DEFAULT_PRECIO_NIVEL_ROLES);
+
+        register_sale(
+            &mut conn,
+            &ot015_actor("USR-2", "USUARIO"),
+            ot015_distributor_sale("VENTA-OT015-D", "USR-2"),
+        )
+        .map_err(|error| error.to_string())?;
+        assert_eq!(
+            ot015_sale_total(&conn, "VENTA-OT015-D")?,
+            (40.0, "DISTRIBUIDOR".to_string())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ot015_price_level_permission_helper() {
+        assert!(ensure_price_level_allowed("ADMIN,SUPERADMIN", "USUARIO", "MOSTRADOR").is_ok());
+        assert!(ensure_price_level_allowed("ADMIN,SUPERADMIN", "USUARIO", "MAYOREO+PROMO").is_err());
+        assert!(ensure_price_level_allowed("ADMIN,SUPERADMIN", "admin", "MEDIO_MAYOREO").is_ok());
+        assert!(ensure_price_level_allowed("", "SUPERADMIN", "DISTRIBUIDOR").is_ok());
+        assert!(ensure_price_level_allowed(" usuario , admin ", "USUARIO", "DISTRIBUIDOR").is_ok());
+        let rejected = ensure_price_level_allowed("ADMIN", "USUARIO", "MEDIO_MAYOREO");
+        assert!(matches!(
+            &rejected,
+            Err(error) if error
+                .to_string()
+                .contains("Tu usuario no tiene permiso para vender a precio de medio mayoreo.")
+        ));
     }
 
     #[test]
