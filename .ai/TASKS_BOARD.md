@@ -5,9 +5,9 @@
 ## Bloqueo de archivos calientes
 | Archivo | Bloqueado por | Desde |
 |---|---|---|
-| src-tauri/src/lib.rs | T-12 | 2026-12-11 |
-| src-tauri/src/backup.rs | T-12 | 2026-12-11 |
-| src/config/views/GeneralConfigView.tsx | T-12 | 2026-12-11 |
+| src-tauri/src/lib.rs | libre | — |
+| src-tauri/src/backup.rs | libre | — |
+| src/config/views/GeneralConfigView.tsx | libre | — |
 | src-tauri/src/sales.rs | libre | — |
 | src/ventas/components/NuevaVenta.tsx | libre | — |
 | src/compras/components/NuevaCompra.tsx | libre | — |
@@ -46,7 +46,9 @@ Nota: `npm run qa` se detiene en el primer fallo (check:rust-panics). Los pasos 
 | T-07 | target/ rastreado por git (48,428 archivos) | Dev 1 (decisión) | Recomendada: commit aparte. Lo ejecuta Dev 1 (H-001) | .gitignore, índice de git |
 | T-08 | check:rust-sql-mappers: "register_sale" sin mapper central. Investigar si es falso positivo del checker o consulta real sin mapper | Antigravity (plan primero) | Build hecho y verificado 2026-12-09: check:rust-sql-mappers pasa (exit 0). Cerrar H-003 | scripts/check-rust-sql-mappers.mjs o src-tauri/src/sales.rs, según diagnóstico |
 | T-11 | Auditoría completa del proyecto (solo lectura, sin cambios de código) | Antigravity | Pendiente de ejecutar. Prompt en .ai/planes/T-11.md | todo el repo; resultado en .ai/planes/T-11-resultado.md |
-| T-12 | Críticos de seguridad parte 1: credenciales SMTP y respaldos versionados (A-01, A-11) | Antigravity (plan) / Dev 1 (rotación y git) | Build hecho 2026-12-11 y revisado por la Arquitecta (diff de 4 archivos). Pendiente: Dev 1 corre cargo test (150) y npm run qa en Windows, commit y PR. Luego: instalar en Matriz y Centro, la dueña rota la contraseña SMTP y la reingresa, y limpieza de Supabase con UPDATE aprobado. Lock de lib.rs, backup.rs y GeneralConfigView.tsx se libera al merge. Ver .ai/planes/T-12.md | .gitignore, src-tauri/src/backup.rs, src-tauri/src/email.rs, src/config/views/SincronizacionConfigView.tsx |
+| T-12 | Críticos de seguridad parte 1: credenciales SMTP y respaldos versionados (A-01, A-11) | Antigravity (plan) / Dev 1 (rotación y git) | Mergeado en main por PR #4 (merge 5308bcd7). cargo test 150 OK en main. Rama borrada (local y remota). Luego: instalar en Matriz y Centro, la dueña rota la contraseña SMTP y la reingresa, y limpieza de Supabase con UPDATE aprobado. Lock de lib.rs, backup.rs y GeneralConfigView.tsx se libera al merge. Ver .ai/planes/T-12.md | .gitignore, src-tauri/src/backup.rs, src-tauri/src/email.rs, src/config/views/SincronizacionConfigView.tsx |
+| T-13 | Auditoría del módulo de ventas (solo lectura, sin cambios de código) | Antigravity | Pendiente de ejecutar. Prompt en .ai/planes/T-13.md | ventas, caja, devoluciones, apartados, crédito, inventario (solo lectura); resultado en .ai/planes/T-13-resultado.md |
+| T-14 | V-01: contabilidad de caja en devoluciones de venta (fase 1: pruebas que reproducen; fase 2 bloqueada por decisión de negocio) | Antigravity (pruebas) / Dev 1 (verificación en cortes) | Plan pendiente de revisión. Ver .ai/planes/T-14.md | src-tauri/src/sales.rs (solo módulo de pruebas en fase 1) |
 
 ## Plan aprobado (T-02, 2026-12-09) con estas decisiones
 1. Módulos Rust: el grep de Antigravity da 30 declaraciones en `lib.rs:17-46`, pero `grep -c '^mod \|^pub mod '` da 31. Antes de editar, identifica la línea extra y reporta ambas cifras. La cifra del documento debe ser la verificada tras esa explicación.
@@ -104,3 +106,27 @@ Nota: `npm run qa` se detiene en el primer fallo (check:rust-panics). Los pasos 
 3. Regla de sucursal propia: un ADMIN siempre ve su propia sucursal además de los grants vigentes. Verificado en authorization.rs::user_can_access_branch_with_scope.
 4. Fuera de T-04: el texto "en todas las sucursales" de InventarioConsolidadoView.tsx:197 y la guarda eliminado = 0 en la subconsulta de desglose. Se registran en backlog como T-10 si se decide tocarlos.
 5. Antes de editar, verifica que inventario_sucursal tenga la columna eliminado, porque el plan la usa en el filtro.
+
+## Plan de la Arquitecta (2026-12-11)
+Fuente: `docs/arquitectura/02-roadmap.md` y `03-plan-de-trabajo.md`; órdenes en `docs/ordenes/`.
+- T-11 y T-13: absorbidas en `docs/arquitectura/01-auditoria.md` (IDs F-xx).
+- T-14: **reemplazada por OT-010**. El cambio sin commit en `cash.rs`/`sales.rs` se descarta (Etapa 0, paso 0.1).
+
+| OT | Título | Ejecutor | Estado | Rama |
+|---|---|---|---|---|
+| OT-001 | Logs a archivo | Hydrogen · Medium | Pendiente | feat/OT-001-logs-archivo |
+| OT-002 | Versión visible | Hydrogen · Low | Pendiente (primera) | feat/OT-002-version-visible |
+| OT-003 | Pruebas de caracterización | Neon · High | Pendiente | test/OT-003-caracterizacion |
+| OT-004 | Conciliación kárdex vs. stock | Neon · Medium | Pendiente | feat/OT-004-conciliacion-inventario |
+| OT-005 | Sync compare-and-set | Neon · High | Pendiente | fix/OT-005-sync-cas-marcado |
+| OT-006 | Pull sin pérdidas | Neon · High | Pendiente | fix/OT-006-pull-sin-perdidas |
+| OT-007 | Restauración segura | Neon · High | Pendiente | fix/OT-007-restauracion-segura |
+| OT-008 | Autorización de usuarios y sesión | Neon · Medium | Pendiente | fix/OT-008-autorizacion-usuarios-sesion |
+| OT-009 | Pago a proveedor en la caja correcta | Neon · High | Pendiente | fix/OT-009-pago-proveedor-caja |
+| OT-010 | Devoluciones y caja (plan primero) | Neon · Extra High | Pendiente | fix/OT-010-devoluciones-caja |
+| OT-011 | Parser de montos | Neon · Medium | Pendiente | fix/OT-011-parser-montos |
+| OT-012 | Cambio físico atómico | Neon · Medium | Pendiente | fix/OT-012-cambio-atomico |
+| OT-013 | CSP y assetProtocol | Hydrogen · Medium | Pendiente | fix/OT-013-csp-asset-scope |
+| OT-014 | `sincronizado = 0` + checker | Neon · Medium | Pendiente | fix/OT-014-sincronizado-faltante |
+| OT-015 | Nivel de precio por rol | Neon · High | Pendiente | feat/OT-015-permiso-nivel-precio |
+| OT-016 | Cuarentena de sync | Neon · High | Pendiente | fix/OT-016-sync-cuarentena |
