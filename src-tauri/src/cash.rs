@@ -152,7 +152,7 @@ pub fn calculate_cash_summary(
         WHERE usuario_id = ?1
           AND sucursal_id = ?2
           AND metodo_pago = 'EFECTIVO'
-          AND estado = 'COMPLETADA'
+          AND estado IN ('COMPLETADA', 'CANCELADA')
           AND fecha >= ?3
           AND (?4 IS NULL OR fecha <= ?4)
         ",
@@ -175,6 +175,46 @@ pub fn calculate_cash_summary(
         egresos: expenses,
         monto_esperado_actual: expected,
     })
+}
+
+/// Regla D-1 (OT-010): reescribe `cajas_sesiones.monto_esperado` con el valor de
+/// `calculate_cash_summary`, sin sumas ni restas incrementales. Solo toca sesiones
+/// ABIERTA: el esperado almacenado de una sesión CERRADA es dato de auditoría del corte
+/// y nunca se reescribe. Devuelve `false` si la sesión no existe o no está ABIERTA.
+pub(crate) fn refresh_open_session_expected(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<bool, AppError> {
+    let session = conn
+        .query_row(
+            "
+            SELECT id, usuario_id, sucursal_id, fecha_apertura, monto_inicial,
+                   fecha_cierre, monto_final_real, monto_esperado, estado
+            FROM cajas_sesiones
+            WHERE id = ?1
+            ",
+            [session_id],
+            map_cash_session,
+        )
+        .optional()?;
+    let Some(session) = session else {
+        return Ok(false);
+    };
+    if session.estado != "ABIERTA" {
+        return Ok(false);
+    }
+    let summary = calculate_cash_summary(conn, &session)?;
+    let affected = conn.execute(
+        "
+        UPDATE cajas_sesiones
+        SET monto_esperado = ?1,
+            sincronizado = 0,
+            updated_at = datetime('now')
+        WHERE id = ?2 AND estado = 'ABIERTA'
+        ",
+        params![summary.monto_esperado_actual, session.id],
+    )?;
+    Ok(affected == 1)
 }
 
 pub fn get_open_cash_state(
@@ -674,7 +714,7 @@ mod tests {
     }
 
     #[test]
-    fn summary_ignores_non_cash_movements_and_cancelled_sales() -> Result<(), String> {
+    fn summary_counts_cancelled_cash_sales_and_ignores_non_cash_movements() -> Result<(), String> {
         let conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
         conn.execute_batch(
             "
@@ -716,10 +756,11 @@ mod tests {
             estado: "ABIERTA".to_string(),
         };
         let summary = calculate_cash_summary(&conn, &session).map_err(|error| error.to_string())?;
-        assert_eq!(summary.ventas_efectivo, 50.25);
+        // Regla D-1: la venta en efectivo CANCELADA (200) sigue contando en su turno.
+        assert_eq!(summary.ventas_efectivo, 250.25);
         assert_eq!(summary.ingresos, 10.10);
         assert_eq!(summary.egresos, 5.05);
-        assert_eq!(summary.monto_esperado_actual, 155.30);
+        assert_eq!(summary.monto_esperado_actual, 355.30);
         Ok(())
     }
 

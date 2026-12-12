@@ -836,7 +836,6 @@ export function HistorialVentasView() {
                   <MenuItem value="EFECTIVO">Efectivo</MenuItem>
                   <MenuItem value="TARJETA">Tarjeta</MenuItem>
                   <MenuItem value="TRANSFERENCIA">Transferencia</MenuItem>
-                  <MenuItem value="CREDITO">Crédito</MenuItem>
                 </TextField>
               )}
               {selectedVenta?.tipoOrigen === 'APARTADO' && (

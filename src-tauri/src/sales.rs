@@ -492,7 +492,7 @@ pub fn register_sale(
         .map_err(|error| map_write_error(error, "venta"))?;
     }
     if sale.metodo_pago == "EFECTIVO" {
-        update_open_cash_expected(&tx, &open_cash_session_id, total)?;
+        refresh_open_cash_expected(&tx, &open_cash_session_id, "La caja cambió de estado durante la venta.")?;
     }
 
     for line in &calculated_lines {
@@ -571,6 +571,14 @@ pub fn cancel_sale(
     if status == "CANCELADA" {
         return Err(AppError::Conflict(
             "La venta ya fue cancelada previamente.".to_string(),
+        ));
+    }
+    if input.devolver_dinero
+        && payment_method == "CREDITO"
+        && input.metodo_devolucion.as_deref() == Some("EFECTIVO")
+    {
+        return Err(AppError::Validation(
+            "Las ventas a crédito se cancelan reduciendo la deuda del cliente. Si el cliente ya había pagado, registra la devolución como egreso de caja.".to_string(),
         ));
     }
     ensure_branch_scope(actor, &branch_id)?;
@@ -764,27 +772,13 @@ pub fn cancel_sale(
                     .to_string(),
             )
         })?;
-        if payment_method == "EFECTIVO" {
-            let affected_cash = tx.execute(
-                "
-                UPDATE cajas_sesiones
-                SET monto_esperado = ROUND(monto_esperado - ?1, 2),
-                    sincronizado = 0,
-                    updated_at = datetime('now')
-                WHERE id = ?2 AND estado = 'ABIERTA'
-                ",
-                params![total, session_id],
-            )?;
-            if affected_cash != 1 {
-                return Err(AppError::Conflict(
-                    "La caja cambió de estado durante la cancelación.".to_string(),
-                ));
-            }
-        }
 
+        // Regla D-1: la devolución en EFECTIVO sale de la caja abierta de quien devuelve
+        // (afecta_efectivo = 1), sin importar el método original; la electrónica es informativa.
         let effective_method = input.metodo_devolucion.as_deref().unwrap_or(&payment_method);
-        let movement_reason = if effective_method == "EFECTIVO" {
-            format!("DEVOLUCIÓN EN VENTA #{} - {}", input.sale_id, input.reason)
+        let refund_affects_cash = effective_method == "EFECTIVO";
+        let movement_reason = if refund_affects_cash {
+            format!("DEVOLUCIÓN EN EFECTIVO EN VENTA #{} - {}", input.sale_id, input.reason)
         } else {
             format!(
                 "DEVOLUCIÓN CONTABLE EN VENTA #{} ({}) - {}",
@@ -797,7 +791,7 @@ pub fn cancel_sale(
                 id, sesion_id, tipo, monto, motivo, origen, afecta_efectivo,
                 sync_uuid, sincronizado, updated_at
             )
-            VALUES (?1, ?2, 'EGRESO', ?3, ?4, ?5, 0, ?6, 0, datetime('now'))
+            VALUES (?1, ?2, 'EGRESO', ?3, ?4, ?5, ?6, ?7, 0, datetime('now'))
             ",
             params![
                 generate_uuid_like(),
@@ -805,48 +799,17 @@ pub fn cancel_sale(
                 total,
                 movement_reason,
                 "CANCELACION_VENTA",
+                i64::from(refund_affects_cash),
                 generate_uuid_like()
             ],
         )
         .map_err(|error| map_write_error(error, "movimiento de caja"))?;
     }
 
-    if !input.devolver_dinero && payment_method == "EFECTIVO" {
-        if let Some(ref session_id) = cash_session_id {
-            tx.execute(
-                "
-                INSERT INTO caja_movimientos (
-                    id, sesion_id, tipo, monto, motivo, origen, afecta_efectivo,
-                    sync_uuid, sincronizado, updated_at
-                )
-                VALUES (?1, ?2, 'INGRESO', ?3, ?4, ?5, 1, ?6, 0, datetime('now'))
-                ",
-                params![
-                    generate_uuid_like(),
-                    session_id,
-                    total,
-                    format!("RETENCIÓN POR CANCELACIÓN SIN REEMBOLSO - VENTA #{} - {}", input.sale_id, input.reason),
-                    "CANCELACION_SIN_REEMBOLSO",
-                    generate_uuid_like()
-                ],
-            )
-            .map_err(|error| map_write_error(error, "movimiento de caja"))?;
-        } else {
-            audit::record(
-                &tx,
-                "VENTA",
-                &input.sale_id,
-                "CANCELACION_SIN_REEMBOLSO",
-                &format!("EFECTIVO retenido sin sesión de caja asignable - REVISAR CONCILIACIÓN - Monto: ${total:.2}"),
-                &input.authorized_user_id,
-                Some(&branch_id),
-                &serde_json::json!({
-                    "monto": total,
-                    "tipo": "RETENCION_SIN_SESION",
-                    "metodo_pago": payment_method,
-                }).to_string(),
-            )?;
-        }
+    // Regla D-1 (P-3): sin devolución no hay movimiento de caja; la venta en efectivo sigue
+    // contando en el turno donde se cobró. El esperado almacenado se recalcula siempre.
+    if let Some(ref session_id) = cash_session_id {
+        refresh_open_cash_expected(&tx, session_id, "La caja cambió de estado durante la cancelación.")?;
     }
 
     if auto_autorizado {
@@ -890,6 +853,11 @@ fn validate_cancel_sale(input: &CancelSaleInput) -> Result<(), AppError> {
     if input.devolver_dinero && input.metodo_devolucion.as_deref().unwrap_or("").is_empty() {
         return Err(AppError::Validation(
             "Selecciona un método de devolución para cancelar la venta.".to_string(),
+        ));
+    }
+    if input.devolver_dinero && input.metodo_devolucion.as_deref() == Some("CREDITO") {
+        return Err(AppError::Validation(
+            "La devolución a saldo a favor aún no está disponible.".to_string(),
         ));
     }
     Ok(())
@@ -1307,25 +1275,13 @@ fn insert_sale_line(
     Ok(())
 }
 
-fn update_open_cash_expected(
+fn refresh_open_cash_expected(
     tx: &rusqlite::Transaction<'_>,
     cash_session_id: &str,
-    amount: f64,
+    conflict_message: &str,
 ) -> Result<(), AppError> {
-    let affected = tx.execute(
-        "
-        UPDATE cajas_sesiones
-        SET monto_esperado = ROUND(monto_esperado + ?1, 2),
-            sincronizado = 0,
-            updated_at = datetime('now')
-        WHERE id = ?2 AND estado = 'ABIERTA'
-        ",
-        params![amount, cash_session_id],
-    )?;
-    if affected != 1 {
-        return Err(AppError::Conflict(
-            "La caja cambió de estado durante la venta.".to_string(),
-        ));
+    if !crate::cash::refresh_open_session_expected(tx, cash_session_id)? {
+        return Err(AppError::Conflict(conflict_message.to_string()));
     }
     Ok(())
 }
@@ -1414,6 +1370,9 @@ mod tests {
                 usuario_id TEXT NOT NULL,
                 sucursal_id TEXT NOT NULL,
                 fecha_apertura TEXT NOT NULL,
+                monto_inicial REAL NOT NULL DEFAULT 0,
+                fecha_cierre TEXT,
+                monto_final_real REAL,
                 monto_esperado REAL NOT NULL DEFAULT 0,
                 estado TEXT NOT NULL,
                 sincronizado INTEGER NOT NULL DEFAULT 0,
@@ -2026,13 +1985,22 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .map_err(|error| error.to_string())?;
+        // Regla D-1: la devolución en efectivo resta del efectivo (afecta_efectivo = 1).
         let cash_movements: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM caja_movimientos WHERE afecta_efectivo = 1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        let informative_movements: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM caja_movimientos WHERE afecta_efectivo = 0",
                 [],
                 |row| row.get(0),
             )
             .map_err(|error| error.to_string())?;
+        assert_eq!(informative_movements, 0);
         let inventory_movements: i64 = conn
             .query_row("SELECT COUNT(*) FROM movimientos_inventario", [], |row| {
                 row.get(0)
@@ -2668,11 +2636,9 @@ mod tests {
         assert_eq!(stock, 5.0);
         assert_eq!(stored_expected, 500.0);
         assert_eq!(live.monto_esperado_actual, 500.0);
-        // COMPORTAMIENTO ACTUAL (bug F-07): se corrige en OT-010
-        // La venta cancelada se excluye de ventas_efectivo (0.0) y el egreso se graba con
-        // afecta_efectivo = 0 (egresos = 0.0); ambos dan 500.0 solo porque ocurren en la misma sesion.
-        assert_eq!(live.ventas_efectivo, 0.0);
-        assert_eq!(live.egresos, 0.0);
+        // Regla D-1: la venta cancelada sigue contando en su turno y la devolución en efectivo resta.
+        assert_eq!(live.ventas_efectivo, 100.0);
+        assert_eq!(live.egresos, 100.0);
         Ok(())
     }
 
@@ -2727,13 +2693,11 @@ mod tests {
         assert_eq!(stock, 5.0);
         assert_eq!(mov_tipo, "EGRESO");
         assert_eq!(mov_monto, 100.0);
-        // COMPORTAMIENTO ACTUAL (bug F-07): se corrige en OT-010
-        // Al devolver en efectivo una venta pagada con tarjeta, el egreso se graba con
-        // afecta_efectivo = 0 y cajas_sesiones.monto_esperado no descuenta los 100.0 (queda en 500.0).
-        assert_eq!(mov_afecta, 0);
-        assert_eq!(stored_expected, 500.0);
-        assert_eq!(live.egresos, 0.0);
-        assert_eq!(live.monto_esperado_actual, 500.0);
+        // Regla D-1: la devolución en efectivo sale de la caja aunque la venta fuera con tarjeta.
+        assert_eq!(mov_afecta, 1);
+        assert_eq!(stored_expected, 400.0);
+        assert_eq!(live.egresos, 100.0);
+        assert_eq!(live.monto_esperado_actual, 400.0);
         Ok(())
     }
 
@@ -2783,18 +2747,17 @@ mod tests {
         assert_eq!(mov_tipo, "EGRESO");
         assert_eq!(mov_monto, 100.0);
         assert_eq!(mov_afecta, 0);
-        // COMPORTAMIENTO ACTUAL (bug F-07): se corrige en OT-010
-        // Aunque el reembolso salio por TRANSFERENCIA y el efectivo de la venta sigue en caja (600.0),
-        // cancel_sale descuenta monto_esperado a 500.0 y calculate_cash_summary excluye la venta CANCELADA.
-        assert_eq!(stored_expected, 500.0);
-        assert_eq!(live.ventas_efectivo, 0.0);
+        // Regla D-1: el reembolso por TRANSFERENCIA es informativo y el efectivo de la venta
+        // sigue en caja (600.0).
+        assert_eq!(stored_expected, 600.0);
+        assert_eq!(live.ventas_efectivo, 100.0);
         assert_eq!(live.egresos, 0.0);
-        assert_eq!(live.monto_esperado_actual, 500.0);
+        assert_eq!(live.monto_esperado_actual, 600.0);
         Ok(())
     }
 
     #[test]
-    fn characterization_07_cross_session_cash_cancellation_affects_both_sessions()
+    fn characterization_07_cross_session_cash_cancellation_only_affects_refund_session()
         -> Result<(), String>
     {
         let mut conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
@@ -2855,19 +2818,336 @@ mod tests {
             .map_err(|error| error.to_string())?
             .ok_or_else(|| "Se esperaba caja abierta CAJA-2".to_string())?;
 
-        // COMPORTAMIENTO ACTUAL (bug F-01/F-07): se corrige en OT-010
-        // Sesion 1 ya cerrada: su esperado almacenado sigue en 600.0, pero calculate_cash_summary
-        // excluye retroactivamente la venta ahora CANCELADA y cae a 500.0.
+        // Regla D-1: la sesion 1 ya cerrada no cambia; la venta cuenta en el turno donde se cobró.
         assert_eq!(s1_row.monto_esperado, 600.0);
-        assert_eq!(s1_live.ventas_efectivo, 0.0);
-        assert_eq!(s1_live.monto_esperado_actual, 500.0);
+        assert_eq!(s1_live.ventas_efectivo, 100.0);
+        assert_eq!(s1_live.monto_esperado_actual, 600.0);
 
-        // COMPORTAMIENTO ACTUAL (bug F-01/F-07): se corrige en OT-010
-        // Sesion 2 abierta: cancel_sale descuenta su monto_esperado almacenado de 500.0 a 400.0,
-        // pero graba el EGRESO con afecta_efectivo = 0, asi que calculate_cash_summary queda en 500.0.
+        // La devolución en efectivo resta solo en la sesion 2, de quien devuelve.
         assert_eq!(s2_row.monto_esperado, 400.0);
-        assert_eq!(s2_live.egresos, 0.0);
-        assert_eq!(s2_live.monto_esperado_actual, 500.0);
+        assert_eq!(s2_live.egresos, 100.0);
+        assert_eq!(s2_live.monto_esperado_actual, 400.0);
+        Ok(())
+    }
+
+    fn ot010_insert_completed_sale(
+        conn: &Connection,
+        sale_id: &str,
+        payment_method: &str,
+        total: f64,
+    ) -> Result<(), String> {
+        conn.execute(
+            "
+            INSERT INTO ventas (
+                id, usuario_id, sucursal_id, fecha, total, metodo_pago,
+                efectivo_recibido, cambio_entregado, cliente_id, estado,
+                requiere_factura, sync_uuid, sincronizado, updated_at
+            ) VALUES (?1, 'USR-1', 'SUC-1', '2026-06-14T10:00:00', ?2, ?3,
+                NULL, NULL, NULL, 'COMPLETADA',
+                0, ?4, 1, '2026-06-14 10:00:00')
+            ",
+            params![sale_id, total, payment_method, format!("SYNC-{sale_id}")],
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    fn ot010_stored_expected(conn: &Connection, session_id: &str) -> Result<f64, String> {
+        conn.query_row(
+            "SELECT monto_esperado FROM cajas_sesiones WHERE id = ?1",
+            [session_id],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    fn ot010_assert_stored_matches_live(conn: &Connection, session_id: &str) -> Result<f64, String> {
+        let session = load_cash_session_for_test(conn, session_id)?;
+        let live = crate::cash::calculate_cash_summary(conn, &session)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(session.monto_esperado, live.monto_esperado_actual);
+        Ok(live.monto_esperado_actual)
+    }
+
+    #[test]
+    fn ot010_cancel_credit_sale_with_cash_refund_is_rejected_p1() -> Result<(), String> {
+        let mut conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        create_characterization_db_real(&conn)?;
+        ot010_insert_completed_sale(&conn, "VENTA-P1", "CREDITO", 100.0)?;
+
+        let mut cancellation = valid_cancellation();
+        cancellation.sale_id = "VENTA-P1".to_string();
+        cancellation.metodo_devolucion = Some("EFECTIVO".to_string());
+        let error = match cancel_sale(&mut conn, &test_actor(), cancellation) {
+            Ok(_) => return Err("Se esperaba rechazo P-1".to_string()),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains(
+            "Las ventas a crédito se cancelan reduciendo la deuda del cliente. Si el cliente ya había pagado, registra la devolución como egreso de caja."
+        ));
+
+        let (status, movements): (String, i64) = conn
+            .query_row(
+                "SELECT estado, (SELECT COUNT(*) FROM caja_movimientos) FROM ventas WHERE id = 'VENTA-P1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|error| error.to_string())?;
+        assert_eq!(status, "COMPLETADA");
+        assert_eq!(movements, 0);
+        assert_eq!(ot010_stored_expected(&conn, "CAJA-1")?, 500.0);
+        Ok(())
+    }
+
+    #[test]
+    fn ot010_cancel_with_credit_refund_method_is_rejected_p2() -> Result<(), String> {
+        let mut conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        create_characterization_db_real(&conn)?;
+        ot010_insert_completed_sale(&conn, "VENTA-P2", "EFECTIVO", 100.0)?;
+
+        let mut cancellation = valid_cancellation();
+        cancellation.sale_id = "VENTA-P2".to_string();
+        cancellation.metodo_devolucion = Some("CREDITO".to_string());
+        let error = match cancel_sale(&mut conn, &test_actor(), cancellation) {
+            Ok(_) => return Err("Se esperaba rechazo P-2".to_string()),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("La devolución a saldo a favor aún no está disponible."));
+
+        let status: String = conn
+            .query_row("SELECT estado FROM ventas WHERE id = 'VENTA-P2'", [], |row| row.get(0))
+            .map_err(|error| error.to_string())?;
+        assert_eq!(status, "COMPLETADA");
+        Ok(())
+    }
+
+    #[test]
+    fn ot010_cancel_without_refund_records_no_cash_movement_p3() -> Result<(), String> {
+        let mut conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        create_characterization_db_real(&conn)?;
+
+        let mut sale = valid_sale();
+        sale.id = "VENTA-P3".to_string();
+        sale.detalles[0].id = "DET-P3".to_string();
+        sale.detalles[0].cantidad = 2.0;
+        sale.efectivo_recibido = Some(100.0);
+        sale.cambio_entregado = Some(0.0);
+        register_sale(&mut conn, &test_actor(), sale).map_err(|error| error.to_string())?;
+        assert_eq!(ot010_stored_expected(&conn, "CAJA-1")?, 600.0);
+
+        let mut cancellation = valid_cancellation();
+        cancellation.sale_id = "VENTA-P3".to_string();
+        cancellation.devolver_dinero = false;
+        cancellation.metodo_devolucion = None;
+        cancel_sale(&mut conn, &test_actor(), cancellation).map_err(|error| error.to_string())?;
+
+        let (movements, retention_audits): (i64, i64) = conn
+            .query_row(
+                "
+                SELECT (SELECT COUNT(*) FROM caja_movimientos),
+                       (SELECT COUNT(*) FROM bitacora_auditoria
+                        WHERE accion = 'CANCELACION_SIN_REEMBOLSO'
+                           OR metadata_json LIKE '%RETENCION_SIN_SESION%')
+                ",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|error| error.to_string())?;
+        assert_eq!(movements, 0);
+        assert_eq!(retention_audits, 0);
+        // El efectivo cobrado sigue en caja: la venta cancelada cuenta en su turno.
+        assert_eq!(ot010_assert_stored_matches_live(&conn, "CAJA-1")?, 600.0);
+        Ok(())
+    }
+
+    #[test]
+    fn ot010_cancel_without_refund_and_without_open_cash_records_nothing_p3() -> Result<(), String> {
+        let mut conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        create_characterization_db_real(&conn)?;
+
+        let mut sale = valid_sale();
+        sale.id = "VENTA-P3B".to_string();
+        sale.detalles[0].id = "DET-P3B".to_string();
+        sale.detalles[0].cantidad = 2.0;
+        sale.efectivo_recibido = Some(100.0);
+        sale.cambio_entregado = Some(0.0);
+        register_sale(&mut conn, &test_actor(), sale).map_err(|error| error.to_string())?;
+        crate::cash::close_cash(
+            &mut conn,
+            &test_cash_actor(),
+            crate::cash::CloseCashInput {
+                sesion_id: "CAJA-1".to_string(),
+                fecha_cierre: "2026-06-14T18:00:00".to_string(),
+                monto_final_real: 600.0,
+            },
+        )
+        .map_err(|error| error.to_string())?;
+
+        let mut cancellation = valid_cancellation();
+        cancellation.sale_id = "VENTA-P3B".to_string();
+        cancellation.cancelled_at = "2026-06-15T10:30:00".to_string();
+        cancellation.devolver_dinero = false;
+        cancellation.metodo_devolucion = None;
+        cancel_sale(&mut conn, &test_actor(), cancellation).map_err(|error| error.to_string())?;
+
+        let (movements, retention_audits): (i64, i64) = conn
+            .query_row(
+                "
+                SELECT (SELECT COUNT(*) FROM caja_movimientos),
+                       (SELECT COUNT(*) FROM bitacora_auditoria
+                        WHERE accion = 'CANCELACION_SIN_REEMBOLSO'
+                           OR metadata_json LIKE '%RETENCION_SIN_SESION%')
+                ",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|error| error.to_string())?;
+        assert_eq!(movements, 0);
+        assert_eq!(retention_audits, 0);
+        // La sesion CERRADA conserva su esperado almacenado.
+        assert_eq!(ot010_stored_expected(&conn, "CAJA-1")?, 600.0);
+        Ok(())
+    }
+
+    /// Venta en efectivo de 100 en CAJA-1, cierre de CAJA-1 y apertura de CAJA-2 al día siguiente.
+    fn ot010_cross_turn_setup(conn: &mut Connection, sale_id: &str) -> Result<(), String> {
+        let mut sale = valid_sale();
+        sale.id = sale_id.to_string();
+        sale.detalles[0].id = format!("DET-{sale_id}");
+        sale.detalles[0].cantidad = 2.0;
+        sale.efectivo_recibido = Some(100.0);
+        sale.cambio_entregado = Some(0.0);
+        register_sale(conn, &test_actor(), sale).map_err(|error| error.to_string())?;
+        crate::cash::close_cash(
+            conn,
+            &test_cash_actor(),
+            crate::cash::CloseCashInput {
+                sesion_id: "CAJA-1".to_string(),
+                fecha_cierre: "2026-06-14T18:00:00".to_string(),
+                monto_final_real: 600.0,
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        crate::cash::open_cash(
+            conn,
+            &test_cash_actor(),
+            crate::cash::OpenCashInput {
+                id: "CAJA-2".to_string(),
+                usuario_id: "USR-1".to_string(),
+                sucursal_id: "SUC-1".to_string(),
+                fecha_apertura: "2026-06-15T08:00:00".to_string(),
+                monto_inicial: 500.0,
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn ot010_cross_turn_cancel_without_refund_leaves_both_sessions_unchanged() -> Result<(), String> {
+        let mut conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        create_characterization_db_real(&conn)?;
+        ot010_cross_turn_setup(&mut conn, "VENTA-X1")?;
+
+        let mut cancellation = valid_cancellation();
+        cancellation.sale_id = "VENTA-X1".to_string();
+        cancellation.cancelled_at = "2026-06-15T10:30:00".to_string();
+        cancellation.devolver_dinero = false;
+        cancellation.metodo_devolucion = None;
+        cancel_sale(&mut conn, &test_actor(), cancellation).map_err(|error| error.to_string())?;
+
+        assert_eq!(ot010_stored_expected(&conn, "CAJA-1")?, 600.0);
+        assert_eq!(ot010_assert_stored_matches_live(&conn, "CAJA-1")?, 600.0);
+        assert_eq!(ot010_assert_stored_matches_live(&conn, "CAJA-2")?, 500.0);
+        let movements: i64 = conn
+            .query_row("SELECT COUNT(*) FROM caja_movimientos", [], |row| row.get(0))
+            .map_err(|error| error.to_string())?;
+        assert_eq!(movements, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn ot010_cross_turn_transfer_refund_is_informative_in_refund_session() -> Result<(), String> {
+        let mut conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        create_characterization_db_real(&conn)?;
+        ot010_cross_turn_setup(&mut conn, "VENTA-X2")?;
+
+        let mut cancellation = valid_cancellation();
+        cancellation.sale_id = "VENTA-X2".to_string();
+        cancellation.cancelled_at = "2026-06-15T10:30:00".to_string();
+        cancellation.metodo_devolucion = Some("TRANSFERENCIA".to_string());
+        cancel_sale(&mut conn, &test_actor(), cancellation).map_err(|error| error.to_string())?;
+
+        assert_eq!(ot010_stored_expected(&conn, "CAJA-1")?, 600.0);
+        assert_eq!(ot010_assert_stored_matches_live(&conn, "CAJA-1")?, 600.0);
+        assert_eq!(ot010_assert_stored_matches_live(&conn, "CAJA-2")?, 500.0);
+        let (session, afecta, monto): (String, i64, f64) = conn
+            .query_row(
+                "SELECT sesion_id, afecta_efectivo, monto FROM caja_movimientos WHERE tipo = 'EGRESO'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|error| error.to_string())?;
+        assert_eq!((session.as_str(), afecta, monto), ("CAJA-2", 0, 100.0));
+        Ok(())
+    }
+
+    #[test]
+    fn ot010_stored_expected_matches_live_summary_after_each_operation() -> Result<(), String> {
+        let mut conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        create_characterization_db_real(&conn)?;
+
+        let mut cash_sale = valid_sale();
+        cash_sale.id = "VENTA-INV-1".to_string();
+        cash_sale.detalles[0].id = "DET-INV-1".to_string();
+        cash_sale.efectivo_recibido = Some(50.0);
+        cash_sale.cambio_entregado = Some(0.0);
+        register_sale(&mut conn, &test_actor(), cash_sale).map_err(|error| error.to_string())?;
+        assert_eq!(ot010_assert_stored_matches_live(&conn, "CAJA-1")?, 550.0);
+
+        let mut card_sale = valid_sale();
+        card_sale.id = "VENTA-INV-2".to_string();
+        card_sale.metodo_pago = "TARJETA".to_string();
+        card_sale.efectivo_recibido = None;
+        card_sale.cambio_entregado = None;
+        card_sale.detalles[0].id = "DET-INV-2".to_string();
+        register_sale(&mut conn, &test_actor(), card_sale).map_err(|error| error.to_string())?;
+        assert_eq!(ot010_assert_stored_matches_live(&conn, "CAJA-1")?, 550.0);
+
+        crate::cash::register_cash_movement(
+            &mut conn,
+            &test_cash_actor(),
+            crate::cash::CashMovementInput {
+                id: "MOV-INV-1".to_string(),
+                sesion_id: "CAJA-1".to_string(),
+                tipo: "INGRESO".to_string(),
+                monto: 25.5,
+                motivo: "Fondo adicional".to_string(),
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        assert_eq!(ot010_assert_stored_matches_live(&conn, "CAJA-1")?, 575.5);
+
+        let mut card_refund = valid_cancellation();
+        card_refund.sale_id = "VENTA-INV-2".to_string();
+        card_refund.metodo_devolucion = Some("TARJETA".to_string());
+        cancel_sale(&mut conn, &test_actor(), card_refund).map_err(|error| error.to_string())?;
+        assert_eq!(ot010_assert_stored_matches_live(&conn, "CAJA-1")?, 575.5);
+
+        let mut cash_refund = valid_cancellation();
+        cash_refund.sale_id = "VENTA-INV-1".to_string();
+        cash_refund.metodo_devolucion = Some("EFECTIVO".to_string());
+        cancel_sale(&mut conn, &test_actor(), cash_refund).map_err(|error| error.to_string())?;
+        assert_eq!(ot010_assert_stored_matches_live(&conn, "CAJA-1")?, 525.5);
+
+        let motivo: String = conn
+            .query_row(
+                "SELECT motivo FROM caja_movimientos WHERE afecta_efectivo = 1 AND tipo = 'EGRESO'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        assert!(motivo.starts_with("DEVOLUCIÓN EN EFECTIVO EN VENTA #VENTA-INV-1 - "));
         Ok(())
     }
 
