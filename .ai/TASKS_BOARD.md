@@ -58,6 +58,7 @@ Nota: `npm run qa` se detiene en el primer fallo (check:rust-panics). Los pasos 
 5. Antes de editar, confirma con grep en supabase/schema_ferre_pos_completo.sql el número de CREATE TABLE (45), que el plan usa.
 
 ## Backlog
+- Empaquetar los iconos de Iconify dentro de la app (sin descarga desde api.iconify.design): el POS debe verse completo sin internet. Al hacerlo, quitar los 3 orígenes de Iconify de la CSP (detectado en OT-013).
 - T-09: alinear docs/arquitectura/02-modelo-datos.md (53 tablas, deleted_at, SOFT_DELETE_TABLES, BACKUP_TABLES). Hay que revisar también 03, 05, 06 y 07.
 - Dividir lib.rs por dominio (requiere ADR antes de empezar).
 - Dividir NuevaVenta.tsx por subcomponentes.
@@ -127,8 +128,8 @@ Fuente: `docs/arquitectura/02-roadmap.md` y `03-plan-de-trabajo.md`; órdenes en
 | OT-009 | Pago a proveedor en la caja correcta | Neon · High | Fusionada (2026-12-12). BLOQUEA la liberación de 0.4.0 hasta confirmar con la dueña de qué cajón sale el pago a proveedores (si es del cajero → OT-009b: elegir caja) | fix/OT-009-pago-proveedor-caja |
 | OT-010 | Devoluciones y caja (plan primero) | Neon · Extra High | Pendiente | fix/OT-010-devoluciones-caja |
 | OT-011 | Parser de montos | Neon · Medium | Fusionada (sale en 0.4.0) | fix/OT-011-parser-montos |
-| OT-012 | Cambio físico atómico | Neon · Medium | APROBADO (2026-12-12, Claude Code); sale en 0.4.0 | fix/OT-012-cambio-atomico |
-| OT-013 | CSP y assetProtocol | Hydrogen · Medium | Siguiente (Claude Code · Sonnet) | fix/OT-013-csp-asset-scope |
-| OT-014 | `sincronizado = 0` + checker | Neon · Medium | Pendiente | fix/OT-014-sincronizado-faltante |
+| OT-012 | Cambio físico atómico | Neon · Medium | Fusionada (sale en 0.4.0) | fix/OT-012-cambio-atomico |
+| OT-013 | CSP y assetProtocol | Hydrogen · Medium | APROBADO con condición: prueba manual del build con la CSP (2026-12-12); sale en 0.4.0 | fix/OT-013-csp-asset-scope |
+| OT-014 | `sincronizado = 0` + checker | Neon · Medium | Siguiente (Claude Code · Opus medium) | fix/OT-014-sincronizado-faltante |
 | OT-015 | Nivel de precio por rol | Neon · High | Pendiente | feat/OT-015-permiso-nivel-precio |
 | OT-016 | Cuarentena de sync | Neon · High | Fusionada (sale en 0.3.0) | fix/OT-016-sync-cuarentena |
