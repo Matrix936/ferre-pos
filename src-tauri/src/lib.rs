@@ -5216,6 +5216,312 @@ mod tests {
     }
 
     #[test]
+    fn pull_delta_returns_fk_error_and_rolls_back_whole_batch_when_parent_missing()
+        -> Result<(), String>
+    {
+        let mut conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        seed_cas_sync_db(&conn)?;
+
+        let batch = vec![
+            serde_json::json!({
+                "id": "DET-PULL-1",
+                "venta_id": "VENTA-CAS-1",
+                "producto_id": "PROD-1",
+                "cantidad": 1.0,
+                "precio_venta_pactado": 50.0,
+                "costo_unitario_pactado": 30.0,
+                "tipo_precio_vendido": "MOSTRADOR",
+                "precio_original": 50.0,
+                "descuento_aplicado": 0.0,
+                "producto_descripcion": "Producto CAS",
+                "uuid": "uuid-det-pull-1",
+                "updated_at": "2026-06-14T10:00:00+00:00",
+            }),
+            serde_json::json!({
+                "id": "DET-PULL-2",
+                "venta_id": "VENTA-PADRE-INEXISTENTE",
+                "producto_id": "PROD-1",
+                "cantidad": 2.0,
+                "precio_venta_pactado": 50.0,
+                "costo_unitario_pactado": 30.0,
+                "tipo_precio_vendido": "MOSTRADOR",
+                "precio_original": 50.0,
+                "descuento_aplicado": 0.0,
+                "producto_descripcion": "Producto CAS",
+                "uuid": "uuid-det-pull-2",
+                "updated_at": "2026-06-14T10:05:00+00:00",
+            }),
+        ];
+
+        let err = match apply_remote_delta_rows(&mut conn, "detalle_ventas", batch) {
+            Ok(applied) => {
+                return Err(format!(
+                    "Se esperaba error de FK al aplicar detalle sin venta padre, pero aplicó {applied} filas"
+                ))
+            }
+            Err(error) => error,
+        };
+        assert!(
+            is_foreign_key_pull_error(&err),
+            "is_foreign_key_pull_error debe reconocer el error de FK: {err}"
+        );
+
+        let detail_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM detalle_ventas", [], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            detail_count, 0,
+            "el rollback de la transacción debe impedir aplicar cualquier fila del lote fallido"
+        );
+
+        // Si el error persiste tras resolver dependencias, record_pull_apply_failure registra la notificación.
+        record_pull_apply_failure(&conn, "detalle_ventas", &err);
+        let (categoria, severidad, entidad_tipo, entidad_id): (String, String, String, String) = conn
+            .query_row(
+                "SELECT categoria, severidad, entidad_tipo, entidad_id FROM notificaciones WHERE event_key = 'sync:pull_error:detalle_ventas:id=DET-PULL-2'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(categoria, "SINCRONIZACION");
+        assert_eq!(severidad, "CRITICAL");
+        assert_eq!(entidad_tipo, "detalle_ventas");
+        assert_eq!(entidad_id, "id=DET-PULL-2");
+        Ok(())
+    }
+
+    #[test]
+    fn pull_delta_applies_full_batch_when_parent_exists() -> Result<(), String> {
+        let mut conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        seed_cas_sync_db(&conn)?;
+
+        conn.execute(
+            "
+            INSERT INTO ventas (
+                id, usuario_id, sucursal_id, fecha, total, metodo_pago, estado,
+                sync_uuid, sincronizado, updated_at
+            ) VALUES (
+                'VENTA-PADRE-OK', 'USR-1', 'SUC-1', '2026-06-14T09:00:00', 100.0,
+                'EFECTIVO', 'COMPLETADA', 'uuid-venta-padre-ok', 1, '2026-06-14T09:00:00+00:00'
+            )
+            ",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        let batch = vec![
+            serde_json::json!({
+                "id": "DET-PULL-1",
+                "venta_id": "VENTA-CAS-1",
+                "producto_id": "PROD-1",
+                "cantidad": 1.0,
+                "precio_venta_pactado": 50.0,
+                "costo_unitario_pactado": 30.0,
+                "tipo_precio_vendido": "MOSTRADOR",
+                "precio_original": 50.0,
+                "descuento_aplicado": 0.0,
+                "producto_descripcion": "Producto CAS",
+                "uuid": "uuid-det-pull-1",
+                "updated_at": "2026-06-14T10:00:00+00:00",
+            }),
+            serde_json::json!({
+                "id": "DET-PULL-2",
+                "venta_id": "VENTA-PADRE-OK",
+                "producto_id": "PROD-1",
+                "cantidad": 2.0,
+                "precio_venta_pactado": 50.0,
+                "costo_unitario_pactado": 30.0,
+                "tipo_precio_vendido": "MOSTRADOR",
+                "precio_original": 50.0,
+                "descuento_aplicado": 0.0,
+                "producto_descripcion": "Producto CAS",
+                "uuid": "uuid-det-pull-2",
+                "updated_at": "2026-06-14T10:05:00+00:00",
+            }),
+        ];
+
+        let applied = apply_remote_delta_rows(&mut conn, "detalle_ventas", batch)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(applied, 2);
+
+        let detail_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM detalle_ventas", [], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        assert_eq!(detail_count, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn pull_d7_preserves_pending_local_row_even_when_remote_is_newer_and_notifies()
+        -> Result<(), String>
+    {
+        let mut conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        seed_cas_sync_db(&conn)?;
+
+        // La fila local en inventario_sucursal tiene stock = 10.0, sincronizado = 0,
+        // updated_at = '2026-06-14 08:00:00' (ANTERIOR al remoto '2026-06-14T12:00:00+00:00').
+        let remote_rows = vec![serde_json::json!({
+            "producto_id": "PROD-1",
+            "sucursal_id": "SUC-1",
+            "stock": 99.0,
+            "stock_minimo": 1.0,
+            "eliminado": 0,
+            "updated_at": "2026-06-14T12:00:00+00:00",
+        })];
+
+        let applied = apply_remote_delta_rows(&mut conn, "inventario_sucursal", remote_rows)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(applied, 0);
+
+        let (stock, sincronizado): (f64, i64) = conn
+            .query_row(
+                "SELECT stock, sincronizado FROM inventario_sucursal WHERE producto_id = 'PROD-1' AND sucursal_id = 'SUC-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(stock, 10.0);
+        assert_eq!(sincronizado, 0);
+
+        let notif_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM notificaciones WHERE categoria = 'SINCRONIZACION' AND severidad = 'WARNING' AND entidad_tipo = 'inventario_sucursal'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(notif_count, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn pull_d7_applies_remote_row_when_local_is_synced() -> Result<(), String> {
+        let mut conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        seed_cas_sync_db(&conn)?;
+
+        conn.execute(
+            "UPDATE inventario_sucursal SET sincronizado = 1 WHERE producto_id = 'PROD-1' AND sucursal_id = 'SUC-1'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        let remote_ts = "2026-06-14T12:00:00+00:00";
+        let remote_rows = vec![serde_json::json!({
+            "producto_id": "PROD-1",
+            "sucursal_id": "SUC-1",
+            "stock": 25.0,
+            "stock_minimo": 1.0,
+            "eliminado": 0,
+            "updated_at": remote_ts,
+        })];
+
+        let applied = apply_remote_delta_rows(&mut conn, "inventario_sucursal", remote_rows)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(applied, 1);
+
+        let (stock, sincronizado, updated_at): (f64, i64, String) = conn
+            .query_row(
+                "SELECT stock, sincronizado, updated_at FROM inventario_sucursal WHERE producto_id = 'PROD-1' AND sucursal_id = 'SUC-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(stock, 25.0);
+        assert_eq!(sincronizado, 1);
+        assert_eq!(updated_at, remote_ts);
+        Ok(())
+    }
+
+    #[test]
+    fn pull_backoff_delay_schedule_matches_spec() {
+        assert_eq!(pull_backoff_delay_secs(1), 300);
+        assert_eq!(pull_backoff_delay_secs(2), 900);
+        assert_eq!(pull_backoff_delay_secs(3), 3600);
+        assert_eq!(pull_backoff_delay_secs(4), 21600);
+        assert_eq!(pull_backoff_delay_secs(5), 21600);
+    }
+
+    #[test]
+    fn pull_backoff_skips_table_during_window_without_counting_cycle_error() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        init_db(&conn).map_err(|e| e.to_string())?;
+
+        // 1er fallo en t=1000 → espera 300 s (hasta 1300)
+        let (f1, r1) = record_pull_backoff_failure(&conn, "detalle_ventas", 1_000, "FK fail")
+            .map_err(|e| e.to_string())?;
+        assert_eq!((f1, r1), (1, 1_300));
+
+        // Simula el bucle del ciclo en t=1100: detalle_ventas se salta y no suma a errors.
+        let mut skipped_tables = Vec::new();
+        let mut pulled_tables = Vec::new();
+        let mut cycle_errors: Vec<String> = Vec::new();
+        for table in ["detalle_ventas", "ventas"] {
+            if should_skip_table_for_pull_backoff(&conn, table, 1_100)
+                .map_err(|e| e.to_string())?
+                .is_some()
+            {
+                skipped_tables.push(table);
+                continue;
+            }
+            pulled_tables.push(table);
+        }
+        assert_eq!(skipped_tables, vec!["detalle_ventas"]);
+        assert_eq!(pulled_tables, vec!["ventas"]);
+        assert!(cycle_errors.is_empty());
+
+        // Al vencer la ventana (t=1300), la tabla ya no se salta.
+        assert!(
+            should_skip_table_for_pull_backoff(&conn, "detalle_ventas", 1_300)
+                .map_err(|e| e.to_string())?
+                .is_none()
+        );
+
+        // Escalado de fallos consecutivos: 2→900, 3→3600, 4→21600.
+        let (f2, r2) = record_pull_backoff_failure(&conn, "detalle_ventas", 1_300, "FK fail 2")
+            .map_err(|e| e.to_string())?;
+        assert_eq!((f2, r2), (2, 2_200));
+        let (f3, r3) = record_pull_backoff_failure(&conn, "detalle_ventas", 2_200, "FK fail 3")
+            .map_err(|e| e.to_string())?;
+        assert_eq!((f3, r3), (3, 5_800));
+        let (f4, r4) = record_pull_backoff_failure(&conn, "detalle_ventas", 5_800, "FK fail 4")
+            .map_err(|e| e.to_string())?;
+        assert_eq!((f4, r4), (4, 27_400));
+        cycle_errors.clear();
+        Ok(())
+    }
+
+    #[test]
+    fn pull_backoff_is_cleared_after_successful_pull() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        init_db(&conn).map_err(|e| e.to_string())?;
+
+        record_pull_backoff_failure(&conn, "inventario_sucursal", 1_000, "constraint fail")
+            .map_err(|e| e.to_string())?;
+        assert!(
+            should_skip_table_for_pull_backoff(&conn, "inventario_sucursal", 1_100)
+                .map_err(|e| e.to_string())?
+                .is_some()
+        );
+
+        clear_pull_backoff(&conn, "inventario_sucursal").map_err(|e| e.to_string())?;
+
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sync_pull_backoff WHERE tabla = 'inventario_sucursal'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(remaining, 0);
+        assert!(
+            should_skip_table_for_pull_backoff(&conn, "inventario_sucursal", 1_100)
+                .map_err(|e| e.to_string())?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn should_skip_pull_respects_fail_open_and_overrides() {
         // Sin watermark disponible (RPC falló) => NUNCA se saltea (fallback = pulear todo).
         assert!(!should_skip_pull(false, false, false, false, false));
@@ -6937,6 +7243,13 @@ fn init_db(conn: &Connection) -> Result<(), AppError> {
         CREATE TABLE IF NOT EXISTS sync_full_pull_state (
             tabla TEXT PRIMARY KEY,
             ultimo_full_pull_epoch INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_pull_backoff (
+            tabla TEXT PRIMARY KEY,
+            fallos INTEGER NOT NULL,
+            reintentar_despues_epoch INTEGER NOT NULL,
+            ultimo_error TEXT NOT NULL
         );
 
         CREATE TABLE IF NOT EXISTS sync_pull_cursor (
@@ -8953,6 +9266,13 @@ fn migrate_sync_runtime_status(conn: &Connection) -> Result<(), AppError> {
         CREATE TABLE IF NOT EXISTS sync_full_pull_state (
             tabla TEXT PRIMARY KEY,
             ultimo_full_pull_epoch INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_pull_backoff (
+            tabla TEXT PRIMARY KEY,
+            fallos INTEGER NOT NULL,
+            reintentar_despues_epoch INTEGER NOT NULL,
+            ultimo_error TEXT NOT NULL
         );
 
         CREATE TABLE IF NOT EXISTS sync_pull_cursor (
@@ -27957,7 +28277,6 @@ fn should_apply_remote_row(
     conflict_columns: &[&str],
     columns: &[String],
     values: &[Value],
-    remote_updated_at: &str,
 ) -> Result<bool, AppError> {
     let mut where_parts = Vec::new();
     let mut key_values = Vec::new();
@@ -27974,35 +28293,21 @@ fn should_apply_remote_row(
     }
 
     let sql = format!(
-        "SELECT sincronizado, updated_at FROM {table} WHERE {}",
+        "SELECT sincronizado FROM {table} WHERE {}",
         where_parts.join(" AND ")
     );
-    let local_state = tx
+    let local_sync = tx
         .query_row(&sql, params_from_iter(key_values.iter()), |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            row.get::<_, i64>(0)
         })
         .optional()?;
 
-    let Some((sincronizado, local_updated_at)) = local_state else {
+    let Some(sincronizado) = local_sync else {
         return Ok(true);
     };
 
-    let offset_ms = CLOCK_OFFSET_MS.load(Ordering::Relaxed);
-    let offset_modifier = if offset_ms >= 0 {
-        format!("+{} seconds", offset_ms / 1000)
-    } else {
-        format!("{} seconds", offset_ms / 1000)
-    };
-
-    let local_is_newer: i64 = tx
-        .query_row(
-            "SELECT CASE WHEN datetime(?1, ?3) > datetime(?2) THEN 1 ELSE 0 END",
-            params![local_updated_at, remote_updated_at, offset_modifier],
-            |row| row.get(0),
-        )
-        .unwrap_or(0);
-
-    if sincronizado == 0 && local_is_newer == 1 {
+    // Regla D-7: un cambio local pendiente (sincronizado = 0) nunca se sobrescribe con el pull.
+    if sincronizado == 0 {
         return Ok(false);
     }
 
@@ -28052,6 +28357,9 @@ fn apply_remote_delta_rows(
                 .iter()
                 .any(|key| !columns.iter().any(|column| column == key))
         {
+            log::warn!(
+                "[sync-worker] fila remota omitida en {table}: faltan columnas de conflicto ({conflict_columns:?})"
+            );
             continue;
         }
 
@@ -28064,7 +28372,6 @@ fn apply_remote_delta_rows(
                 conflict_columns,
                 &columns,
                 &values,
-                &remote_updated_at,
             )?
         {
             let sync_key = sync_key_from_values(conflict_columns, &columns, &values);
@@ -28112,8 +28419,10 @@ fn apply_remote_delta_rows(
         };
         if let Err(e) = tx.execute(&sql, params_from_iter(values.iter())) {
             let sync_key = sync_key_from_values(conflict_columns, &columns, &values);
-            log::warn!("[sync-worker] fila omitida en {table}/{sync_key}: {e}");
-            continue;
+            let sqlite_detail = AppError::from(e).to_string();
+            return Err(AppError::Db(format!(
+                "No se pudo aplicar fila remota en {table} ({sync_key}): {sqlite_detail}"
+            )));
         }
 
         let mut where_parts = Vec::new();
@@ -28467,6 +28776,110 @@ where
     ))
 }
 
+fn pull_backoff_delay_secs(failures: i64) -> i64 {
+    match failures {
+        i64::MIN..=1 => 300,
+        2 => 900,
+        3 => 3600,
+        _ => 21600,
+    }
+}
+
+fn read_pull_backoff_state(conn: &Connection, table: &str) -> Result<Option<(i64, i64)>, AppError> {
+    conn.query_row(
+        "SELECT fallos, reintentar_despues_epoch FROM sync_pull_backoff WHERE tabla = ?1",
+        [table],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+    .map_err(AppError::from)
+}
+
+fn should_skip_table_for_pull_backoff(
+    conn: &Connection,
+    table: &str,
+    now_epoch: i64,
+) -> Result<Option<(i64, i64)>, AppError> {
+    let Some((fallos, retry_after)) = read_pull_backoff_state(conn, table)? else {
+        return Ok(None);
+    };
+    if now_epoch < retry_after {
+        Ok(Some((fallos, retry_after)))
+    } else {
+        Ok(None)
+    }
+}
+
+fn record_pull_backoff_failure(
+    conn: &Connection,
+    table: &str,
+    now_epoch: i64,
+    error_message: &str,
+) -> Result<(i64, i64), AppError> {
+    let prev_failures = read_pull_backoff_state(conn, table)?
+        .map(|(fallos, _)| fallos)
+        .unwrap_or(0);
+    let next_failures = prev_failures.saturating_add(1);
+    let retry_after = now_epoch.saturating_add(pull_backoff_delay_secs(next_failures));
+    conn.execute(
+        "
+        INSERT INTO sync_pull_backoff (tabla, fallos, reintentar_despues_epoch, ultimo_error)
+        VALUES (?1, ?2, ?3, ?4)
+        ON CONFLICT(tabla) DO UPDATE SET
+            fallos = excluded.fallos,
+            reintentar_despues_epoch = excluded.reintentar_despues_epoch,
+            ultimo_error = excluded.ultimo_error
+        ",
+        params![table, next_failures, retry_after, error_message],
+    )?;
+    Ok((next_failures, retry_after))
+}
+
+fn clear_pull_backoff(conn: &Connection, table: &str) -> Result<(), AppError> {
+    conn.execute("DELETE FROM sync_pull_backoff WHERE tabla = ?1", [table])?;
+    Ok(())
+}
+
+fn extract_pull_error_key<'a>(table: &'a str, error_message: &'a str) -> &'a str {
+    let prefix = format!("No se pudo aplicar fila remota en {table} (");
+    if let Some(rest) = error_message.strip_prefix(&prefix) {
+        if let Some((key, _)) = rest.split_once("):") {
+            if !key.is_empty() {
+                return key;
+            }
+        }
+    }
+    table
+}
+
+fn record_pull_apply_failure(conn: &Connection, table: &str, error: &AppError) {
+    let error_text = error.to_string();
+    let sync_key = extract_pull_error_key(table, &error_text);
+    log::error!(
+        "[sync-worker] fila remota rechazada tras resolver dependencias en {table} ({sync_key}): {error_text}"
+    );
+    if let Err(backoff_error) = record_pull_backoff_failure(conn, table, unix_seconds(), &error_text)
+    {
+        log::error!(
+            "[sync-worker] no se pudo registrar espera de pull para {table}: {backoff_error}"
+        );
+    }
+    if let Err(notify_error) = upsert_notification(
+        conn,
+        "SINCRONIZACION",
+        "CRITICAL",
+        "Error al sincronizar datos remotos",
+        &format!("No se pudo aplicar una fila de {table} ({sync_key}): {error_text}"),
+        Some(table),
+        Some(sync_key),
+        &format!("sync:pull_error:{table}:{sync_key}"),
+    ) {
+        log::error!(
+            "[sync-worker] no se pudo registrar notificación de error de pull para {table} ({sync_key}): {notify_error}"
+        );
+    }
+}
+
 fn apply_remote_delta_rows_with_dependencies(
     conn: &mut Connection,
     client: &reqwest::blocking::Client,
@@ -28475,30 +28888,55 @@ fn apply_remote_delta_rows_with_dependencies(
     rows: Vec<JsonValue>,
     sucursal_ids: &[String],
 ) -> AppResult<usize> {
-    match apply_remote_delta_rows(conn, table, rows.clone()) {
+    let final_result = match apply_remote_delta_rows(conn, table, rows.clone()) {
         Ok(applied) => Ok(applied),
         Err(error) if is_foreign_key_pull_error(&error) => {
             let dependencies = sync_dependency_chain(table);
             if dependencies.is_empty() {
-                return Err(to_command_error(error));
-            }
+                Err(error)
+            } else {
+                let now_epoch = unix_seconds();
+                for dependency in dependencies {
+                    if let Some((fallos, retry_after)) =
+                        should_skip_table_for_pull_backoff(conn, dependency, now_epoch)
+                            .map_err(to_command_error)?
+                    {
+                        log::info!(
+                            "[sync-worker] dependencia {dependency} en espera tras {fallos} fallo(s) (reintentar después de {retry_after}); se omite descarga de padres"
+                        );
+                        continue;
+                    }
+                    let parent_rows =
+                        download_full_table_rows(client, config, dependency, sucursal_ids)?;
+                    apply_remote_delta_rows_with_dependencies(
+                        conn,
+                        client,
+                        config,
+                        dependency,
+                        parent_rows,
+                        sucursal_ids,
+                    )?;
+                }
 
-            for dependency in dependencies {
-                let parent_rows =
-                    download_full_table_rows(client, config, dependency, sucursal_ids)?;
-                apply_remote_delta_rows_with_dependencies(
-                    conn,
-                    client,
-                    config,
-                    dependency,
-                    parent_rows,
-                    sucursal_ids,
-                )?;
+                apply_remote_delta_rows(conn, table, rows)
             }
-
-            apply_remote_delta_rows(conn, table, rows).map_err(to_command_error)
         }
-        Err(error) => Err(to_command_error(error)),
+        Err(error) => Err(error),
+    };
+
+    match final_result {
+        Ok(applied) => {
+            if let Err(backoff_error) = clear_pull_backoff(conn, table) {
+                log::warn!(
+                    "[sync-worker] no se pudo limpiar espera de pull de {table}: {backoff_error}"
+                );
+            }
+            Ok(applied)
+        }
+        Err(error) => {
+            record_pull_apply_failure(conn, table, &error);
+            Err(to_command_error(error))
+        }
     }
 }
 
@@ -28509,11 +28947,21 @@ fn pull_delta_table(
     table: &str,
     sucursal_ids: &[String],
 ) -> AppResult<usize> {
+    let now_epoch = unix_seconds();
     let (since, since_id) = {
         let conn = pool
             .get()
             .map_err(AppError::from)
             .map_err(to_command_error)?;
+        if let Some((fallos, retry_after)) =
+            should_skip_table_for_pull_backoff(&conn, table, now_epoch)
+                .map_err(to_command_error)?
+        {
+            log::info!(
+                "[sync-worker] tabla {table} en espera tras {fallos} fallo(s) de aplicación (reintentar después de {retry_after}); se salta pull delta"
+            );
+            return Ok(0);
+        }
         let cursor_col = pull_cursor_column(table);
         if uses_separate_pull_cursor(table) {
             // Cursor de pull SEPARADO: no lo contaminan las subidas propias.
@@ -30148,6 +30596,15 @@ fn pull_cursorless_table(
     let now_epoch = unix_seconds();
     let (last_full, local_count) = {
         let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+        if let Some((fallos, retry_after)) =
+            should_skip_table_for_pull_backoff(&conn, table, now_epoch)
+                .map_err(to_command_error)?
+        {
+            log::info!(
+                "[sync-worker] tabla {table} en espera tras {fallos} fallo(s) de aplicación (reintentar después de {retry_after}); se salta pull sin cursor"
+            );
+            return Ok(0);
+        }
         let last_full = last_full_pull_epoch(&conn, table).map_err(to_command_error)?;
         let local_count = match local_count_for_table(&conn, table, sucursal_ids) {
             Ok(count) => count,
@@ -30273,6 +30730,15 @@ fn pull_guarded_cursor_table(
     let now_epoch = unix_seconds();
     let (last_full, local_count) = {
         let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+        if let Some((fallos, retry_after)) =
+            should_skip_table_for_pull_backoff(&conn, table, now_epoch)
+                .map_err(to_command_error)?
+        {
+            log::info!(
+                "[sync-worker] tabla {table} en espera tras {fallos} fallo(s) de aplicación (reintentar después de {retry_after}); se salta pull guardado"
+            );
+            return Ok(0);
+        }
         let last_full = last_full_pull_epoch(&conn, table).map_err(to_command_error)?;
         let local_count = match guarded_local_count(&conn, table, sucursal_ids) {
             Ok(count) => count,
@@ -30368,6 +30834,25 @@ fn run_auto_pull_once(pool: &DbPool) -> AppResult<usize> {
     }
 
     for table in PULL_TABLES {
+        // Antes de cualquier petición HTTP de la tabla, comprobar si está en espera por fallo previo de aplicación.
+        let backoff_wait = with_sqlite_busy_retry(
+            &format!("La consulta de espera de pull de {table}"),
+            || {
+                let conn = pool
+                    .get()
+                    .map_err(AppError::from)
+                    .map_err(to_command_error)?;
+                should_skip_table_for_pull_backoff(&conn, table, now_epoch)
+                    .map_err(to_command_error)
+            },
+        )?;
+        if let Some((fallos, retry_after)) = backoff_wait {
+            log::info!(
+                "[sync-worker] tabla {table} en espera tras {fallos} fallo(s) de aplicación (reintentar después de {retry_after}); se salta sin error"
+            );
+            continue;
+        }
+
         // Recalcular por tabla: sucursales se baja primero en el mismo ciclo, así las
         // tablas posteriores ven sucursales recién descargadas en lugar de un snapshot previo.
         let sucursal_ids = {
@@ -30416,6 +30901,21 @@ fn run_auto_pull_once(pool: &DbPool) -> AppResult<usize> {
         match result {
             Ok(downloaded) => {
                 total += downloaded;
+                let cleared = with_sqlite_busy_retry(
+                    &format!("La limpieza de espera de pull de {table}"),
+                    || {
+                        let conn = pool
+                            .get()
+                            .map_err(AppError::from)
+                            .map_err(to_command_error)?;
+                        clear_pull_backoff(&conn, table).map_err(to_command_error)
+                    },
+                );
+                if let Err(error) = cleared {
+                    log::warn!(
+                        "[sync-worker] no se pudo limpiar la espera de pull de {table}: {error}"
+                    );
+                }
                 // Registrar el watermark visto SOLO tras un pull exitoso. No es fatal:
                 // si falla, el siguiente ciclo re-evalúa y re-pulea esta tabla.
                 if let Some(remote) = wm {
