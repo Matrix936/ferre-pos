@@ -15,7 +15,7 @@
     "check:frontend-lifecycle": "node scripts/check-frontend-lifecycle.mjs",
     "check:tauri-blocking-work": "node scripts/check-tauri-blocking-work.mjs",
     "check:frontend-heavy-imports": "node scripts/check-frontend-heavy-imports.mjs",
-    "qa": "npm run check:sync-schema && npm run check:rust-panics && npm run check:rust-sql-mappers && npm run check:tauri-blocking-work && npm run check:frontend-lifecycle && npm run check:frontend-heavy-imports && npm run check:frontend && npm run check:backend && npm run check:backend-tests && npm run build",
+    "qa": "npm run check:sync-schema && node scripts/check-sync-dirty-updates.mjs && npm run check:rust-panics && npm run check:rust-sql-mappers && npm run check:tauri-blocking-work && npm run check:frontend-lifecycle && npm run check:frontend-heavy-imports && npm run check:frontend && npm run check:backend && npm run check:backend-tests && npm run build",
     "preview": "vite preview",
     "tauri": "tauri"
   },
