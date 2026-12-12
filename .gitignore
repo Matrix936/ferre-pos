@@ -28,7 +28,6 @@ dist-ssr
 # === TAURI / RUST SPECIFIC ===
 src-tauri/target/
 src-tauri/.cargo/
-src-tauri/*.lock
 
 # === BASES DE DATOS LOCALES ===
 ferreteria_descifrada.db
