@@ -3,14 +3,15 @@ use crate::ids::current_timestamp_string;
 use crate::schema::table_columns;
 use crate::sqlite_json::{is_safe_identifier, json_to_sql_value, value_ref_to_json};
 use crate::UUID_SYNC_TABLES;
-use log::warn;
+use log::{error, warn};
 use rusqlite::types::ValueRef;
 use rusqlite::{params, params_from_iter, Connection, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 pub(crate) const BACKUP_TABLES: &[&str] = &[
     "sucursales",
@@ -75,6 +76,64 @@ pub(crate) fn backup_dir() -> Result<PathBuf, AppError> {
         AppError::Db(format!("No se pudo crear la carpeta de respaldos: {error}"))
     })?;
     Ok(dir)
+}
+
+fn create_pre_restore_snapshot_in_dir(
+    conn: &Connection,
+    dir: &Path,
+) -> Result<PathBuf, AppError> {
+    fs::create_dir_all(dir).map_err(|error| {
+        AppError::Db(format!("No se pudo crear la carpeta de respaldos: {error}"))
+    })?;
+    let safe_ts: String = current_timestamp_string()
+        .chars()
+        .map(|ch| match ch {
+            ':' | ' ' | '/' | '\\' => '-',
+            other => other,
+        })
+        .collect();
+    let snapshot_path = dir.join(format!("pre_restauracion_{safe_ts}.db"));
+    let escaped = snapshot_path.to_string_lossy().replace('\'', "''");
+    conn.execute_batch(&format!("VACUUM INTO '{escaped}';"))
+        .map_err(|error| {
+            AppError::Db(format!(
+                "No se pudo crear la copia de seguridad previa a la restauración: {error}"
+            ))
+        })?;
+
+    // Verificación de defensa en profundidad: lee solo los 16 bytes de cabecera
+    // para garantizar que nunca quede una copia sin cifrar en disco.
+    let mut file = fs::File::open(&snapshot_path).map_err(|err| {
+        AppError::Db(format!(
+            "No se pudo verificar el cifrado de la copia previa: {err}"
+        ))
+    })?;
+    let mut header = [0u8; 16];
+    file.read_exact(&mut header).map_err(|err| {
+        AppError::Db(format!(
+            "No se pudo leer la cabecera de la copia previa: {err}"
+        ))
+    })?;
+    drop(file);
+    if header == *b"SQLite format 3\0" {
+        if let Err(remove_err) = fs::remove_file(&snapshot_path) {
+            error!(
+                "[apply-backup] no se pudo eliminar la copia previa sin cifrar {}: {remove_err}",
+                snapshot_path.display()
+            );
+        }
+        return Err(AppError::Crypto(
+            "La copia previa generada por VACUUM INTO quedó sin cifrar; se eliminó y se canceló la restauración."
+                .to_string(),
+        ));
+    }
+
+    Ok(snapshot_path)
+}
+
+pub(crate) fn create_pre_restore_snapshot(conn: &Connection) -> Result<PathBuf, AppError> {
+    let dir = backup_dir()?;
+    create_pre_restore_snapshot_in_dir(conn, &dir)
 }
 
 fn export_table(conn: &Connection, table: &str) -> Result<Vec<JsonValue>, AppError> {
@@ -260,10 +319,14 @@ pub(crate) fn apply_backup_to_conn(
 
         if !filas_con_error.is_empty() {
             warn!(
-                "[apply-backup] {} fila(s) con error: {}",
+                "[apply-backup] {} fila(s) con error; se revierte la restauracion: {}",
                 filas_con_error.len(),
                 filas_con_error.join(" | ")
             );
+            return Err(AppError::Validation(format!(
+                "No se restauró nada; tus datos actuales siguen intactos. Filas con error: {}",
+                filas_con_error.join(" | ")
+            )));
         }
 
         if is_remote_backup {
@@ -278,18 +341,11 @@ pub(crate) fn apply_backup_to_conn(
                 format!(" Detalle: {}.", fk_details.join(" | "))
             };
             return Err(AppError::Validation(format!(
-                "El respaldo no se aplico porque contiene {fk_violations} referencias invalidas.{details}"
+                "No se restauró nada; tus datos actuales siguen intactos. El respaldo contiene {fk_violations} referencias inválidas.{details}"
             )));
         }
 
         tx.commit()?;
-        if !filas_con_error.is_empty() {
-            return Err(AppError::Validation(format!(
-                "Respaldo aplicado parcialmente. {} fila(s) omitidas por error: {}",
-                filas_con_error.len(),
-                filas_con_error.join(" | ")
-            )));
-        }
         Ok(())
     })();
 
@@ -535,6 +591,182 @@ mod tests {
         assert_eq!(restored_host, "smtp.gmail.com");
         assert_eq!(restored_user, "correo@ejemplo.com");
         assert_eq!(restored_pass, "");
+        Ok(())
+    }
+
+    #[test]
+    fn apply_backup_rolls_back_completely_on_invalid_row_and_keeps_foreign_keys_on()
+        -> Result<(), String>
+    {
+        let mut conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        crate::init_db(&conn).map_err(|error| error.to_string())?;
+
+        // Datos previos buenos en tabla testigo (sucursales)
+        conn.execute(
+            "INSERT INTO sucursales (id, nombre, direccion, eliminado, sincronizado, updated_at)
+             VALUES ('SUC-ORIG', 'Matriz Original', 'Av. Principal 100', 0, 1, '2026-06-14 08:00:00')",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+
+        // Respaldo con 1 sucursal válida + 1 fila inválida (nombre = NULL viola NOT NULL)
+        let mut backup = build_backup(&conn).map_err(|error| error.to_string())?;
+        backup.tablas.insert(
+            "sucursales".to_string(),
+            vec![
+                serde_json::json!({
+                    "id": "SUC-NEW",
+                    "nombre": "Sucursal Nueva",
+                    "direccion": "Calle Nueva 1",
+                    "eliminado": 0,
+                    "sincronizado": 1,
+                    "updated_at": "2026-06-14 09:00:00"
+                }),
+                serde_json::json!({
+                    "id": "SUC-BAD",
+                    "nombre": null,
+                    "direccion": "Sin nombre",
+                    "eliminado": 0,
+                    "sincronizado": 1,
+                    "updated_at": "2026-06-14 09:05:00"
+                }),
+            ],
+        );
+
+        let err = match apply_backup_to_conn(&mut conn, backup) {
+            Ok(()) => {
+                return Err("Se esperaba error al restaurar respaldo con fila inválida".to_string())
+            }
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            err.starts_with("No se restauró nada; tus datos actuales siguen intactos. Filas con error:"),
+            "Mensaje inesperado: {err}"
+        );
+
+        // La BD queda idéntica a la previa (conteo y contenido)
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sucursales", [], |row| row.get(0))
+            .map_err(|error| error.to_string())?;
+        let (id, nombre, direccion): (String, String, String) = conn
+            .query_row(
+                "SELECT id, nombre, direccion FROM sucursales WHERE id = 'SUC-ORIG'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|error| error.to_string())?;
+        assert_eq!(count, 1);
+        assert_eq!(id, "SUC-ORIG");
+        assert_eq!(nombre, "Matriz Original");
+        assert_eq!(direccion, "Av. Principal 100");
+
+        // PRAGMA foreign_keys vuelve a 1 tras el fallo
+        let fk_enabled: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .map_err(|error| error.to_string())?;
+        assert_eq!(fk_enabled, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn apply_backup_valid_restores_completely_and_keeps_foreign_keys_on() -> Result<(), String> {
+        let mut conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        crate::init_db(&conn).map_err(|error| error.to_string())?;
+
+        conn.execute(
+            "INSERT INTO sucursales (id, nombre, direccion, eliminado, sincronizado, updated_at)
+             VALUES ('SUC-1', 'Matriz', 'Centro', 0, 1, '2026-06-14 08:00:00')",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+        conn.execute(
+            "INSERT INTO marcas (id, nombre, eliminado, sincronizado, updated_at)
+             VALUES ('M-1', 'Truper', 0, 1, '2026-06-14 08:00:00')",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+
+        let backup = build_backup(&conn).map_err(|error| error.to_string())?;
+
+        // Modifica la BD antes de restaurar para comprobar que la restauración sí reemplaza todo.
+        conn.execute("DELETE FROM marcas", [])
+            .map_err(|error| error.to_string())?;
+        conn.execute(
+            "UPDATE sucursales SET nombre = 'Alterada' WHERE id = 'SUC-1'",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+
+        apply_backup_to_conn(&mut conn, backup).map_err(|error| error.to_string())?;
+
+        let branch_name: String = conn
+            .query_row(
+                "SELECT nombre FROM sucursales WHERE id = 'SUC-1'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        let brand_name: String = conn
+            .query_row("SELECT nombre FROM marcas WHERE id = 'M-1'", [], |row| {
+                row.get(0)
+            })
+            .map_err(|error| error.to_string())?;
+        let fk_enabled: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .map_err(|error| error.to_string())?;
+        assert_eq!(branch_name, "Matriz");
+        assert_eq!(brand_name, "Truper");
+        assert_eq!(fk_enabled, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn pre_restore_snapshot_vacuum_into_preserves_sqlcipher_encryption() -> Result<(), String> {
+        let key = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2";
+        let temp_dir = std::env::temp_dir().join(format!(
+            "ferre_pos_vacuum_probe_{}",
+            crate::ids::unix_millis()
+        ));
+        fs::create_dir_all(&temp_dir).map_err(|e| e.to_string())?;
+        let src_path = temp_dir.join("src.db");
+
+        let snapshot_path = {
+            let conn = Connection::open(&src_path).map_err(|e| e.to_string())?;
+            conn.execute_batch(&format!("PRAGMA key = '{key}';"))
+                .map_err(|e| e.to_string())?;
+            conn.execute_batch(
+                "CREATE TABLE testigo (id INTEGER PRIMARY KEY, texto TEXT);
+                 INSERT INTO testigo VALUES (1, 'secreto');",
+            )
+            .map_err(|e| e.to_string())?;
+            create_pre_restore_snapshot_in_dir(&conn, &temp_dir).map_err(|e| e.to_string())?
+        };
+
+        let dst_bytes = fs::read(&snapshot_path).map_err(|e| e.to_string())?;
+        assert!(
+            !dst_bytes.starts_with(b"SQLite format 3\0"),
+            "La copia previa debe quedar cifrada (sin cabecera SQLite en texto plano)"
+        );
+
+        let open_without_key_ok = (|| -> Result<String, rusqlite::Error> {
+            let c = Connection::open(&snapshot_path)?;
+            c.query_row("SELECT texto FROM testigo WHERE id = 1", [], |r| r.get(0))
+        })()
+        .is_ok();
+        assert!(
+            !open_without_key_ok,
+            "La copia previa no debe abrirse sin la llave SQLCipher"
+        );
+
+        let open_with_key_val = (|| -> Result<String, rusqlite::Error> {
+            let c = Connection::open(&snapshot_path)?;
+            c.execute_batch(&format!("PRAGMA key = '{key}';"))?;
+            c.query_row("SELECT texto FROM testigo WHERE id = 1", [], |r| r.get(0))
+        })()
+        .map_err(|e| e.to_string())?;
+        assert_eq!(open_with_key_val, "secreto");
+
+        let _ = fs::remove_dir_all(&temp_dir);
         Ok(())
     }
 }
