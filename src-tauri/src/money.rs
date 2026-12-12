@@ -1,7 +1,7 @@
 use crate::errors::AppError;
 use serde::Deserialize;
 
-pub fn parse_money_text(value: &str) -> Option<f64> {
+fn parse_decimal_text(value: &str) -> Option<f64> {
     let raw = value
         .trim()
         .replace(['$', ' '], "");
@@ -28,21 +28,18 @@ pub fn parse_money_text(value: &str) -> Option<f64> {
                 raw.replace(',', "")
             }
         }
-        (None, Some(dot)) => {
-            let decimals = raw.len().saturating_sub(dot + 1);
-            if decimals == 3
-                && raw.chars().filter(|ch| *ch == '.').count() == 1
-                && raw.chars().all(|ch| ch.is_ascii_digit() || ch == '.')
-            {
-                raw.replace('.', "")
-            } else {
-                raw
-            }
-        }
-        (None, None) => raw,
+        (None, Some(_)) | (None, None) => raw,
     };
 
     normalized.parse::<f64>().ok()
+}
+
+pub fn parse_money_text(value: &str) -> Option<f64> {
+    parse_decimal_text(value)
+}
+
+pub fn parse_quantity_text(value: &str) -> Option<f64> {
+    parse_decimal_text(value)
 }
 
 pub fn money_to_cents(value: f64) -> i64 {
@@ -168,4 +165,30 @@ where
         })
         .transpose()
         .map(|item| item.map(round_money))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_money_text_treats_single_dot_as_decimal_and_preserves_mixed_formats() {
+        assert_eq!(parse_money_text("0.125"), Some(0.125));
+        assert_eq!(parse_money_text("1.500"), Some(1.5));
+        assert_eq!(parse_money_text("1,500.25"), Some(1500.25));
+        assert_eq!(parse_money_text("1.500,25"), Some(1500.25));
+        assert_eq!(parse_money_text("$ 45,50"), Some(45.5));
+        assert_eq!(parse_money_text("1,500"), Some(1500.0));
+        assert_eq!(parse_money_text("   "), None);
+    }
+
+    #[test]
+    fn parse_quantity_text_matches_decimal_rules() {
+        assert_eq!(parse_quantity_text("0.125"), Some(0.125));
+        assert_eq!(parse_quantity_text("1.500"), Some(1.5));
+        assert_eq!(parse_quantity_text("1,500.25"), Some(1500.25));
+        assert_eq!(parse_quantity_text("1.500,25"), Some(1500.25));
+        assert_eq!(parse_quantity_text("1,500"), Some(1500.0));
+        assert_eq!(parse_quantity_text(""), None);
+    }
 }

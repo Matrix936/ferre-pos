@@ -17944,7 +17944,7 @@ fn parse_csv_compra_truper_blocking(
         }
 
         let descripcion_csv = csv_value("descripcion");
-        let cantidad = crate::money::parse_money_text(&csv_value("cantidad"))
+        let cantidad = crate::money::parse_quantity_text(&csv_value("cantidad"))
             .unwrap_or(0.0)
             .max(0.0);
         let precio_unitario_con_iva = round_money(
