@@ -31,6 +31,7 @@ Aplica a cada versión liberada. Orden: **Centro (piloto) → Matriz (2 PCs) →
 ## Regla especial para la versión 0.4.0 (OT-010: regla de caja D-1)
 La versión 0.4.0 migra, **una sola vez por computadora**, los movimientos históricos de devolución en efectivo (incluidos los de otras sucursales que ya bajaron a esa base) y los sube a la nube. Una computadora con la versión anterior que tenga una **caja abierta** con alguna cancelación calcularía mal su corte si recibe esos movimientos ya migrados.
 1. Antes de instalar, Dev 1 corre las consultas Q0-Q3 de `docs/ordenes/OT-010-plan.md` sobre una copia reciente de cada sucursal. Si aparecen filas de las categorías B, C o R, se revisan con la Arquitecta antes de instalar.
-2. Se instala en **las 4 computadoras el mismo día** (Matriz ×2, Centro y La Ciénega), **con todas las cajas cerradas** (antes de abrir o después del corte).
-3. Una computadora que no se pudo actualizar ese día **no abre caja** hasta actualizarse.
-4. Después de instalar, en cada sucursal: abrir caja, hacer una venta en efectivo de prueba, cancelarla con devolución en efectivo y verificar que el esperado vuelva al monto inicial.
+2. **Antes de instalar en cualquier computadora**, Dev 1 ejecuta en el SQL Editor de Supabase `supabase/migracion_ot015_precio_nivel_roles.sql` (columna `precio_nivel_roles`, aditiva). Sin ella, la nube rechaza la subida de `configuracion_general`.
+3. Se instala en **las 4 computadoras el mismo día** (Matriz ×2, Centro y La Ciénega), **con todas las cajas cerradas** (antes de abrir o después del corte).
+4. Una computadora que no se pudo actualizar ese día **no abre caja** hasta actualizarse.
+5. Después de instalar, en cada sucursal: abrir caja, hacer una venta en efectivo de prueba, cancelarla con devolución en efectivo y verificar que el esperado vuelva al monto inicial.
