@@ -16,6 +16,7 @@ import {
 } from '@mui/material';
 import { EmptyState } from '../../shared/components/EmptyState';
 import { invoke } from '@tauri-apps/api/core';
+import { getVersion } from '@tauri-apps/api/app';
 import { 
   Logout, 
   Settings, 
@@ -125,6 +126,22 @@ export function Topbar({ onToggleSidebar }: TopbarProps) {
   const location = useLocation();
   const isSuperAdmin = String(user?.role ?? '').trim().toUpperCase() === 'SUPERADMIN';
   const [isOnline, setIsOnline] = useState(true);
+  const [appVersion, setAppVersion] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    getVersion()
+      .then((version) => {
+        if (active) setAppVersion(version);
+      })
+      .catch((error: unknown) => {
+        console.warn('No se pudo obtener la versión de la aplicación:', error);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     const intervalId = window.setInterval(() => {
@@ -434,6 +451,15 @@ export function Topbar({ onToggleSidebar }: TopbarProps) {
               </Box>
             </Box>
           </Tooltip>
+          {appVersion && (
+            <Typography
+              variant="caption"
+              color="text.secondary"
+              sx={{ fontSize: '0.72rem', whiteSpace: 'nowrap', userSelect: 'text' }}
+            >
+              v{appVersion}
+            </Typography>
+          )}
         </Box>
 
         {/* Sección Derecha: Usuario y Acciones */}
