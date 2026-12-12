@@ -1024,7 +1024,7 @@ struct CalculatedSaleLine {
     is_virtual: bool,
 }
 
-fn stock_quantity(quantity: f64, factor_conversion: f64) -> f64 {
+pub(crate) fn stock_quantity(quantity: f64, factor_conversion: f64) -> f64 {
     let result = if factor_conversion > 0.0 && (factor_conversion - 1.0).abs() > 0.001 {
         quantity * factor_conversion
     } else {

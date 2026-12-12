@@ -33990,35 +33990,439 @@ async fn registrar_cambio(
     let actor = require_admin_or_superadmin(&state_sesion)?;
     let pool = state_db.0.clone();
     run_blocking_task("El registro de cambio", move || {
-        let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+        let mut conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
         ensure_can_read_sucursal(&conn, &actor, &sucursal_id)?;
-        let garantia_id = generate_uuid_like();
-
-        conn.execute(
-            "INSERT INTO garantias (id, venta_id, detalle_venta_id, producto_id, sucursal_id, usuario_registro_id, fecha_registro, motivo, estado, sync_uuid, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, datetime('now'), ?7, 'RESUELTA', ?8, datetime('now'))",
-            params![garantia_id, input.venta_id, input.detalle_venta_id, input.producto_id, sucursal_id, actor.id, input.motivo, generate_uuid_like()],
-        ).map_err(AppError::from).map_err(to_command_error)?;
-
-        if input.cambio_fisico {
-            if let Some(ref nuevo_id) = input.producto_nuevo_id {
-                let result = conn.execute(
-                    "UPDATE inventario_sucursal SET stock = stock - 1, updated_at = datetime('now') WHERE producto_id = ?1 AND sucursal_id = ?2 AND stock > 0 AND eliminado = 0",
-                    params![nuevo_id, sucursal_id],
-                ).map_err(AppError::from).map_err(to_command_error)?;
-                if result == 0 {
-                    return Err("El producto de cambio no tiene existencia en esta sucursal.".to_string());
-                }
-                let mov_id = generate_uuid_like();
-                conn.execute(
-                    "INSERT INTO movimientos_inventario (uuid, producto_id, sucursal_id, tipo, referencia_tipo, referencia_id, cantidad, usuario_id, fecha) VALUES (?1, ?2, ?3, 'VENTA', 'CAMBIO', ?4, -1, ?5, datetime('now'))",
-                    params![mov_id, nuevo_id, sucursal_id, garantia_id, actor.id],
-                ).map_err(AppError::from).map_err(to_command_error)?;
-            }
-        }
-
-        Ok("Cambio registrado exitosamente.".to_string())
+        registrar_cambio_blocking(&mut conn, &actor.id, &sucursal_id, &input)
     })
     .await
+}
+
+fn registrar_cambio_blocking(
+    conn: &mut Connection,
+    actor_id: &str,
+    sucursal_id: &str,
+    input: &RegistrarCambioInput,
+) -> AppResult<String> {
+    let tx = conn.transaction().map_err(AppError::from).map_err(to_command_error)?;
+
+    let venta: Option<(String, String)> = tx
+        .query_row(
+            "SELECT sucursal_id, estado FROM ventas WHERE id = ?1",
+            params![input.venta_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let (venta_sucursal_id, venta_estado) =
+        venta.ok_or_else(|| "La venta indicada no existe.".to_string())?;
+    if venta_sucursal_id != sucursal_id {
+        return Err("La venta indicada no pertenece a esta sucursal.".to_string());
+    }
+    if venta_estado != "COMPLETADA" {
+        return Err(format!(
+            "Solo se pueden registrar cambios de ventas COMPLETADAS (estado actual: {venta_estado})."
+        ));
+    }
+
+    let contiene_producto: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM detalle_ventas WHERE venta_id = ?1 AND producto_id = ?2",
+            params![input.venta_id, input.producto_id],
+            |row| row.get(0),
+        )
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    if contiene_producto == 0 {
+        return Err("La venta indicada no contiene el producto que se quiere cambiar.".to_string());
+    }
+
+    let detalle_venta_id = input.detalle_venta_id.trim();
+    if !detalle_venta_id.is_empty() {
+        let detalle: Option<(String, String)> = tx
+            .query_row(
+                "SELECT venta_id, producto_id FROM detalle_ventas WHERE id = ?1",
+                params![detalle_venta_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        match detalle {
+            Some((detalle_venta, detalle_producto))
+                if detalle_venta == input.venta_id && detalle_producto == input.producto_id => {}
+            Some((detalle_venta, _)) if detalle_venta != input.venta_id => {
+                return Err("La línea de venta indicada no pertenece a esta venta.".to_string());
+            }
+            Some(_) => {
+                return Err(
+                    "La línea de venta indicada no corresponde al producto que se quiere cambiar."
+                        .to_string(),
+                );
+            }
+            None => return Err("La línea de venta indicada no existe.".to_string()),
+        }
+    }
+
+    let garantia_id = generate_uuid_like();
+    tx.execute(
+        "INSERT INTO garantias (id, venta_id, detalle_venta_id, producto_id, sucursal_id, usuario_registro_id, fecha_registro, motivo, estado, sync_uuid, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, datetime('now'), ?7, 'RESUELTA', ?8, datetime('now'))",
+        params![garantia_id, input.venta_id, input.detalle_venta_id, input.producto_id, sucursal_id, actor_id, input.motivo, generate_uuid_like()],
+    ).map_err(AppError::from).map_err(to_command_error)?;
+
+    if input.cambio_fisico {
+        if let Some(ref nuevo_id) = input.producto_nuevo_id {
+            let factor_conversion: f64 = tx
+                .query_row(
+                    "SELECT COALESCE(NULLIF(p.factor_conversion, 0), 1.0) FROM productos p WHERE p.id = ?1",
+                    params![nuevo_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(AppError::from)
+                .map_err(to_command_error)?
+                .ok_or_else(|| "El producto de cambio no existe.".to_string())?;
+            let cantidad = sales::stock_quantity(1.0, factor_conversion);
+            let result = tx.execute(
+                "UPDATE inventario_sucursal SET stock = stock - ?1, sincronizado = 0, updated_at = datetime('now') WHERE producto_id = ?2 AND sucursal_id = ?3 AND stock >= ?1 AND eliminado = 0",
+                params![cantidad, nuevo_id, sucursal_id],
+            ).map_err(AppError::from).map_err(to_command_error)?;
+            if result == 0 {
+                return Err(format!(
+                    "El producto de cambio no tiene existencia suficiente en esta sucursal (se requieren {cantidad})."
+                ));
+            }
+            let mov_id = generate_uuid_like();
+            tx.execute(
+                "INSERT INTO movimientos_inventario (uuid, producto_id, sucursal_id, tipo, referencia_tipo, referencia_id, cantidad, usuario_id, fecha) VALUES (?1, ?2, ?3, 'VENTA', 'CAMBIO', ?4, ?5, ?6, datetime('now'))",
+                params![mov_id, nuevo_id, sucursal_id, garantia_id, -cantidad, actor_id],
+            ).map_err(AppError::from).map_err(to_command_error)?;
+        }
+    }
+
+    tx.commit().map_err(AppError::from).map_err(to_command_error)?;
+    Ok("Cambio registrado exitosamente.".to_string())
+}
+
+#[cfg(test)]
+mod registrar_cambio_tests {
+    use super::{registrar_cambio_blocking, RegistrarCambioInput};
+    use rusqlite::Connection;
+
+    fn producto_sql(id: &str, codigo: &str, factor: f64) -> String {
+        format!(
+            "
+            INSERT INTO productos (
+                id, codigo_barras, codigo_proveedor, proveedor_id, clave_producto,
+                descripcion, marca_id, categoria_id, unidad_id,
+                costo_promedio, precio_costo, precio_venta, sat_clave_prod_serv,
+                sat_clave_unidad, a_granel, ventas_negativas, requiere_trazabilidad,
+                unidad_compra, unidad_venta, factor_conversion, margen_mercado,
+                caja_inner, caja_master, precio_base, precio_minimo_venta,
+                es_alta_rotacion, precio_distribuidor_con_iva, precio_mayoreo_con_iva,
+                precio_publico_con_iva, precio_medio_mayoreo_con_iva,
+                precio_distribuidor_sin_iva, precio_mayoreo_sin_iva,
+                precio_publico_sin_iva, precio_medio_mayoreo_sin_iva,
+                familia_codigo, familia_descripcion, peso_kg, volumen_cm3,
+                eliminado, sincronizado
+            ) VALUES (
+                '{id}', '{codigo}', '{id}', 'PROV-1', '{id}',
+                'Producto {id}', 'MARCA-TEST', 'CAT-TEST', 'UNI-TEST', 30, 30,
+                50, '27111602', 'H87', 0, 0, 0,
+                'Caja', 'Pieza', {factor}, '', 0, 0, 50, 45,
+                0, 40, 42, 50, 48, 34.48, 36.21, 43.10, 41.38,
+                '', '', 0, 0, 0, 1
+            );
+            "
+        )
+    }
+
+    fn setup_db() -> Result<Connection, String> {
+        let conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        crate::init_db(&conn).map_err(|error| error.to_string())?;
+        conn.execute_batch(
+            "
+            INSERT INTO sucursales (id, nombre, direccion, sincronizado) VALUES
+                ('SUC-1', 'Sucursal Uno', 'Calle 1', 1),
+                ('SUC-2', 'Sucursal Dos', 'Calle 2', 1);
+            INSERT INTO usuarios (
+                id, email, nombre, role, sucursal_id, password_hash,
+                activo, eliminado, sincronizado
+            ) VALUES ('USR-1', 'usr1@test.local', 'Usuario Prueba', 'ADMIN', 'SUC-1', '1234', 1, 0, 1);
+            INSERT INTO proveedores (id, nombre, sincronizado) VALUES ('PROV-1', 'Proveedor Prueba', 1);
+            INSERT INTO marcas (id, nombre, sincronizado) VALUES ('MARCA-TEST', 'Marca Prueba', 1);
+            INSERT INTO categorias (id, nombre, sincronizado) VALUES ('CAT-TEST', 'Herramientas', 1);
+            INSERT INTO unidades (id, nombre, sincronizado) VALUES ('UNI-TEST', 'Pieza', 1);
+            ",
+        )
+        .map_err(|error| error.to_string())?;
+        conn.execute_batch(&producto_sql("PROD-1", "750000000001", 1.0))
+            .map_err(|error| error.to_string())?;
+        conn.execute_batch(&producto_sql("PROD-NEW", "750000000002", 1.0))
+            .map_err(|error| error.to_string())?;
+        conn.execute_batch(&producto_sql("PROD-BOX", "750000000010", 10.0))
+            .map_err(|error| error.to_string())?;
+        conn.execute_batch(
+            "
+            INSERT INTO inventario_sucursal (
+                producto_id, sucursal_id, stock, stock_minimo, costo_promedio,
+                precio_venta, eliminado, sincronizado, updated_at
+            ) VALUES
+                ('PROD-NEW', 'SUC-1', 3.0, 1, 30, 50, 0, 1, '2026-06-14 08:00:00'),
+                ('PROD-BOX', 'SUC-1', 25.0, 1, 30, 50, 0, 1, '2026-06-14 08:00:00');
+            INSERT INTO ventas (id, usuario_id, sucursal_id, fecha, total, metodo_pago, estado) VALUES
+                ('V-OK', 'USR-1', 'SUC-1', '2026-06-14T10:00:00', 50, 'EFECTIVO', 'COMPLETADA'),
+                ('V-OTRA', 'USR-1', 'SUC-1', '2026-06-14T10:05:00', 50, 'EFECTIVO', 'COMPLETADA'),
+                ('V-CANC', 'USR-1', 'SUC-1', '2026-06-14T10:10:00', 50, 'EFECTIVO', 'CANCELADA'),
+                ('V-SUC2', 'USR-1', 'SUC-2', '2026-06-14T10:15:00', 50, 'EFECTIVO', 'COMPLETADA');
+            INSERT INTO detalle_ventas (id, venta_id, producto_id, cantidad, precio_venta_pactado) VALUES
+                ('DET-OK', 'V-OK', 'PROD-1', 1, 50),
+                ('DET-OK-NEW', 'V-OK', 'PROD-NEW', 1, 50),
+                ('DET-OTRA', 'V-OTRA', 'PROD-1', 1, 50),
+                ('DET-CANC', 'V-CANC', 'PROD-1', 1, 50),
+                ('DET-SUC2', 'V-SUC2', 'PROD-1', 1, 50);
+            ",
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(conn)
+    }
+
+    fn input(venta_id: &str, detalle_venta_id: &str, nuevo: Option<&str>) -> RegistrarCambioInput {
+        RegistrarCambioInput {
+            venta_id: venta_id.to_string(),
+            detalle_venta_id: detalle_venta_id.to_string(),
+            producto_id: "PROD-1".to_string(),
+            motivo: "Defecto de fábrica".to_string(),
+            cambio_fisico: nuevo.is_some(),
+            producto_nuevo_id: nuevo.map(str::to_string),
+        }
+    }
+
+    fn count(conn: &Connection, sql: &str) -> Result<i64, String> {
+        conn.query_row(sql, [], |row| row.get(0))
+            .map_err(|error| error.to_string())
+    }
+
+    fn assert_nothing_written(conn: &Connection) -> Result<(), String> {
+        assert_eq!(count(conn, "SELECT COUNT(*) FROM garantias")?, 0);
+        assert_eq!(count(conn, "SELECT COUNT(*) FROM movimientos_inventario")?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn registrar_cambio_sin_stock_hace_rollback_completo() -> Result<(), String> {
+        let mut conn = setup_db()?;
+        conn.execute(
+            "UPDATE inventario_sucursal SET stock = 0 WHERE producto_id = 'PROD-NEW'",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+
+        let result = registrar_cambio_blocking(
+            &mut conn,
+            "USR-1",
+            "SUC-1",
+            &input("V-OK", "DET-OK", Some("PROD-NEW")),
+        );
+
+        assert!(result.is_err());
+        assert_nothing_written(&conn)?;
+        let stock: f64 = conn
+            .query_row(
+                "SELECT stock FROM inventario_sucursal WHERE producto_id = 'PROD-NEW' AND sucursal_id = 'SUC-1'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        assert_eq!(stock, 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn registrar_cambio_factor_10_con_stock_insuficiente_hace_rollback() -> Result<(), String> {
+        let mut conn = setup_db()?;
+        conn.execute(
+            "UPDATE inventario_sucursal SET stock = 5 WHERE producto_id = 'PROD-BOX'",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+
+        let result = registrar_cambio_blocking(
+            &mut conn,
+            "USR-1",
+            "SUC-1",
+            &input("V-OK", "DET-OK", Some("PROD-BOX")),
+        );
+
+        assert!(result.is_err());
+        assert_nothing_written(&conn)?;
+        Ok(())
+    }
+
+    #[test]
+    fn registrar_cambio_con_stock_cuadra_stock_y_kardex_y_marca_pendiente_de_sync(
+    ) -> Result<(), String> {
+        let mut conn = setup_db()?;
+
+        registrar_cambio_blocking(
+            &mut conn,
+            "USR-1",
+            "SUC-1",
+            &input("V-OK", "DET-OK", Some("PROD-NEW")),
+        )?;
+
+        let (stock, sincronizado): (f64, i64) = conn
+            .query_row(
+                "SELECT stock, sincronizado FROM inventario_sucursal WHERE producto_id = 'PROD-NEW' AND sucursal_id = 'SUC-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|error| error.to_string())?;
+        let (garantia_id, garantias): (String, i64) = conn
+            .query_row(
+                "SELECT MAX(id), COUNT(*) FROM garantias WHERE venta_id = 'V-OK'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|error| error.to_string())?;
+        let (kardex_qty, referencia_id): (f64, String) = conn
+            .query_row(
+                "SELECT cantidad, referencia_id FROM movimientos_inventario WHERE producto_id = 'PROD-NEW' AND referencia_tipo = 'CAMBIO'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|error| error.to_string())?;
+
+        assert_eq!(garantias, 1);
+        assert_eq!(stock, 2.0);
+        assert_eq!(kardex_qty, -1.0);
+        assert_eq!(3.0 + kardex_qty, stock);
+        assert_eq!(referencia_id, garantia_id);
+        assert_eq!(sincronizado, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn registrar_cambio_factor_conversion_10_descuenta_10_y_kardex_menos_10() -> Result<(), String> {
+        let mut conn = setup_db()?;
+
+        registrar_cambio_blocking(
+            &mut conn,
+            "USR-1",
+            "SUC-1",
+            &input("V-OK", "DET-OK", Some("PROD-BOX")),
+        )?;
+
+        let stock: f64 = conn
+            .query_row(
+                "SELECT stock FROM inventario_sucursal WHERE producto_id = 'PROD-BOX' AND sucursal_id = 'SUC-1'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        let kardex_qty: f64 = conn
+            .query_row(
+                "SELECT cantidad FROM movimientos_inventario WHERE producto_id = 'PROD-BOX' AND referencia_tipo = 'CAMBIO'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+
+        assert_eq!(stock, 15.0);
+        assert_eq!(kardex_qty, -10.0);
+        Ok(())
+    }
+
+    #[test]
+    fn registrar_cambio_sin_cambio_fisico_solo_crea_garantia() -> Result<(), String> {
+        let mut conn = setup_db()?;
+
+        registrar_cambio_blocking(&mut conn, "USR-1", "SUC-1", &input("V-OK", "DET-OK", None))?;
+
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM garantias")?, 1);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM movimientos_inventario")?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn registrar_cambio_rechaza_venta_de_otra_sucursal() -> Result<(), String> {
+        let mut conn = setup_db()?;
+        let result = registrar_cambio_blocking(
+            &mut conn,
+            "USR-1",
+            "SUC-1",
+            &input("V-SUC2", "DET-SUC2", Some("PROD-NEW")),
+        );
+        assert_eq!(
+            result,
+            Err("La venta indicada no pertenece a esta sucursal.".to_string())
+        );
+        assert_nothing_written(&conn)?;
+        Ok(())
+    }
+
+    #[test]
+    fn registrar_cambio_rechaza_venta_cancelada() -> Result<(), String> {
+        let mut conn = setup_db()?;
+        let result = registrar_cambio_blocking(
+            &mut conn,
+            "USR-1",
+            "SUC-1",
+            &input("V-CANC", "DET-CANC", Some("PROD-NEW")),
+        );
+        assert!(matches!(&result, Err(message) if message.contains("COMPLETADAS")));
+        assert_nothing_written(&conn)?;
+        Ok(())
+    }
+
+    #[test]
+    fn registrar_cambio_rechaza_venta_que_no_contiene_el_producto() -> Result<(), String> {
+        let mut conn = setup_db()?;
+        let mut datos = input("V-OK", "", Some("PROD-NEW"));
+        datos.producto_id = "PROD-BOX".to_string();
+        let result = registrar_cambio_blocking(&mut conn, "USR-1", "SUC-1", &datos);
+        assert_eq!(
+            result,
+            Err("La venta indicada no contiene el producto que se quiere cambiar.".to_string())
+        );
+        assert_nothing_written(&conn)?;
+        Ok(())
+    }
+
+    #[test]
+    fn registrar_cambio_rechaza_detalle_de_otra_venta() -> Result<(), String> {
+        let mut conn = setup_db()?;
+        let result = registrar_cambio_blocking(
+            &mut conn,
+            "USR-1",
+            "SUC-1",
+            &input("V-OK", "DET-OTRA", Some("PROD-NEW")),
+        );
+        assert_eq!(
+            result,
+            Err("La línea de venta indicada no pertenece a esta venta.".to_string())
+        );
+        assert_nothing_written(&conn)?;
+        Ok(())
+    }
+
+    #[test]
+    fn registrar_cambio_rechaza_detalle_de_otro_producto() -> Result<(), String> {
+        let mut conn = setup_db()?;
+        let result = registrar_cambio_blocking(
+            &mut conn,
+            "USR-1",
+            "SUC-1",
+            &input("V-OK", "DET-OK-NEW", Some("PROD-NEW")),
+        );
+        assert_eq!(
+            result,
+            Err("La línea de venta indicada no corresponde al producto que se quiere cambiar."
+                .to_string())
+        );
+        assert_nothing_written(&conn)?;
+        Ok(())
+    }
 }
 
 #[tauri::command]
