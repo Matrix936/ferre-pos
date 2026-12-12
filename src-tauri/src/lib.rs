@@ -47,8 +47,8 @@ mod warranties;
 mod db_crypto;
 
 use backup::{
-    apply_backup_to_conn, backup_dir, build_backup, map_backup_column_to_local, BackupLocal,
-    BACKUP_TABLES,
+    apply_backup_to_conn, backup_dir, build_backup, create_pre_restore_snapshot,
+    map_backup_column_to_local, BackupLocal, BACKUP_TABLES,
 };
 use billing::{
     build_invoice_payload, get_company_config, list_invoices, list_invoices_by_sales,
@@ -5785,6 +5785,50 @@ mod tests {
             .map_err(|e| e.to_string())?;
         assert_eq!(error, "padre en cuarentena: productos/PROD-1");
         assert_eq!(codigo, "23503");
+        Ok(())
+    }
+
+    #[test]
+    fn cloud_restore_guard_blocks_when_local_sale_is_pending() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        seed_cas_sync_db(&conn)?;
+
+        let err = match ensure_no_unsynced_local_changes_before_cloud_restore(&conn) {
+            Ok(()) => {
+                return Err(
+                    "Se esperaba error al haber cambios locales pendientes con ventas locales"
+                        .to_string(),
+                )
+            }
+            Err(message) => message,
+        };
+        assert!(
+            err.contains("cambios locales sin subir a la nube. Sincroniza primero (Subir cambios) y vuelve a intentarlo; si los borras, se perderán."),
+            "Mensaje inesperado: {err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cloud_restore_guard_allows_initial_setup_with_pending_catalogs_and_no_sales()
+        -> Result<(), String>
+    {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        init_db(&conn).map_err(|e| e.to_string())?;
+        conn.execute_batch(
+            "
+            INSERT INTO sucursales (id, nombre, direccion, sincronizado)
+            VALUES ('SUC-INIT', 'Sucursal Inicial', 'Calle 1', 0);
+            INSERT INTO marcas (id, nombre, sincronizado)
+            VALUES ('MARCA-INIT', 'Marca Inicial', 0);
+            ",
+        )
+        .map_err(|e| e.to_string())?;
+
+        let pending = count_sync_pending(&conn, SYNC_TABLES).map_err(|e| e.to_string())?;
+        assert!(pending >= 2);
+
+        ensure_no_unsynced_local_changes_before_cloud_restore(&conn)?;
         Ok(())
     }
 
@@ -32404,7 +32448,7 @@ async fn aplicar_respaldo_local(
     state_db: tauri::State<'_, DbState>,
     state_sesion: tauri::State<'_, SesionActual>,
     backup_json: String,
-) -> AppResult<()> {
+) -> AppResult<String> {
     require_superadmin(&state_sesion)?;
     if backup_json.trim().is_empty() {
         return Err("El archivo de respaldo está vacío.".to_string());
@@ -32417,7 +32461,7 @@ async fn aplicar_respaldo_local(
     .await
 }
 
-fn aplicar_respaldo_local_blocking(pool: DbPool, backup_json: String) -> AppResult<()> {
+fn aplicar_respaldo_local_blocking(pool: DbPool, backup_json: String) -> AppResult<String> {
     let backup: BackupLocal = serde_json::from_str(&backup_json)
         .map_err(|error| format!("El archivo de respaldo no es válido: {error}"))?;
     let mut conn = pool
@@ -32425,7 +32469,12 @@ fn aplicar_respaldo_local_blocking(pool: DbPool, backup_json: String) -> AppResu
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     ensure_no_open_cash_sessions(&conn)?;
-    apply_backup_to_conn(&mut conn, backup).map_err(to_command_error)
+    let snapshot_path = create_pre_restore_snapshot(&conn).map_err(to_command_error)?;
+    apply_backup_to_conn(&mut conn, backup).map_err(to_command_error)?;
+    Ok(format!(
+        "Respaldo aplicado correctamente. Copia previa guardada en: {}",
+        snapshot_path.display()
+    ))
 }
 
 #[tauri::command]
@@ -32582,6 +32631,23 @@ async fn sincronizar_desde_nube(
     .await
 }
 
+fn ensure_no_unsynced_local_changes_before_cloud_restore(conn: &Connection) -> AppResult<()> {
+    let pending = count_sync_pending(conn, SYNC_TABLES).map_err(to_command_error)?;
+    if pending <= 0 {
+        return Ok(());
+    }
+    let local_sales: i64 = conn
+        .query_row("SELECT COUNT(*) FROM ventas", [], |row| row.get(0))
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    if local_sales == 0 {
+        return Ok(());
+    }
+    Err(format!(
+        "Hay {pending} cambios locales sin subir a la nube. Sincroniza primero (Subir cambios) y vuelve a intentarlo; si los borras, se perderán."
+    ))
+}
+
 fn sincronizar_desde_nube_blocking(pool: DbPool, session_user: Option<Usuario>) -> AppResult<()> {
     let mut conn = pool
         .get()
@@ -32589,6 +32655,7 @@ fn sincronizar_desde_nube_blocking(pool: DbPool, session_user: Option<Usuario>) 
         .map_err(to_command_error)?;
     require_superadmin_or_initial_setup_user(&conn, session_user.as_ref())?;
     ensure_no_open_cash_sessions(&conn)?;
+    ensure_no_unsynced_local_changes_before_cloud_restore(&conn)?;
     let config = get_supabase_config_from_conn(&conn)
         .map_err(to_command_error)?
         .ok_or_else(|| "Configura Supabase antes de sincronizar desde la nube.".to_string())?;
@@ -32614,6 +32681,11 @@ fn sincronizar_desde_nube_blocking(pool: DbPool, session_user: Option<Usuario>) 
         generado_at: current_timestamp_string(),
         tablas,
     };
+    let snapshot_path = create_pre_restore_snapshot(&conn).map_err(to_command_error)?;
+    log::info!(
+        "[sync] copia previa a sincronizar_desde_nube guardada en: {}",
+        snapshot_path.display()
+    );
     apply_backup_to_conn(&mut conn, backup).map_err(to_command_error)?;
     // El restore destructivo reemplaza los datos locales; el gate de watermark
     // debe re-verificar todas las tablas desde cero en el próximo ciclo en lugar
