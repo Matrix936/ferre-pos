@@ -2301,4 +2301,661 @@ mod tests {
         assert_eq!(status, "COMPLETADA");
         Ok(())
     }
+
+    fn create_characterization_db_real(conn: &Connection) -> Result<(), String> {
+        crate::init_db(conn).map_err(|error| error.to_string())?;
+        conn.execute_batch(
+            "
+            INSERT INTO sucursales (id, nombre, direccion, sincronizado)
+            VALUES ('SUC-1', 'Sucursal Prueba', 'Calle Prueba 1', 1);
+
+            INSERT INTO usuarios (
+                id, email, nombre, role, sucursal_id, password_hash,
+                activo, eliminado, sincronizado
+            ) VALUES (
+                'USR-1', 'usr1@test.local', 'Usuario Prueba', 'ADMIN',
+                'SUC-1', '1234', 1, 0, 1
+            );
+
+            INSERT INTO proveedores (id, nombre, sincronizado)
+            VALUES ('PROV-1', 'Proveedor Prueba', 1);
+
+            INSERT INTO marcas (id, nombre, sincronizado)
+            VALUES ('MARCA-TEST', 'Marca Prueba', 1);
+
+            INSERT INTO categorias (id, nombre, sincronizado)
+            VALUES ('CAT-TEST', 'Herramientas', 1);
+
+            INSERT INTO unidades (id, nombre, sincronizado)
+            VALUES ('UNI-TEST', 'Pieza', 1);
+
+            INSERT INTO configuracion_general (
+                sucursal_id, mayoreo_global, articulo_diverso_tope_linea,
+                articulo_diverso_tope_venta, promociones_acumulables, sincronizado
+            ) VALUES ('SUC-1', 0, 0, 0, 0, 1);
+
+            INSERT INTO productos (
+                id, codigo_barras, codigo_proveedor, proveedor_id, clave_producto,
+                descripcion, marca_id, categoria_id, unidad_id,
+                costo_promedio, precio_costo, precio_venta, sat_clave_prod_serv,
+                sat_clave_unidad, a_granel, ventas_negativas, requiere_trazabilidad,
+                unidad_compra, unidad_venta, factor_conversion, margen_mercado,
+                caja_inner, caja_master, precio_base, precio_minimo_venta,
+                es_alta_rotacion, precio_distribuidor_con_iva, precio_mayoreo_con_iva,
+                precio_publico_con_iva, precio_medio_mayoreo_con_iva,
+                precio_distribuidor_sin_iva, precio_mayoreo_sin_iva,
+                precio_publico_sin_iva, precio_medio_mayoreo_sin_iva,
+                familia_codigo, familia_descripcion, peso_kg, volumen_cm3,
+                eliminado, sincronizado
+            ) VALUES (
+                'PROD-1', '750000000001', 'P-1', 'PROV-1', 'MARTILLO',
+                'Martillo', 'MARCA-TEST', 'CAT-TEST', 'UNI-TEST', 30, 30,
+                50, '27111602', 'H87', 0, 0, 0,
+                'Caja', 'Pieza', 1, '', 0, 0, 50, 45,
+                0, 40, 42, 50, 48, 34.48, 36.21, 43.10, 41.38,
+                '', '', 0, 0, 0, 1
+            );
+
+            INSERT INTO productos (
+                id, codigo_barras, codigo_proveedor, proveedor_id, clave_producto,
+                descripcion, marca_id, categoria_id, unidad_id,
+                costo_promedio, precio_costo, precio_venta, sat_clave_prod_serv,
+                sat_clave_unidad, a_granel, ventas_negativas, requiere_trazabilidad,
+                unidad_compra, unidad_venta, factor_conversion, margen_mercado,
+                caja_inner, caja_master, precio_base, precio_minimo_venta,
+                es_alta_rotacion, precio_distribuidor_con_iva, precio_mayoreo_con_iva,
+                precio_publico_con_iva, precio_medio_mayoreo_con_iva,
+                precio_distribuidor_sin_iva, precio_mayoreo_sin_iva,
+                precio_publico_sin_iva, precio_medio_mayoreo_sin_iva,
+                familia_codigo, familia_descripcion, peso_kg, volumen_cm3,
+                eliminado, sincronizado
+            ) VALUES (
+                'PROD-BOX', '750000000010', 'P-10', 'PROV-1', 'CAJA10',
+                'Caja de 10 tornillos', 'MARCA-TEST', 'CAT-TEST', 'UNI-TEST', 30, 30,
+                50, '27111602', 'H87', 0, 0, 0,
+                'Caja', 'Caja', 10, '', 0, 0, 50, 45,
+                0, 40, 42, 50, 48, 34.48, 36.21, 43.10, 41.38,
+                '', '', 0, 0, 0, 1
+            );
+
+            INSERT INTO inventario_sucursal (
+                producto_id, sucursal_id, stock, stock_minimo, costo_promedio,
+                precio_venta, precio_distribuidor, precio_mayoreo, precio_medio_mayoreo,
+                tiene_caducidad, ultima_fecha_ingreso, fecha_caducidad,
+                eliminado, sincronizado, updated_at
+            ) VALUES
+                ('PROD-1', 'SUC-1', 5.0, 1, 30, 50, 40, 42, 48, 0, NULL, NULL, 0, 1, '2026-06-14 08:00:00'),
+                ('PROD-BOX', 'SUC-1', 50.0, 1, 30, 50, 40, 42, 48, 0, NULL, NULL, 0, 1, '2026-06-14 08:00:00');
+
+            INSERT INTO cajas_sesiones (
+                id, usuario_id, sucursal_id, fecha_apertura, monto_inicial,
+                monto_esperado, estado, sync_uuid, sincronizado, updated_at
+            ) VALUES (
+                'CAJA-1', 'USR-1', 'SUC-1', '2026-06-14T08:00:00', 500.0,
+                500.0, 'ABIERTA', 'SYNC-CAJA-1', 1, '2026-06-14 08:00:00'
+            );
+            ",
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    fn test_cash_actor() -> crate::cash::CashActor {
+        crate::cash::CashActor {
+            id: "USR-1".to_string(),
+            branch_id: "SUC-1".to_string(),
+        }
+    }
+
+    fn load_cash_session_for_test(
+        conn: &Connection,
+        session_id: &str,
+    ) -> Result<crate::cash::CashSession, String> {
+        conn.query_row(
+            "
+            SELECT id, usuario_id, sucursal_id, fecha_apertura, monto_inicial,
+                   fecha_cierre, monto_final_real, monto_esperado, estado
+            FROM cajas_sesiones
+            WHERE id = ?1
+            ",
+            [session_id],
+            |row| {
+                Ok(crate::cash::CashSession {
+                    id: row.get(0)?,
+                    usuario_id: row.get(1)?,
+                    sucursal_id: row.get(2)?,
+                    fecha_apertura: row.get(3)?,
+                    monto_inicial: row.get(4)?,
+                    fecha_cierre: row.get(5)?,
+                    monto_final_real: row.get(6)?,
+                    monto_esperado: row.get(7)?,
+                    estado: row.get(8)?,
+                })
+            },
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn characterization_01_cash_sale_updates_sales_kardex_stock_sync_and_cash()
+        -> Result<(), String>
+    {
+        let mut conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        create_characterization_db_real(&conn)?;
+
+        let mut sale = valid_sale();
+        sale.id = "VENTA-CHAR-1".to_string();
+        sale.fecha = "2026-06-14T10:00:00".to_string();
+        sale.detalles[0].id = "DET-CHAR-1".to_string();
+        sale.detalles[0].cantidad = 2.0;
+        sale.detalles[0].precio_venta_pactado = 50.0;
+        sale.efectivo_recibido = Some(100.0);
+        sale.cambio_entregado = Some(0.0);
+
+        register_sale(&mut conn, &test_actor(), sale).map_err(|error| error.to_string())?;
+
+        let (sale_status, sale_total, sale_method, sale_sync): (String, f64, String, i64) = conn
+            .query_row(
+                "SELECT estado, total, metodo_pago, sincronizado FROM ventas WHERE id = 'VENTA-CHAR-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .map_err(|error| error.to_string())?;
+        assert_eq!(sale_status, "COMPLETADA");
+        assert_eq!(sale_total, 100.0);
+        assert_eq!(sale_method, "EFECTIVO");
+        assert_eq!(sale_sync, 0);
+
+        let (detail_qty, detail_price, detail_sync): (f64, f64, i64) = conn
+            .query_row(
+                "SELECT cantidad, precio_venta_pactado, sincronizado FROM detalle_ventas WHERE venta_id = 'VENTA-CHAR-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|error| error.to_string())?;
+        assert_eq!(detail_qty, 2.0);
+        assert_eq!(detail_price, 50.0);
+        assert_eq!(detail_sync, 0);
+
+        let (kardex_type, kardex_ref_type, kardex_qty, kardex_sync): (String, String, f64, i64) = conn
+            .query_row(
+                "SELECT tipo, referencia_tipo, cantidad, sincronizado FROM movimientos_inventario WHERE referencia_id = 'VENTA-CHAR-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .map_err(|error| error.to_string())?;
+        assert_eq!(kardex_type, "VENTA");
+        assert_eq!(kardex_ref_type, "VENTA");
+        assert_eq!(kardex_qty, -2.0);
+        assert_eq!(kardex_sync, 0);
+
+        let (stock, stock_sync): (f64, i64) = conn
+            .query_row(
+                "SELECT stock, sincronizado FROM inventario_sucursal WHERE producto_id = 'PROD-1' AND sucursal_id = 'SUC-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|error| error.to_string())?;
+        assert_eq!(stock, 3.0);
+        assert_eq!(stock_sync, 0);
+
+        let (stored_expected, cash_sync): (f64, i64) = conn
+            .query_row(
+                "SELECT monto_esperado, sincronizado FROM cajas_sesiones WHERE id = 'CAJA-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|error| error.to_string())?;
+        assert_eq!(stored_expected, 600.0);
+        assert_eq!(cash_sync, 0);
+
+        let live = crate::cash::get_open_cash_state(&conn, "USR-1", "SUC-1")
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "Se esperaba caja abierta CAJA-1".to_string())?;
+        assert_eq!(live.ventas_efectivo, 100.0);
+        assert_eq!(live.monto_esperado_actual, 600.0);
+        Ok(())
+    }
+
+    #[test]
+    fn characterization_02_insufficient_stock_sale_rolls_back_completely() -> Result<(), String> {
+        let mut conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        create_characterization_db_real(&conn)?;
+
+        let mut sale = valid_sale();
+        sale.id = "VENTA-CHAR-2".to_string();
+        sale.fecha = "2026-06-14T10:05:00".to_string();
+        sale.detalles[0].id = "DET-CHAR-2".to_string();
+        sale.detalles[0].cantidad = 6.0;
+        sale.efectivo_recibido = Some(300.0);
+        sale.cambio_entregado = Some(0.0);
+
+        let result = register_sale(&mut conn, &test_actor(), sale);
+        assert!(matches!(result, Err(AppError::Conflict(_))));
+
+        let sales_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM ventas", [], |row| row.get(0))
+            .map_err(|error| error.to_string())?;
+        let details_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM detalle_ventas", [], |row| row.get(0))
+            .map_err(|error| error.to_string())?;
+        let kardex_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM movimientos_inventario", [], |row| {
+                row.get(0)
+            })
+            .map_err(|error| error.to_string())?;
+        let cash_mov_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM caja_movimientos", [], |row| {
+                row.get(0)
+            })
+            .map_err(|error| error.to_string())?;
+        let (stock, stock_sync): (f64, i64) = conn
+            .query_row(
+                "SELECT stock, sincronizado FROM inventario_sucursal WHERE producto_id = 'PROD-1' AND sucursal_id = 'SUC-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|error| error.to_string())?;
+        let (stored_expected, cash_sync): (f64, i64) = conn
+            .query_row(
+                "SELECT monto_esperado, sincronizado FROM cajas_sesiones WHERE id = 'CAJA-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|error| error.to_string())?;
+
+        assert_eq!(sales_count, 0);
+        assert_eq!(details_count, 0);
+        assert_eq!(kardex_count, 0);
+        assert_eq!(cash_mov_count, 0);
+        assert_eq!(stock, 5.0);
+        assert_eq!(stock_sync, 1);
+        assert_eq!(stored_expected, 500.0);
+        assert_eq!(cash_sync, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn characterization_03_sale_with_factor_conversion_10_deducts_10x_stock_and_kardex()
+        -> Result<(), String>
+    {
+        let mut conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        create_characterization_db_real(&conn)?;
+
+        let mut sale = valid_sale();
+        sale.id = "VENTA-CHAR-3".to_string();
+        sale.fecha = "2026-06-14T10:15:00".to_string();
+        sale.detalles[0].id = "DET-CHAR-3".to_string();
+        sale.detalles[0].producto_id = "PROD-BOX".to_string();
+        sale.detalles[0].cantidad = 2.0;
+        sale.detalles[0].precio_venta_pactado = 50.0;
+        sale.efectivo_recibido = Some(100.0);
+        sale.cambio_entregado = Some(0.0);
+
+        register_sale(&mut conn, &test_actor(), sale).map_err(|error| error.to_string())?;
+
+        let detail_qty: f64 = conn
+            .query_row(
+                "SELECT cantidad FROM detalle_ventas WHERE venta_id = 'VENTA-CHAR-3'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        let stock: f64 = conn
+            .query_row(
+                "SELECT stock FROM inventario_sucursal WHERE producto_id = 'PROD-BOX' AND sucursal_id = 'SUC-1'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        let kardex_qty: f64 = conn
+            .query_row(
+                "SELECT cantidad FROM movimientos_inventario WHERE referencia_id = 'VENTA-CHAR-3'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+
+        assert_eq!(detail_qty, 2.0);
+        assert_eq!(stock, 30.0);
+        assert_eq!(kardex_qty, -20.0);
+        Ok(())
+    }
+
+    #[test]
+    fn characterization_04_cash_sale_cancellation_same_session_restores_stock_and_cash()
+        -> Result<(), String>
+    {
+        let mut conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        create_characterization_db_real(&conn)?;
+
+        let mut sale = valid_sale();
+        sale.id = "VENTA-CHAR-4".to_string();
+        sale.fecha = "2026-06-14T10:00:00".to_string();
+        sale.detalles[0].id = "DET-CHAR-4".to_string();
+        sale.detalles[0].cantidad = 2.0;
+        sale.efectivo_recibido = Some(100.0);
+        sale.cambio_entregado = Some(0.0);
+
+        register_sale(&mut conn, &test_actor(), sale).map_err(|error| error.to_string())?;
+
+        let mut cancellation = valid_cancellation();
+        cancellation.sale_id = "VENTA-CHAR-4".to_string();
+        cancellation.cancelled_at = "2026-06-14T10:30:00".to_string();
+        cancellation.reintegrar_stock = true;
+        cancellation.devolver_dinero = true;
+        cancellation.metodo_devolucion = Some("EFECTIVO".to_string());
+
+        cancel_sale(&mut conn, &test_actor(), cancellation).map_err(|error| error.to_string())?;
+
+        let (status, stock, stored_expected): (String, f64, f64) = conn
+            .query_row(
+                "
+                SELECT v.estado, i.stock, c.monto_esperado
+                FROM ventas v
+                INNER JOIN inventario_sucursal i ON i.producto_id = 'PROD-1' AND i.sucursal_id = 'SUC-1'
+                INNER JOIN cajas_sesiones c ON c.id = 'CAJA-1'
+                WHERE v.id = 'VENTA-CHAR-4'
+                ",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|error| error.to_string())?;
+        let live = crate::cash::get_open_cash_state(&conn, "USR-1", "SUC-1")
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "Se esperaba caja abierta CAJA-1".to_string())?;
+
+        assert_eq!(status, "CANCELADA");
+        assert_eq!(stock, 5.0);
+        assert_eq!(stored_expected, 500.0);
+        assert_eq!(live.monto_esperado_actual, 500.0);
+        // COMPORTAMIENTO ACTUAL (bug F-07): se corrige en OT-010
+        // La venta cancelada se excluye de ventas_efectivo (0.0) y el egreso se graba con
+        // afecta_efectivo = 0 (egresos = 0.0); ambos dan 500.0 solo porque ocurren en la misma sesion.
+        assert_eq!(live.ventas_efectivo, 0.0);
+        assert_eq!(live.egresos, 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn characterization_05_card_sale_cancelled_with_cash_refund_case_b() -> Result<(), String> {
+        let mut conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        create_characterization_db_real(&conn)?;
+
+        let mut sale = valid_sale();
+        sale.id = "VENTA-CHAR-5".to_string();
+        sale.fecha = "2026-06-14T10:00:00".to_string();
+        sale.metodo_pago = "TARJETA".to_string();
+        sale.efectivo_recibido = None;
+        sale.cambio_entregado = None;
+        sale.detalles[0].id = "DET-CHAR-5".to_string();
+        sale.detalles[0].cantidad = 2.0;
+
+        register_sale(&mut conn, &test_actor(), sale).map_err(|error| error.to_string())?;
+
+        let mut cancellation = valid_cancellation();
+        cancellation.sale_id = "VENTA-CHAR-5".to_string();
+        cancellation.cancelled_at = "2026-06-14T10:30:00".to_string();
+        cancellation.reintegrar_stock = true;
+        cancellation.devolver_dinero = true;
+        cancellation.metodo_devolucion = Some("EFECTIVO".to_string());
+
+        cancel_sale(&mut conn, &test_actor(), cancellation).map_err(|error| error.to_string())?;
+
+        let (stock, stored_expected): (f64, f64) = conn
+            .query_row(
+                "
+                SELECT i.stock, c.monto_esperado
+                FROM inventario_sucursal i
+                INNER JOIN cajas_sesiones c ON c.id = 'CAJA-1'
+                WHERE i.producto_id = 'PROD-1' AND i.sucursal_id = 'SUC-1'
+                ",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|error| error.to_string())?;
+        let (mov_tipo, mov_monto, mov_afecta): (String, f64, i64) = conn
+            .query_row(
+                "SELECT tipo, monto, afecta_efectivo FROM caja_movimientos WHERE sesion_id = 'CAJA-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|error| error.to_string())?;
+        let live = crate::cash::get_open_cash_state(&conn, "USR-1", "SUC-1")
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "Se esperaba caja abierta CAJA-1".to_string())?;
+
+        assert_eq!(stock, 5.0);
+        assert_eq!(mov_tipo, "EGRESO");
+        assert_eq!(mov_monto, 100.0);
+        // COMPORTAMIENTO ACTUAL (bug F-07): se corrige en OT-010
+        // Al devolver en efectivo una venta pagada con tarjeta, el egreso se graba con
+        // afecta_efectivo = 0 y cajas_sesiones.monto_esperado no descuenta los 100.0 (queda en 500.0).
+        assert_eq!(mov_afecta, 0);
+        assert_eq!(stored_expected, 500.0);
+        assert_eq!(live.egresos, 0.0);
+        assert_eq!(live.monto_esperado_actual, 500.0);
+        Ok(())
+    }
+
+    #[test]
+    fn characterization_06_cash_sale_cancelled_with_transfer_refund_case_c() -> Result<(), String>
+    {
+        let mut conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        create_characterization_db_real(&conn)?;
+
+        let mut sale = valid_sale();
+        sale.id = "VENTA-CHAR-6".to_string();
+        sale.fecha = "2026-06-14T10:00:00".to_string();
+        sale.detalles[0].id = "DET-CHAR-6".to_string();
+        sale.detalles[0].cantidad = 2.0;
+        sale.efectivo_recibido = Some(100.0);
+        sale.cambio_entregado = Some(0.0);
+
+        register_sale(&mut conn, &test_actor(), sale).map_err(|error| error.to_string())?;
+
+        let mut cancellation = valid_cancellation();
+        cancellation.sale_id = "VENTA-CHAR-6".to_string();
+        cancellation.cancelled_at = "2026-06-14T10:30:00".to_string();
+        cancellation.reintegrar_stock = true;
+        cancellation.devolver_dinero = true;
+        cancellation.metodo_devolucion = Some("TRANSFERENCIA".to_string());
+
+        cancel_sale(&mut conn, &test_actor(), cancellation).map_err(|error| error.to_string())?;
+
+        let stored_expected: f64 = conn
+            .query_row(
+                "SELECT monto_esperado FROM cajas_sesiones WHERE id = 'CAJA-1'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        let (mov_tipo, mov_monto, mov_afecta): (String, f64, i64) = conn
+            .query_row(
+                "SELECT tipo, monto, afecta_efectivo FROM caja_movimientos WHERE sesion_id = 'CAJA-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|error| error.to_string())?;
+        let live = crate::cash::get_open_cash_state(&conn, "USR-1", "SUC-1")
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "Se esperaba caja abierta CAJA-1".to_string())?;
+
+        assert_eq!(mov_tipo, "EGRESO");
+        assert_eq!(mov_monto, 100.0);
+        assert_eq!(mov_afecta, 0);
+        // COMPORTAMIENTO ACTUAL (bug F-07): se corrige en OT-010
+        // Aunque el reembolso salio por TRANSFERENCIA y el efectivo de la venta sigue en caja (600.0),
+        // cancel_sale descuenta monto_esperado a 500.0 y calculate_cash_summary excluye la venta CANCELADA.
+        assert_eq!(stored_expected, 500.0);
+        assert_eq!(live.ventas_efectivo, 0.0);
+        assert_eq!(live.egresos, 0.0);
+        assert_eq!(live.monto_esperado_actual, 500.0);
+        Ok(())
+    }
+
+    #[test]
+    fn characterization_07_cross_session_cash_cancellation_affects_both_sessions()
+        -> Result<(), String>
+    {
+        let mut conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        create_characterization_db_real(&conn)?;
+
+        let mut sale = valid_sale();
+        sale.id = "VENTA-CHAR-7".to_string();
+        sale.fecha = "2026-06-14T10:00:00".to_string();
+        sale.detalles[0].id = "DET-CHAR-7".to_string();
+        sale.detalles[0].cantidad = 2.0;
+        sale.efectivo_recibido = Some(100.0);
+        sale.cambio_entregado = Some(0.0);
+
+        register_sale(&mut conn, &test_actor(), sale).map_err(|error| error.to_string())?;
+
+        let closed_s1 = crate::cash::close_cash(
+            &mut conn,
+            &test_cash_actor(),
+            crate::cash::CloseCashInput {
+                sesion_id: "CAJA-1".to_string(),
+                fecha_cierre: "2026-06-14T18:00:00".to_string(),
+                monto_final_real: 600.0,
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        assert_eq!(closed_s1.sesion.estado, "CERRADA");
+        assert_eq!(closed_s1.sesion.monto_esperado, 600.0);
+        assert_eq!(closed_s1.monto_esperado_actual, 600.0);
+
+        let opened_s2 = crate::cash::open_cash(
+            &mut conn,
+            &test_cash_actor(),
+            crate::cash::OpenCashInput {
+                id: "CAJA-2".to_string(),
+                usuario_id: "USR-1".to_string(),
+                sucursal_id: "SUC-1".to_string(),
+                fecha_apertura: "2026-06-15T08:00:00".to_string(),
+                monto_inicial: 500.0,
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        assert_eq!(opened_s2.monto_esperado_actual, 500.0);
+
+        let mut cancellation = valid_cancellation();
+        cancellation.sale_id = "VENTA-CHAR-7".to_string();
+        cancellation.cancelled_at = "2026-06-15T10:30:00".to_string();
+        cancellation.reintegrar_stock = true;
+        cancellation.devolver_dinero = true;
+        cancellation.metodo_devolucion = Some("EFECTIVO".to_string());
+
+        cancel_sale(&mut conn, &test_actor(), cancellation).map_err(|error| error.to_string())?;
+
+        let s1_row = load_cash_session_for_test(&conn, "CAJA-1")?;
+        let s1_live = crate::cash::calculate_cash_summary(&conn, &s1_row)
+            .map_err(|error| error.to_string())?;
+        let s2_row = load_cash_session_for_test(&conn, "CAJA-2")?;
+        let s2_live = crate::cash::get_open_cash_state(&conn, "USR-1", "SUC-1")
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "Se esperaba caja abierta CAJA-2".to_string())?;
+
+        // COMPORTAMIENTO ACTUAL (bug F-01/F-07): se corrige en OT-010
+        // Sesion 1 ya cerrada: su esperado almacenado sigue en 600.0, pero calculate_cash_summary
+        // excluye retroactivamente la venta ahora CANCELADA y cae a 500.0.
+        assert_eq!(s1_row.monto_esperado, 600.0);
+        assert_eq!(s1_live.ventas_efectivo, 0.0);
+        assert_eq!(s1_live.monto_esperado_actual, 500.0);
+
+        // COMPORTAMIENTO ACTUAL (bug F-01/F-07): se corrige en OT-010
+        // Sesion 2 abierta: cancel_sale descuenta su monto_esperado almacenado de 500.0 a 400.0,
+        // pero graba el EGRESO con afecta_efectivo = 0, asi que calculate_cash_summary queda en 500.0.
+        assert_eq!(s2_row.monto_esperado, 400.0);
+        assert_eq!(s2_live.egresos, 0.0);
+        assert_eq!(s2_live.monto_esperado_actual, 500.0);
+        Ok(())
+    }
+
+    #[test]
+    fn characterization_08_kardex_invariant_matches_stock_delta_across_scenarios()
+        -> Result<(), String>
+    {
+        let mut conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        create_characterization_db_real(&conn)?;
+        conn.execute(
+            "UPDATE inventario_sucursal SET stock = 20.0 WHERE producto_id = 'PROD-1' AND sucursal_id = 'SUC-1'",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+
+        let initial_prod1 = 20.0_f64;
+        let initial_box = 50.0_f64;
+
+        // Escenario 1: venta en efectivo de PROD-1 (2 unidades)
+        let mut s1 = valid_sale();
+        s1.id = "VENTA-INV-1".to_string();
+        s1.fecha = "2026-06-14T10:00:00".to_string();
+        s1.detalles[0].id = "DET-INV-1".to_string();
+        s1.detalles[0].cantidad = 2.0;
+        s1.efectivo_recibido = Some(100.0);
+        s1.cambio_entregado = Some(0.0);
+        register_sale(&mut conn, &test_actor(), s1).map_err(|error| error.to_string())?;
+
+        // Escenario 2: venta con stock insuficiente (rollback, no escribe en kardex)
+        let mut s2 = valid_sale();
+        s2.id = "VENTA-INV-2".to_string();
+        s2.fecha = "2026-06-14T10:05:00".to_string();
+        s2.detalles[0].id = "DET-INV-2".to_string();
+        s2.detalles[0].cantidad = 99.0;
+        s2.efectivo_recibido = Some(4950.0);
+        s2.cambio_entregado = Some(0.0);
+        assert!(register_sale(&mut conn, &test_actor(), s2).is_err());
+
+        // Escenario 3: venta con factor_conversion = 10 (2 cajas = 20 unidades)
+        let mut s3 = valid_sale();
+        s3.id = "VENTA-INV-3".to_string();
+        s3.fecha = "2026-06-14T10:10:00".to_string();
+        s3.detalles[0].id = "DET-INV-3".to_string();
+        s3.detalles[0].producto_id = "PROD-BOX".to_string();
+        s3.detalles[0].cantidad = 2.0;
+        s3.efectivo_recibido = Some(100.0);
+        s3.cambio_entregado = Some(0.0);
+        register_sale(&mut conn, &test_actor(), s3).map_err(|error| error.to_string())?;
+
+        // Escenario 4: venta en efectivo + cancelacion en la misma sesion con reintegro de stock
+        let mut s4 = valid_sale();
+        s4.id = "VENTA-INV-4".to_string();
+        s4.fecha = "2026-06-14T10:15:00".to_string();
+        s4.detalles[0].id = "DET-INV-4".to_string();
+        s4.detalles[0].cantidad = 3.0;
+        s4.efectivo_recibido = Some(150.0);
+        s4.cambio_entregado = Some(0.0);
+        register_sale(&mut conn, &test_actor(), s4).map_err(|error| error.to_string())?;
+
+        let mut c4 = valid_cancellation();
+        c4.sale_id = "VENTA-INV-4".to_string();
+        c4.cancelled_at = "2026-06-14T10:20:00".to_string();
+        c4.reintegrar_stock = true;
+        c4.devolver_dinero = true;
+        c4.metodo_devolucion = Some("EFECTIVO".to_string());
+        cancel_sale(&mut conn, &test_actor(), c4).map_err(|error| error.to_string())?;
+
+        for (product_id, initial_stock, expected_final_stock) in [
+            ("PROD-1", initial_prod1, 18.0_f64),
+            ("PROD-BOX", initial_box, 30.0_f64),
+        ] {
+            let final_stock: f64 = conn
+                .query_row(
+                    "SELECT stock FROM inventario_sucursal WHERE producto_id = ?1 AND sucursal_id = 'SUC-1'",
+                    [product_id],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())?;
+            let kardex_sum: f64 = conn
+                .query_row(
+                    "SELECT COALESCE(SUM(cantidad), 0) FROM movimientos_inventario WHERE producto_id = ?1 AND sucursal_id = 'SUC-1'",
+                    [product_id],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())?;
+            assert_eq!(final_stock, expected_final_stock);
+            assert_eq!(kardex_sum, final_stock - initial_stock);
+        }
+        Ok(())
+    }
 }
