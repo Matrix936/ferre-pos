@@ -41,3 +41,4 @@ openssl-sys = { version = "0.9", features = ["vendored"] }
 quick-xml = { version = "0.41.0", features = ["serde"] }
 httpdate = "1"
 log = "0.4.33"
+tauri-plugin-log = "2"
