@@ -108,6 +108,8 @@ Nota: `npm run qa` se detiene en el primer fallo (check:rust-panics). Los pasos 
 5. Antes de editar, verifica que inventario_sucursal tenga la columna eliminado, porque el plan la usa en el filtro.
 
 ## Plan de la Arquitecta (2026-12-11)
+Implementador desde 2026-12-12: **Claude Code** (lee AGENTS.md; permisos de git en `.claude/settings.json`). Equivalencias: Hydrogen → Sonnet · medium; Neon → Opus · medium/high/xhigh.
+Deuda registrada en revisión de OT-012: `registrar_cambio` escribe con permiso de lectura de sucursal (→ OT-028); copia en línea de `stock_quantity` en `sales.rs:~693` (→ OT-026).
 Fuente: `docs/arquitectura/02-roadmap.md` y `03-plan-de-trabajo.md`; órdenes en `docs/ordenes/`.
 - T-11 y T-13: absorbidas en `docs/arquitectura/01-auditoria.md` (IDs F-xx).
 - T-14: **reemplazada por OT-010**. El cambio sin commit en `cash.rs`/`sales.rs` se descarta (Etapa 0, paso 0.1).
@@ -124,9 +126,9 @@ Fuente: `docs/arquitectura/02-roadmap.md` y `03-plan-de-trabajo.md`; órdenes en
 | OT-008 | Autorización de usuarios y sesión | Neon · Medium | Fusionada (sale en 0.4.0) | fix/OT-008-autorizacion-usuarios-sesion |
 | OT-009 | Pago a proveedor en la caja correcta | Neon · High | Fusionada (2026-12-12). BLOQUEA la liberación de 0.4.0 hasta confirmar con la dueña de qué cajón sale el pago a proveedores (si es del cajero → OT-009b: elegir caja) | fix/OT-009-pago-proveedor-caja |
 | OT-010 | Devoluciones y caja (plan primero) | Neon · Extra High | Pendiente | fix/OT-010-devoluciones-caja |
-| OT-011 | Parser de montos | Neon · Medium | APROBADO (2026-12-12); sale en 0.4.0 | fix/OT-011-parser-montos |
-| OT-012 | Cambio físico atómico | Neon · Medium | Siguiente | fix/OT-012-cambio-atomico |
-| OT-013 | CSP y assetProtocol | Hydrogen · Medium | Pendiente | fix/OT-013-csp-asset-scope |
+| OT-011 | Parser de montos | Neon · Medium | Fusionada (sale en 0.4.0) | fix/OT-011-parser-montos |
+| OT-012 | Cambio físico atómico | Neon · Medium | APROBADO (2026-12-12, Claude Code); sale en 0.4.0 | fix/OT-012-cambio-atomico |
+| OT-013 | CSP y assetProtocol | Hydrogen · Medium | Siguiente (Claude Code · Sonnet) | fix/OT-013-csp-asset-scope |
 | OT-014 | `sincronizado = 0` + checker | Neon · Medium | Pendiente | fix/OT-014-sincronizado-faltante |
 | OT-015 | Nivel de precio por rol | Neon · High | Pendiente | feat/OT-015-permiso-nivel-precio |
 | OT-016 | Cuarentena de sync | Neon · High | Fusionada (sale en 0.3.0) | fix/OT-016-sync-cuarentena |

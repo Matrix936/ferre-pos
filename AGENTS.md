@@ -1,4 +1,4 @@
-# AGENTS.md — Reglas para el implementador (Antigravity)
+# AGENTS.md — Reglas para el implementador (Claude Code o Antigravity)
 
 Proyecto: ferre-pos, POS de escritorio para ferreterías. Tauri v2 + React 19 + TypeScript (frontend) y Rust (backend), SQLite local cifrada (SQLCipher) con réplica opcional a Supabase/PostgreSQL.
 
