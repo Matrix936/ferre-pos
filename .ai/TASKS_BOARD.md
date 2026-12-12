@@ -118,14 +118,14 @@ Fuente: `docs/arquitectura/02-roadmap.md` y `03-plan-de-trabajo.md`; órdenes en
 | OT-002 | Versión visible | Hydrogen · Low | Fusionada (PR #6) | feat/OT-002-version-visible |
 | OT-003 | Pruebas de caracterización | Neon · High | Fusionada (PR #9) | test/OT-003-caracterizacion |
 | OT-004 | Conciliación kárdex vs. stock | Neon · Medium | Fusionada | feat/OT-004-conciliacion-inventario |
-| OT-005 | Sync compare-and-set | Neon · High | APROBADO tras revisión 1 (2026-12-12): CAS + trigger con milisegundos; sale en 0.3.0 junto con OT-006 | fix/OT-005-sync-cas-marcado |
+| OT-005 | Sync compare-and-set | Neon · High | Fusionada (sale en 0.3.0) | fix/OT-005-sync-cas-marcado |
 | OT-006 | Pull sin pérdidas + regla D-7 | Neon · High | Fusionada (sale en 0.3.0) | fix/OT-006-pull-sin-perdidas |
 | OT-007 | Restauración segura | Neon · High | Fusionada (cierra 0.3.0) | fix/OT-007-restauracion-segura |
 | OT-008 | Autorización de usuarios y sesión | Neon · Medium | Fusionada (sale en 0.4.0) | fix/OT-008-autorizacion-usuarios-sesion |
-| OT-009 | Pago a proveedor en la caja correcta | Neon · High | Técnicamente APROBADO (2026-12-12); merge en espera de confirmar el flujo real de pago a proveedores | fix/OT-009-pago-proveedor-caja |
+| OT-009 | Pago a proveedor en la caja correcta | Neon · High | Fusionada (2026-12-12). BLOQUEA la liberación de 0.4.0 hasta confirmar con la dueña de qué cajón sale el pago a proveedores (si es del cajero → OT-009b: elegir caja) | fix/OT-009-pago-proveedor-caja |
 | OT-010 | Devoluciones y caja (plan primero) | Neon · Extra High | Pendiente | fix/OT-010-devoluciones-caja |
-| OT-011 | Parser de montos | Neon · Medium | Pendiente | fix/OT-011-parser-montos |
-| OT-012 | Cambio físico atómico | Neon · Medium | Pendiente | fix/OT-012-cambio-atomico |
+| OT-011 | Parser de montos | Neon · Medium | APROBADO (2026-12-12); sale en 0.4.0 | fix/OT-011-parser-montos |
+| OT-012 | Cambio físico atómico | Neon · Medium | Siguiente | fix/OT-012-cambio-atomico |
 | OT-013 | CSP y assetProtocol | Hydrogen · Medium | Pendiente | fix/OT-013-csp-asset-scope |
 | OT-014 | `sincronizado = 0` + checker | Neon · Medium | Pendiente | fix/OT-014-sincronizado-faltante |
 | OT-015 | Nivel de precio por rol | Neon · High | Pendiente | feat/OT-015-permiso-nivel-precio |

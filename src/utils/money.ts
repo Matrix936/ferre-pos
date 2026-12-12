@@ -3,6 +3,9 @@ const normalizeMoney = (value: number): number => {
   return Number(safe.toFixed(2));
 };
 
+// Casos de referencia (pruebas TS en OT-024):
+// "0.125" -> 0.125, "1.500" -> 1.5, "1,500.25" -> 1500.25,
+// "1.500,25" -> 1500.25, "$ 45,50" -> 45.5, "1,500" -> 1500.
 const normalizeMoneyText = (value: string): string => {
   const raw = String(value ?? '').trim().replace(/\s+/g, '').replace(/\$/g, '');
   if (!raw) return '0';
@@ -23,13 +26,6 @@ const normalizeMoneyText = (value: string): string => {
       return raw.replace(',', '.');
     }
     return raw.replace(/,/g, '');
-  }
-
-  if (lastDot >= 0) {
-    const decimals = raw.length - lastDot - 1;
-    if (decimals === 3 && /^\d+\.\d{3}$/.test(raw)) {
-      return raw.replace(/\./g, '');
-    }
   }
 
   return raw;
