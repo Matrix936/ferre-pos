@@ -113,6 +113,7 @@ Nota: `npm run qa` se detiene en el primer fallo (check:rust-panics). Los pasos 
 5. Antes de editar, verifica que inventario_sucursal tenga la columna eliminado, porque el plan la usa en el filtro.
 
 ## Plan de la Arquitecta (2026-12-11)
+Tanda QA (0.5.0): ver `docs/qa/TRIAGE-QA-2026-12-12.md` (OT-032 a OT-045, decisión D-8: la caja nunca queda en negativo).
 Implementador desde 2026-12-12: **Claude Code** (lee AGENTS.md; permisos de git en `.claude/settings.json`). Equivalencias: Hydrogen → Sonnet · medium; Neon → Opus · medium/high/xhigh.
 Deuda registrada en revisión de OT-012: `registrar_cambio` escribe con permiso de lectura de sucursal (→ OT-028); copia en línea de `stock_quantity` en `sales.rs:~693` (→ OT-026).
 Fuente: `docs/arquitectura/02-roadmap.md` y `03-plan-de-trabajo.md`; órdenes en `docs/ordenes/`.
@@ -137,3 +138,7 @@ Fuente: `docs/arquitectura/02-roadmap.md` y `03-plan-de-trabajo.md`; órdenes en
 | OT-014 | `sincronizado = 0` + checker | Neon · Medium | Fusionada | fix/OT-014-sincronizado-faltante |
 | OT-015 | Nivel de precio por rol | Neon · High | APROBADO (2026-12-12). Requiere ALTER en Supabase antes de instalar 0.4.0 | feat/OT-015-permiso-nivel-precio |
 | OT-016 | Cuarentena de sync | Neon · High | Fusionada (sale en 0.3.0) | fix/OT-016-sync-cuarentena |
+| OT-032 | Rendimiento POS (medir en release + carrito) | Claude · Opus high | Siguiente (paso 1: diagnóstico) | perf/OT-032-rendimiento-pos |
+| OT-033 | Error intermitente al guardar (IMMEDIATE) | Claude · Opus high | Pendiente | fix/OT-033-escrituras-immediate |
+| OT-034 | Cotización un solo cobro | Claude · Opus high | Pendiente | fix/OT-034-cotizacion-un-solo-cobro |
+| OT-035 | Caja nunca negativa (D-8) | Claude · Opus medium | Pendiente | fix/OT-035-caja-no-negativa |

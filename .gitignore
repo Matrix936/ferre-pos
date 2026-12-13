@@ -48,3 +48,6 @@ src-tauri/respaldos/
 /target/
 
 /target/
+
+# Arnés local de QA UI/UX (Playwright vía CDP); no forma parte del producto
+qa-e2e/
