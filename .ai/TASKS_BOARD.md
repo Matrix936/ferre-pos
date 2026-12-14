@@ -58,6 +58,7 @@ Nota: `npm run qa` se detiene en el primer fallo (check:rust-panics). Los pasos 
 5. Antes de editar, confirma con grep en supabase/schema_ferre_pos_completo.sql el número de CREATE TABLE (45), que el plan usa.
 
 ## Backlog
+- `cancelar_apartado_blocking` verifica la contraseña (bcrypt ~0.7 s) dentro de su transacción IMMEDIATE: mover la verificación antes, como en OT-033 (detectado en OT-033).
 - Permitir que un cajero sin permiso de nivel de precio cobre una cotización vigente hecha a precio de mayoreo/distribuidor (hoy, con el permiso restringido, se rechaza) — detectado en OT-015.
 - Validar precio_minimo_venta en la rama MANUAL (OT-015.md lo mencionaba; no existe hoy).
 - Saldo a favor del cliente (devolución a crédito de una venta pagada) — pedido en OT-010 P-2.
@@ -138,8 +139,8 @@ Fuente: `docs/arquitectura/02-roadmap.md` y `03-plan-de-trabajo.md`; órdenes en
 | OT-014 | `sincronizado = 0` + checker | Neon · Medium | Fusionada | fix/OT-014-sincronizado-faltante |
 | OT-015 | Nivel de precio por rol | Neon · High | APROBADO (2026-12-12). Requiere ALTER en Supabase antes de instalar 0.4.0 | feat/OT-015-permiso-nivel-precio |
 | OT-016 | Cuarentena de sync | Neon · High | Fusionada (sale en 0.3.0) | fix/OT-016-sync-cuarentena |
-| OT-032 | Rendimiento POS (medir en release + carrito) | Claude · Opus high | APROBADO (2026-12-13): tecla 90→3 ms, renglón 50 147→23 ms, 0 escaneos truncados | perf/OT-032-rendimiento-pos |
-| OT-033 | Error intermitente al guardar (IMMEDIATE) | Claude · Opus high | Siguiente (Claude · Opus high) | fix/OT-033-escrituras-immediate |
-| OT-034 | Cotización un solo cobro | Claude · Opus high | Pendiente | fix/OT-034-cotizacion-un-solo-cobro |
+| OT-032 | Rendimiento POS (medir en release + carrito) | Claude · Opus high | Fusionada | perf/OT-032-rendimiento-pos |
+| OT-033 | Error intermitente al guardar (IMMEDIATE) | Claude · Opus high | APROBADO (2026-12-14): causa BUSY_SNAPSHOT por bcrypt dentro de tx DEFERRED + notificaciones que escribían cada 15 s; 55 funciones IMMEDIATE | fix/OT-033-escrituras-immediate |
+| OT-034 | Cotización un solo cobro | Claude · Opus high | Siguiente (Claude · Opus high) | fix/OT-034-cotizacion-un-solo-cobro |
 | OT-035 | Caja nunca negativa (D-8) | Claude · Opus medium | Pendiente | fix/OT-035-caja-no-negativa |
 | OT-046 | Refresco de promociones en F4 en una consulta (D-9) | Claude · Opus high | Pendiente (después de OT-032) | fix/OT-046-f4-precios-vigentes |

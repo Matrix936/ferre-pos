@@ -6,7 +6,7 @@ use crate::validation::{
     normalize_upper_trim,
     validate_codigo_postal_sat, validate_regimen_fiscal_sat, validate_rfc_sat,
 };
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -239,7 +239,7 @@ pub fn build_invoice_payload(
     sale_id: &str,
     branch_scope: Option<&str>,
 ) -> Result<InvoicePayload, AppError> {
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let sale: Option<(String, String, String, Option<String>, String, f64)> = tx
         .query_row(
             "
@@ -480,7 +480,7 @@ pub fn mark_invoice_stamped(
     pdf_path: Option<&str>,
     xml_path: Option<&str>,
 ) -> Result<(), AppError> {
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let invoice: Option<(String, String)> = tx
         .query_row(
             "

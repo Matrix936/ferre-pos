@@ -2,7 +2,7 @@ use crate::errors::{map_write_error, AppError};
 use crate::ids::generate_uuid_like;
 use crate::money::{cents_to_money, money_to_cents, normalize_money};
 use crate::validation::normalize_plain_trim;
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -251,7 +251,7 @@ pub fn open_cash(
     validate_open_cash(&input)?;
     let opening_amount = normalize_money(input.monto_inicial, "El fondo inicial", true)?;
     ensure_actor_matches(actor, &input.usuario_id, &input.sucursal_id)?;
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     ensure_active_user(&tx, &actor.id)?;
 
     let open_count: i64 = tx.query_row(
@@ -324,7 +324,7 @@ pub fn register_cash_movement(
     validate_cash_movement(&input)?;
     let amount = normalize_money(input.monto, "El monto del movimiento", false)?;
     let reason = normalize_plain_trim(&input.motivo);
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     ensure_active_user(&tx, &actor.id)?;
     let session = load_cash_session(&tx, &input.sesion_id)?;
     ensure_open_owned_session(&session, actor)?;
@@ -394,7 +394,7 @@ pub fn close_cash(
 ) -> Result<CashState, AppError> {
     validate_close_cash(&input)?;
     let final_amount = normalize_money(input.monto_final_real, "El monto final real", true)?;
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     ensure_active_user(&tx, &actor.id)?;
     let session = load_cash_session(&tx, &input.sesion_id)?;
     ensure_open_owned_session(&session, actor)?;
