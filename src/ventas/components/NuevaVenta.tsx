@@ -200,11 +200,6 @@ interface CotizacionVentaResult {
   folio?: string;
 }
 
-interface VincularCotizacionResult {
-  vinculada: boolean;
-  mensaje: string;
-}
-
 const COTIZACION_TIPO_PRECIO_OPTIONS: { value: CotizacionTipoPrecio; label: string }[] = [
   { value: 'MOSTRADOR', label: 'Precio público' },
   { value: 'MEDIO_MAYOREO', label: 'Medio mayoreo' },
@@ -1180,6 +1175,9 @@ const [ventaRapidaDescripcion, setVentaRapidaDescripcion] = useState('');
   const confirmarCobroLockRef = useRef(false);
   const shortcutHandlerRef = useRef<(event: KeyboardEvent) => void>(() => {});
   const cotizacionPrecargadaIdRef = useRef<string | null>(null);
+  // OT-034: cotización que este carrito convierte en venta; registrar_venta la valida y la marca
+  // ACEPTADA en la misma transacción. Se limpia con el carrito (F8 o tras cobrar).
+  const cotizacionACobrarIdRef = useRef<string | null>(null);
   const consultaPrecioClearedRef = useRef(false);
 
   const sucursalId = user?.sucursalId ?? '';
@@ -1352,6 +1350,9 @@ const compactFooterActions = useMediaQuery(theme.breakpoints.down('lg'));
         } as any);
       }
       setLoading(false);
+      // OT-034: el cobro viaja con la cotización; si ya no es cobrable (ventana vieja), registrar_venta
+      // la rechaza y el cajero ve ese error.
+      cotizacionACobrarIdRef.current = cotData.id;
       showToast('Cotización precargada. Confirma método de pago y cobra.', 'info');
     };
 void cargar();
@@ -2283,6 +2284,7 @@ void cargar();
   };
 
   const clearVenta = () => {
+    cotizacionACobrarIdRef.current = null;
     setCarrito([]);
     buscadorRef.current?.limpiarTexto();
     setMetodoPago('EFECTIVO');
@@ -2909,20 +2911,11 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
         })),
       };
 
-      await invoke('registrar_venta', { venta: payload });
-      if (cotizacionPrecargadaIdRef.current) {
-        const cotizacionId = cotizacionPrecargadaIdRef.current;
-        cotizacionPrecargadaIdRef.current = null;
-        try {
-          const vinculo = await invoke<VincularCotizacionResult>('vincular_cotizacion_con_venta', {
-            cotizacionId,
-            ventaId: payload.id,
-          });
-          if (!vinculo.vinculada) showToast(vinculo.mensaje, 'warning');
-        } catch (error) {
-          console.error('Error vinculando cotización:', error);
-        }
-      }
+      // OT-034: el vínculo con la cotización viaja en el mismo cobro (una sola transacción);
+      // ya no se llama a vincular_cotizacion_con_venta después.
+      await invoke('registrar_venta', {
+        venta: { ...payload, cotizacionId: cotizacionACobrarIdRef.current ?? undefined },
+      });
       try {
         const printerName = await imprimirTicketVenta(payload);
         showToast(`Venta registrada. Ticket enviado a ${printerName}.`, 'success');
