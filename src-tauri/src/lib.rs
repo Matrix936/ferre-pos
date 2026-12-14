@@ -4470,7 +4470,7 @@ mod tests {
     }
 
     #[test]
-    fn vincular_segunda_vez_no_sobrescribe_y_avisa() -> Result<(), String> {
+    fn vincular_segunda_vez_no_sobrescribe_y_falla() -> Result<(), String> {
         let conn = vincular_test_conn()?;
         conn.execute_batch(
             "INSERT INTO cotizaciones (id, sucursal_id, estado, venta_id)
@@ -4480,13 +4480,14 @@ mod tests {
         )
         .map_err(|e| e.to_string())?;
 
-        let res = vincular_cotizacion_conn(&conn, "c1", "v2", "s1", false)?;
-        if res.vinculada {
-            return Err("una cotización ya vendida no debería re-vincularse".to_string());
+        // OT-034: con otra venta ya no es éxito silencioso, es error con el folio.
+        match vincular_cotizacion_conn(&conn, "c1", "v2", "s1", false) {
+            Ok(_) => return Err("una cotización ya vendida no debería re-vincularse".to_string()),
+            Err(error) => assert_eq!(error, "Esta cotización ya se convirtió en la venta V1."),
         }
-        if res.mensaje.is_empty() {
-            return Err("el caso de cotización ya vendida debería traer mensaje de aviso".to_string());
-        }
+        // Repetir el vínculo con la misma venta sigue siendo válido (idempotente).
+        let res = vincular_cotizacion_conn(&conn, "c1", "v1", "s1", false)?;
+        assert!(res.vinculada);
 
         let (estado, venta_id): (String, Option<String>) = conn
             .query_row(
@@ -26424,7 +26425,8 @@ fn generate_cotizacion_folio(tx: &Transaction<'_>, sucursal_id: &str) -> AppResu
 }
 
 /// OT-015: una línea PRECARGADO solo es válida si existe una cotización vigente (no vencida,
-/// no cancelada) de la misma sucursal con ese producto al mismo precio, comparado en centavos.
+/// no cancelada y, desde OT-034, no ACEPTADA: ya se convirtió en venta) de la misma sucursal
+/// con ese producto al mismo precio, comparado en centavos.
 /// `excluir_cotizacion_id` evita que una cotización en captura se valide contra sí misma.
 fn precargado_tiene_cotizacion_vigente(
     conn: &Connection,
@@ -26445,7 +26447,7 @@ fn precargado_tiene_cotizacion_vigente(
             WHERE c.sucursal_id = ?1
               AND d.producto_id = ?2
               AND c.id <> ?3
-              AND c.estado IN ('BORRADOR', 'ENVIADA', 'ACEPTADA')
+              AND c.estado IN ('BORRADOR', 'ENVIADA')
               AND datetime(c.fecha_vencimiento) >= datetime('now')
               AND CAST(ROUND(d.precio_unitario * 100) AS INTEGER) = ?4
         )
@@ -27141,10 +27143,26 @@ fn vincular_cotizacion_conn(
      .map_err(to_command_error)?;
 
     if rows == 0 {
-        Ok(VincularCotizacionResult {
-            vinculada: false,
-            mensaje: "Esta cotización ya fue vendida anteriormente. Esta venta se registró correctamente, pero verifica que no sea un error duplicado, ya que el inventario se descuenta en cada venta por separado.".to_string(),
-        })
+        // OT-034: ya no es un éxito silencioso. Solo se acepta repetir el vínculo con la misma
+        // venta (idempotente, p. ej. un cliente anterior que llama después de registrar_venta).
+        let venta_actual: String = conn
+            .query_row(
+                "SELECT COALESCE(venta_id, '') FROM cotizaciones WHERE id = ?1",
+                [cot_id],
+                |row| row.get(0),
+            )
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        if venta_actual.trim() == ven_id {
+            return Ok(VincularCotizacionResult {
+                vinculada: true,
+                mensaje: String::new(),
+            });
+        }
+        Err(to_command_error(AppError::Conflict(format!(
+            "Esta cotización ya se convirtió en la venta {}.",
+            venta_actual.trim().chars().take(8).collect::<String>().to_uppercase()
+        ))))
     } else {
         Ok(VincularCotizacionResult {
             vinculada: true,
@@ -35609,6 +35627,8 @@ mod ot015_precio_nivel_tests {
         for (sucursal, estado, vence, precio) in [
             ("SUC-1", "ENVIADA", "2000-01-01 00:00:00", 20.0),
             ("SUC-1", "CANCELADA", "2999-01-01 00:00:00", 20.0),
+            // OT-034: una cotización ACEPTADA ya se convirtió en venta; no ampara nuevos documentos.
+            ("SUC-1", "ACEPTADA", "2999-01-01 00:00:00", 20.0),
             ("SUC-2", "ENVIADA", "2999-01-01 00:00:00", 20.0),
             ("SUC-1", "ENVIADA", "2999-01-01 00:00:00", 20.01),
         ] {

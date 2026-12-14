@@ -140,7 +140,7 @@ Fuente: `docs/arquitectura/02-roadmap.md` y `03-plan-de-trabajo.md`; órdenes en
 | OT-015 | Nivel de precio por rol | Neon · High | APROBADO (2026-12-12). Requiere ALTER en Supabase antes de instalar 0.4.0 | feat/OT-015-permiso-nivel-precio |
 | OT-016 | Cuarentena de sync | Neon · High | Fusionada (sale en 0.3.0) | fix/OT-016-sync-cuarentena |
 | OT-032 | Rendimiento POS (medir en release + carrito) | Claude · Opus high | Fusionada | perf/OT-032-rendimiento-pos |
-| OT-033 | Error intermitente al guardar (IMMEDIATE) | Claude · Opus high | APROBADO (2026-12-14): causa BUSY_SNAPSHOT por bcrypt dentro de tx DEFERRED + notificaciones que escribían cada 15 s; 55 funciones IMMEDIATE | fix/OT-033-escrituras-immediate |
-| OT-034 | Cotización un solo cobro | Claude · Opus high | Siguiente (Claude · Opus high) | fix/OT-034-cotizacion-un-solo-cobro |
-| OT-035 | Caja nunca negativa (D-8) | Claude · Opus medium | Pendiente | fix/OT-035-caja-no-negativa |
+| OT-033 | Error intermitente al guardar (IMMEDIATE) | Claude · Opus high | Fusionada | fix/OT-033-escrituras-immediate |
+| OT-034 | Cotización un solo cobro | Claude · Opus high | APROBADO (2026-12-14): cobro y vínculo atómicos; ACEPTADA/VENCIDA/CANCELADA no se precargan | fix/OT-034-cotizacion-un-solo-cobro |
+| OT-035 | Caja nunca negativa (D-8) | Claude · Opus medium | Siguiente (Claude · Opus medium) | fix/OT-035-caja-no-negativa |
 | OT-046 | Refresco de promociones en F4 en una consulta (D-9) | Claude · Opus high | Pendiente (después de OT-032) | fix/OT-046-f4-precios-vigentes |

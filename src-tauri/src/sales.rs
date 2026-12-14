@@ -71,6 +71,9 @@ pub struct RegisterSaleInput {
     pub detalles: Vec<SaleLineInput>,
     #[serde(default)]
     pub proyecto_id: Option<String>,
+    /// OT-034: cotización de origen. Se valida y se marca ACEPTADA en la misma transacción.
+    #[serde(default)]
+    pub cotizacion_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -292,6 +295,16 @@ pub fn register_sale(
                 "No puedes vender sin una caja ABIERTA. Abre caja para continuar.".to_string(),
             )
         })?;
+    // OT-034: antes de cualquier escritura; si no procede, no se crea venta ni se mueve stock o caja.
+    let quote_id = sale
+        .cotizacion_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if let Some(ref quote_id) = quote_id {
+        ensure_quote_can_be_charged(&tx, quote_id, &sale.sucursal_id)?;
+    }
 
     let mut calculated_lines: Vec<CalculatedSaleLine> = Vec::new();
     let mut total_cents = 0_i64;
@@ -524,7 +537,97 @@ pub fn register_sale(
         }
     }
 
+    if let Some(ref quote_id) = quote_id {
+        link_quote_to_sale(&tx, quote_id, &sale.id)?;
+    }
+
     tx.commit()?;
+    Ok(())
+}
+
+/// Folio visible de una venta (primeros 8 caracteres del id en mayúsculas, como en el ticket).
+fn sale_folio(sale_id: &str) -> String {
+    sale_id.chars().take(8).collect::<String>().to_uppercase()
+}
+
+/// OT-034: una cotización solo se cobra una vez, en su sucursal, y si sigue vigente.
+fn ensure_quote_can_be_charged(
+    conn: &Connection,
+    quote_id: &str,
+    branch_id: &str,
+) -> Result<(), AppError> {
+    let quote: Option<(String, String, Option<String>, bool)> = conn
+        .query_row(
+            "
+            SELECT sucursal_id, estado, NULLIF(TRIM(COALESCE(venta_id, '')), ''),
+                   COALESCE(datetime(fecha_vencimiento) < datetime('now'), 0)
+            FROM cotizaciones
+            WHERE id = ?1
+            ",
+            [quote_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get::<_, i64>(3)? == 1)),
+        )
+        .optional()?;
+    let Some((quote_branch, status, linked_sale, expired_by_date)) = quote else {
+        return Err(AppError::Validation(
+            "La cotización indicada no existe.".to_string(),
+        ));
+    };
+    if let Some(linked_sale) = linked_sale {
+        return Err(AppError::Conflict(format!(
+            "Esta cotización ya se convirtió en la venta {}.",
+            sale_folio(&linked_sale)
+        )));
+    }
+    if quote_branch != branch_id {
+        return Err(AppError::Conflict(
+            "La cotización pertenece a otra sucursal; no se puede cobrar aquí.".to_string(),
+        ));
+    }
+    match status.as_str() {
+        "ACEPTADA" => Err(AppError::Conflict(
+            "Esta cotización ya fue aceptada; no se puede cobrar de nuevo.".to_string(),
+        )),
+        "CANCELADA" => Err(AppError::Conflict(
+            "Esta cotización está cancelada; no se puede cobrar.".to_string(),
+        )),
+        "VENCIDA" => Err(AppError::Conflict(
+            "Esta cotización está vencida; no se puede cobrar.".to_string(),
+        )),
+        _ if expired_by_date => Err(AppError::Conflict(
+            "Esta cotización está vencida; no se puede cobrar.".to_string(),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// OT-034: marca la cotización ACEPTADA con su venta y guarda el origen en la venta.
+fn link_quote_to_sale(conn: &Connection, quote_id: &str, sale_id: &str) -> Result<(), AppError> {
+    let updated = conn
+        .execute(
+            "
+            UPDATE cotizaciones
+            SET estado = 'ACEPTADA',
+                venta_id = ?1,
+                updated_at = datetime('now')
+            WHERE id = ?2
+              AND estado IN ('BORRADOR', 'ENVIADA')
+              AND (venta_id IS NULL OR TRIM(venta_id) = '')
+            ",
+            params![sale_id, quote_id],
+        )
+        .map_err(|error| map_write_error(error, "cotización"))?;
+    if updated != 1 {
+        return Err(AppError::Conflict(
+            "La cotización cambió de estado durante el cobro. Actualiza e intenta de nuevo."
+                .to_string(),
+        ));
+    }
+    conn.execute(
+        "UPDATE ventas SET cotizacion_id = ?1 WHERE id = ?2",
+        params![quote_id, sale_id],
+    )
+    .map_err(|error| map_write_error(error, "venta"))?;
     Ok(())
 }
 
@@ -1836,6 +1939,7 @@ mod tests {
             diverse_authorization_secret: None,
             diverse_authorization_reason: None,
             proyecto_id: None,
+            cotizacion_id: None,
             detalles: vec![SaleLineInput {
                 id: "DET-1".to_string(),
                 producto_id: "PROD-1".to_string(),
@@ -3724,6 +3828,161 @@ mod tests {
         assert_eq!(estado, "CANCELADA");
         assert_eq!(stock, 5.0);
         assert_eq!(cash_movements, 1);
+        Ok(())
+    }
+
+    // ---- OT-034: una cotización se cobra una sola vez, en la transacción de la venta ----
+
+    fn ot034_db() -> Result<Connection, String> {
+        let conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        create_characterization_db_real(&conn)?;
+        conn.execute_batch(
+            "
+            INSERT INTO sucursales (id, nombre, direccion, sincronizado)
+            VALUES ('SUC-2', 'Sucursal Dos', 'Calle Prueba 2', 1);
+            INSERT INTO clientes (
+                id, nombre, nombres, apellido_paterno, apellido_materno, telefono, direccion,
+                limite_credito, saldo_deudor, tipo_cliente, dias_credito, sincronizado
+            ) VALUES ('CLI-1', 'PUBLICO GENERAL', 'PUBLICO', 'GENERAL', '', '', '', 0, 0, 'CONSUMIDOR', 0, 1);
+            ",
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(conn)
+    }
+
+    fn ot034_seed_quote(
+        conn: &Connection,
+        quote_id: &str,
+        branch_id: &str,
+        status: &str,
+        expires_at: &str,
+    ) -> Result<(), String> {
+        conn.execute(
+            "
+            INSERT INTO cotizaciones (
+                id, cliente_id, sucursal_id, usuario_id, fecha, fecha_vencimiento, estado
+            ) VALUES (?1, 'CLI-1', ?2, 'USR-1', '2026-06-14T09:00:00', ?3, ?4)
+            ",
+            params![quote_id, branch_id, expires_at, status],
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    fn ot034_sale(sale_id: &str, quote_id: &str) -> RegisterSaleInput {
+        let mut sale = valid_sale();
+        sale.id = sale_id.to_string();
+        sale.detalles[0].id = format!("DET-{sale_id}");
+        sale.detalles[0].precio_venta_pactado = 50.0;
+        sale.efectivo_recibido = Some(50.0);
+        sale.cambio_entregado = Some(0.0);
+        sale.cotizacion_id = Some(quote_id.to_string());
+        sale
+    }
+
+    /// (ventas, stock PROD-1, kárdex, movimientos de caja, esperado de la caja)
+    fn ot034_snapshot(conn: &Connection) -> Result<(i64, f64, i64, i64, f64), String> {
+        conn.query_row(
+            "
+            SELECT (SELECT COUNT(*) FROM ventas),
+                   (SELECT stock FROM inventario_sucursal WHERE producto_id = 'PROD-1' AND sucursal_id = 'SUC-1'),
+                   (SELECT COUNT(*) FROM movimientos_inventario),
+                   (SELECT COUNT(*) FROM caja_movimientos),
+                   (SELECT monto_esperado FROM cajas_sesiones WHERE id = 'CAJA-1')
+            ",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    fn ot034_quote_state(conn: &Connection, quote_id: &str) -> Result<(String, Option<String>), String> {
+        conn.query_row(
+            "SELECT estado, venta_id FROM cotizaciones WHERE id = ?1",
+            [quote_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn ot034_cobrar_cotizacion_la_deja_aceptada_con_venta_en_la_misma_transaccion() -> Result<(), String> {
+        let mut conn = ot034_db()?;
+        ot034_seed_quote(&conn, "COT-1", "SUC-1", "ENVIADA", "2999-01-01 00:00:00")?;
+
+        register_sale(&mut conn, &test_actor(), ot034_sale("VENTA-COT-1", "COT-1"))
+            .map_err(|error| error.to_string())?;
+
+        assert_eq!(
+            ot034_quote_state(&conn, "COT-1")?,
+            ("ACEPTADA".to_string(), Some("VENTA-COT-1".to_string()))
+        );
+        let origen: Option<String> = conn
+            .query_row("SELECT cotizacion_id FROM ventas WHERE id = 'VENTA-COT-1'", [], |row| row.get(0))
+            .map_err(|error| error.to_string())?;
+        assert_eq!(origen.as_deref(), Some("COT-1"));
+
+        // Misma transacción: si la venta falla después de validar la cotización (stock
+        // insuficiente), la cotización no queda tocada.
+        ot034_seed_quote(&conn, "COT-2", "SUC-1", "ENVIADA", "2999-01-01 00:00:00")?;
+        let mut sin_stock = ot034_sale("VENTA-COT-2", "COT-2");
+        sin_stock.detalles[0].cantidad = 99.0;
+        sin_stock.efectivo_recibido = Some(4950.0);
+        assert!(register_sale(&mut conn, &test_actor(), sin_stock).is_err());
+        assert_eq!(ot034_quote_state(&conn, "COT-2")?, ("ENVIADA".to_string(), None));
+        Ok(())
+    }
+
+    #[test]
+    fn ot034_segundo_cobro_de_la_misma_cotizacion_se_rechaza_sin_mover_nada() -> Result<(), String> {
+        let mut conn = ot034_db()?;
+        ot034_seed_quote(&conn, "COT-1", "SUC-1", "ENVIADA", "2999-01-01 00:00:00")?;
+        register_sale(&mut conn, &test_actor(), ot034_sale("abcdef12-primera", "COT-1"))
+            .map_err(|error| error.to_string())?;
+        let antes = ot034_snapshot(&conn)?;
+
+        let error = register_sale(&mut conn, &test_actor(), ot034_sale("VENTA-COT-2", "COT-1"))
+            .err()
+            .ok_or_else(|| "el segundo cobro debió rechazarse".to_string())?;
+        assert_eq!(error.to_string(), "Esta cotización ya se convirtió en la venta ABCDEF12.");
+
+        assert_eq!(ot034_snapshot(&conn)?, antes);
+        let segunda: i64 = conn
+            .query_row("SELECT COUNT(*) FROM ventas WHERE id = 'VENTA-COT-2'", [], |row| row.get(0))
+            .map_err(|error| error.to_string())?;
+        assert_eq!(segunda, 0);
+        assert_eq!(
+            ot034_quote_state(&conn, "COT-1")?,
+            ("ACEPTADA".to_string(), Some("abcdef12-primera".to_string()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ot034_cotizacion_de_otra_sucursal_cancelada_o_vencida_se_rechaza() -> Result<(), String> {
+        for (branch, status, expires, expected) in [
+            ("SUC-2", "ENVIADA", "2999-01-01 00:00:00", "La cotización pertenece a otra sucursal; no se puede cobrar aquí."),
+            ("SUC-1", "CANCELADA", "2999-01-01 00:00:00", "Esta cotización está cancelada; no se puede cobrar."),
+            ("SUC-1", "VENCIDA", "2999-01-01 00:00:00", "Esta cotización está vencida; no se puede cobrar."),
+            ("SUC-1", "ENVIADA", "2000-01-01 00:00:00", "Esta cotización está vencida; no se puede cobrar."),
+            ("SUC-1", "ACEPTADA", "2999-01-01 00:00:00", "Esta cotización ya fue aceptada; no se puede cobrar de nuevo."),
+        ] {
+            let mut conn = ot034_db()?;
+            ot034_seed_quote(&conn, "COT-X", branch, status, expires)?;
+            let antes = ot034_snapshot(&conn)?;
+            let error = register_sale(&mut conn, &test_actor(), ot034_sale("VENTA-X", "COT-X"))
+                .err()
+                .ok_or_else(|| format!("se esperaba rechazo con {branch}/{status}/{expires}"))?;
+            assert_eq!(error.to_string(), expected, "{branch}/{status}/{expires}");
+            assert_eq!(ot034_snapshot(&conn)?, antes, "{branch}/{status}/{expires}");
+            assert_eq!(ot034_quote_state(&conn, "COT-X")?, (status.to_string(), None));
+        }
+
+        let mut conn = ot034_db()?;
+        let error = register_sale(&mut conn, &test_actor(), ot034_sale("VENTA-X", "NO-EXISTE"))
+            .err()
+            .ok_or_else(|| "una cotización inexistente debió rechazarse".to_string())?;
+        assert_eq!(error.to_string(), "La cotización indicada no existe.");
         Ok(())
     }
 }

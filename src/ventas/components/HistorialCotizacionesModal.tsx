@@ -128,6 +128,27 @@ const estadosValidos = [
   { value: 'CANCELADA', label: 'Cancelada', color: 'error' },
 ] as const;
 
+// OT-034: folio visible de la venta (primeros 8 caracteres del id, como en el ticket).
+const textoYaConvertida = (ventaId?: string | null) =>
+  ventaId ? `Ya convertida en la venta ${ventaId.slice(0, 8).toUpperCase()}` : 'Ya convertida en venta';
+
+// OT-034: vencida por fecha con la misma regla del backend (datetime(fecha_vencimiento) < now, en UTC).
+const venceAntesDeAhora = (fechaVencimiento?: string | null) => {
+  const valor = (fechaVencimiento ?? '').trim();
+  if (!valor || /^\d+$/.test(valor)) return false;
+  const iso = /[zZ]$|[+-]\d\d:?\d\d$/.test(valor) ? valor : `${valor.replace(' ', 'T')}Z`;
+  const fecha = new Date(iso);
+  return Number.isFinite(fecha.getTime()) && fecha.getTime() < Date.now();
+};
+
+// OT-034: motivo por el que una cotización no se puede precargar en el POS, o null si se puede.
+const motivoNoPrecargable = (cot: Pick<CotizacionRow, 'estado' | 'ventaId' | 'fechaVencimiento'>) => {
+  if (cot.estado === 'ACEPTADA' || cot.ventaId) return textoYaConvertida(cot.ventaId);
+  if (cot.estado === 'CANCELADA') return 'Cotización cancelada';
+  if (cot.estado === 'VENCIDA' || venceAntesDeAhora(cot.fechaVencimiento)) return 'Cotización vencida: genera una nueva';
+  return null;
+};
+
 const isBusinessDate = (value?: string | null) => {
   if (!value || /^\d+$/.test(value.trim())) return false;
   const date = new Date(value);
@@ -251,14 +272,16 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
   const precargarEnPos = async (id: string) => {
     try {
       const cotData = await invoke<CotizacionFull>('precargar_cotizacion_en_pos', { id });
-      const esVencidaOCancelada = cotData.estado === 'VENCIDA' || cotData.estado === 'CANCELADA';
+      // OT-034: una cotización ACEPTADA, CANCELADA o VENCIDA no se vuelve a precargar.
+      const motivo = motivoNoPrecargable(cotData);
+      if (motivo) {
+        showFeedback(motivo, 'warning');
+        return;
+      }
       const confirmed = await confirmAction({
         title: 'Precargar cotización en POS',
-        message: esVencidaOCancelada
-          ? 'Esta cotización está vencida/cancelada. ¿Deseas precargarla de todos modos? El cajero deberá confirmar cliente, método de pago y cobro.'
-          : 'La cotización se cargará en el punto de venta. El cajero deberá confirmar cliente, método de pago y cobro.',
+        message: 'La cotización se cargará en el punto de venta. El cajero deberá confirmar cliente, método de pago y cobro.',
         confirmText: 'Precargar',
-        confirmColor: esVencidaOCancelada ? 'warning' : undefined,
       });
       if (!confirmed) return;
       setOpenDetail(false);
@@ -778,6 +801,10 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
                   if (accion === 'PDF') return <Button key={accion} size="small" variant="outlined" color="primary" startIcon={<DownloadIcon />} onClick={() => descargarPDF()}>Descargar PDF</Button>;
                   if (accion === 'CANCELADA') return <Button key={accion} size="small" variant="outlined" color="error" startIcon={<CancelarIcon />} onClick={() => cambiarEstado(detailCot.id, accion)}>Cancelar</Button>;
                   if (accion === 'VENCIDA') return <Button key={accion} size="small" variant="outlined" color="error" startIcon={<VencerIcon />} onClick={() => cambiarEstado(detailCot.id, accion)}>Vencida</Button>;
+                  const motivoBloqueo = accion === 'CONVERTIR' ? motivoNoPrecargable(detailCot) : null;
+                  if (motivoBloqueo) {
+                    return <Button key={accion} size="small" variant="contained" color="primary" startIcon={<ConvertirIcon />} disabled>{motivoBloqueo}</Button>;
+                  }
                   if (accion === 'CONVERTIR') return <Button key={accion} size="small" variant="contained" color="primary" startIcon={<ConvertirIcon />} onClick={() => precargarEnPos(detailCot.id)}>Precargar en POS</Button>;
                   return null;
                 })}
