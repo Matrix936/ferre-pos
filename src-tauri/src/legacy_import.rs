@@ -4,7 +4,7 @@ use crate::validation::{
     normalize_email_trim, normalize_plain_trim, normalize_title_trim, normalize_upper_trim,
 };
 use csv::StringRecord;
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
@@ -162,7 +162,7 @@ pub fn import_universal(
     }
 
     let total_rows = input.rows.len();
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut upserted = 0usize;
     let mut skipped = 0usize;
 
@@ -566,7 +566,7 @@ pub fn import_legacy_articles(
         input.proveedor_default_id.trim().to_string()
     };
     let total_rows = input.rows.len();
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let branch_exists: i64 = tx.query_row(
         "SELECT COUNT(*) FROM sucursales WHERE id = ?1 AND eliminado = 0",
         [&branch_id],

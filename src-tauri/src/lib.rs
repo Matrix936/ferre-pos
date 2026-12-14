@@ -1,7 +1,7 @@
 use bcrypt::{hash, verify, DEFAULT_COST};
 use rand::Rng;
 use rusqlite::types::Value;
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::collections::{HashMap, HashSet};
@@ -65,7 +65,7 @@ use cash::{
     CloseCashInput as CerrarCajaInput, OpenCashInput as AbrirCajaInput,
 };
 use db::{create_sqlite_pool, ferrepos_db_path, get_conn, DbPool, DbState};
-use errors::{map_write_error, to_command_error, AppError, AppResult};
+use errors::{map_write_error, to_command_error, AppError, AppResult, MENSAJE_BASE_OCUPADA};
 use ids::{current_timestamp_string, generate_uuid_like, unix_millis, unix_seconds};
 use inventory::insertar_movimiento_inventario;
 use legacy_import::{
@@ -3207,7 +3207,7 @@ fn ensure_admin_or_superadmin(user: &Usuario) -> AppResult<()> {
     }
 }
 
-fn ensure_active_user_tx(tx: &Transaction<'_>, user_id: &str) -> AppResult<()> {
+fn ensure_active_user_tx(tx: &Connection, user_id: &str) -> AppResult<()> {
     authorization::require_active_user(tx, user_id)
         .map(|_| ())
         .map_err(to_command_error)
@@ -9435,7 +9435,7 @@ fn migrate_ot010_regla_caja_d1(conn: &Connection) -> Result<(), AppError> {
         return Ok(());
     }
 
-    let tx = conn.unchecked_transaction()?;
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     tx.execute_batch(
         "
         CREATE TABLE IF NOT EXISTS caja_movimientos_backup_ot010 (
@@ -11699,7 +11699,7 @@ fn crear_configuracion_inicial_blocking(
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
 
@@ -11828,7 +11828,7 @@ async fn otorgar_acceso_sucursal(
             .map_err(AppError::from)
             .map_err(to_command_error)?;
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(AppError::from)
             .map_err(to_command_error)?;
         let usuario_id = usuario_id.trim().to_string();
@@ -11913,7 +11913,7 @@ async fn revocar_acceso_sucursal(
             .map_err(AppError::from)
             .map_err(to_command_error)?;
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(AppError::from)
             .map_err(to_command_error)?;
         let usuario_id = usuario_id.trim().to_string();
@@ -14283,7 +14283,7 @@ fn asegurar_producto_venta_diversa_blocking(
     }
 
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     tx.execute(
@@ -14593,7 +14593,7 @@ fn crear_producto_rapido_pos_blocking(
     };
 
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
 
@@ -15477,7 +15477,7 @@ fn guardar_promocion_blocking(
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     ensure_sucursales_exist(&tx, &sucursal_ids)?;
@@ -15624,7 +15624,7 @@ fn eliminar_promocion_blocking(pool: DbPool, actor: Usuario, id: String) -> AppR
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     if !is_superadmin(&actor) {
@@ -15743,7 +15743,7 @@ fn importar_catalogo_truper_blocking(
         }
     }
 
-    let tx = conn.transaction()
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
 
@@ -17527,7 +17527,7 @@ fn aplicar_actualizar_catalogo_truper_blocking(
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     ensure_active_user_tx(&tx, &actor.id)?;
@@ -17790,7 +17790,7 @@ fn alinear_costos_truper_inventario_blocking(
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     ensure_active_user_tx(&tx, &actor.id)?;
@@ -18549,7 +18549,7 @@ fn importar_articulos_legacy_visual_blocking(
     }
 
     let mut conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
-    let tx = conn.transaction().map_err(AppError::from).map_err(to_command_error)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(AppError::from).map_err(to_command_error)?;
 
     let sucursal_exists: i64 = tx
         .query_row(
@@ -19267,7 +19267,7 @@ fn create_producto_catalogo_blocking(pool: DbPool, producto: Producto) -> AppRes
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let proveedor_id = resolve_valid_producto_proveedor_id(&tx, &producto.proveedor_id)
@@ -19392,7 +19392,7 @@ fn update_producto_catalogo_blocking(
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let proveedor_id = resolve_valid_producto_proveedor_id(&tx, &producto.proveedor_id)
@@ -19544,7 +19544,7 @@ fn guardar_inventario_sucursal_blocking(
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     ensure_can_read_sucursal(&tx, &actor, &inventario.sucursal_id)?;
@@ -19681,7 +19681,7 @@ fn eliminar_inventario_sucursal_blocking(
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     ensure_can_read_sucursal(&tx, &actor, &sucursal_id)?;
@@ -19769,7 +19769,7 @@ fn create_producto_blocking(
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     ensure_can_read_sucursal(&tx, &actor, &inventario.sucursal_id)?;
@@ -19946,7 +19946,7 @@ fn update_producto_blocking(
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     ensure_can_read_sucursal(&tx, &actor, &inventario.sucursal_id)?;
@@ -20134,7 +20134,7 @@ fn delete_producto_blocking(pool: DbPool, id: String) -> AppResult<()> {
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let total_stock_activo: f64 = tx
@@ -20219,7 +20219,7 @@ fn registrar_compra_blocking(
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     ensure_can_read_sucursal(&tx, &actor, &compra.sucursal_id)?;
@@ -20312,7 +20312,7 @@ fn registrar_cotizacion_compra_blocking(
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     ensure_can_read_sucursal(&tx, &actor, &compra.sucursal_id)?;
@@ -20614,7 +20614,7 @@ async fn registrar_pago_compra(
 fn registrar_pago_compra_blocking(pool: DbPool, input: PagoCompraInput, actor: &Usuario) -> AppResult<()> {
     let mut conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let fecha = current_sqlite_timestamp(&tx).map_err(to_command_error)?;
@@ -22786,7 +22786,7 @@ fn crear_orden_compra_sugerida_blocking(
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     ensure_active_user_tx(&tx, &actor.id)?;
@@ -23013,7 +23013,7 @@ fn actualizar_estado_orden_compra_blocking(
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     ensure_active_user_tx(&tx, &actor.id)?;
@@ -23649,7 +23649,7 @@ fn registrar_producto_trazabilidad_blocking(
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     ensure_can_read_sucursal(&tx, &actor, &sucursal_id)?;
@@ -23801,7 +23801,7 @@ fn actualizar_estado_trazabilidad_blocking(
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     ensure_can_read_sucursal(&tx, &actor, &sucursal_id)?;
@@ -25307,7 +25307,7 @@ async fn delete_proyecto(
 
 fn delete_proyecto_blocking(pool: DbPool, id: String) -> AppResult<()> {
     let mut conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
-    let tx = conn.transaction().map_err(AppError::from).map_err(to_command_error)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(AppError::from).map_err(to_command_error)?;
     tx.execute(
         "UPDATE presupuestos_obra SET eliminado = 1, sincronizado = 0, updated_at = datetime('now') WHERE proyecto_id = ?1 AND eliminado = 0",
         [id.trim()],
@@ -26069,7 +26069,7 @@ async fn despachar_requisicion(
 
 fn despachar_requisicion_blocking(pool: DbPool, req_id: String, usuario_id: String, usuario_sucursal: String, is_super: bool) -> AppResult<()> {
     let mut conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
-    let tx = conn.transaction().map_err(AppError::from).map_err(to_command_error)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(AppError::from).map_err(to_command_error)?;
 
     let (orig_id, dest_id): (String, String) = tx.query_row(
         "SELECT sucursal_bodega_id, sucursal_id FROM requisiciones WHERE id = ?1 AND estado = 'APROBADA'",
@@ -26686,7 +26686,7 @@ fn insert_cotizacion_with_details(
 
 fn create_cotizacion_blocking(pool: DbPool, input: CotizacionInput, user: Usuario) -> AppResult<Cotizacion> {
     let mut conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
-    let tx = conn.transaction().map_err(AppError::from).map_err(to_command_error)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(AppError::from).map_err(to_command_error)?;
     let cot_id = input.id.unwrap_or_else(|| generate_uuid_like()).trim().to_string();
     let vigencia = if input.vigencia_dias > 0 { input.vigencia_dias } else { 15 };
     let sucursal_id = user.sucursal_id.trim().to_string();
@@ -26731,7 +26731,7 @@ async fn registrar_cotizacion_venta(
 
 fn registrar_cotizacion_venta_blocking(pool: DbPool, user: Usuario, input: PosCotizacionInput) -> AppResult<Cotizacion> {
     let mut conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
-    let tx = conn.transaction().map_err(AppError::from).map_err(to_command_error)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(AppError::from).map_err(to_command_error)?;
     ensure_can_read_sucursal(&tx, &user, input.sucursal_id.trim())?;
 
     let cot_id = input.id.unwrap_or_else(|| generate_uuid_like()).trim().to_string();
@@ -28531,7 +28531,7 @@ fn mark_table_ids_synced(
         return Ok(());
     }
 
-    let tx = conn.unchecked_transaction()?;
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
 
     if table == "inventario_sucursal" {
         for (id, expected_updated_at) in entries {
@@ -29424,7 +29424,7 @@ fn apply_remote_delta_rows(
 
     let local_columns = table_columns(conn, table)?;
     let conflict_columns = pull_conflict_columns(table);
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut applied = 0;
 
     for row in rows {
@@ -29850,6 +29850,8 @@ fn is_sqlite_busy_message(message: &str) -> bool {
         || normalized.contains("database schema is locked")
         || normalized.contains("sqlstate[5]")
         || normalized.contains("busy")
+        // OT-033: mensaje de map_write_error para SQLITE_BUSY/LOCKED.
+        || message.contains(MENSAJE_BASE_OCUPADA)
 }
 
 fn with_sqlite_busy_retry<T, F>(context: &str, mut operation: F) -> AppResult<T>
@@ -33629,36 +33631,46 @@ async fn registrar_devolucion(
     .await
 }
 
-fn registrar_devolucion_blocking(
-    pool: DbPool,
-    actor: Usuario,
-    devolucion: RegistrarDevolucionInput,
-) -> AppResult<()> {
-    let mut conn = pool
-        .get()
-        .map_err(AppError::from)
-        .map_err(to_command_error)?;
-    let tx = conn
-        .transaction()
-        .map_err(AppError::from)
-        .map_err(to_command_error)?;
-    ensure_active_user_tx(&tx, &actor.id)?;
+/// Renglón de devolución ya validado: (id, detalle_venta_id, venta_id, producto_id, cantidad,
+/// precio, costo, reintegrar_stock, motivo).
+type DetalleDevolucionCalculado = (String, String, String, String, f64, f64, f64, bool, String);
+
+/// OT-033: lecturas y validaciones de la devolución. Se ejecuta antes de abrir la transacción de
+/// escritura con `verificar_clave = true` (bcrypt fuera del lock) y dentro de la transacción
+/// IMMEDIATE con `verificar_clave = false` para revalidar el estado sin bcrypt.
+struct DevolucionValidada {
+    sucursal_id: String,
+    metodo_pago: String,
+    cliente_id: Option<String>,
+    caja_abierta_actor: Option<String>,
+    caja_id: Option<String>,
+    total_devuelto: f64,
+    detalles_calculados: Vec<DetalleDevolucionCalculado>,
+}
+
+fn validar_devolucion(
+    conn: &Connection,
+    actor: &Usuario,
+    devolucion: &RegistrarDevolucionInput,
+    verificar_clave: bool,
+) -> AppResult<DevolucionValidada> {
+    ensure_active_user_tx(conn, &actor.id)?;
 
     let (sucursal_id, metodo_pago, estado, cliente_id): (String, String, String, Option<String>) =
-        tx.query_row(
+        conn.query_row(
             "SELECT sucursal_id, metodo_pago, estado, cliente_id FROM ventas WHERE id = ?1",
             [&devolucion.venta_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .map_err(|_| "No se encontró la venta indicada.".to_string())?;
-    ensure_can_read_sucursal(&tx, &actor, &sucursal_id)?;
+    ensure_can_read_sucursal(conn, &actor, &sucursal_id)?;
     if estado != "COMPLETADA" {
         return Err("Solo se pueden devolver productos de ventas completadas.".to_string());
     }
 
     // Regla D-1 (P-4): la devolución en efectivo exige caja abierta de quien la registra; la
     // electrónica no la exige, pero si hay caja abierta se graba un EGRESO informativo.
-    let caja_abierta_actor: Option<String> = tx
+    let caja_abierta_actor: Option<String> = conn
         .query_row(
             "
             SELECT id
@@ -33682,7 +33694,7 @@ fn registrar_devolucion_blocking(
     };
 
     let mut total_devuelto = 0.0_f64;
-    let mut detalles_calculados: Vec<(String, String, String, String, f64, f64, f64, bool, String)> =
+    let mut detalles_calculados: Vec<DetalleDevolucionCalculado> =
         Vec::new();
     for detalle in &devolucion.detalles {
         let (venta_id, producto_id, cantidad_vendida, precio, costo): (
@@ -33691,7 +33703,7 @@ fn registrar_devolucion_blocking(
             f64,
             f64,
             f64,
-        ) = tx
+        ) = conn
             .query_row(
                 "
                 SELECT venta_id, producto_id, cantidad, precio_venta_pactado, costo_unitario_pactado
@@ -33726,7 +33738,7 @@ fn registrar_devolucion_blocking(
             );
         }
 
-        let cantidad_devuelta: f64 = tx
+        let cantidad_devuelta: f64 = conn
             .query_row(
                 "
                 SELECT COALESCE(SUM(dd.cantidad), 0)
@@ -33768,65 +33780,105 @@ fn registrar_devolucion_blocking(
     }
 
     // Authorization: self-auth for USUARIO or admin for ADMIN/SUPERADMIN
-    if !is_admin_role(&actor.role) && actor.id == devolucion.usuario_autorizo_id {
-        let (permitir, monto_max): (bool, f64) = tx
-            .query_row(
-                "SELECT COALESCE(permitir_devolucion_usuario, 0), COALESCE(monto_max_devolucion_usuario, 0) FROM configuracion_general WHERE sucursal_id = ?1",
-                [&sucursal_id],
-                |row| Ok((row.get::<_, i64>(0)? == 1, row.get(1)?)),
+    if verificar_clave {
+        if !is_admin_role(&actor.role) && actor.id == devolucion.usuario_autorizo_id {
+            let (permitir, monto_max): (bool, f64) = conn
+                .query_row(
+                    "SELECT COALESCE(permitir_devolucion_usuario, 0), COALESCE(monto_max_devolucion_usuario, 0) FROM configuracion_general WHERE sucursal_id = ?1",
+                    [&sucursal_id],
+                    |row| Ok((row.get::<_, i64>(0)? == 1, row.get(1)?)),
+                )
+                .optional()
+                .map_err(AppError::from)
+                .map_err(to_command_error)?
+                .unwrap_or((false, 0.0));
+            if !permitir || total_devuelto > monto_max {
+                return Err("Esta devolución excede el monto permitido para auto-autorización. Se requiere que un ADMIN o SUPERADMIN la autorice.".to_string());
+            }
+            let password_hash: String = conn
+                .query_row(
+                    "SELECT password_hash FROM usuarios WHERE id = ?1 AND eliminado = 0 AND COALESCE(activo, 1) = 1",
+                    [&actor.id],
+                    |row| row.get(0),
+                )
+                .map_err(AppError::from)
+                .map_err(to_command_error)?;
+            let password_ok = verify_password_and_migrate(
+                conn,
+                &actor.id,
+                &devolucion.usuario_autorizo_clave,
+                &password_hash,
             )
-            .optional()
-            .map_err(AppError::from)
-            .map_err(to_command_error)?
-            .unwrap_or((false, 0.0));
-        if !permitir || total_devuelto > monto_max {
-            return Err("Esta devolución excede el monto permitido para auto-autorización. Se requiere que un ADMIN o SUPERADMIN la autorice.".to_string());
-        }
-        let password_hash: String = tx
-            .query_row(
-                "SELECT password_hash FROM usuarios WHERE id = ?1 AND eliminado = 0 AND COALESCE(activo, 1) = 1",
-                [&actor.id],
-                |row| row.get(0),
-            )
-            .map_err(AppError::from)
             .map_err(to_command_error)?;
-        let password_ok = verify_password_and_migrate(
-            &tx,
-            &actor.id,
-            &devolucion.usuario_autorizo_clave,
-            &password_hash,
-        )
-        .map_err(to_command_error)?;
-        if !password_ok {
-            return Err("Contraseña/PIN de autorización inválido.".to_string());
-        }
-    } else {
-        let autorizador = get_active_usuario_by_id(&tx, &devolucion.usuario_autorizo_id)?;
-        ensure_admin_or_superadmin(&autorizador)?;
-        if !is_superadmin(&autorizador) && autorizador.sucursal_id != sucursal_id {
-            return Err(
-                "El ADMIN autorizador solo puede aprobar devoluciones de su sucursal.".to_string(),
-            );
-        }
-        let autorizador_password: String = tx
-            .query_row(
-                "SELECT password_hash FROM usuarios WHERE id = ?1 AND eliminado = 0 AND COALESCE(activo, 1) = 1",
-                [&devolucion.usuario_autorizo_id],
-                |row| row.get(0),
+            if !password_ok {
+                return Err("Contraseña/PIN de autorización inválido.".to_string());
+            }
+        } else {
+            let autorizador = get_active_usuario_by_id(conn, &devolucion.usuario_autorizo_id)?;
+            ensure_admin_or_superadmin(&autorizador)?;
+            if !is_superadmin(&autorizador) && autorizador.sucursal_id != sucursal_id {
+                return Err(
+                    "El ADMIN autorizador solo puede aprobar devoluciones de su sucursal.".to_string(),
+                );
+            }
+            let autorizador_password: String = conn
+                .query_row(
+                    "SELECT password_hash FROM usuarios WHERE id = ?1 AND eliminado = 0 AND COALESCE(activo, 1) = 1",
+                    [&devolucion.usuario_autorizo_id],
+                    |row| row.get(0),
+                )
+                .map_err(AppError::from)
+                .map_err(to_command_error)?;
+            let password_ok = verify_password_and_migrate(
+                conn,
+                &devolucion.usuario_autorizo_id,
+                &devolucion.usuario_autorizo_clave,
+                &autorizador_password,
             )
-            .map_err(AppError::from)
             .map_err(to_command_error)?;
-        let password_ok = verify_password_and_migrate(
-            &tx,
-            &devolucion.usuario_autorizo_id,
-            &devolucion.usuario_autorizo_clave,
-            &autorizador_password,
-        )
-        .map_err(to_command_error)?;
-        if !password_ok {
-            return Err("Contraseña/PIN de autorización inválido.".to_string());
+            if !password_ok {
+                return Err("Contraseña/PIN de autorización inválido.".to_string());
+            }
         }
     }
+
+    Ok(DevolucionValidada {
+        sucursal_id,
+        metodo_pago,
+        cliente_id,
+        caja_abierta_actor,
+        caja_id,
+        total_devuelto,
+        detalles_calculados,
+    })
+}
+
+fn registrar_devolucion_blocking(
+    pool: DbPool,
+    actor: Usuario,
+    devolucion: RegistrarDevolucionInput,
+) -> AppResult<()> {
+    let mut conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    // OT-033: la contraseña (bcrypt, ~0.7 s) se verifica antes de abrir la transacción de escritura;
+    // dentro de ella solo quedan lecturas y escrituras rápidas.
+    validar_devolucion(&conn, &actor, &devolucion, true)?;
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let DevolucionValidada {
+        sucursal_id,
+        metodo_pago,
+        cliente_id,
+        caja_abierta_actor,
+        caja_id,
+        total_devuelto,
+        detalles_calculados,
+    } = validar_devolucion(&tx, &actor, &devolucion, false)?;
 
     tx.execute(
         "
@@ -34406,7 +34458,7 @@ fn registrar_cambio_blocking(
     sucursal_id: &str,
     input: &RegistrarCambioInput,
 ) -> AppResult<String> {
-    let tx = conn.transaction().map_err(AppError::from).map_err(to_command_error)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(AppError::from).map_err(to_command_error)?;
 
     let venta: Option<(String, String)> = tx
         .query_row(
@@ -35737,7 +35789,7 @@ fn crear_apartado_blocking(
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     ensure_can_read_sucursal(&tx, &actor, &apartado.sucursal_id)?;
@@ -36136,7 +36188,7 @@ fn registrar_pago_apartado_blocking(
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     ensure_active_user_tx(&tx, &actor.id)?;
@@ -36323,7 +36375,7 @@ fn cancelar_apartado_blocking(
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     ensure_active_user_tx(&tx, &actor.id)?;
@@ -36548,7 +36600,7 @@ fn liquidar_apartado_blocking(pool: DbPool, actor: Usuario, apartado_id: String)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     ensure_active_user_tx(&tx, &actor.id)?;
@@ -36881,7 +36933,7 @@ fn registrar_traspaso_blocking(
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
 
@@ -37073,7 +37125,7 @@ fn recibir_traspaso_blocking(
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
 
@@ -37501,7 +37553,7 @@ fn registrar_merma_ajuste_blocking(
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     ensure_can_read_sucursal(&tx, &actor, &movimiento.sucursal_id)?;
@@ -38019,7 +38071,7 @@ fn delete_sucursal_blocking(pool: DbPool, id: String) -> AppResult<()> {
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let active_users: i64 = tx

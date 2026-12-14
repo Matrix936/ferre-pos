@@ -1,4 +1,4 @@
-use rusqlite::{params, OptionalExtension, Transaction};
+use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Deserialize;
 
 use crate::authorization;
@@ -47,7 +47,7 @@ pub(crate) fn register_payment(
     let amount = normalize_money(input.monto, "El abono", false)?;
 
     let mut conn = pool.get()?;
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
     authorization::require_active_user_in_branch(&tx, &actor_id, &actor_branch_id)?;
 

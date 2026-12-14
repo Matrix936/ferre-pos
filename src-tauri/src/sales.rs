@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
 
 use crate::audit;
@@ -244,7 +244,7 @@ pub fn register_sale(
         ));
     }
 
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let user_role: String = tx
         .query_row(
             "
@@ -528,25 +528,30 @@ pub fn register_sale(
     Ok(())
 }
 
-pub fn cancel_sale(
-    conn: &mut Connection,
-    actor: &SaleActor,
-    mut input: CancelSaleInput,
-) -> Result<(), AppError> {
-    input.sale_id = input.sale_id.trim().to_string();
-    input.authorized_user_id = input.authorized_user_id.trim().to_string();
-    input.reason = normalize_plain_trim(&input.reason);
-    input.cancelled_at = input.cancelled_at.trim().to_string();
-    validate_cancel_sale(&input)?;
+/// OT-033: lecturas y validaciones de la cancelación. Se ejecuta dos veces: antes de abrir la
+/// transacción de escritura con `verificar_clave = true` (bcrypt fuera del lock) y dentro de la
+/// transacción IMMEDIATE con `verificar_clave = false` para revalidar el estado sin bcrypt.
+struct CancelSaleChecked {
+    branch_id: String,
+    payment_method: String,
+    total: f64,
+    customer_id: Option<String>,
+    cash_session_id: Option<String>,
+}
 
-    let tx = conn.transaction()?;
+fn check_cancel_sale(
+    conn: &Connection,
+    actor: &SaleActor,
+    input: &CancelSaleInput,
+    verificar_clave: bool,
+) -> Result<CancelSaleChecked, AppError> {
     let (branch_id, payment_method, total, status, customer_id): (
         String,
         String,
         f64,
         String,
         Option<String>,
-    ) = tx
+    ) = conn
         .query_row(
             "
             SELECT sucursal_id, metodo_pago, total, estado, cliente_id
@@ -585,7 +590,7 @@ pub fn cancel_sale(
     }
     ensure_branch_scope(actor, &branch_id)?;
 
-    let invoice_status: Option<String> = tx
+    let invoice_status: Option<String> = conn
         .query_row(
             "
             SELECT estado
@@ -605,7 +610,7 @@ pub fn cancel_sale(
         ));
     }
 
-    let devoluciones_count: i64 = tx
+    let devoluciones_count: i64 = conn
         .query_row(
             "
             SELECT COUNT(*)
@@ -621,9 +626,10 @@ pub fn cancel_sale(
         ));
     }
 
-    validate_cancellation_authorizer(&tx, &input.authorized_user_id, &input.authorization_secret, &branch_id, total, &actor.id, &actor.role)?;
-    let auto_autorizado = !is_admin_role(&actor.role) && input.authorized_user_id == actor.id;
-    let cash_session_id: Option<String> = tx
+    if verificar_clave {
+        validate_cancellation_authorizer(conn, &input.authorized_user_id, &input.authorization_secret, &branch_id, total, &actor.id, &actor.role)?;
+    }
+    let cash_session_id: Option<String> = conn
         .query_row(
             "
             SELECT id
@@ -649,6 +655,39 @@ pub fn cancel_sale(
                 .to_string(),
         ));
     }
+    Ok(CancelSaleChecked {
+        branch_id,
+        payment_method,
+        total,
+        customer_id,
+        cash_session_id,
+    })
+}
+
+pub fn cancel_sale(
+    conn: &mut Connection,
+    actor: &SaleActor,
+    mut input: CancelSaleInput,
+) -> Result<(), AppError> {
+    input.sale_id = input.sale_id.trim().to_string();
+    input.authorized_user_id = input.authorized_user_id.trim().to_string();
+    input.reason = normalize_plain_trim(&input.reason);
+    input.cancelled_at = input.cancelled_at.trim().to_string();
+    validate_cancel_sale(&input)?;
+
+    // OT-033: la contraseña (bcrypt, ~0.7 s) se verifica antes de abrir la transacción de escritura;
+    // dentro de ella solo quedan lecturas y escrituras rápidas.
+    check_cancel_sale(conn, actor, &input, true)?;
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let CancelSaleChecked {
+        branch_id,
+        payment_method,
+        total,
+        customer_id,
+        cash_session_id,
+    } = check_cancel_sale(&tx, actor, &input, false)?;
+    let auto_autorizado = !is_admin_role(&actor.role) && input.authorized_user_id == actor.id;
 
     let affected_sale = tx
         .execute(
@@ -866,7 +905,7 @@ fn validate_cancel_sale(input: &CancelSaleInput) -> Result<(), AppError> {
 }
 
 pub fn validate_authorizer_password(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Connection,
     authorized_user_id: &str,
     authorization_secret: &str,
     sale_branch_id: &str,
@@ -911,7 +950,7 @@ pub fn validate_authorizer_password(
 }
 
 pub fn validate_cancellation_authorizer(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Connection,
     authorized_user_id: &str,
     authorization_secret: &str,
     sale_branch_id: &str,
@@ -3468,6 +3507,223 @@ mod tests {
             assert_eq!(final_stock, expected_final_stock);
             assert_eq!(kardex_sum, final_stock - initial_stock);
         }
+        Ok(())
+    }
+
+    // ---- OT-033: transacciones IMMEDIATE frente a un escritor concurrente ----
+    // Base en archivo temporal (no en memoria) con WAL y busy_timeout como en producción (db.rs).
+
+    struct Ot033Db {
+        path: std::path::PathBuf,
+    }
+
+    impl Ot033Db {
+        fn new(nombre: &str) -> Result<Self, String> {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|error| error.to_string())?
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!("ferre_pos_ot033_{nombre}_{nanos}.db"));
+            Ok(Self { path })
+        }
+
+        fn open(&self) -> Result<Connection, String> {
+            let conn = Connection::open(&self.path).map_err(|error| error.to_string())?;
+            conn.execute_batch(
+                "
+                PRAGMA journal_mode = WAL;
+                PRAGMA synchronous = NORMAL;
+                PRAGMA busy_timeout = 5000;
+                PRAGMA foreign_keys = ON;
+                ",
+            )
+            .map_err(|error| error.to_string())?;
+            Ok(conn)
+        }
+    }
+
+    impl Drop for Ot033Db {
+        fn drop(&mut self) {
+            for sufijo in ["", "-wal", "-shm"] {
+                let mut archivo = self.path.clone().into_os_string();
+                archivo.push(sufijo);
+                let _ = std::fs::remove_file(archivo);
+            }
+        }
+    }
+
+    fn crear_tabla_notificaciones(conn: &Connection) -> Result<(), String> {
+        conn.execute_batch(
+            "
+            CREATE TABLE notificaciones (
+                id TEXT PRIMARY KEY,
+                categoria TEXT NOT NULL,
+                severidad TEXT NOT NULL,
+                titulo TEXT NOT NULL,
+                mensaje TEXT NOT NULL,
+                entidad_tipo TEXT,
+                entidad_id TEXT,
+                event_key TEXT NOT NULL UNIQUE,
+                leida INTEGER NOT NULL DEFAULT 0,
+                creada_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            ",
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    fn upsert_alerta(conn: &Connection, mensaje: &str) -> Result<(), String> {
+        crate::notifications::upsert_notification(
+            conn,
+            "INVENTARIO",
+            "WARNING",
+            "Stock mínimo alcanzado",
+            mensaje,
+            Some("producto"),
+            Some("PROD-1"),
+            "inventario:minimo:PROD-1:SUC-1",
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn ot033_cancelacion_immediate_completa_con_upsert_concurrente() -> Result<(), String> {
+        let db = Ot033Db::new("repro")?;
+        let mut cancelacion = db.open()?;
+        create_sale_test_schema(&cancelacion)?;
+        crear_tabla_notificaciones(&cancelacion)?;
+        cancelacion
+            .execute(
+                "
+                INSERT INTO ventas (
+                    id, usuario_id, sucursal_id, fecha, total, metodo_pago, estado,
+                    requiere_factura, sync_uuid, sincronizado, updated_at
+                ) VALUES ('VENTA-1', 'USR-1', 'SUC-1', '2026-06-14T10:00:00', 30, 'EFECTIVO',
+                    'COMPLETADA', 0, 'SYNC-1', 0, datetime('now'))
+                ",
+                [],
+            )
+            .map_err(|error| error.to_string())?;
+        let notificador = db.open()?;
+        upsert_alerta(&notificador, "Quedan 1.00 piezas")?;
+
+        // Antes (DEFERRED): lectura, commit de otra conexión y luego la escritura → BUSY_SNAPSHOT
+        // inmediato, sin esperar busy_timeout. Es el "Error interno al guardar" de QA-41.
+        {
+            let tx = cancelacion.transaction().map_err(|error| error.to_string())?;
+            let _: String = tx
+                .query_row("SELECT estado FROM ventas WHERE id = 'VENTA-1'", [], |row| row.get(0))
+                .map_err(|error| error.to_string())?;
+            upsert_alerta(&notificador, "Quedan 2.00 piezas")?;
+            let error = match tx.execute(
+                "UPDATE ventas SET estado = 'CANCELADA' WHERE id = 'VENTA-1'",
+                [],
+            ) {
+                Ok(_) => return Err("DEFERRED debió fallar con BUSY_SNAPSHOT".to_string()),
+                Err(error) => error,
+            };
+            assert_eq!(
+                error.sqlite_error().map(|ffi| ffi.extended_code),
+                Some(rusqlite::ffi::SQLITE_BUSY_SNAPSHOT)
+            );
+            assert_eq!(
+                map_write_error(error, "venta").to_string(),
+                crate::errors::MENSAJE_BASE_OCUPADA
+            );
+        }
+
+        // Ahora (IMMEDIATE): el upsert concurrente espera el lock y la cancelación completa.
+        let tx = cancelacion
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let _: String = tx
+            .query_row("SELECT estado FROM ventas WHERE id = 'VENTA-1'", [], |row| row.get(0))
+            .map_err(|error| error.to_string())?;
+        let escritor = std::thread::spawn(move || upsert_alerta(&notificador, "Quedan 3.00 piezas"));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        tx.execute("UPDATE ventas SET estado = 'CANCELADA' WHERE id = 'VENTA-1'", [])
+            .map_err(|error| map_write_error(error, "venta").to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        escritor
+            .join()
+            .map_err(|_| "el hilo del escritor concurrente falló".to_string())??;
+
+        let (estado, mensaje): (String, String) = cancelacion
+            .query_row(
+                "
+                SELECT v.estado, n.mensaje
+                FROM ventas v, notificaciones n
+                WHERE v.id = 'VENTA-1'
+                ",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|error| error.to_string())?;
+        assert_eq!(estado, "CANCELADA");
+        assert_eq!(mensaje, "Quedan 3.00 piezas");
+        Ok(())
+    }
+
+    #[test]
+    fn ot033_cancel_sale_completa_con_escritor_durante_la_verificacion_de_clave() -> Result<(), String> {
+        let db = Ot033Db::new("cancel_sale")?;
+        let mut conn = db.open()?;
+        create_sale_test_schema(&conn)?;
+        crear_tabla_notificaciones(&conn)?;
+        // Clave del autorizador en bcrypt, como en producción: la verificación tarda lo suficiente
+        // para que el escritor concurrente confirme varias veces mientras ocurre.
+        let hash_clave = bcrypt::hash("1234", 10).map_err(|error| error.to_string())?;
+        conn.execute("UPDATE usuarios SET password_hash = ?1 WHERE id = 'USR-1'", [&hash_clave])
+            .map_err(|error| error.to_string())?;
+        let mut sale = valid_sale();
+        sale.detalles[0].cantidad = 2.0;
+        sale.efectivo_recibido = Some(100.0);
+        sale.cambio_entregado = Some(0.0);
+        register_sale(&mut conn, &test_actor(), sale).map_err(|error| error.to_string())?;
+
+        let detener = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let detener_escritor = std::sync::Arc::clone(&detener);
+        let notificador = db.open()?;
+        let escritor = std::thread::spawn(move || -> Result<u32, String> {
+            let mut commits = 0_u32;
+            while !detener_escritor.load(std::sync::atomic::Ordering::SeqCst) {
+                upsert_alerta(&notificador, &format!("Quedan {commits}.00 piezas"))?;
+                commits += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok(commits)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        let inicio = std::time::Instant::now();
+        let resultado = cancel_sale(&mut conn, &test_actor(), valid_cancellation());
+        let duracion = inicio.elapsed();
+        detener.store(true, std::sync::atomic::Ordering::SeqCst);
+        let commits = escritor
+            .join()
+            .map_err(|_| "el hilo del escritor concurrente falló".to_string())??;
+
+        resultado.map_err(|error| error.to_string())?;
+        assert!(
+            commits > 5,
+            "el escritor debió confirmar durante la cancelación ({commits} commits en {duracion:?})"
+        );
+        let (estado, stock, cash_movements): (String, f64, i64) = conn
+            .query_row(
+                "
+                SELECT v.estado, i.stock,
+                       (SELECT COUNT(*) FROM caja_movimientos WHERE afecta_efectivo = 1)
+                FROM ventas v
+                INNER JOIN inventario_sucursal i ON i.producto_id = 'PROD-1'
+                WHERE v.id = 'VENTA-1'
+                ",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|error| error.to_string())?;
+        assert_eq!(estado, "CANCELADA");
+        assert_eq!(stock, 5.0);
+        assert_eq!(cash_movements, 1);
         Ok(())
     }
 }

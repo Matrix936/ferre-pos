@@ -194,6 +194,8 @@ pub fn upsert_notification(
     entity_id: Option<&str>,
     event_key: &str,
 ) -> Result<(), AppError> {
+    // OT-033: el WHERE del DO UPDATE evita reescribir la fila (y un commit en el WAL) cuando la
+    // notificación no cambió; antes cada sondeo de 15 s escribía todas las alertas vigentes.
     conn.execute(
         "
         INSERT INTO notificaciones (
@@ -206,6 +208,12 @@ pub fn upsert_notification(
             mensaje = excluded.mensaje,
             entidad_tipo = excluded.entidad_tipo,
             entidad_id = excluded.entidad_id
+        WHERE notificaciones.categoria IS NOT excluded.categoria
+           OR notificaciones.severidad IS NOT excluded.severidad
+           OR notificaciones.titulo IS NOT excluded.titulo
+           OR notificaciones.mensaje IS NOT excluded.mensaje
+           OR notificaciones.entidad_tipo IS NOT excluded.entidad_tipo
+           OR notificaciones.entidad_id IS NOT excluded.entidad_id
         ",
         params![
             generate_uuid_like(),
@@ -571,5 +579,79 @@ mod tests {
             Some("S1")
         )?);
         Ok(())
+    }
+
+    #[test]
+    fn ot033_upsert_sin_cambios_no_escribe() -> Result<(), AppError> {
+        // Archivo temporal en disco con WAL, como en producción: se mide también el WAL.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| AppError::Db(error.to_string()))?
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("ferre_pos_ot033_upsert_{nanos}.db"));
+        let wal = std::path::PathBuf::from(format!("{}-wal", path.display()));
+        let resultado = (|| -> Result<(), AppError> {
+            let conn = Connection::open(&path)?;
+            conn.execute_batch(
+                "
+                PRAGMA journal_mode = WAL;
+                PRAGMA busy_timeout = 5000;
+                CREATE TABLE notificaciones (
+                    id TEXT PRIMARY KEY,
+                    categoria TEXT NOT NULL,
+                    severidad TEXT NOT NULL,
+                    titulo TEXT NOT NULL,
+                    mensaje TEXT NOT NULL,
+                    entidad_tipo TEXT,
+                    entidad_id TEXT,
+                    event_key TEXT NOT NULL UNIQUE,
+                    leida INTEGER NOT NULL DEFAULT 0,
+                    creada_at TEXT NOT NULL DEFAULT (datetime('now'))
+                );
+                ",
+            )?;
+            let upsert = |mensaje: &str, entidad_tipo: Option<&str>| {
+                upsert_notification(
+                    &conn,
+                    "CAJA",
+                    "WARNING",
+                    "Caja abierta",
+                    mensaje,
+                    entidad_tipo,
+                    None,
+                    "caja:abierta:CAJA-1",
+                )
+            };
+            let wal_bytes = || std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+
+            upsert("Caja abierta hace 9 horas", Some("caja"))?;
+            assert_eq!(conn.changes(), 1);
+            let wal_antes = wal_bytes();
+            let total_changes = || -> Result<i64, AppError> {
+                Ok(conn.query_row("SELECT total_changes()", [], |row| row.get(0))?)
+            };
+            let total_antes = total_changes()?;
+
+            // Mismos valores (incluido un NULL): no actualiza la fila ni agrega páginas al WAL.
+            upsert("Caja abierta hace 9 horas", Some("caja"))?;
+            assert_eq!(conn.changes(), 0);
+            assert_eq!(total_changes()?, total_antes);
+            assert_eq!(wal_bytes(), wal_antes);
+
+            // Un valor distinto, y el paso de valor a NULL, sí escriben (IS NOT maneja NULL).
+            upsert("Caja abierta hace 10 horas", Some("caja"))?;
+            assert_eq!(conn.changes(), 1);
+            upsert("Caja abierta hace 10 horas", None)?;
+            assert_eq!(conn.changes(), 1);
+            upsert("Caja abierta hace 10 horas", None)?;
+            assert_eq!(conn.changes(), 0);
+            let filas: i64 = conn.query_row("SELECT COUNT(*) FROM notificaciones", [], |row| row.get(0))?;
+            assert_eq!(filas, 1);
+            Ok(())
+        })();
+        for sufijo in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{sufijo}", path.display()));
+        }
+        resultado
     }
 }

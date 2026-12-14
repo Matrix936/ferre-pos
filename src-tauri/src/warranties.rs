@@ -1,4 +1,4 @@
-use rusqlite::{params, params_from_iter, OptionalExtension, Transaction};
+use rusqlite::{params, params_from_iter, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 use crate::audit;
@@ -84,7 +84,7 @@ pub(crate) fn register(
 ) -> Result<(), AppError> {
     let reason = validate_register(&actor_id, &input)?;
     let mut conn = pool.get()?;
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
     let sale = tx
         .query_row(
@@ -246,7 +246,7 @@ pub(crate) fn resolve(
 ) -> Result<(), AppError> {
     let (status, diagnosis, solution) = validate_resolution(&actor_id, &input)?;
     let mut conn = pool.get()?;
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
     let branch_id = tx
         .query_row(

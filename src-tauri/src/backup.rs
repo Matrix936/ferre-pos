@@ -5,7 +5,7 @@ use crate::sqlite_json::{is_safe_identifier, json_to_sql_value, value_ref_to_jso
 use crate::UUID_SYNC_TABLES;
 use log::{error, warn};
 use rusqlite::types::ValueRef;
-use rusqlite::{params, params_from_iter, Connection, Transaction};
+use rusqlite::{params, params_from_iter, Connection, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use std::collections::HashMap;
@@ -244,7 +244,7 @@ pub(crate) fn apply_backup_to_conn(
 
     conn.execute_batch("PRAGMA foreign_keys = OFF")?;
     let apply_result = (|| -> Result<(), AppError> {
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         if !is_remote_backup {
             for table in LOCAL_ONLY_BACKUP_TABLES.iter().rev() {
