@@ -1,4 +1,4 @@
-import { ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ReactNode, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation } from 'react-router-dom';
 import { alpha, useMediaQuery, useTheme } from '@mui/material';
 import { invoke } from '@tauri-apps/api/core';
@@ -64,6 +64,7 @@ import { PasswordField } from '../../shared/components/PasswordField';
 import { PresentacionSelector, calcularCantidadBase, type Presentacion } from '../../shared/components/PresentacionSelector';
 import { RegistrarProductoRapidoDialog } from './RegistrarProductoRapidoDialog';
 import { StockAgotadoModal } from './StockAgotadoModal';
+import { BuscadorProductosPOS, type BuscadorProductosPOSHandle } from './BuscadorProductosPOS';
 import { TablePager } from '../../shared/components/TablePager';
 import { useBarcodeScanner } from '../../shared/hooks/useBarcodeScanner';
 import { useDebouncedValue } from '../../shared/hooks/useDebouncedValue';
@@ -73,7 +74,6 @@ import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import type { Usuario as UsuarioSistema } from '../../usuarios/types';
 
-import { findProductoBySearchText } from '../../inventario/utils/productSearch';
 import { buildEscposLogoRaster } from '../utils/escposLogo';
 import { formatMoney, toCents, fromCents } from '../../utils/money';
 
@@ -763,6 +763,305 @@ function ButtonContentWithShortcut({ children, shortcut }: { children: ReactNode
   );
 }
 
+interface CarritoRowAcciones {
+  seleccionar: (index: number) => void;
+  updateRow: (lineId: string, field: 'cantidad' | 'precioVenta', value: string) => void;
+  updatePresentacion: (lineId: string, presentacion: Presentacion) => void;
+  updateModoCaptura: (lineId: string, modoCaptura: ModoCapturaDimensional) => void;
+  handleTierSelect: (lineId: string, tier: CotizacionTipoPrecio) => void;
+  handleVerInfo: (row: VentaRow) => void;
+  removeRow: (lineId: string) => void;
+}
+
+interface CarritoRowPOSProps {
+  row: VentaRow;
+  index: number;
+  pageIndex: number;
+  selected: boolean;
+  recienAgregada: boolean;
+  isSmallScreen: boolean;
+  precioEditable: boolean;
+  acciones: CarritoRowAcciones;
+}
+
+// Fila del carrito memorizada (OT-032): solo se redibuja cuando cambian su renglón o su estado
+// de selección/resaltado; las acciones llegan en un objeto estable.
+const CarritoRowPOS = memo(function CarritoRowPOS({
+  row,
+  index,
+  pageIndex,
+  selected,
+  recienAgregada,
+  isSmallScreen,
+  precioEditable,
+  acciones,
+}: CarritoRowPOSProps) {
+  const theme = useTheme();
+  const motivosPrecio = getMotivosPrecio(row);
+  return (
+    <TableRow
+      hover
+      selected={selected}
+      onClick={() => acciones.seleccionar(index)}
+      sx={{
+        '& > td': { verticalAlign: 'middle' },
+        transition: 'background-color 400ms ease-out',
+        bgcolor: recienAgregada ? 'success.light' : 'transparent',
+      }}
+    >
+      <RowNumberCell index={pageIndex} />
+      <TableCell sx={{ p: 1 }}>
+        <AvatarProductoTruper 
+          codigo={row.codigoProveedor || row.productoId} 
+          descripcion={row.descripcion} 
+          hoverZoom
+        />
+      </TableCell>
+      <TableCell>
+        <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 0.35 }}>
+          <Typography
+            variant="body2"
+            sx={{
+              fontWeight: 700,
+              maxWidth: 340,
+              whiteSpace: 'normal',
+              wordBreak: 'break-word',
+              lineHeight: 1.25,
+            }}
+          >
+            {row.descripcion}
+          </Typography>
+          {!isSmallScreen && row.codigoProveedor ? (
+            <Typography variant="caption" color="text.secondary">
+              {row.codigoProveedor}
+            </Typography>
+          ) : null}
+        </Box>
+      </TableCell>
+      <TableCell>
+        {row.marca ? (
+          <Typography
+            variant="body2"
+            color="text.secondary"
+            sx={{ maxWidth: 120, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', mx: 'auto' }}
+          >
+            {row.marca}
+          </Typography>
+        ) : (
+          <Typography variant="body2" color="text.secondary">-</Typography>
+        )}
+      </TableCell>
+      <TableCell sx={{ width: 380 }}>
+        <Stack spacing={0.75} sx={{ alignItems: 'center' }}>
+          <Box
+            sx={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 0.6,
+              flexWrap: 'nowrap',
+            }}
+          >
+            <TextField
+              type="number"
+              value={getRowQuantityFieldValue(row)}
+              onChange={(e) => acciones.updateRow(row.lineId, 'cantidad', e.target.value)}
+              error={Boolean(row.cantidad) && !isValidQuantity(row.cantidad, Boolean(row.aGranel))}
+              helperText={
+                selected && Boolean(row.cantidad) && !isValidQuantity(row.cantidad, Boolean(row.aGranel))
+                  ? 'Cantidad inválida'
+                  : undefined
+              }
+              sx={{
+                width: 92,
+                '& .MuiFormHelperText-root': {
+                  position: 'absolute',
+                  mt: 5,
+                  mx: 0,
+                  whiteSpace: 'nowrap',
+                },
+              }}
+              slotProps={{
+                htmlInput: {
+                  min: 0,
+                  step: row.aGranel ? '0.001' : '1',
+                  inputMode: row.aGranel ? 'decimal' : 'numeric',
+                },
+              }}
+            />
+            <Chip
+              label={getDisplayUnit(row)}
+              size="small"
+              variant="outlined"
+              sx={{
+                height: 36,
+                maxWidth: 118,
+                '& .MuiChip-label': { px: 1, overflow: 'hidden', textOverflow: 'ellipsis' },
+              }}
+            />
+            <PresentacionSelector
+              cajaInner={row.cajaInner}
+              cajaMaster={row.cajaMaster}
+              value={row.presentacion}
+              onChange={(v) => acciones.updatePresentacion(row.lineId, v)}
+              size="small"
+            />
+          </Box>
+
+          {isDimensionalProduct(row) ? (
+            <Stack
+              spacing={0.6}
+              sx={{
+                alignItems: 'center',
+                px: 1,
+                py: 0.8,
+                borderRadius: 1.5,
+                bgcolor: alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.12 : 0.06),
+                border: '1px solid',
+                borderColor: alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.24 : 0.12),
+              }}
+            >
+              {canCaptureBaseUnit(row) ? (
+                <ToggleButtonGroup
+                  size="small"
+                  exclusive
+                  value={getRowMode(row)}
+                  onChange={(_event, value: ModoCapturaDimensional | null) => {
+                    if (value) acciones.updateModoCaptura(row.lineId, value);
+                  }}
+                  sx={{
+                    '& .MuiToggleButton-root': {
+                      px: 1.1,
+                      py: 0.35,
+                      fontSize: '0.72rem',
+                      textTransform: 'none',
+                    },
+                  }}
+                >
+                  <ToggleButton value="venta">{getModoVentaLabel(row, 'venta')}</ToggleButton>
+                  <ToggleButton value="base">{getModoVentaLabel(row, 'base')}</ToggleButton>
+                </ToggleButtonGroup>
+              ) : null}
+              <Typography variant="caption" color="text.secondary" sx={{ lineHeight: 1.2 }}>
+                Equivalencia: 1 {getDimensionalSummary(row, Number(row.cantidad || 0)).unidadVenta.toLowerCase()} ={' '}
+                {formatCantidadCompacta(getDimensionalSummary(row, Number(row.cantidad || 0)).factor)}{' '}
+                {getDimensionalSummary(row, Number(row.cantidad || 0)).unidadCompra.toLowerCase()}
+              </Typography>
+              <Typography variant="caption" sx={{ color: 'text.primary', fontWeight: 600, lineHeight: 1.2 }}>
+                Descuenta {formatCantidadCompacta(getRowStockBaseQuantity(row))}{' '}
+                {cleanUnitLabel(row.unidadCompra, row.unidad || 'unidad')} de stock base
+              </Typography>
+            </Stack>
+          ) : null}
+        </Stack>
+      </TableCell>
+      <TableCell sx={{ width: 220 }}>
+        <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5, justifyContent: 'center' }}>
+            <TextField
+              type="number"
+              size="small"
+              value={row.precioVenta}
+              onChange={(e) => { if (precioEditable) acciones.updateRow(row.lineId, 'precioVenta', e.target.value); }}
+              error={Boolean(row.precioVenta) && !isValidMoney(row.precioVenta)}
+              sx={{ width: 96 }}
+              slotProps={{
+                htmlInput: { min: 0.01, step: '0.01', inputMode: 'decimal', readOnly: !precioEditable },
+              }}
+            />
+            <Select
+              size="small"
+              variant="outlined"
+              value={getCurrentTier(row)}
+              onChange={(e) => acciones.handleTierSelect(row.lineId, e.target.value as CotizacionTipoPrecio)}
+              sx={{
+                height: 36,
+                minWidth: 78,
+                '& .MuiSelect-select': { py: 0, px: 1, display: 'flex', alignItems: 'center', height: '100%' },
+              }}
+            >
+              <MenuItem value="MOSTRADOR">Púb</MenuItem>
+              <MenuItem value="MEDIO_MAYOREO">Med</MenuItem>
+              <MenuItem value="MAYOREO">May</MenuItem>
+              <MenuItem value="DISTRIBUIDOR">Dis</MenuItem>
+            </Select>
+            {(Number(row.precioVenta || 0) > 0
+              && Number(row.precioMinimoVenta || 0) > 0
+              && Number(row.precioVenta || 0) + 0.0001 < Number(row.precioMinimoVenta || 0)
+              && !(row.promocionId && row.permitePerdida)
+              && row.origenPrecioBase !== 'MANUAL')
+              ? <WarningAmberIcon sx={{ fontSize: 18, color: 'error.main', ml: 0.5 }} />
+              : null}
+          </Box>
+        </Box>
+      </TableCell>
+      <TableCell sx={{ width: 150 }}>
+        {getDescuentoUnitario(row) > 0 ? (
+          <Stack spacing={0.25} sx={{ alignItems: 'center' }}>
+            <Typography variant="body2" sx={{ color: 'success.main', fontWeight: 800 }}>
+              -{formatMoney(getDescuentoUnitario(row))} c/u
+            </Typography>
+            <Typography variant="caption" sx={{ color: 'text.secondary', textDecoration: 'line-through' }}>
+              Antes: {formatMoney(getPrecioOriginal(row))}
+            </Typography>
+          </Stack>
+        ) : (
+          <Typography variant="body2" color="text.secondary">-</Typography>
+        )}
+      </TableCell>
+      <TableCell sx={{ width: 180 }}>
+        {motivosPrecio.length > 0 ? (
+          <Stack spacing={0.5} sx={{ alignItems: 'center' }}>
+            {motivosPrecio.map((motivo) => {
+              const chip = (
+                <Chip
+                  key={`${row.lineId}-${motivo.label}`}
+                  label={motivo.label}
+                  size="small"
+                  color={motivo.color}
+                  variant="outlined"
+                  sx={{
+                    maxWidth: 168,
+                    height: 24,
+                    borderRadius: '6px',
+                    fontWeight: 700,
+                    textDecoration: motivo.tachado ? 'line-through' : undefined,
+                    '& .MuiChip-label': {
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    },
+                  }}
+                />
+              );
+              return motivo.tooltip ? (
+                <Tooltip key={`${row.lineId}-${motivo.label}`} title={motivo.tooltip}>
+                  {chip}
+                </Tooltip>
+              ) : chip;
+            })}
+          </Stack>
+        ) : (
+          <Typography variant="body2" color="text.secondary">-</Typography>
+        )}
+      </TableCell>
+      <TableCell>
+        <Typography variant="body2" sx={{ fontWeight: 800 }}>
+          {formatMoney(calcularCantidadBase(Number(row.cantidad || 0), row.presentacion, row.cajaInner, row.cajaMaster) * Number(row.precioVenta || 0))}
+        </Typography>
+      </TableCell>
+      <TableCell>
+        <Stack direction="row" spacing={0.5} sx={{ justifyContent: 'center' }}>
+          <IconButton size="small" onClick={() => acciones.handleVerInfo(row)}><InfoOutlinedIcon fontSize="small" /></IconButton>
+          <IconButton size="small" color="error" onClick={() => acciones.removeRow(row.lineId)}>
+            <DeleteIcon fontSize="small" />
+          </IconButton>
+        </Stack>
+      </TableCell>
+    </TableRow>
+  );
+});
+
 export function NuevaVenta() {
   const { user } = useAuth();
   const { sucursales } = useCatalogos();
@@ -770,10 +1069,7 @@ export function NuevaVenta() {
   const { showFeedback } = useFeedback();
   const { confirmAction } = useConfirm();
   const [carrito, setCarrito] = useState<VentaRow[]>([]);
-  const [busqueda, setBusqueda] = useState('');
-  const [opcionesBusqueda, setOpcionesBusqueda] = useState<ProductoInventario[]>([]);
   const [resolviendoBusqueda, setResolviendoBusqueda] = useState(false);
-  const [busquedaSearched, setBusquedaSearched] = useState(false);
   const [metodoPago, setMetodoPago] = useState('EFECTIVO');
   const [clientes, setClientes] = useState<Cliente[]>([]);
   const [clienteBusqueda, setClienteBusqueda] = useState('');
@@ -791,6 +1087,7 @@ export function NuevaVenta() {
   const [clienteCotizacionSeleccionado, setClienteCotizacionSeleccionado] = useState<Cliente | null>(null);
   const [resolviendoClientesCotizacion, setResolviendoClientesCotizacion] = useState(false);
   const [openCotizacion, setOpenCotizacion] = useState(false);
+  const [cotizacionDialogoVisible, setCotizacionDialogoVisible] = useState(false);
   const [cotizacionTipoPrecio, setCotizacionTipoPrecio] = useState<CotizacionTipoPrecio>('MOSTRADOR');
   const [cotizacionVigencia, setCotizacionVigencia] = useState('15');
   const [cotizacionObservaciones, setCotizacionObservaciones] = useState('');
@@ -798,6 +1095,7 @@ export function NuevaVenta() {
   const [cotizacionTelefonoReferencia, setCotizacionTelefonoReferencia] = useState('');
   const [guardandoCotizacion, setGuardandoCotizacion] = useState(false);
   const [openApartar, setOpenApartar] = useState(false);
+  const [apartarDialogoVisible, setApartarDialogoVisible] = useState(false);
   const [apartarClienteId, setApartarClienteId] = useState('');
   const [apartarClienteNombre, setApartarClienteNombre] = useState('Publico general');
   const [apartarNombreReferencia, setApartarNombreReferencia] = useState('');
@@ -868,6 +1166,7 @@ const [ventaRapidaDescripcion, setVentaRapidaDescripcion] = useState('');
   const [loadingInfo, setLoadingInfo] = useState(false);
   const [selectedRowIndex, setSelectedRowIndex] = useState<number | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const buscadorRef = useRef<BuscadorProductosPOSHandle>(null);
   const consultaPrecioInputRef = useRef<HTMLInputElement>(null);
   const referenciaInputRef = useRef<HTMLInputElement>(null);
   const cotizacionNombreInputRef = useRef<HTMLInputElement>(null);
@@ -878,7 +1177,6 @@ const [ventaRapidaDescripcion, setVentaRapidaDescripcion] = useState('');
   const mountedRef = useRef(true);
   const cajaRequestIdRef = useRef(0);
   const prepararCobroLockRef = useRef(false);
-  const resolviendoBusquedaLockRef = useRef(false);
   const confirmarCobroLockRef = useRef(false);
   const shortcutHandlerRef = useRef<(event: KeyboardEvent) => void>(() => {});
   const cotizacionPrecargadaIdRef = useRef<string | null>(null);
@@ -892,7 +1190,6 @@ const [ventaRapidaDescripcion, setVentaRapidaDescripcion] = useState('');
     .map((part) => part.trim())
     .filter(Boolean)
     .join(' ');
-  const busquedaDebounced = useDebouncedValue(busqueda, 300);
   const consultaPrecioBusquedaDebounced = useDebouncedValue(consultaPrecioBusqueda, 300);
   const location = useLocation();
   const theme = useTheme();
@@ -1309,8 +1606,13 @@ void cargar();
     Boolean(selectedCliente) &&
     toCents(total) > toCents(Math.max(creditoDisponible, 0));
 
+  // OT-032: las vistas previas de cotización y apartado solo se calculan mientras su diálogo está
+  // abierto (o terminando de cerrarse); antes se recalculaban y se pintaban en cada render del POS.
+  const calcularPreviewCotizacion = openCotizacion || cotizacionDialogoVisible;
+  const calcularPreviewApartado = openApartar || apartarDialogoVisible;
+
   const cotizacionDetallesPreview = useMemo<CotizacionVentaPreview[]>(() =>
-    carrito.map((row) => {
+    !calcularPreviewCotizacion ? [] : carrito.map((row) => {
       const cantidad = calcularCantidadBase(Number(row.cantidad || 0), row.presentacion, row.cajaInner, row.cajaMaster);
       const resolved = resolvePrecioCotizacionRow(row, cotizacionTipoPrecio, ventaConfig.promocionesAcumulables, ventaConfig.permitirVentaBajoCostoGeneral);
       const precioUnitario = Number(resolved.precioVenta || 0);
@@ -1330,10 +1632,10 @@ void cargar();
         tipoPrecio: resolved.tipoPrecioVendido,
       };
     }),
-  [carrito, cotizacionTipoPrecio, ventaConfig.permitirVentaBajoCostoGeneral]);
+  [calcularPreviewCotizacion, carrito, cotizacionTipoPrecio, ventaConfig.permitirVentaBajoCostoGeneral]);
 
   const apartadoDetallesPreview = useMemo<ApartadoPreview[]>(() =>
-    carrito.map((row) => {
+    !calcularPreviewApartado ? [] : carrito.map((row) => {
       const cantidad = calcularCantidadBase(Number(row.cantidad || 0), row.presentacion, row.cajaInner, row.cajaMaster);
       const resolved = resolvePrecioCotizacionRow(row, apartarTipoPrecio, ventaConfig.promocionesAcumulables, ventaConfig.permitirVentaBajoCostoGeneral);
       const precioUnitario = Number(resolved.precioVenta || 0);
@@ -1353,7 +1655,7 @@ void cargar();
         tipoPrecio: resolved.tipoPrecioVendido,
       };
     }),
-  [apartarTipoPrecio, carrito, ventaConfig.permitirVentaBajoCostoGeneral]);
+  [apartarTipoPrecio, calcularPreviewApartado, carrito, ventaConfig.permitirVentaBajoCostoGeneral]);
 
   const totalCotizacion = useMemo(() =>
     fromCents(cotizacionDetallesPreview.reduce((acc, item) => acc + toCents(item.importe), 0)),
@@ -1818,8 +2120,7 @@ void cargar();
   const handleProductoCreado = useCallback(
     (producto: ProductoInventario) => {
       addProductoFromSearch(producto);
-      setBusqueda('');
-      setOpcionesBusqueda([]);
+      buscadorRef.current?.limpiar();
     },
     [addProductoFromSearch],
   );
@@ -1850,8 +2151,7 @@ void cargar();
 
         if (producto) {
           addProductoFromSearch(producto);
-          setBusqueda('');
-          setOpcionesBusqueda([]);
+          buscadorRef.current?.limpiar();
           return;
         }
 
@@ -1877,91 +2177,22 @@ void cargar();
     minLength: 3,
   });
 
+  // Callbacks estables para el buscador (OT-032): leen siempre la versión más reciente de los
+  // manejadores, así el buscador memorizado no se redibuja cuando cambia el carrito.
+  const buscadorAccionesRef = useRef({ addProductoFromSearch, handleBarcodeScan, showToast });
   useEffect(() => {
-    const q = busquedaDebounced.trim();
-    if (!sucursalId || q.length <= 2) {
-      setOpcionesBusqueda([]);
-      return;
-    }
-    let active = true;
-    setBusquedaSearched(false);
-    invoke<ProductoInventario[]>('buscar_productos_por_sucursal', { sucursalId, query: q })
-      .then((data) => {
-        if (active) {
-          setOpcionesBusqueda(data);
-          setBusquedaSearched(true);
-        }
-      })
-      .catch((error) => {
-        console.error('Error buscando sugerencias:', error);
-        if (active) {
-          setOpcionesBusqueda([]);
-          setBusquedaSearched(true);
-        }
-      });
-    return () => {
-      active = false;
-    };
-  }, [sucursalId, busquedaDebounced]);
-
-  const resolveProductoBusqueda = async (rawValue: string) => {
-    const query = rawValue.trim();
-    if (!query || !sucursalId) return null;
-
-    const normalizedQuery = query.toLowerCase();
-    const exactLocalMatch = opcionesBusqueda.find(
-      (item) =>
-        item.codigoBarras.toLowerCase() === normalizedQuery ||
-        item.codigoProveedor.toLowerCase() === normalizedQuery ||
-        item.claveProducto.toLowerCase() === normalizedQuery ||
-        item.id.toLowerCase() === normalizedQuery,
-    );
-    if (exactLocalMatch) return exactLocalMatch;
-
-    if (query === busquedaDebounced.trim()) {
-      const localMatch = findProductoBySearchText(opcionesBusqueda, query);
-      if (localMatch) return localMatch;
-    }
-
-    const data = await invoke<ProductoInventario[]>('buscar_productos_por_sucursal', {
-      sucursalId,
-      query,
-    });
-    return (
-      data.find(
-        (item) =>
-          item.codigoBarras.toLowerCase() === normalizedQuery ||
-          item.codigoProveedor.toLowerCase() === normalizedQuery ||
-          item.claveProducto.toLowerCase() === normalizedQuery ||
-          item.id.toLowerCase() === normalizedQuery,
-      ) ??
-      findProductoBySearchText(data, query) ??
-      null
-    );
-  };
-
-  const handleAgregarDesdeBusqueda = async (rawValue: string) => {
-    if (resolviendoBusquedaLockRef.current) return;
-    if (resolviendoBusqueda) return;
-    resolviendoBusquedaLockRef.current = true;
-    setResolviendoBusqueda(true);
-    try {
-      const producto = await resolveProductoBusqueda(rawValue);
-      if (!producto) {
-        await handleBarcodeScan(rawValue);
-        return;
-      }
-      addProductoFromSearch(producto);
-      setBusqueda('');
-      setOpcionesBusqueda([]);
-    } catch (error) {
-      console.error('Error resolviendo producto:', error);
-      showToast(`Error al buscar producto: ${error}`, 'error');
-    } finally {
-      resolviendoBusquedaLockRef.current = false;
-      setResolviendoBusqueda(false);
-    }
-  };
+    buscadorAccionesRef.current = { addProductoFromSearch, handleBarcodeScan, showToast };
+  });
+  const handleBuscadorProducto = useCallback((producto: ProductoInventario) => {
+    buscadorAccionesRef.current.addProductoFromSearch(producto);
+  }, []);
+  const handleBuscadorSinCoincidencia = useCallback(
+    (codigo: string) => buscadorAccionesRef.current.handleBarcodeScan(codigo),
+    [],
+  );
+  const handleBuscadorError = useCallback((mensaje: string) => {
+    buscadorAccionesRef.current.showToast(mensaje, 'error');
+  }, []);
 
   const updateRow = (lineId: string, field: 'cantidad' | 'precioVenta', value: string) => {
     setCarrito((prev) =>
@@ -2053,7 +2284,7 @@ void cargar();
 
   const clearVenta = () => {
     setCarrito([]);
-    setBusqueda('');
+    buscadorRef.current?.limpiarTexto();
     setMetodoPago('EFECTIVO');
     setEfectivoRecibido('');
     setClienteId('');
@@ -2152,6 +2383,22 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
     }
   };
 
+  // Acciones de las filas del carrito con identidad estable (OT-032): delegan en la versión más
+  // reciente de cada manejador para que las filas memorizadas no se redibujen en cada render.
+  const carritoRowManejadoresRef = useRef({ updateRow, updatePresentacion, updateModoCaptura, handleTierSelect, handleVerInfo, removeRow });
+  useEffect(() => {
+    carritoRowManejadoresRef.current = { updateRow, updatePresentacion, updateModoCaptura, handleTierSelect, handleVerInfo, removeRow };
+  });
+  const carritoRowAcciones = useMemo<CarritoRowAcciones>(() => ({
+    seleccionar: (index) => setSelectedRowIndex(index),
+    updateRow: (lineId, field, value) => carritoRowManejadoresRef.current.updateRow(lineId, field, value),
+    updatePresentacion: (lineId, presentacion) => carritoRowManejadoresRef.current.updatePresentacion(lineId, presentacion),
+    updateModoCaptura: (lineId, modoCaptura) => carritoRowManejadoresRef.current.updateModoCaptura(lineId, modoCaptura),
+    handleTierSelect: (lineId, tier) => carritoRowManejadoresRef.current.handleTierSelect(lineId, tier),
+    handleVerInfo: (row) => { void carritoRowManejadoresRef.current.handleVerInfo(row); },
+    removeRow: (lineId) => carritoRowManejadoresRef.current.removeRow(lineId),
+  }), []);
+
   const prepararCotizacion = () => {
     if (loading || guardandoCotizacion || carrito.length === 0) return;
     if (carritoInvalido) {
@@ -2180,7 +2427,7 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
   };
 
   const handleNuevaVenta = () => {
-    if (carrito.length === 0 && !busqueda && !clienteId && !efectivoRecibido) {
+    if (carrito.length === 0 && !buscadorRef.current?.tieneTexto() && !clienteId && !efectivoRecibido) {
       focusSearch();
       return;
     }
@@ -3003,126 +3250,14 @@ setOpenEspera(false);
             bgcolor: (theme) => alpha(theme.palette.background.default, theme.palette.mode === 'dark' ? 0.2 : 0.55),
           }}
         >
-          <Autocomplete
-            freeSolo
-            options={opcionesBusqueda}
-            getOptionLabel={(option) => (typeof option === 'string' ? option : option.descripcion)}
-            filterOptions={(options) => options}
-            loading={resolviendoBusqueda}
-            open={busqueda.trim().length >= 3 && !resolviendoBusqueda && busquedaSearched}
-            slotProps={{ listbox: { style: { maxHeight: 360 } } }}
-            noOptionsText={
-              busqueda.trim().length < 3 ? (
-                'Escribe al menos 3 caracteres para buscar coincidencias'
-              ) : (
-                <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 0.5, py: 1 }}>
-                  <SearchOffIcon sx={{ fontSize: 28, opacity: 0.35 }} />
-                  <Typography variant="body2" sx={{ fontWeight: 600 }}>No se encontraron productos</Typography>
-                  <Typography variant="caption" color="text.secondary">
-                    Verifica el código o usa "Artículo diverso" si no está en catálogo.
-                  </Typography>
-                </Box>
-              )
-            }
-            inputValue={busqueda}
-            onInputChange={(_, value, reason) => {
-              if (reason === 'input') {
-                setBusqueda(value);
-                if (!value.trim()) {
-                  setOpcionesBusqueda([]);
-                }
-                return;
-              }
-              // reason === 'reset' | 'setValue' — Autocomplete interno,
-              // no hay que pelear el estado controlado
-              setOpcionesBusqueda([]);
-            }}
-            onChange={(_, value) => {
-              if (!value) return;
-              if (typeof value === 'string') {
-                void handleAgregarDesdeBusqueda(value);
-                return;
-              }
-              addProductoFromSearch(value);
-              setBusqueda('');
-              setOpcionesBusqueda([]);
-            }}
-            renderOption={(props, option) => {
-              const { key, ...boxProps } = props;
-              return (
-                <Box component="li" key={key} {...boxProps} sx={{ display: 'flex', alignItems: 'center', gap: 2 }}>
-                  <AvatarProductoTruper 
-                    codigo={option.codigoProveedor || option.id} 
-                    descripcion={option.descripcion} 
-                    sx={{ width: 40, height: 40 }} 
-                    hoverZoom
-                  />
-                  <Box sx={{ display: 'flex', justifyContent: 'space-between', width: '100%', gap: 2, alignItems: 'center' }}>
-                    <Box>
-                      <Typography variant="body2" sx={{ fontWeight: 600 }}>
-                        {option.descripcion}
-                      </Typography>
-                      <Typography variant="caption" color="text.secondary">
-                        {option.marca || 'Sin marca'}
-                      </Typography>
-                    </Box>
-                    <Typography variant="body2" sx={{ fontWeight: 700 }}>
-                      {option.nombrePromo && option.precioOriginal ? (
-                        <Box component="span" sx={{ display: 'inline-flex', alignItems: 'center', gap: 1, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-                          <Chip
-                            label={option.nombrePromo}
-                            color="success"
-                            size="small"
-                            sx={{ height: 20, borderRadius: '6px', fontWeight: 700 }}
-                          />
-                          {(option.promocionesActivas ?? [])
-                            .filter((nombre) => nombre && nombre !== option.nombrePromo)
-                            .slice(0, 2)
-                            .map((nombre) => (
-                              <Chip
-                                key={`${option.id}-${nombre}`}
-                                label={nombre}
-                                color="success"
-                                variant="outlined"
-                                size="small"
-                                sx={{ height: 20, borderRadius: '6px', fontWeight: 700 }}
-                              />
-                            ))}
-                          <Box component="span" sx={{ color: 'text.secondary', textDecoration: 'line-through', fontWeight: 500 }}>
-                            {formatMoney(option.precioOriginal)}
-                          </Box>
-                          <Box component="span">{formatMoney(option.precioVenta)}</Box>
-                        </Box>
-                      ) : (
-                        <>{formatMoney(option.precioVenta)}</>
-                      )}
-                    </Typography>
-                  </Box>
-                </Box>
-              );
-            }}
-            renderInput={(params) => (
-              <TextField
-                {...params}
-                fullWidth
-                size="medium"
-                label="Buscar producto"
-                placeholder="Descripción, código de barras, código proveedor o clave"
-                autoFocus
-                inputRef={searchInputRef}
-                onKeyDown={(event) => {
-                  if (event.key === 'Enter' && busqueda.trim()) {
-                    const highlightedOption = (event.target as HTMLInputElement).getAttribute('aria-activedescendant');
-                    if (highlightedOption) {
-                      return;
-                    }
-                    event.preventDefault();
-                    void handleAgregarDesdeBusqueda(busqueda);
-                  }
-                }}
-                helperText="F2 enfoca este campo. Enter agrega solo productos válidos."
-              />
-            )}
+          <BuscadorProductosPOS
+            ref={buscadorRef}
+            sucursalId={sucursalId}
+            inputRef={searchInputRef}
+            bloqueadoExterno={resolviendoBusqueda}
+            onProductoSeleccionado={handleBuscadorProducto}
+            onSinCoincidencia={handleBuscadorSinCoincidencia}
+            onError={handleBuscadorError}
           />
         </Box>
       </Paper>
@@ -3159,269 +3294,18 @@ setOpenEspera(false);
           <TableBody>
               {carritoPager.paginatedRows.map((row, pageIndex) => {
                 const index = carritoPager.startIndex + pageIndex;
-                const motivosPrecio = getMotivosPrecio(row);
                 return (
-                <TableRow
-                  key={row.lineId}
-                  hover
-                  selected={selectedRowIndex === index}
-                  onClick={() => setSelectedRowIndex(index)}
-                  sx={{
-                    '& > td': { verticalAlign: 'middle' },
-                    transition: 'background-color 400ms ease-out',
-                    bgcolor: lineaRecienAgregada === row.lineId ? 'success.light' : 'transparent',
-                  }}
-                >
-                  <RowNumberCell index={pageIndex} />
-                  <TableCell sx={{ p: 1 }}>
-                    <AvatarProductoTruper 
-                      codigo={row.codigoProveedor || row.productoId} 
-                      descripcion={row.descripcion} 
-                      hoverZoom
-                    />
-                  </TableCell>
-                  <TableCell>
-                    <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 0.35 }}>
-                      <Typography
-                        variant="body2"
-                        sx={{
-                          fontWeight: 700,
-                          maxWidth: 340,
-                          whiteSpace: 'normal',
-                          wordBreak: 'break-word',
-                          lineHeight: 1.25,
-                        }}
-                      >
-                        {row.descripcion}
-                      </Typography>
-                      {!isSmallScreen && row.codigoProveedor ? (
-                        <Typography variant="caption" color="text.secondary">
-                          {row.codigoProveedor}
-                        </Typography>
-                      ) : null}
-                    </Box>
-                  </TableCell>
-                  <TableCell>
-                    {row.marca ? (
-                      <Typography
-                        variant="body2"
-                        color="text.secondary"
-                        sx={{ maxWidth: 120, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', mx: 'auto' }}
-                      >
-                        {row.marca}
-                      </Typography>
-                    ) : (
-                      <Typography variant="body2" color="text.secondary">-</Typography>
-                    )}
-                  </TableCell>
-                  <TableCell sx={{ width: 380 }}>
-                    <Stack spacing={0.75} sx={{ alignItems: 'center' }}>
-                      <Box
-                        sx={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          gap: 0.6,
-                          flexWrap: 'nowrap',
-                        }}
-                      >
-                        <TextField
-                          type="number"
-                          value={getRowQuantityFieldValue(row)}
-                          onChange={(e) => updateRow(row.lineId, 'cantidad', e.target.value)}
-                          error={Boolean(row.cantidad) && !isValidQuantity(row.cantidad, Boolean(row.aGranel))}
-                          helperText={
-                            selectedRowIndex === index && Boolean(row.cantidad) && !isValidQuantity(row.cantidad, Boolean(row.aGranel))
-                              ? 'Cantidad inválida'
-                              : undefined
-                          }
-                          sx={{
-                            width: 92,
-                            '& .MuiFormHelperText-root': {
-                              position: 'absolute',
-                              mt: 5,
-                              mx: 0,
-                              whiteSpace: 'nowrap',
-                            },
-                          }}
-                          slotProps={{
-                            htmlInput: {
-                              min: 0,
-                              step: row.aGranel ? '0.001' : '1',
-                              inputMode: row.aGranel ? 'decimal' : 'numeric',
-                            },
-                          }}
-                        />
-                        <Chip
-                          label={getDisplayUnit(row)}
-                          size="small"
-                          variant="outlined"
-                          sx={{
-                            height: 36,
-                            maxWidth: 118,
-                            '& .MuiChip-label': { px: 1, overflow: 'hidden', textOverflow: 'ellipsis' },
-                          }}
-                        />
-                        <PresentacionSelector
-                          cajaInner={row.cajaInner}
-                          cajaMaster={row.cajaMaster}
-                          value={row.presentacion}
-                          onChange={(v) => updatePresentacion(row.lineId, v)}
-                          size="small"
-                        />
-                      </Box>
-
-                      {isDimensionalProduct(row) ? (
-                        <Stack
-                          spacing={0.6}
-                          sx={{
-                            alignItems: 'center',
-                            px: 1,
-                            py: 0.8,
-                            borderRadius: 1.5,
-                            bgcolor: alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.12 : 0.06),
-                            border: '1px solid',
-                            borderColor: alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.24 : 0.12),
-                          }}
-                        >
-                          {canCaptureBaseUnit(row) ? (
-                            <ToggleButtonGroup
-                              size="small"
-                              exclusive
-                              value={getRowMode(row)}
-                              onChange={(_event, value: ModoCapturaDimensional | null) => {
-                                if (value) updateModoCaptura(row.lineId, value);
-                              }}
-                              sx={{
-                                '& .MuiToggleButton-root': {
-                                  px: 1.1,
-                                  py: 0.35,
-                                  fontSize: '0.72rem',
-                                  textTransform: 'none',
-                                },
-                              }}
-                            >
-                              <ToggleButton value="venta">{getModoVentaLabel(row, 'venta')}</ToggleButton>
-                              <ToggleButton value="base">{getModoVentaLabel(row, 'base')}</ToggleButton>
-                            </ToggleButtonGroup>
-                          ) : null}
-                          <Typography variant="caption" color="text.secondary" sx={{ lineHeight: 1.2 }}>
-                            Equivalencia: 1 {getDimensionalSummary(row, Number(row.cantidad || 0)).unidadVenta.toLowerCase()} ={' '}
-                            {formatCantidadCompacta(getDimensionalSummary(row, Number(row.cantidad || 0)).factor)}{' '}
-                            {getDimensionalSummary(row, Number(row.cantidad || 0)).unidadCompra.toLowerCase()}
-                          </Typography>
-                          <Typography variant="caption" sx={{ color: 'text.primary', fontWeight: 600, lineHeight: 1.2 }}>
-                            Descuenta {formatCantidadCompacta(getRowStockBaseQuantity(row))}{' '}
-                            {cleanUnitLabel(row.unidadCompra, row.unidad || 'unidad')} de stock base
-                          </Typography>
-                        </Stack>
-                      ) : null}
-                    </Stack>
-                  </TableCell>
-                  <TableCell sx={{ width: 220 }}>
-                    <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                      <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5, justifyContent: 'center' }}>
-                        <TextField
-                          type="number"
-                          size="small"
-                          value={row.precioVenta}
-                          onChange={(e) => { if (precioEditable) updateRow(row.lineId, 'precioVenta', e.target.value); }}
-                          error={Boolean(row.precioVenta) && !isValidMoney(row.precioVenta)}
-                          sx={{ width: 96 }}
-                          slotProps={{
-                            htmlInput: { min: 0.01, step: '0.01', inputMode: 'decimal', readOnly: !precioEditable },
-                          }}
-                        />
-                        <Select
-                          size="small"
-                          variant="outlined"
-                          value={getCurrentTier(row)}
-                          onChange={(e) => handleTierSelect(row.lineId, e.target.value as CotizacionTipoPrecio)}
-                          sx={{
-                            height: 36,
-                            minWidth: 78,
-                            '& .MuiSelect-select': { py: 0, px: 1, display: 'flex', alignItems: 'center', height: '100%' },
-                          }}
-                        >
-                          <MenuItem value="MOSTRADOR">Púb</MenuItem>
-                          <MenuItem value="MEDIO_MAYOREO">Med</MenuItem>
-                          <MenuItem value="MAYOREO">May</MenuItem>
-                          <MenuItem value="DISTRIBUIDOR">Dis</MenuItem>
-                        </Select>
-                        {(Number(row.precioVenta || 0) > 0
-                          && Number(row.precioMinimoVenta || 0) > 0
-                          && Number(row.precioVenta || 0) + 0.0001 < Number(row.precioMinimoVenta || 0)
-                          && !(row.promocionId && row.permitePerdida)
-                          && row.origenPrecioBase !== 'MANUAL')
-                          ? <WarningAmberIcon sx={{ fontSize: 18, color: 'error.main', ml: 0.5 }} />
-                          : null}
-                      </Box>
-                    </Box>
-                  </TableCell>
-                  <TableCell sx={{ width: 150 }}>
-                    {getDescuentoUnitario(row) > 0 ? (
-                      <Stack spacing={0.25} sx={{ alignItems: 'center' }}>
-                        <Typography variant="body2" sx={{ color: 'success.main', fontWeight: 800 }}>
-                          -{formatMoney(getDescuentoUnitario(row))} c/u
-                        </Typography>
-                        <Typography variant="caption" sx={{ color: 'text.secondary', textDecoration: 'line-through' }}>
-                          Antes: {formatMoney(getPrecioOriginal(row))}
-                        </Typography>
-                      </Stack>
-                    ) : (
-                      <Typography variant="body2" color="text.secondary">-</Typography>
-                    )}
-                  </TableCell>
-                  <TableCell sx={{ width: 180 }}>
-                    {motivosPrecio.length > 0 ? (
-                      <Stack spacing={0.5} sx={{ alignItems: 'center' }}>
-                        {motivosPrecio.map((motivo) => {
-                          const chip = (
-                            <Chip
-                              key={`${row.lineId}-${motivo.label}`}
-                              label={motivo.label}
-                              size="small"
-                              color={motivo.color}
-                              variant="outlined"
-                              sx={{
-                                maxWidth: 168,
-                                height: 24,
-                                borderRadius: '6px',
-                                fontWeight: 700,
-                                textDecoration: motivo.tachado ? 'line-through' : undefined,
-                                '& .MuiChip-label': {
-                                  overflow: 'hidden',
-                                  textOverflow: 'ellipsis',
-                                  whiteSpace: 'nowrap',
-                                },
-                              }}
-                            />
-                          );
-                          return motivo.tooltip ? (
-                            <Tooltip key={`${row.lineId}-${motivo.label}`} title={motivo.tooltip}>
-                              {chip}
-                            </Tooltip>
-                          ) : chip;
-                        })}
-                      </Stack>
-                    ) : (
-                      <Typography variant="body2" color="text.secondary">-</Typography>
-                    )}
-                  </TableCell>
-                  <TableCell>
-                    <Typography variant="body2" sx={{ fontWeight: 800 }}>
-                      {formatMoney(calcularCantidadBase(Number(row.cantidad || 0), row.presentacion, row.cajaInner, row.cajaMaster) * Number(row.precioVenta || 0))}
-                    </Typography>
-                  </TableCell>
-                  <TableCell>
-                    <Stack direction="row" spacing={0.5} sx={{ justifyContent: 'center' }}>
-                      <IconButton size="small" onClick={() => handleVerInfo(row)}><InfoOutlinedIcon fontSize="small" /></IconButton>
-                      <IconButton size="small" color="error" onClick={() => removeRow(row.lineId)}>
-                        <DeleteIcon fontSize="small" />
-                      </IconButton>
-                    </Stack>
-                  </TableCell>
-                </TableRow>
+                  <CarritoRowPOS
+                    key={row.lineId}
+                    row={row}
+                    index={index}
+                    pageIndex={pageIndex}
+                    selected={selectedRowIndex === index}
+                    recienAgregada={lineaRecienAgregada === row.lineId}
+                    isSmallScreen={isSmallScreen}
+                    precioEditable={precioEditable}
+                    acciones={carritoRowAcciones}
+                  />
                 );
               })}
               {carrito.length === 0 && (
@@ -4128,7 +4012,13 @@ setOpenEspera(false);
         </DialogActions>
       </Dialog>
 
-      <Dialog open={openCotizacion} onClose={guardandoCotizacion ? undefined : cerrarCotizacion} maxWidth="md" fullWidth>
+      <Dialog
+        open={openCotizacion}
+        onClose={guardandoCotizacion ? undefined : cerrarCotizacion}
+        maxWidth="md"
+        fullWidth
+        slotProps={{ transition: { onEnter: () => setCotizacionDialogoVisible(true), onExited: () => setCotizacionDialogoVisible(false) } }}
+      >
         <DialogTitle>Guardar cotización</DialogTitle>
         <DialogContent sx={{ gap: 2 }}>
           <DialogContentText>
@@ -4303,7 +4193,13 @@ setOpenEspera(false);
         </DialogActions>
       </Dialog>
 
-      <Dialog open={openApartar} onClose={guardandoApartado ? undefined : () => setOpenApartar(false)} maxWidth="md" fullWidth>
+      <Dialog
+        open={openApartar}
+        onClose={guardandoApartado ? undefined : () => setOpenApartar(false)}
+        maxWidth="md"
+        fullWidth
+        slotProps={{ transition: { onEnter: () => setApartarDialogoVisible(true), onExited: () => setApartarDialogoVisible(false) } }}
+      >
         <DialogTitle>Crear apartado</DialogTitle>
         <DialogContent>
           <Stack spacing={2} sx={{ mt: 1 }}>

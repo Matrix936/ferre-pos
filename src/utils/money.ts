@@ -31,14 +31,27 @@ const normalizeMoneyText = (value: string): string => {
   return raw;
 };
 
+// Una instancia de Intl.NumberFormat por configuración (con o sin símbolo): crearla en cada llamada
+// costaba ~60 µs y formatMoney se usa por renglón en cada render del POS (OT-032).
+const moneyFormatters = new Map<boolean, Intl.NumberFormat>();
+
+const getMoneyFormatter = (showSymbol: boolean): Intl.NumberFormat => {
+  let formatter = moneyFormatters.get(showSymbol);
+  if (!formatter) {
+    formatter = new Intl.NumberFormat('es-MX', {
+      style: showSymbol ? 'currency' : 'decimal',
+      currency: 'MXN',
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    });
+    moneyFormatters.set(showSymbol, formatter);
+  }
+  return formatter;
+};
+
 export const formatMoney = (value: number, showSymbol = true): string => {
   const normalized = normalizeMoney(value);
-  return new Intl.NumberFormat('es-MX', {
-    style: showSymbol ? 'currency' : 'decimal',
-    currency: 'MXN',
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  }).format(normalized);
+  return getMoneyFormatter(showSymbol).format(normalized);
 };
 
 export const displayMoney = (value: number): number => normalizeMoney(value);

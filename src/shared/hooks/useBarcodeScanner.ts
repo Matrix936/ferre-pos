@@ -28,7 +28,9 @@ export function useBarcodeScanner(
     };
 
     const handleKeyDown = (event: KeyboardEvent) => {
-      const now = Date.now();
+      // Momento en que se generó la tecla, no en que se atiende: si el hilo principal está ocupado
+      // (render), las teclas en cola conservan su separación real y el código no se trunca (OT-032).
+      const now = event.timeStamp;
 
       if (now - lastKeyAt > maxDelayMs) {
         buffer = '';

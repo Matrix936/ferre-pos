@@ -138,7 +138,8 @@ Fuente: `docs/arquitectura/02-roadmap.md` y `03-plan-de-trabajo.md`; órdenes en
 | OT-014 | `sincronizado = 0` + checker | Neon · Medium | Fusionada | fix/OT-014-sincronizado-faltante |
 | OT-015 | Nivel de precio por rol | Neon · High | APROBADO (2026-12-12). Requiere ALTER en Supabase antes de instalar 0.4.0 | feat/OT-015-permiso-nivel-precio |
 | OT-016 | Cuarentena de sync | Neon · High | Fusionada (sale en 0.3.0) | fix/OT-016-sync-cuarentena |
-| OT-032 | Rendimiento POS (medir en release + carrito) | Claude · Opus high | Siguiente (paso 1: diagnóstico) | perf/OT-032-rendimiento-pos |
-| OT-033 | Error intermitente al guardar (IMMEDIATE) | Claude · Opus high | Pendiente | fix/OT-033-escrituras-immediate |
+| OT-032 | Rendimiento POS (medir en release + carrito) | Claude · Opus high | APROBADO (2026-12-13): tecla 90→3 ms, renglón 50 147→23 ms, 0 escaneos truncados | perf/OT-032-rendimiento-pos |
+| OT-033 | Error intermitente al guardar (IMMEDIATE) | Claude · Opus high | Siguiente (Claude · Opus high) | fix/OT-033-escrituras-immediate |
 | OT-034 | Cotización un solo cobro | Claude · Opus high | Pendiente | fix/OT-034-cotizacion-un-solo-cobro |
 | OT-035 | Caja nunca negativa (D-8) | Claude · Opus medium | Pendiente | fix/OT-035-caja-no-negativa |
+| OT-046 | Refresco de promociones en F4 en una consulta (D-9) | Claude · Opus high | Pendiente (después de OT-032) | fix/OT-046-f4-precios-vigentes |
