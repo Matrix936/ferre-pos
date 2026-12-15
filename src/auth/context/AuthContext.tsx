@@ -96,6 +96,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
     }
     sessionStorage.clear();
+    window.dispatchEvent(new Event('ferre-pos:auth-logout'));
     setState({ user: null, isAuthenticated: false, isLoading: false });
   }, []);
 
