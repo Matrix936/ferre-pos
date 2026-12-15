@@ -8,6 +8,20 @@ import { useDebouncedValue } from '../../shared/hooks/useDebouncedValue';
 import { findProductoBySearchText } from '../../inventario/utils/productSearch';
 import { formatMoney } from '../../utils/money';
 
+/**
+ * Producto devuelto por la búsqueda del POS. Si el código buscado fue el DUN-14 de una caja
+ * (OT-036), el backend indica la presentación que se escaneó.
+ */
+export type ProductoBuscadoPOS = ProductoInventario & { presentacionEscaneada?: 'inner' | 'master' };
+
+/** `aceptarDun`: la lista corresponde a este mismo texto, así que su marca de DUN aplica. */
+const esCodigoExacto = (item: ProductoBuscadoPOS, normalizedQuery: string, aceptarDun: boolean) =>
+  item.codigoBarras.toLowerCase() === normalizedQuery ||
+  item.codigoProveedor.toLowerCase() === normalizedQuery ||
+  item.claveProducto.toLowerCase() === normalizedQuery ||
+  item.id.toLowerCase() === normalizedQuery ||
+  (aceptarDun && Boolean(item.presentacionEscaneada));
+
 export interface BuscadorProductosPOSHandle {
   /** Borra el texto de búsqueda (equivale al antiguo setBusqueda('')). */
   limpiarTexto: () => void;
@@ -22,7 +36,7 @@ interface BuscadorProductosPOSProps {
   inputRef: RefObject<HTMLInputElement | null>;
   /** Estado de carga compartido con la búsqueda de clientes del cobro (antes era el mismo estado). */
   bloqueadoExterno: boolean;
-  onProductoSeleccionado: (producto: ProductoInventario) => void;
+  onProductoSeleccionado: (producto: ProductoBuscadoPOS) => void;
   /** Se llama cuando el texto no resuelve a un producto (misma ruta que el lector de códigos). */
   onSinCoincidencia: (codigo: string) => Promise<void>;
   onError: (mensaje: string) => void;
@@ -43,7 +57,9 @@ function BuscadorProductosPOSBase({
   ref,
 }: BuscadorProductosPOSProps) {
   const [busqueda, setBusqueda] = useState('');
-  const [opcionesBusqueda, setOpcionesBusqueda] = useState<ProductoInventario[]>([]);
+  const [opcionesBusqueda, setOpcionesBusqueda] = useState<ProductoBuscadoPOS[]>([]);
+  // OT-036: null = aún no se sabe; se consulta solo cuando una búsqueda no trae resultados.
+  const [catalogoVacio, setCatalogoVacio] = useState<{ sucursalId: string; vacio: boolean } | null>(null);
   const [resolviendoBusquedaPropia, setResolviendoBusqueda] = useState(false);
   const [busquedaSearched, setBusquedaSearched] = useState(false);
   const resolviendoBusquedaLockRef = useRef(false);
@@ -73,7 +89,7 @@ function BuscadorProductosPOSBase({
     }
     let active = true;
     setBusquedaSearched(false);
-    invoke<ProductoInventario[]>('buscar_productos_por_sucursal', { sucursalId, query: q })
+    invoke<ProductoBuscadoPOS[]>('buscar_productos_por_sucursal', { sucursalId, query: q })
       .then((data) => {
         if (active) {
           setOpcionesBusqueda(data);
@@ -92,17 +108,38 @@ function BuscadorProductosPOSBase({
     };
   }, [sucursalId, busquedaDebounced]);
 
+  const textoBuscado = busqueda.trim();
+  const sinResultados =
+    busquedaSearched &&
+    !resolviendoBusqueda &&
+    textoBuscado.length >= 3 &&
+    textoBuscado === busquedaDebounced.trim() &&
+    opcionesBusqueda.length === 0;
+  const catalogoVacioSucursal = catalogoVacio?.sucursalId === sucursalId ? catalogoVacio.vacio : null;
+
+  useEffect(() => {
+    if (!sinResultados || !sucursalId || catalogoVacioSucursal !== null) return;
+    let active = true;
+    invoke<{ total: number }>('get_productos_por_sucursal_page', { sucursalId, query: '', page: 0, pageSize: 1 })
+      .then((data) => {
+        if (active) setCatalogoVacio({ sucursalId, vacio: data.total === 0 });
+      })
+      .catch((error) => {
+        console.error('Error consultando el catálogo de la sucursal:', error);
+      });
+    return () => {
+      active = false;
+    };
+  }, [sinResultados, sucursalId, catalogoVacioSucursal]);
+
   const resolveProductoBusqueda = async (rawValue: string) => {
     const query = rawValue.trim();
     if (!query || !sucursalId) return null;
 
     const normalizedQuery = query.toLowerCase();
-    const exactLocalMatch = opcionesBusqueda.find(
-      (item) =>
-        item.codigoBarras.toLowerCase() === normalizedQuery ||
-        item.codigoProveedor.toLowerCase() === normalizedQuery ||
-        item.claveProducto.toLowerCase() === normalizedQuery ||
-        item.id.toLowerCase() === normalizedQuery,
+    const opcionesDeEsteTexto = query === busquedaDebounced.trim();
+    const exactLocalMatch = opcionesBusqueda.find((item) =>
+      esCodigoExacto(item, normalizedQuery, opcionesDeEsteTexto),
     );
     if (exactLocalMatch) return exactLocalMatch;
 
@@ -111,18 +148,12 @@ function BuscadorProductosPOSBase({
       if (localMatch) return localMatch;
     }
 
-    const data = await invoke<ProductoInventario[]>('buscar_productos_por_sucursal', {
+    const data = await invoke<ProductoBuscadoPOS[]>('buscar_productos_por_sucursal', {
       sucursalId,
       query,
     });
     return (
-      data.find(
-        (item) =>
-          item.codigoBarras.toLowerCase() === normalizedQuery ||
-          item.codigoProveedor.toLowerCase() === normalizedQuery ||
-          item.claveProducto.toLowerCase() === normalizedQuery ||
-          item.id.toLowerCase() === normalizedQuery,
-      ) ??
+      data.find((item) => esCodigoExacto(item, normalizedQuery, true)) ??
       findProductoBySearchText(data, query) ??
       null
     );
@@ -269,7 +300,14 @@ function BuscadorProductosPOSBase({
               void handleAgregarDesdeBusqueda(busqueda);
             }
           }}
-          helperText="F2 enfoca este campo. Enter agrega solo productos válidos."
+          error={sinResultados}
+          helperText={
+            sinResultados
+              ? catalogoVacioSucursal
+                ? 'No hay productos registrados en esta sucursal.'
+                : `Sin resultados para "${textoBuscado}". Verifica el código o usa "Artículo diverso".`
+              : 'F2 enfoca este campo. Enter agrega solo productos válidos.'
+          }
         />
       )}
     />

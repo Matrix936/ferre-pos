@@ -117,6 +117,9 @@ pub struct ProductoConStock {
     pub(crate) ultima_fecha_ingreso: Option<String>,
     #[serde(default)]
     pub(crate) fecha_caducidad: Option<String>,
+    /// OT-036: "inner" o "master" cuando el código buscado fue el DUN-14 de esa caja.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) presentacion_escaneada: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -391,6 +394,109 @@ pub(crate) fn apply_active_promotion(
     Ok(())
 }
 
+/// OT-036: escapa los comodines de LIKE (se usa con `ESCAPE '\'`).
+fn escape_like(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
+/// OT-036: divide la búsqueda en palabras y devuelve un patrón `%palabra%` por cada una.
+pub(crate) fn search_word_patterns(query: &str) -> Vec<String> {
+    query
+        .split_whitespace()
+        .take(8)
+        .map(|word| format!("%{}%", escape_like(word)))
+        .collect()
+}
+
+/// OT-036: dos patrones por palabra para saber si inicia una palabra de la descripción:
+/// `palabra%` (al inicio) y `% palabra%` (después de un espacio).
+pub(crate) fn search_word_start_patterns(query: &str) -> Vec<String> {
+    query
+        .split_whitespace()
+        .take(8)
+        .flat_map(|word| {
+            let word = escape_like(word);
+            [format!("{word}%"), format!("% {word}%")]
+        })
+        .collect()
+}
+
+/// OT-036: cuántas palabras inician una palabra de `column` (usa los patrones de
+/// `search_word_start_patterns`, dos por palabra, desde `?first_param`). Sirve para ordenar:
+/// "ajustable 15" pone "perico 15'" antes que "HILA-1500".
+pub(crate) fn search_word_start_score(column: &str, first_param: usize, word_count: usize) -> String {
+    if word_count == 0 {
+        return "0".to_string();
+    }
+    (0..word_count)
+        .map(|offset| {
+            let start = first_param + offset * 2;
+            let next = start + 1;
+            format!("({column} LIKE ?{start} ESCAPE '\\' OR {column} LIKE ?{next} ESCAPE '\\')")
+        })
+        .collect::<Vec<_>>()
+        .join(" + ")
+}
+
+/// OT-036: condición AND por palabras. Cada palabra (`?first_param`, `?first_param + 1`, ...)
+/// debe aparecer en alguna de las columnas, en cualquier orden y sin distinguir mayúsculas.
+pub(crate) fn search_words_clause(columns: &[&str], first_param: usize, word_count: usize) -> String {
+    if word_count == 0 {
+        return "0".to_string();
+    }
+    (0..word_count)
+        .map(|offset| {
+            let param = first_param + offset;
+            let any_column = columns
+                .iter()
+                .map(|column| format!("{column} LIKE ?{param} ESCAPE '\\'"))
+                .collect::<Vec<_>>()
+                .join(" OR ");
+            format!("({any_column})")
+        })
+        .collect::<Vec<_>>()
+        .join(" AND ")
+}
+
+/// OT-036: busca un código exacto en `catalogo_dun`. Devuelve el `codigo` Truper (que se
+/// guarda en `productos.codigo_proveedor`) y la presentación: "inner" o "master".
+pub(crate) fn find_dun_presentation(conn: &Connection, code: &str) -> rusqlite::Result<Option<(String, String)>> {
+    let code = code.trim();
+    if code.is_empty() || code.chars().any(char::is_whitespace) {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT codigo,
+                CASE WHEN dun14_inner = ?1 THEN 'inner' ELSE 'master' END
+         FROM catalogo_dun
+         WHERE COALESCE(eliminado, 0) = 0
+           AND (dun14_inner = ?1 OR dun14_master = ?1)
+         ORDER BY CASE WHEN dun14_inner = ?1 THEN 0 ELSE 1 END
+         LIMIT 1",
+        params![code],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    )
+    .optional()
+}
+
+/// OT-036: marca el producto que corresponde al DUN escaneado con su presentación, siempre que
+/// el código no sea a la vez su EAN, código o clave y que el producto tenga el factor de esa caja.
+pub(crate) fn mark_dun_presentation(product: &mut ProductoConStock, code: &str, dun: &(String, String)) {
+    let code = code.trim();
+    let (dun_codigo, presentacion) = dun;
+    if product.codigo_proveedor != *dun_codigo
+        || product.codigo_barras.eq_ignore_ascii_case(code)
+        || product.codigo_proveedor.eq_ignore_ascii_case(code)
+        || product.clave_producto.eq_ignore_ascii_case(code)
+    {
+        return;
+    }
+    let factor = if presentacion == "inner" { product.caja_inner } else { product.caja_master };
+    if factor > 0.0 {
+        product.presentacion_escaneada = Some(presentacion.clone());
+    }
+}
+
 pub(crate) fn map_producto_con_stock(row: &Row<'_>) -> rusqlite::Result<ProductoConStock> {
     Ok(ProductoConStock {
         id: row.get(0)?,
@@ -444,6 +550,7 @@ pub(crate) fn map_producto_con_stock(row: &Row<'_>) -> rusqlite::Result<Producto
         tiene_caducidad: row.get::<_, i64>(48)? == 1,
         ultima_fecha_ingreso: row.get(49)?,
         fecha_caducidad: row.get(50)?,
+        presentacion_escaneada: None,
         precio_distribuidor: row.get(51)?,
         precio_mayoreo: row.get(52)?,
         precio_medio_mayoreo: row.get(53)?,
@@ -633,6 +740,7 @@ mod tests {
             tiene_caducidad: false,
             ultima_fecha_ingreso: None,
             fecha_caducidad: None,
+            presentacion_escaneada: None,
             precio_distribuidor: 0.0,
             precio_mayoreo: 0.0,
             precio_medio_mayoreo: 0.0,

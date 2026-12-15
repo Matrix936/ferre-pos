@@ -64,7 +64,7 @@ import { PasswordField } from '../../shared/components/PasswordField';
 import { PresentacionSelector, calcularCantidadBase, type Presentacion } from '../../shared/components/PresentacionSelector';
 import { RegistrarProductoRapidoDialog } from './RegistrarProductoRapidoDialog';
 import { StockAgotadoModal } from './StockAgotadoModal';
-import { BuscadorProductosPOS, type BuscadorProductosPOSHandle } from './BuscadorProductosPOS';
+import { BuscadorProductosPOS, type BuscadorProductosPOSHandle, type ProductoBuscadoPOS } from './BuscadorProductosPOS';
 import { TablePager } from '../../shared/components/TablePager';
 import { useBarcodeScanner } from '../../shared/hooks/useBarcodeScanner';
 import { useDebouncedValue } from '../../shared/hooks/useDebouncedValue';
@@ -1832,13 +1832,19 @@ void cargar();
   }, [consultaPrecioBusquedaDebounced, openConsultaPrecio, showToast]);
 
   const commitProducto = (
-    producto: ProductoInventario,
+    producto: ProductoBuscadoPOS,
     cantidadAgregada: number,
     options?: Partial<Pick<VentaRow, 'modoCaptura'>>,
   ) => {
     let lineaAfectadaId: string | null = null;
+    // OT-036: un DUN-14 escaneado agrega una caja (inner o master) en su propia línea.
+    const presentacionEscaneada = producto.presentacionEscaneada;
     setCarrito((prev) => {
-      const idx = prev.findIndex((item) => item.productoId === producto.id);
+      const idx = prev.findIndex(
+        (item) =>
+          item.productoId === producto.id &&
+          (!presentacionEscaneada || item.presentacion === presentacionEscaneada),
+      );
       if (idx >= 0) {
         setSelectedRowIndex(idx);
         lineaAfectadaId = prev[idx].lineId;
@@ -1875,6 +1881,7 @@ void cargar();
         ventaRowFromProducto(producto, cantidadAgregada, tipoClienteActivo, mayoreoGlobal, {
           lineId: nuevaLineId,
           modoCaptura: options?.modoCaptura ?? 'venta',
+          ...(presentacionEscaneada ? { presentacion: presentacionEscaneada } : {}),
         }, ventaConfig.promocionesAcumulables, ventaConfig.permitirVentaBajoCostoGeneral),
       ];
     });
@@ -1955,7 +1962,7 @@ void cargar();
     return fechaCad < hoy;
   };
 
-  const addProducto = (producto: ProductoInventario) => {
+  const addProducto = (producto: ProductoBuscadoPOS) => {
     if (Boolean(producto.aGranel)) {
       setProductoGranel(producto);
       setCantidadGranel('');
@@ -2048,7 +2055,7 @@ void cargar();
     setOpenCobrar(true);
   };
 
-  const addProductoFromSearch = (producto: ProductoInventario) => {
+  const addProductoFromSearch = (producto: ProductoBuscadoPOS) => {
     const now = Date.now();
     const last = lastProductoAddedRef.current;
     if (last?.id === producto.id && now - last.at < 180) {
@@ -2137,7 +2144,7 @@ void cargar();
       }
 
       try {
-        const data = await invoke<ProductoInventario[]>('buscar_productos_por_sucursal', {
+        const data = await invoke<ProductoBuscadoPOS[]>('buscar_productos_por_sucursal', {
           sucursalId,
           query: code,
         });
@@ -2148,7 +2155,9 @@ void cargar();
               item.codigoBarras.toLowerCase() === normalizedCode ||
               item.codigoProveedor.toLowerCase() === normalizedCode ||
               item.claveProducto.toLowerCase() === normalizedCode,
-          ) ?? data[0];
+          ) ??
+          data.find((item) => item.presentacionEscaneada) ??
+          data[0];
 
         if (producto) {
           addProductoFromSearch(producto);
@@ -2184,7 +2193,7 @@ void cargar();
   useEffect(() => {
     buscadorAccionesRef.current = { addProductoFromSearch, handleBarcodeScan, showToast };
   });
-  const handleBuscadorProducto = useCallback((producto: ProductoInventario) => {
+  const handleBuscadorProducto = useCallback((producto: ProductoBuscadoPOS) => {
     buscadorAccionesRef.current.addProductoFromSearch(producto);
   }, []);
   const handleBuscadorSinCoincidencia = useCallback(

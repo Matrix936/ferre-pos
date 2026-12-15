@@ -9744,6 +9744,8 @@ fn create_sync_dirty_triggers(conn: &Connection) -> Result<(), AppError> {
 fn migrate_performance_indexes(conn: &Connection) -> Result<(), AppError> {
     conn.execute_batch(
         "
+        CREATE INDEX IF NOT EXISTS idx_catalogo_dun_inner ON catalogo_dun(dun14_inner);
+        CREATE INDEX IF NOT EXISTS idx_catalogo_dun_master ON catalogo_dun(dun14_master);
         CREATE INDEX IF NOT EXISTS idx_ventas_estado_fecha ON ventas(estado, fecha);
         CREATE INDEX IF NOT EXISTS idx_ventas_estado_sucursal_fecha ON ventas(estado, sucursal_id, fecha);
         CREATE INDEX IF NOT EXISTS idx_ventas_estado_metodo_fecha ON ventas(estado, metodo_pago, fecha);
@@ -13830,10 +13832,32 @@ fn buscar_productos_por_sucursal_blocking(
         .map_err(to_command_error)?;
     ensure_can_read_sucursal(&conn, &actor, &sucursal_id)?;
     let prefix_pattern = format!("{}%", exact_query);
-    let contains_pattern = format!("%{}%", exact_query);
+    // OT-036: un código exacto que es DUN-14 (caja inner o master) resuelve al producto Truper.
+    let dun = products::find_dun_presentation(&conn, &exact_query)
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let dun_codigo = dun.as_ref().map(|(codigo, _)| codigo.clone()).unwrap_or_default();
+    // OT-036: cada palabra debe aparecer (AND) en descripción, código, clave o marca.
+    let word_patterns = products::search_word_patterns(&exact_query);
+    let words_clause = products::search_words_clause(
+        &[
+            "p.descripcion",
+            "p.codigo_barras",
+            "p.codigo_proveedor",
+            "p.clave_producto",
+            "m.nombre",
+        ],
+        5,
+        word_patterns.len(),
+    );
+    let word_start_patterns = products::search_word_start_patterns(&exact_query);
+    let word_start_score = products::search_word_start_score(
+        "p.descripcion",
+        5 + word_patterns.len(),
+        word_patterns.len(),
+    );
 
-    let mut stmt = conn
-        .prepare(
+    let sql = format!(
             "
             SELECT
                 p.id,
@@ -13903,43 +13927,46 @@ fn buscar_productos_por_sucursal_blocking(
                 p.codigo_barras = ?2
                 OR p.codigo_proveedor = ?2
                 OR p.clave_producto = ?2
-                OR p.codigo_barras LIKE ?3 COLLATE NOCASE
-                OR p.codigo_proveedor LIKE ?3 COLLATE NOCASE
-                OR p.clave_producto LIKE ?3 COLLATE NOCASE
-                OR p.descripcion LIKE ?3 COLLATE NOCASE
-                OR m.nombre LIKE ?3 COLLATE NOCASE
-                OR p.descripcion LIKE ?4 COLLATE NOCASE
+                OR (?4 <> '' AND p.codigo_proveedor = ?4)
+                OR ({words_clause})
               )
             ORDER BY
                 CASE
                     WHEN p.codigo_barras = ?2 THEN 0
                     WHEN p.codigo_proveedor = ?2 THEN 1
                     WHEN p.clave_producto = ?2 THEN 2
-                    WHEN p.codigo_barras LIKE ?3 COLLATE NOCASE THEN 3
-                    WHEN p.codigo_proveedor LIKE ?3 COLLATE NOCASE THEN 4
-                    WHEN p.clave_producto LIKE ?3 COLLATE NOCASE THEN 5
-                    WHEN p.descripcion LIKE ?3 COLLATE NOCASE THEN 6
-                    WHEN m.nombre LIKE ?3 COLLATE NOCASE THEN 7
-                    ELSE 8
+                    WHEN ?4 <> '' AND p.codigo_proveedor = ?4 THEN 3
+                    WHEN p.codigo_barras LIKE ?3 COLLATE NOCASE THEN 4
+                    WHEN p.codigo_proveedor LIKE ?3 COLLATE NOCASE THEN 5
+                    WHEN p.clave_producto LIKE ?3 COLLATE NOCASE THEN 6
+                    WHEN p.descripcion LIKE ?3 COLLATE NOCASE THEN 7
+                    WHEN m.nombre LIKE ?3 COLLATE NOCASE THEN 8
+                    ELSE 9
                 END,
+                ({word_start_score}) DESC,
                 p.descripcion COLLATE NOCASE
             LIMIT 10
             ",
-        )
+        );
+    let mut stmt = conn
+        .prepare(&sql)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
 
+    let mut query_params = vec![sucursal_id, exact_query.clone(), prefix_pattern, dun_codigo];
+    query_params.extend(word_patterns);
+    query_params.extend(word_start_patterns);
     let iter = stmt
-        .query_map(
-            params![sucursal_id, exact_query, prefix_pattern, contains_pattern],
-            map_producto_con_stock,
-        )
+        .query_map(rusqlite::params_from_iter(query_params.iter()), map_producto_con_stock)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
 
     let mut productos = Vec::new();
     for item in iter {
         let mut product = item.map_err(AppError::from).map_err(to_command_error)?;
+        if let Some(dun) = dun.as_ref() {
+            products::mark_dun_presentation(&mut product, &exact_query, dun);
+        }
         apply_active_promotion(&conn, &mut product).map_err(to_command_error)?;
         productos.push(product);
     }
@@ -14474,6 +14501,7 @@ fn asegurar_producto_venta_diversa_blocking(
         tiene_caducidad: false,
         ultima_fecha_ingreso: None,
         fecha_caducidad: None,
+        presentacion_escaneada: None,
     })
 }
 
@@ -14883,6 +14911,7 @@ fn crear_producto_rapido_pos_blocking(
         tiene_caducidad: false,
         ultima_fecha_ingreso: None,
         fecha_caducidad: None,
+        presentacion_escaneada: None,
     };
 
     Ok(ProductoRapidoResult { producto, es_nuevo })
@@ -18943,7 +18972,31 @@ fn get_productos_catalogo_page_blocking(
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let offset = page * page_size;
-    let pattern = format!("%{}%", query);
+    // OT-036: búsqueda por palabras (AND) y por DUN-14 (inner o master).
+    let dun_codigo = products::find_dun_presentation(&conn, &query)
+        .map_err(AppError::from)
+        .map_err(to_command_error)?
+        .map(|(codigo, _)| codigo)
+        .unwrap_or_default();
+    let word_patterns = products::search_word_patterns(&query);
+    let word_count = word_patterns.len();
+    let words_clause = products::search_words_clause(
+        &[
+            "p.codigo_barras",
+            "p.codigo_proveedor",
+            "p.clave_producto",
+            "p.descripcion",
+            "m.nombre",
+            "c.nombre",
+            "u.nombre",
+        ],
+        2,
+        word_count,
+    );
+    let mut search_params: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Text(dun_codigo)];
+    search_params.extend(word_patterns.into_iter().map(rusqlite::types::Value::Text));
+    let limit_param = word_count + 2;
+    let offset_param = word_count + 3;
     let catalog_status = catalog_status.trim().to_ascii_uppercase();
     let status_filter_sql = match catalog_status.as_str() {
         "ACTIVOS" => " AND COALESCE(p.no_en_catalogo, 0) = 0 ",
@@ -18974,17 +19027,12 @@ fn get_productos_catalogo_page_blocking(
             WHERE p.eliminado = 0
               {status_filter_sql}
               AND (
-                p.codigo_barras LIKE ?1 COLLATE NOCASE
-                OR p.codigo_proveedor LIKE ?1 COLLATE NOCASE
-                OR p.clave_producto LIKE ?1 COLLATE NOCASE
-                OR p.descripcion LIKE ?1 COLLATE NOCASE
-                OR m.nombre LIKE ?1 COLLATE NOCASE
-                OR c.nombre LIKE ?1 COLLATE NOCASE
-                OR u.nombre LIKE ?1 COLLATE NOCASE
+                (?1 <> '' AND p.codigo_proveedor = ?1)
+                OR ({words_clause})
               )
             ",
             ),
-            [&pattern],
+            rusqlite::params_from_iter(search_params.iter()),
             |row| row.get(0),
         )
         .map_err(AppError::from)
@@ -19082,16 +19130,11 @@ fn get_productos_catalogo_page_blocking(
         WHERE p.eliminado = 0
           {status_filter_sql}
           AND (
-            p.codigo_barras LIKE ?1 COLLATE NOCASE
-            OR p.codigo_proveedor LIKE ?1 COLLATE NOCASE
-            OR p.clave_producto LIKE ?1 COLLATE NOCASE
-            OR p.descripcion LIKE ?1 COLLATE NOCASE
-            OR m.nombre LIKE ?1 COLLATE NOCASE
-            OR c.nombre LIKE ?1 COLLATE NOCASE
-            OR u.nombre LIKE ?1 COLLATE NOCASE
+            (?1 <> '' AND p.codigo_proveedor = ?1)
+            OR ({words_clause})
           )
         ORDER BY TRIM(p.descripcion)
-        LIMIT ?2 OFFSET ?3
+        LIMIT ?{limit_param} OFFSET ?{offset_param}
         "
         )
     };
@@ -19102,7 +19145,10 @@ fn get_productos_catalogo_page_blocking(
     let iter = if query.is_empty() {
         stmt.query_map(params![page_size, offset], map_producto_catalogo)
     } else {
-        stmt.query_map(params![pattern, page_size, offset], map_producto_catalogo)
+        let mut page_params = search_params.clone();
+        page_params.push(rusqlite::types::Value::Integer(page_size));
+        page_params.push(rusqlite::types::Value::Integer(offset));
+        stmt.query_map(rusqlite::params_from_iter(page_params.iter()), map_producto_catalogo)
     }
     .map_err(AppError::from)
     .map_err(to_command_error)?;
@@ -38623,4 +38669,180 @@ fn try_run() -> Result<(), String> {
         .map_err(|error| format!("Error al ejecutar la aplicación Tauri: {error}"))?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod ot036_busqueda_tests {
+    use super::{
+        buscar_productos_por_sucursal_blocking, create_sqlite_pool, get_productos_catalogo_page_blocking,
+        init_db, unix_millis, DbPool, Usuario,
+    };
+
+    const SEED: &str = "
+        INSERT INTO sucursales (id, nombre, direccion, sincronizado)
+        VALUES ('SUC-1', 'Sucursal Uno', 'Calle 1', 1);
+        INSERT INTO usuarios (
+            id, email, nombre, role, sucursal_id, password_hash,
+            activo, eliminado, sincronizado
+        ) VALUES ('USR-1', 'usr1@prueba-qa.test', 'Usuario Prueba', 'ADMIN', 'SUC-1', '1234', 1, 0, 1);
+        INSERT INTO proveedores (id, nombre, sincronizado) VALUES ('PROV-1', 'Proveedor', 1);
+        INSERT INTO marcas (id, nombre, sincronizado) VALUES ('MARCA-TRUPER', 'TRUPER', 1);
+        INSERT INTO productos (
+            id, codigo_barras, codigo_proveedor, clave_producto, descripcion, marca_id, proveedor_id,
+            precio_venta, factor_conversion, caja_inner, caja_master, eliminado, sincronizado
+        ) VALUES
+            ('P-PERICO', '7506240674542', '100048', 'PET-15X',
+             'Llave ajustable (perico) 15'' cromada', 'MARCA-TRUPER', 'PROV-1', 585, 1, 2, 12, 0, 1),
+            ('P-PERICO-8', '7506240674511', '100045', 'PET-8X',
+             'Llave ajustable (perico) 8'' cromada', 'MARCA-TRUPER', 'PROV-1', 210, 1, 6, 36, 0, 1),
+            ('P-CODIGO', '100048', '900001', 'CLV-1',
+             'Pinza de electricista 100048', 'MARCA-TRUPER', 'PROV-1', 120, 1, 0, 0, 0, 1),
+            ('P-SIN-CAJA', '7500000000001', '100099', 'SIN-1',
+             'Desarmador plano', 'MARCA-TRUPER', 'PROV-1', 40, 1, 0, 0, 0, 1),
+            ('P-LANZA', '7500000000002', '101898', 'LA-HILA',
+             'Juego de 2 lanzas ajustables para HILA-1500', 'MARCA-TRUPER', 'PROV-1', 300, 1, 0, 0, 0, 1);
+        INSERT INTO inventario_sucursal (
+            producto_id, sucursal_id, stock, stock_minimo, costo_promedio, precio_venta,
+            eliminado, sincronizado, updated_at
+        ) VALUES
+            ('P-PERICO', 'SUC-1', 30, 1, 375, 585, 0, 1, '2026-12-01 08:00:00'),
+            ('P-PERICO-8', 'SUC-1', 30, 1, 150, 210, 0, 1, '2026-12-01 08:00:00'),
+            ('P-CODIGO', 'SUC-1', 30, 1, 80, 120, 0, 1, '2026-12-01 08:00:00'),
+            ('P-SIN-CAJA', 'SUC-1', 30, 1, 20, 40, 0, 1, '2026-12-01 08:00:00'),
+            ('P-LANZA', 'SUC-1', 30, 1, 200, 300, 0, 1, '2026-12-01 08:00:00');
+        INSERT INTO catalogo_dun (codigo, dun14_inner, dun14_master, sincronizado, eliminado) VALUES
+            ('100048', '17506240674549', '27506240674546', 1, 0),
+            ('100099', '17500000000008', '27500000000005', 1, 0);
+    ";
+
+    fn actor() -> Usuario {
+        Usuario {
+            id: "USR-1".to_string(),
+            email: "usr1@prueba-qa.test".to_string(),
+            nombre: "Usuario Prueba".to_string(),
+            role: "ADMIN".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            activo: true,
+            email_verificado: true,
+        }
+    }
+
+    fn with_pool(tag: &str, test: impl FnOnce(&DbPool) -> Result<(), String>) -> Result<(), String> {
+        let temp_path = std::env::temp_dir().join(format!("ferre_pos_ot036_{tag}_{}.db", unix_millis()));
+        let test_key = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2";
+        let pool = create_sqlite_pool(&temp_path.to_string_lossy(), test_key).map_err(|e| e.to_string())?;
+        let result = (|| {
+            {
+                let conn = pool.get().map_err(|e| e.to_string())?;
+                init_db(&conn).map_err(|e| e.to_string())?;
+                conn.execute_batch(SEED).map_err(|e| e.to_string())?;
+            }
+            test(&pool)
+        })();
+        drop(pool);
+        let _ = std::fs::remove_file(&temp_path);
+        result
+    }
+
+    fn buscar(pool: &DbPool, query: &str) -> Result<Vec<crate::products::ProductoConStock>, String> {
+        buscar_productos_por_sucursal_blocking(pool.clone(), actor(), "SUC-1".to_string(), query.to_string())
+    }
+
+    #[test]
+    fn ot036_dun_inner_devuelve_producto_con_presentacion_inner() -> Result<(), String> {
+        with_pool("inner", |pool| {
+            let data = buscar(pool, "17506240674549")?;
+            let first = data.first().ok_or("el DUN inner no encontró producto")?;
+            assert_eq!(first.id, "P-PERICO");
+            assert_eq!(first.presentacion_escaneada.as_deref(), Some("inner"));
+            assert_eq!(first.caja_inner, 2.0);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn ot036_dun_master_devuelve_producto_con_presentacion_master() -> Result<(), String> {
+        with_pool("master", |pool| {
+            let data = buscar(pool, "27506240674546")?;
+            let first = data.first().ok_or("el DUN master no encontró producto")?;
+            assert_eq!(first.id, "P-PERICO");
+            assert_eq!(first.presentacion_escaneada.as_deref(), Some("master"));
+            assert_eq!(first.caja_master, 12.0);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn ot036_dun_sin_factor_agrega_producto_sin_presentacion() -> Result<(), String> {
+        with_pool("sinfactor", |pool| {
+            let data = buscar(pool, "17500000000008")?;
+            let first = data.first().ok_or("el DUN no encontró producto")?;
+            assert_eq!(first.id, "P-SIN-CAJA");
+            assert_eq!(first.presentacion_escaneada, None);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn ot036_busqueda_por_palabras_en_cualquier_orden() -> Result<(), String> {
+        with_pool("palabras", |pool| {
+            for query in ["truper cromada 15", "perico pet-15"] {
+                let data = buscar(pool, query)?;
+                let ids: Vec<&str> = data.iter().map(|p| p.id.as_str()).collect();
+                assert_eq!(ids, vec!["P-PERICO"], "consulta {query:?}");
+                assert!(data[0].presentacion_escaneada.is_none());
+            }
+            // "15" también aparece dentro de "HILA-1500": la llave de 15' va primero porque ahí
+            // "15" inicia una palabra de la descripción.
+            for query in ["ajustable 15", "15 AJUSTABLE"] {
+                let data = buscar(pool, query)?;
+                let ids: Vec<&str> = data.iter().map(|p| p.id.as_str()).collect();
+                assert_eq!(ids, vec!["P-PERICO", "P-LANZA"], "consulta {query:?}");
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn ot036_codigo_exacto_tiene_prioridad() -> Result<(), String> {
+        with_pool("prioridad", |pool| {
+            // "100048" es el EAN de P-CODIGO, el código Truper de P-PERICO y aparece en la
+            // descripción de P-CODIGO: el EAN exacto va primero, luego el código exacto.
+            let data = buscar(pool, "100048")?;
+            let ids: Vec<&str> = data.iter().map(|p| p.id.as_str()).collect();
+            assert_eq!(ids, vec!["P-CODIGO", "P-PERICO"]);
+            let data = buscar(pool, "PET-8X")?;
+            assert_eq!(data.first().map(|p| p.id.as_str()), Some("P-PERICO-8"));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn ot036_sin_coincidencias_devuelve_lista_vacia() -> Result<(), String> {
+        with_pool("vacia", |pool| {
+            assert!(buscar(pool, "ajustable 99")?.is_empty());
+            assert!(buscar(pool, "99999999999999")?.is_empty());
+            assert!(buscar(pool, "100%")?.is_empty());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn ot036_productos_busca_por_dun_y_por_palabras() -> Result<(), String> {
+        with_pool("productos", |pool| {
+            for query in ["27506240674546", "17506240674549", "perico 15"] {
+                let page = get_productos_catalogo_page_blocking(pool.clone(), query.to_string(), "TODOS".to_string(), 0, 20)?;
+                assert_eq!(page.total, 1, "consulta {query:?}");
+                assert_eq!(page.rows.len(), 1, "consulta {query:?}");
+                assert_eq!(page.rows[0].id, "P-PERICO");
+            }
+            let page = get_productos_catalogo_page_blocking(pool.clone(), "perico".to_string(), "TODOS".to_string(), 0, 1)?;
+            assert_eq!(page.total, 2);
+            assert_eq!(page.rows.len(), 1);
+            let page = get_productos_catalogo_page_blocking(pool.clone(), "no existe".to_string(), "TODOS".to_string(), 0, 20)?;
+            assert_eq!(page.total, 0);
+            assert!(page.rows.is_empty());
+            Ok(())
+        })
+    }
 }
