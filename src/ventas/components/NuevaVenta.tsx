@@ -75,9 +75,10 @@ import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import type { Usuario as UsuarioSistema } from '../../usuarios/types';
 
 import { buildEscposLogoRaster } from '../utils/escposLogo';
+import { useVentaActiva } from '../context/VentaActivaContext';
 import { formatMoney, toCents, fromCents } from '../../utils/money';
 
-interface VentaRow {
+export interface VentaRow {
   lineId: string;
   productoId: string;
   codigoProveedor?: string;
@@ -1063,20 +1064,38 @@ export function NuevaVenta() {
   const { logo } = useConfig();
   const { showFeedback } = useFeedback();
   const { confirmAction } = useConfirm();
-  const [carrito, setCarrito] = useState<VentaRow[]>([]);
+  const {
+    carrito,
+    setCarrito,
+    metodoPago,
+    setMetodoPago,
+    clienteId,
+    setClienteId,
+    clienteSeleccionado,
+    setClienteSeleccionado,
+    clienteRapidoNombre,
+    clienteRapidoTelefono,
+    clienteRapidoDomicilio,
+    clienteRapidoNombres,
+    setClienteRapidoNombres,
+    clienteRapidoApellidoPaterno,
+    setClienteRapidoApellidoPaterno,
+    clienteRapidoApellidoMaterno,
+    setClienteRapidoApellidoMaterno,
+    clienteRapidoActivo,
+    setClienteRapidoActivo,
+    efectivoRecibido,
+    setEfectivoRecibido,
+    vueltoExacto,
+    setVueltoExacto,
+    cotizacionACobrarId,
+    setCotizacionACobrarId,
+    clearVentaActiva,
+    consumirAvisoRecuperacion,
+  } = useVentaActiva();
   const [resolviendoBusqueda, setResolviendoBusqueda] = useState(false);
-  const [metodoPago, setMetodoPago] = useState('EFECTIVO');
   const [clientes, setClientes] = useState<Cliente[]>([]);
   const [clienteBusqueda, setClienteBusqueda] = useState('');
-  const [clienteSeleccionado, setClienteSeleccionado] = useState<Cliente | null>(null);
-  const [clienteId, setClienteId] = useState('');
-  const [clienteRapidoNombre, setClienteRapidoNombre] = useState('');
-  const [clienteRapidoTelefono, setClienteRapidoTelefono] = useState('');
-  const [clienteRapidoDomicilio, setClienteRapidoDomicilio] = useState('');
-  const [clienteRapidoNombres, setClienteRapidoNombres] = useState('');
-  const [clienteRapidoApellidoPaterno, setClienteRapidoApellidoPaterno] = useState('');
-  const [clienteRapidoApellidoMaterno, setClienteRapidoApellidoMaterno] = useState('');
-  const [clienteRapidoActivo, setClienteRapidoActivo] = useState(false);
   const [clientesCotizacion, setClientesCotizacion] = useState<Cliente[]>([]);
   const [clienteCotizacionBusqueda, setClienteCotizacionBusqueda] = useState('');
   const [clienteCotizacionSeleccionado, setClienteCotizacionSeleccionado] = useState<Cliente | null>(null);
@@ -1105,10 +1124,9 @@ export function NuevaVenta() {
   const [apartarClienteSeleccionado, setApartarClienteSeleccionado] = useState<Cliente | null>(null);
   const [apartarResolviendoClientes, setApartarResolviendoClientes] = useState(false);
   const [openCobrar, setOpenCobrar] = useState(false);
+  const [openConfirmNuevaVenta, setOpenConfirmNuevaVenta] = useState(false);
   const [openAtajos, setOpenAtajos] = useState(false);
   const [lineaRecienAgregada, setLineaRecienAgregada] = useState<string | null>(null);
-  const [efectivoRecibido, setEfectivoRecibido] = useState('');
-  const [vueltoExacto, setVueltoExacto] = useState(false);
   const [loading, setLoading] = useState(false);
   const [ticketsEnEspera, setTicketsEnEspera] = useState<TicketEnEspera[]>([]);
   const [openEspera, setOpenEspera] = useState(false);
@@ -1175,9 +1193,6 @@ const [ventaRapidaDescripcion, setVentaRapidaDescripcion] = useState('');
   const confirmarCobroLockRef = useRef(false);
   const shortcutHandlerRef = useRef<(event: KeyboardEvent) => void>(() => {});
   const cotizacionPrecargadaIdRef = useRef<string | null>(null);
-  // OT-034: cotización que este carrito convierte en venta; registrar_venta la valida y la marca
-  // ACEPTADA en la misma transacción. Se limpia con el carrito (F8 o tras cobrar).
-  const cotizacionACobrarIdRef = useRef<string | null>(null);
   const consultaPrecioClearedRef = useRef(false);
 
   const sucursalId = user?.sucursalId ?? '';
@@ -1352,7 +1367,7 @@ const compactFooterActions = useMediaQuery(theme.breakpoints.down('lg'));
       setLoading(false);
       // OT-034: el cobro viaja con la cotización; si ya no es cobrable (ventana vieja), registrar_venta
       // la rechaza y el cajero ve ese error.
-      cotizacionACobrarIdRef.current = cotData.id;
+      setCotizacionACobrarId(cotData.id);
       showToast('Cotización precargada. Confirma método de pago y cobra.', 'info');
     };
 void cargar();
@@ -1777,6 +1792,16 @@ void cargar();
     },
     [showFeedback],
   );
+
+  // OT-038: avisa una sola vez al volver a Ventas si había un carrito sin cobrar conservado.
+  useEffect(() => {
+    if (carrito.length > 0 && consumirAvisoRecuperacion()) {
+      showToast(
+        `Se recuperó tu carrito sin cobrar (${carrito.length} ${carrito.length === 1 ? 'artículo' : 'artículos'})`,
+        'info',
+      );
+    }
+  }, [carrito.length, consumirAvisoRecuperacion, showToast]);
 
   useEffect(() => {
     let active = true;
@@ -2293,22 +2318,10 @@ void cargar();
   };
 
   const clearVenta = () => {
-    cotizacionACobrarIdRef.current = null;
-    setCarrito([]);
+    clearVentaActiva();
     buscadorRef.current?.limpiarTexto();
-    setMetodoPago('EFECTIVO');
-    setEfectivoRecibido('');
-    setClienteId('');
     setClienteBusqueda('');
-    setClienteSeleccionado(null);
     setClientes([]);
-    setClienteRapidoNombre('');
-    setClienteRapidoTelefono('');
-    setClienteRapidoDomicilio('');
-    setClienteRapidoNombres('');
-    setClienteRapidoApellidoPaterno('');
-    setClienteRapidoApellidoMaterno('');
-    setClienteRapidoActivo(false);
     setClienteCotizacionBusqueda('');
     setClienteCotizacionSeleccionado(null);
     setClientesCotizacion([]);
@@ -2438,13 +2451,29 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
   };
 
   const handleNuevaVenta = () => {
-    if (carrito.length === 0 && !buscadorRef.current?.tieneTexto() && !clienteId && !efectivoRecibido) {
+    if (carrito.length > 0) {
+      setOpenConfirmNuevaVenta(true);
+      return;
+    }
+    if (!buscadorRef.current?.tieneTexto() && !clienteId && !efectivoRecibido) {
       focusSearch();
       return;
     }
     clearVenta();
     showToast('Venta limpia. Lista para capturar.', 'info');
     focusSearch();
+  };
+
+  const handleDescartarCarritoConfirmado = () => {
+    setOpenConfirmNuevaVenta(false);
+    clearVenta();
+    showToast('Venta limpia. Lista para capturar.', 'info');
+    focusSearch();
+  };
+
+  const handlePonerEnEsperaDesdeConfirmacion = () => {
+    setOpenConfirmNuevaVenta(false);
+    setOpenEspera(true);
   };
 
   const handleGuardarEnEspera = async () => {
@@ -2555,6 +2584,7 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
     }
     try {
       await invoke('eliminar_ticket_espera', { id: ticket.id });
+      setCotizacionACobrarId(null);
       setCarrito(ticket.productos);
       setTicketsEnEspera((prev) => prev.filter((item) => item.id !== ticket.id));
       showToast('Ticket recuperado correctamente.', 'success');
@@ -2923,7 +2953,7 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
       // OT-034: el vínculo con la cotización viaja en el mismo cobro (una sola transacción);
       // ya no se llama a vincular_cotizacion_con_venta después.
       await invoke('registrar_venta', {
-        venta: { ...payload, cotizacionId: cotizacionACobrarIdRef.current ?? undefined },
+        venta: { ...payload, cotizacionId: cotizacionACobrarId ?? undefined },
       });
       try {
         const printerName = await imprimirTicketVenta(payload);
@@ -3122,7 +3152,8 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
       if (key === 'F2') {
         event.preventDefault();
         setOpenCobrar(false);
-setOpenEspera(false);
+        setOpenConfirmNuevaVenta(false);
+        setOpenEspera(false);
         setEsperaMenuAnchor(null);
         setOpenVentaRapida(false);
         setOpenConsultaPrecio(false);
@@ -3574,6 +3605,31 @@ setOpenEspera(false);
           </Box>
         </Box>
       </Paper>
+
+      <Dialog
+        open={openConfirmNuevaVenta}
+        onClose={() => setOpenConfirmNuevaVenta(false)}
+        maxWidth="xs"
+        fullWidth
+      >
+        <DialogTitle>Descartar carrito</DialogTitle>
+        <DialogContent>
+          <DialogContentText>
+            {`¿Descartar el carrito de ${carrito.length} ${carrito.length === 1 ? 'artículo' : 'artículos'}? También puedes ponerlo en espera.`}
+          </DialogContentText>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setOpenConfirmNuevaVenta(false)} color="inherit">
+            Cancelar
+          </Button>
+          <Button variant="outlined" onClick={handlePonerEnEsperaDesdeConfirmacion}>
+            Poner en espera
+          </Button>
+          <Button variant="contained" color="error" onClick={handleDescartarCarritoConfirmado}>
+            Descartar
+          </Button>
+        </DialogActions>
+      </Dialog>
 
       <Dialog open={openEspera} onClose={loading ? undefined : () => setOpenEspera(false)} maxWidth="xs" fullWidth>
         <DialogTitle>Poner ticket en espera</DialogTitle>

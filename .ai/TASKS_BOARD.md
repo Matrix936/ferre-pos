@@ -117,7 +117,7 @@ Nota: `npm run qa` se detiene en el primer fallo (check:rust-panics). Los pasos 
 
 ## Plan de la Arquitecta (2026-12-11)
 Tanda QA (0.5.0): ver `docs/qa/TRIAGE-QA-2026-12-12.md` (OT-032 a OT-045, decisión D-8: la caja nunca queda en negativo).
-Implementador desde 2026-12-12: **Claude Code** (lee AGENTS.md; permisos de git en `.claude/settings.json`). Equivalencias: Hydrogen → Sonnet · medium; Neon → Opus · medium/high/xhigh.
+Implementador desde 2026-12-15: **Gemini en Antigravity** (de 2026-12-12 a 2026-12-15 fue Claude Code) (lee AGENTS.md; permisos de git en `.claude/settings.json`). Equivalencias: Hydrogen → Sonnet · medium; Neon → Opus · medium/high/xhigh.
 Deuda registrada en revisión de OT-012: `registrar_cambio` escribe con permiso de lectura de sucursal (→ OT-028); copia en línea de `stock_quantity` en `sales.rs:~693` (→ OT-026).
 Fuente: `docs/arquitectura/02-roadmap.md` y `03-plan-de-trabajo.md`; órdenes en `docs/ordenes/`.
 - T-11 y T-13: absorbidas en `docs/arquitectura/01-auditoria.md` (IDs F-xx).
@@ -145,7 +145,8 @@ Fuente: `docs/arquitectura/02-roadmap.md` y `03-plan-de-trabajo.md`; órdenes en
 | OT-033 | Error intermitente al guardar (IMMEDIATE) | Claude · Opus high | Fusionada | fix/OT-033-escrituras-immediate |
 | OT-034 | Cotización un solo cobro | Claude · Opus high | Fusionada | fix/OT-034-cotizacion-un-solo-cobro |
 | OT-035 | Caja nunca negativa (D-8) | Claude · Opus medium | Fusionada | fix/OT-035-caja-no-negativa |
-| OT-036 | DUN y búsqueda por palabras en el POS | Claude · Opus medium | APROBADO (2026-12-15): DUN inner/master con presentación, búsqueda por palabras, 7–60 ms | fix/OT-036-busqueda-dun |
-| OT-038 | El carrito no se pierde (navegación y F8) | Claude · Sonnet medium | Siguiente | fix/OT-038-carrito-persistente |
+| OT-036 | DUN y búsqueda por palabras en el POS | Claude · Opus medium | Fusionada | fix/OT-036-busqueda-dun |
+| OT-038 | El carrito no se pierde (navegación y F8) | Neon · Medium | APROBADO (2026-12-15): venta en curso en contexto de React, F8 con confirmación; solo NuevaVenta consume el contexto | fix/OT-038-carrito-persistente |
+| OT-041 | Login sin datos residuales y política de contraseñas (D-11) | Neon · Medium | Siguiente | fix/OT-041-login-contrasenas |
 | OT-046 | Refresco de promociones en F4 en una consulta (D-9) | Claude · Opus high | Pendiente (después de OT-032) | fix/OT-046-f4-precios-vigentes |
 | OT-047 | IVA en compras y cuentas por pagar (paso 1: diagnóstico) | Claude · Opus high | Paso 1 entregado (2026-12-15). Paso 2 BLOQUEADO por D-10 (¿costos con o sin IVA?: dueña y contador) | fix/OT-047-iva-compras |

@@ -6,6 +6,7 @@ import { CatalogosProvider } from "./catalogos/context/CatalogosContext";
 import { ConfigProvider } from "./config/context/ConfigContext";
 import { ConfirmProvider } from "./shared/context/ConfirmContext";
 import { FeedbackProvider } from "./shared/context/FeedbackContext";
+import { VentaActivaProvider } from "./ventas/context/VentaActivaContext";
 import { LoginForm } from "./auth/components/LoginForm";
 import { DashboardLayout } from "./layout/components/DashboardLayout";
 import { RoleGuard } from "./auth/components/RoleGuard";
@@ -213,7 +214,9 @@ export default function App() {
           <FeedbackProvider>
             <ConfirmProvider>
               <CatalogosProvider>
-                <Root />
+                <VentaActivaProvider>
+                  <Root />
+                </VentaActivaProvider>
               </CatalogosProvider>
             </ConfirmProvider>
           </FeedbackProvider>
