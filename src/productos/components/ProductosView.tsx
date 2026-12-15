@@ -116,6 +116,8 @@ export function ProductosView() {
   const { proveedores, marcas, categorias, unidades } = useCatalogos();
   const [productos, setProductos] = useState<ProductoCatalogo[]>([]);
   const [search, setSearch] = useState('');
+  // OT-036: filtros con los que se obtuvo la página mostrada, para el mensaje de lista vacía.
+  const [filtrosAplicados, setFiltrosAplicados] = useState({ query: '', catalogStatus: 'TODOS' });
   const [catalogStatus, setCatalogStatus] = useState<'TODOS' | 'ACTIVOS' | 'FUERA'>('TODOS');
   const [open, setOpen] = useState(false);
   const [editMode, setEditMode] = useState(false);
@@ -140,8 +142,9 @@ export function ProductosView() {
   const fetchProductos = async (options?: { active?: () => boolean }) => {
     setLoadingRows(true);
     try {
+      const query = debouncedSearch.trim();
       const data = await invoke<ProductoCatalogoPage>('get_productos_catalogo_page', {
-        query: debouncedSearch.trim(),
+        query,
         catalogStatus,
         page,
         pageSize,
@@ -149,6 +152,7 @@ export function ProductosView() {
       if (options?.active && !options.active()) return;
       setProductos(data.rows);
       setTotalRows(data.total);
+      setFiltrosAplicados({ query, catalogStatus });
     } finally {
       if (!options?.active || options.active()) setLoadingRows(false);
     }
@@ -403,6 +407,7 @@ export function ProductosView() {
           <Box sx={{ flex: '1 1 360px', minWidth: { xs: '100%', sm: 320 } }}>
             <TextField
               label="Buscar producto"
+              placeholder="Descripción, código, clave, marca o DUN-14"
               value={search}
               onChange={(event) => setSearch(event.target.value)}
               fullWidth
@@ -574,7 +579,17 @@ export function ProductosView() {
               {!loadingRows && productos.length === 0 && (
                 <TableRow>
                   <TableCell colSpan={14} align="center">
-                    <EmptyState icon={<Inventory2Outlined />} title="No hay productos registrados." />
+                    {filtrosAplicados.query ? (
+                      <EmptyState
+                        icon={<Inventory2Outlined />}
+                        title={`Sin resultados para "${filtrosAplicados.query}".`}
+                        message="Revisa la descripción, el código, la clave o el DUN-14."
+                      />
+                    ) : filtrosAplicados.catalogStatus !== 'TODOS' ? (
+                      <EmptyState icon={<Inventory2Outlined />} title="No hay productos con este filtro." />
+                    ) : (
+                      <EmptyState icon={<Inventory2Outlined />} title="No hay productos registrados." />
+                    )}
                   </TableCell>
                 </TableRow>
               )}

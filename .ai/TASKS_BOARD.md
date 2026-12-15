@@ -58,6 +58,8 @@ Nota: `npm run qa` se detiene en el primer fallo (check:rust-panics). Los pasos 
 5. Antes de editar, confirma con grep en supabase/schema_ferre_pos_completo.sql el número de CREATE TABLE (45), que el plan usa.
 
 ## Backlog
+- Productos: ordenar los resultados de búsqueda por relevancia como el POS (hoy por descripción; "ajustable 15" deja PET-15X en la página 2) — detectado en OT-036.
+- Búsqueda sin distinguir acentos (no existe normalización hoy) — OT-036.
 - `cancelar_apartado_blocking` verifica la contraseña (bcrypt ~0.7 s) dentro de su transacción IMMEDIATE: mover la verificación antes, como en OT-033 (detectado en OT-033).
 - Permitir que un cajero sin permiso de nivel de precio cobre una cotización vigente hecha a precio de mayoreo/distribuidor (hoy, con el permiso restringido, se rechaza) — detectado en OT-015.
 - Validar precio_minimo_venta en la rama MANUAL (OT-015.md lo mencionaba; no existe hoy).
@@ -143,6 +145,7 @@ Fuente: `docs/arquitectura/02-roadmap.md` y `03-plan-de-trabajo.md`; órdenes en
 | OT-033 | Error intermitente al guardar (IMMEDIATE) | Claude · Opus high | Fusionada | fix/OT-033-escrituras-immediate |
 | OT-034 | Cotización un solo cobro | Claude · Opus high | Fusionada | fix/OT-034-cotizacion-un-solo-cobro |
 | OT-035 | Caja nunca negativa (D-8) | Claude · Opus medium | Fusionada | fix/OT-035-caja-no-negativa |
-| OT-036 | DUN y búsqueda por palabras en el POS | Claude · Opus medium | Siguiente | fix/OT-036-busqueda-dun |
+| OT-036 | DUN y búsqueda por palabras en el POS | Claude · Opus medium | APROBADO (2026-12-15): DUN inner/master con presentación, búsqueda por palabras, 7–60 ms | fix/OT-036-busqueda-dun |
+| OT-038 | El carrito no se pierde (navegación y F8) | Claude · Sonnet medium | Siguiente | fix/OT-038-carrito-persistente |
 | OT-046 | Refresco de promociones en F4 en una consulta (D-9) | Claude · Opus high | Pendiente (después de OT-032) | fix/OT-046-f4-precios-vigentes |
 | OT-047 | IVA en compras y cuentas por pagar (paso 1: diagnóstico) | Claude · Opus high | Paso 1 entregado (2026-12-15). Paso 2 BLOQUEADO por D-10 (¿costos con o sin IVA?: dueña y contador) | fix/OT-047-iva-compras |
