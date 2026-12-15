@@ -43,6 +43,33 @@ interface LoginUsuarioOption {
   sucursalNombre: string;
 }
 
+interface RecuerdoLoginValidacion {
+  usuario_valido: boolean;
+  sucursal_valida: boolean;
+}
+
+function readRememberedUser(): LoginUsuarioOption | null {
+  try {
+    const raw = localStorage.getItem('ferre-pos:last-login-user');
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as {
+      id?: string;
+      nombre?: string;
+      sucursalId?: string;
+      sucursalNombre?: string;
+    };
+    if (!parsed?.id || !parsed?.nombre) return null;
+    return {
+      id: parsed.id,
+      nombre: parsed.nombre.trim(),
+      sucursalId: parsed.sucursalId?.trim() || '',
+      sucursalNombre: parsed.sucursalNombre?.trim() || '',
+    };
+  } catch {
+    return null;
+  }
+}
+
 const spin = keyframes`
   from { 
     transform: perspective(600px) rotateY(0deg); 
@@ -54,34 +81,14 @@ const spin = keyframes`
 
 export function LoginForm() {
   const { login } = useAuth();
-  const { logo, systemName, logoAnimationEnabled } = useConfig();
+  const { logo, systemName, logoAnimationEnabled, resetBranding } = useConfig();
   const displayLogo = logo || logoDefecto;
-  const [rememberedUser, setRememberedUser] = useState<LoginUsuarioOption | null>(() => {
-    try {
-      const raw = localStorage.getItem('ferre-pos:last-login-user');
-      if (!raw) return null;
-      const parsed = JSON.parse(raw) as {
-        id?: string;
-        nombre?: string;
-        sucursalId?: string;
-        sucursalNombre?: string;
-      };
-      if (!parsed?.id || !parsed?.nombre) return null;
-      return {
-        id: parsed.id,
-        nombre: parsed.nombre.trim(),
-        sucursalId: parsed.sucursalId?.trim() || '',
-        sucursalNombre: parsed.sucursalNombre?.trim() || '',
-      };
-    } catch {
-      return null;
-    }
-  });
-  const [selectedUser, setSelectedUser] = useState<LoginUsuarioOption | null>(rememberedUser);
-  const [userSearch, setUserSearch] = useState(rememberedUser?.nombre || "");
-  const [userOptions, setUserOptions] = useState<LoginUsuarioOption[]>(rememberedUser ? [rememberedUser] : []);
+  const [selectedUser, setSelectedUser] = useState<LoginUsuarioOption | null>(null);
+  const [userSearch, setUserSearch] = useState("");
+  const [userOptions, setUserOptions] = useState<LoginUsuarioOption[]>([]);
   const [loadingUsers, setLoadingUsers] = useState(false);
   const [password, setPassword] = useState("");
+  const [loginError, setLoginError] = useState("");
   const [cargando, setCargando] = useState(false);
   const [setupRequired, setSetupRequired] = useState(false);
   const [setupOpen, setSetupOpen] = useState(false);
@@ -98,12 +105,8 @@ export function LoginForm() {
   const [connectStep, setConnectStep] = useState<"credentials" | "branch">("credentials");
   const [openRecuperar, setOpenRecuperar] = useState(false);
   const [smtpConfigurado, setSmtpConfigurado] = useState(false);
-  const [terminalSucursalId, setTerminalSucursalId] = useState(
-    localStorage.getItem("defaultSucursalId") || rememberedUser?.sucursalId || ""
-  );
-  const [terminalSucursalNombre, setTerminalSucursalNombre] = useState(
-    localStorage.getItem("defaultSucursalName") || rememberedUser?.sucursalNombre || ""
-  );
+  const [terminalSucursalId, setTerminalSucursalId] = useState("");
+  const [terminalSucursalNombre, setTerminalSucursalNombre] = useState("");
   const debouncedUserSearch = useDebouncedValue(userSearch, 250);
 
   const checkInitialSetup = async () => {
@@ -118,11 +121,109 @@ export function LoginForm() {
   };
 
   useEffect(() => {
-    checkInitialSetup();
-  }, []);
+    let active = true;
+
+    const inicializarLogin = async () => {
+      try {
+        const required = await invoke<boolean>("necesita_configuracion_inicial");
+        if (!active) return;
+        setSetupRequired(required);
+
+        if (required) {
+          localStorage.removeItem('ferre-pos:last-login-user');
+          localStorage.removeItem('defaultSucursalId');
+          localStorage.removeItem('defaultSucursalName');
+          localStorage.removeItem('systemName');
+          localStorage.removeItem('systemLogo');
+          resetBranding();
+          setSelectedUser(null);
+          setUserSearch("");
+          setUserOptions([]);
+          setTerminalSucursalId("");
+          setTerminalSucursalNombre("");
+          return;
+        }
+
+        const remembered = readRememberedUser();
+        const storedSucursalId = localStorage.getItem("defaultSucursalId")?.trim() || "";
+        const storedSucursalName = localStorage.getItem("defaultSucursalName")?.trim() || "";
+        const sucursalIdCandidata = storedSucursalId || remembered?.sucursalId || "";
+        const sucursalNombreCandidata = storedSucursalName || remembered?.sucursalNombre || "";
+
+        if (!remembered && !sucursalIdCandidata) {
+          return;
+        }
+
+        try {
+          const validacion = await invoke<RecuerdoLoginValidacion>("validar_recuerdo_login", {
+            usuarioId: remembered?.id || undefined,
+            sucursalId: sucursalIdCandidata || undefined,
+          });
+          if (!active) return;
+
+          if (sucursalIdCandidata) {
+            if (validacion.sucursal_valida) {
+              setTerminalSucursalId(sucursalIdCandidata);
+              setTerminalSucursalNombre(sucursalNombreCandidata);
+            } else {
+              localStorage.removeItem("defaultSucursalId");
+              localStorage.removeItem("defaultSucursalName");
+              setTerminalSucursalId("");
+              setTerminalSucursalNombre("");
+            }
+          }
+
+          if (remembered) {
+            if (validacion.usuario_valido) {
+              setSelectedUser(remembered);
+              setUserSearch(remembered.nombre);
+              setUserOptions([remembered]);
+            } else {
+              localStorage.removeItem('ferre-pos:last-login-user');
+              setSelectedUser(null);
+              setUserSearch("");
+              setUserOptions([]);
+            }
+          }
+        } catch (validationErr) {
+          if (!active) return;
+          console.error("Error al validar recuerdo de login:", validationErr);
+          if (sucursalIdCandidata) {
+            setTerminalSucursalId(sucursalIdCandidata);
+            setTerminalSucursalNombre(sucursalNombreCandidata);
+          }
+          if (remembered) {
+            setSelectedUser(remembered);
+            setUserSearch(remembered.nombre);
+            setUserOptions([remembered]);
+          }
+        }
+      } catch (err) {
+        if (!active) return;
+        console.error("Error al verificar configuración inicial:", err);
+      } finally {
+        if (active) setCheckingSetup(false);
+      }
+    };
+
+    void inicializarLogin();
+    return () => {
+      active = false;
+    };
+  }, [resetBranding]);
 
   useEffect(() => {
-    invoke<boolean>('verificar_smtp_configurado').then(setSmtpConfigurado).catch((error) => { console.error('Error verificando SMTP:', error); });
+    let active = true;
+    invoke<boolean>('verificar_smtp_configurado')
+      .then((value) => {
+        if (active) setSmtpConfigurado(value);
+      })
+      .catch((error) => {
+        console.error('Error verificando SMTP:', error);
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => {
@@ -164,10 +265,14 @@ export function LoginForm() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (checkingSetup || setupRequired) return;
     if (!selectedUser?.id) {
-      showFeedback('Selecciona un usuario válido para ingresar.', 'warning');
+      const message = 'Selecciona un usuario válido para ingresar.';
+      setLoginError(message);
+      showFeedback(message, 'warning');
       return;
     }
+    setLoginError("");
     setCargando(true);
 
     try {
@@ -186,12 +291,6 @@ export function LoginForm() {
           sucursalNombre: selectedUser.sucursalNombre || '',
         }),
       );
-      setRememberedUser({
-        id: usuario.id,
-        nombre: usuario.nombre,
-        sucursalId: usuario.sucursalId,
-        sucursalNombre: selectedUser.sucursalNombre || '',
-      });
       setSelectedUser({
         id: usuario.id,
         nombre: usuario.nombre,
@@ -200,7 +299,14 @@ export function LoginForm() {
       });
       login(usuario);
     } catch (err) {
-      showFeedback(err as string, 'error');
+      const message =
+        typeof err === 'string' && err.trim()
+          ? err.trim()
+          : err instanceof Error && err.message.trim()
+            ? err.message.trim()
+            : 'Usuario o contraseña incorrectos.';
+      setLoginError(message);
+      showFeedback(message, 'error');
     } finally {
       setCargando(false);
     }
@@ -309,6 +415,17 @@ export function LoginForm() {
             </Typography>
           )}
 
+          {!checkingSetup && setupRequired && (
+            <Alert severity="info" sx={{ width: '100%', mb: 2 }}>
+              Configura tu empresa para empezar
+            </Alert>
+          )}
+          {loginError && !setupRequired && (
+            <Alert severity="error" sx={{ width: '100%', mb: 2 }}>
+              {loginError}
+            </Alert>
+          )}
+
           <Box component="form" onSubmit={handleSubmit} sx={{ mt: 1, width: '100%' }}>
             <Autocomplete
               options={userOptions}
@@ -317,12 +434,14 @@ export function LoginForm() {
               loading={loadingUsers}
               onInputChange={(_, value, reason) => {
                 if (reason === "reset") return;
+                setLoginError("");
                 setUserSearch(value);
                 if (!value.trim()) {
                   setSelectedUser(null);
                 }
               }}
               onChange={(_, value) => {
+                setLoginError("");
                 setSelectedUser(value);
                 setUserSearch(value?.nombre || "");
               }}
@@ -372,12 +491,15 @@ export function LoginForm() {
               id="password"
               autoComplete="current-password"
               value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              disabled={cargando}
+              onChange={(e) => {
+                setLoginError("");
+                setPassword(e.target.value);
+              }}
+              disabled={cargando || checkingSetup || setupRequired}
               sx={{ mb: 2 }}
             />
             
-            {smtpConfigurado && (
+            {smtpConfigurado && !setupRequired && (
             <Box sx={{ textAlign: 'right', mb: 2 }}>
               <Button
                 size="small"
@@ -400,6 +522,7 @@ export function LoginForm() {
                   px: 3,
                   fontWeight: 500
                 }}
+                disabled={checkingSetup || setupRequired}
                 loading={cargando}
                 loadingText="Verificando..."
               >

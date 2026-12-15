@@ -120,7 +120,7 @@ use validation::{
     normalize_business_datetime_input, normalize_plain_trim, normalize_title_trim, normalize_upper_trim,
     round_quantity,
     validate_codigo_postal_sat, validate_digits_exact, validate_exact_len,
-    validate_regimen_fiscal_sat, validate_rfc_sat, validate_uuid_sat_like,
+    validate_password_policy, validate_regimen_fiscal_sat, validate_rfc_sat, validate_uuid_sat_like,
 };
 use money::{
     cents_to_money, money_to_cents, normalize_money, round_money,
@@ -7183,6 +7183,292 @@ mod tests {
         Ok(())
     }
 
+    fn create_ot041_test_pool(prefix: &str) -> Result<(DbPool, std::path::PathBuf), String> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("{prefix}_{nanos}.db"));
+        let manager = SqliteConnectionManager::file(&path);
+        let pool = Pool::builder()
+            .max_size(2)
+            .build(manager)
+            .map_err(|e| e.to_string())?;
+        let conn = pool.get().map_err(|e| e.to_string())?;
+        init_db(&conn).map_err(|e| e.to_string())?;
+        drop(conn);
+        Ok((pool, path))
+    }
+
+    #[test]
+    fn ot041_create_usuario_aplica_politica_contrasena_por_rol() -> Result<(), String> {
+        let (pool, path) = create_ot041_test_pool("ferre_pos_ot041_create_user")?;
+        {
+            let conn = pool.get().map_err(|e| e.to_string())?;
+            conn.execute_batch(
+                "
+                INSERT INTO sucursales (id, nombre, direccion) VALUES ('SUC-1', 'Centro', 'Calle 1');
+                INSERT INTO usuarios (id, email, nombre, role, sucursal_id, password_hash, activo, eliminado)
+                VALUES ('SUPER-1', 'super@x.com', 'Super Admin', 'SUPERADMIN', 'SUC-1', 'clave', 1, 0);
+                ",
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        let actor = Usuario {
+            id: "SUPER-1".to_string(),
+            email: "super@x.com".to_string(),
+            nombre: "Super Admin".to_string(),
+            role: "SUPERADMIN".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            activo: true,
+            email_verificado: true,
+        };
+
+        let admin_debil = Usuario {
+            id: "ADM-1".to_string(),
+            email: "adm1@x.com".to_string(),
+            nombre: "Admin Debil".to_string(),
+            role: "ADMIN".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            activo: true,
+            email_verificado: false,
+        };
+        assert!(create_usuario_blocking(pool.clone(), actor.clone(), admin_debil.clone(), "123".to_string()).is_err());
+
+        {
+            let conn = pool.get().map_err(|e| e.to_string())?;
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM usuarios WHERE id = 'ADM-1'", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            assert_eq!(count, 0, "ADMIN con contraseña débil no debe insertarse");
+        }
+
+        create_usuario_blocking(pool.clone(), actor.clone(), admin_debil, "abc12345".to_string())?;
+
+        let cajero_debil = Usuario {
+            id: "USR-1".to_string(),
+            email: "usr1@x.com".to_string(),
+            nombre: "Cajero Uno".to_string(),
+            role: "USUARIO".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            activo: true,
+            email_verificado: false,
+        };
+        assert!(create_usuario_blocking(pool.clone(), actor.clone(), cajero_debil.clone(), "12345".to_string()).is_err());
+        create_usuario_blocking(pool, actor, cajero_debil, "123456".to_string())?;
+
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[test]
+    fn ot041_update_mi_perfil_rechaza_password_debil_sin_cambiar_hash() -> Result<(), String> {
+        let (pool, path) = create_ot041_test_pool("ferre_pos_ot041_perfil")?;
+        let hash_inicial = hash("Actual123", DEFAULT_COST).map_err(|e| e.to_string())?;
+        {
+            let conn = pool.get().map_err(|e| e.to_string())?;
+            conn.execute(
+                "INSERT INTO sucursales (id, nombre, direccion) VALUES ('SUC-1', 'Centro', 'Calle 1')",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.execute(
+                "INSERT INTO usuarios (id, email, nombre, role, sucursal_id, password_hash, activo, eliminado)
+                 VALUES ('ADM-1', 'adm@x.com', 'Admin Uno', 'ADMIN', 'SUC-1', ?1, 1, 0)",
+                [&hash_inicial],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        let actor = Usuario {
+            id: "ADM-1".to_string(),
+            email: "adm@x.com".to_string(),
+            nombre: "Admin Uno".to_string(),
+            role: "ADMIN".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            activo: true,
+            email_verificado: true,
+        };
+
+        let res = update_mi_perfil_blocking(
+            pool.clone(),
+            actor,
+            PerfilUpdate {
+                nombres: "Admin".to_string(),
+                apellido_paterno: "Uno".to_string(),
+                apellido_materno: "".to_string(),
+                email: "adm@x.com".to_string(),
+                password_actual: "Actual123".to_string(),
+                nueva_password: Some("123456".to_string()),
+            },
+        );
+        assert!(res.is_err(), "ADMIN no debe poder cambiar su contraseña a '123456'");
+
+        let conn = pool.get().map_err(|e| e.to_string())?;
+        let hash_actual: String = conn
+            .query_row("SELECT password_hash FROM usuarios WHERE id = 'ADM-1'", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        assert_eq!(hash_actual, hash_inicial, "el hash no debe cambiar al rechazar contraseña débil");
+        drop(conn);
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[test]
+    fn ot041_cambiar_password_con_token_rechaza_debil_y_conserva_token_sin_usar() -> Result<(), String> {
+        let (pool, path) = create_ot041_test_pool("ferre_pos_ot041_token")?;
+        {
+            let conn = pool.get().map_err(|e| e.to_string())?;
+            conn.execute_batch(
+                "
+                INSERT INTO sucursales (id, nombre, direccion) VALUES ('SUC-1', 'Centro', 'Calle 1');
+                INSERT INTO usuarios (id, email, nombre, role, sucursal_id, password_hash, activo, eliminado)
+                VALUES ('ADM-1', 'adm@x.com', 'Admin Uno', 'ADMIN', 'SUC-1', 'hash_previo', 1, 0);
+                INSERT INTO tokens_recuperacion (token, email, usado, expira_en)
+                VALUES ('TOK-123', 'adm@x.com', 0, datetime('now', '+1 hour'));
+                ",
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        let res_debil = cambiar_password_con_token_blocking(
+            pool.clone(),
+            "TOK-123".to_string(),
+            "123456".to_string(),
+        );
+        assert!(res_debil.is_err(), "recuperación con contraseña débil para ADMIN debe rechazarse");
+
+        {
+            let conn = pool.get().map_err(|e| e.to_string())?;
+            let usado: i64 = conn
+                .query_row("SELECT usado FROM tokens_recuperacion WHERE token = 'TOK-123'", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            assert_eq!(usado, 0, "el token debe seguir sin usarse si la contraseña es débil");
+        }
+
+        cambiar_password_con_token_blocking(
+            pool.clone(),
+            "TOK-123".to_string(),
+            "abc12345".to_string(),
+        )?;
+        {
+            let conn = pool.get().map_err(|e| e.to_string())?;
+            let usado: i64 = conn
+                .query_row("SELECT usado FROM tokens_recuperacion WHERE token = 'TOK-123'", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            assert_eq!(usado, 1, "el token debe marcarse usado tras aceptar contraseña válida");
+        }
+
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[test]
+    fn ot041_configuracion_inicial_rechaza_password_debil_sin_crear_nada() -> Result<(), String> {
+        let (pool, path) = create_ot041_test_pool("ferre_pos_ot041_setup")?;
+        let sucursal = Sucursal {
+            id: "SUC-1".to_string(),
+            nombre: "Matriz".to_string(),
+            direccion: "Av. 1".to_string(),
+            telefono: "555".to_string(),
+            codigo_postal: "01000".to_string(),
+        };
+        let usuario = Usuario {
+            id: "SUPER-1".to_string(),
+            email: "super@x.com".to_string(),
+            nombre: "Super Uno".to_string(),
+            role: "SUPERADMIN".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            activo: true,
+            email_verificado: false,
+        };
+
+        let res = crear_configuracion_inicial_blocking(
+            pool.clone(),
+            sucursal,
+            usuario,
+            "123456".to_string(),
+        );
+        assert!(res.is_err(), "configuración inicial con contraseña débil debe rechazarse");
+
+        let conn = pool.get().map_err(|e| e.to_string())?;
+        let sucursales: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sucursales", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        let usuarios: i64 = conn
+            .query_row("SELECT COUNT(*) FROM usuarios", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        assert_eq!(sucursales, 0, "no debe crearse sucursal si la contraseña inicial es débil");
+        assert_eq!(usuarios, 0, "no debe crearse usuario si la contraseña inicial es débil");
+        drop(conn);
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[test]
+    fn ot041_validar_recuerdo_login_valida_usuario_y_sucursal() -> Result<(), String> {
+        let (pool, path) = create_ot041_test_pool("ferre_pos_ot041_recuerdo")?;
+        {
+            let conn = pool.get().map_err(|e| e.to_string())?;
+            conn.execute_batch(
+                "
+                INSERT INTO sucursales (id, nombre, direccion, eliminado) VALUES ('SUC-A', 'Sucursal A', 'Dir A', 0);
+                INSERT INTO sucursales (id, nombre, direccion, eliminado) VALUES ('SUC-B', 'Sucursal B', 'Dir B', 0);
+                INSERT INTO usuarios (id, email, nombre, role, sucursal_id, password_hash, activo, eliminado)
+                VALUES
+                  ('USR-A', 'a@x.com', 'Cajero A', 'USUARIO', 'SUC-A', 'h', 1, 0),
+                  ('USR-INACT', 'i@x.com', 'Inactivo', 'USUARIO', 'SUC-A', 'h', 0, 0),
+                  ('SUPER-1', 's@x.com', 'Super', 'SUPERADMIN', 'SUC-A', 'h', 1, 0);
+                ",
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        let inexistente = validar_recuerdo_login_blocking(
+            pool.clone(),
+            Some("NO-EXISTE".to_string()),
+            Some("SUC-A".to_string()),
+        )?;
+        assert!(!inexistente.usuario_valido);
+        assert!(inexistente.sucursal_valida);
+
+        let inactivo = validar_recuerdo_login_blocking(
+            pool.clone(),
+            Some("USR-INACT".to_string()),
+            Some("SUC-A".to_string()),
+        )?;
+        assert!(!inactivo.usuario_valido);
+        assert!(inactivo.sucursal_valida);
+
+        let otra_sucursal = validar_recuerdo_login_blocking(
+            pool.clone(),
+            Some("USR-A".to_string()),
+            Some("SUC-B".to_string()),
+        )?;
+        assert!(!otra_sucursal.usuario_valido);
+        assert!(otra_sucursal.sucursal_valida);
+
+        let superadmin = validar_recuerdo_login_blocking(
+            pool.clone(),
+            Some("SUPER-1".to_string()),
+            Some("SUC-B".to_string()),
+        )?;
+        assert!(superadmin.usuario_valido);
+        assert!(superadmin.sucursal_valida);
+
+        let sucursal_inexistente = validar_recuerdo_login_blocking(
+            pool.clone(),
+            Some("USR-A".to_string()),
+            Some("SUC-NO-EXISTE".to_string()),
+        )?;
+        assert!(!sucursal_inexistente.usuario_valido);
+        assert!(!sucursal_inexistente.sucursal_valida);
+
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
     #[test]
     fn count_pull_endpoint_is_lightweight_and_parsed() -> Result<(), String> {
         let config = SupabaseConfig {
@@ -11222,6 +11508,110 @@ async fn iniciar_sesion_por_usuario(
     Ok(usuario)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct RecuerdoLoginValidacion {
+    usuario_valido: bool,
+    sucursal_valida: bool,
+}
+
+#[tauri::command]
+async fn validar_recuerdo_login(
+    state_db: tauri::State<'_, DbState>,
+    usuario_id: Option<String>,
+    sucursal_id: Option<String>,
+) -> AppResult<RecuerdoLoginValidacion> {
+    let pool = state_db.0.clone();
+    run_blocking_task("La validación del recuerdo de login", move || {
+        validar_recuerdo_login_blocking(pool, usuario_id, sucursal_id)
+    })
+    .await
+}
+
+fn validar_recuerdo_login_blocking(
+    pool: DbPool,
+    usuario_id: Option<String>,
+    sucursal_id: Option<String>,
+) -> AppResult<RecuerdoLoginValidacion> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let usuario_id = normalize_filter(&usuario_id);
+    let sucursal_id = normalize_filter(&sucursal_id);
+
+    let sucursal_valida = match sucursal_id.as_deref() {
+        Some(sid) => {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sucursales WHERE id = ?1 AND COALESCE(eliminado, 0) = 0)",
+                    [sid],
+                    |row| row.get(0),
+                )
+                .map_err(AppError::from)
+                .map_err(to_command_error)?;
+            exists == 1
+        }
+        None => false,
+    };
+
+    let usuario_valido = match (usuario_id.as_deref(), sucursal_id.as_deref()) {
+        (Some(uid), Some(sid)) => {
+            let exists: i64 = conn
+                .query_row(
+                    "
+                    SELECT EXISTS(
+                        SELECT 1
+                        FROM usuarios u
+                        WHERE u.id = ?1
+                          AND u.eliminado = 0
+                          AND COALESCE(u.activo, 1) = 1
+                          AND (
+                              u.sucursal_id = ?2
+                              OR upper(trim(u.role)) = 'SUPERADMIN'
+                              OR EXISTS (
+                                  SELECT 1 FROM usuarios_sucursales_autorizadas a
+                                  WHERE a.usuario_id = u.id
+                                    AND a.sucursal_id = ?2
+                                    AND COALESCE(a.eliminado, 0) = 0
+                              )
+                          )
+                    )
+                    ",
+                    params![uid, sid],
+                    |row| row.get(0),
+                )
+                .map_err(AppError::from)
+                .map_err(to_command_error)?;
+            exists == 1
+        }
+        (Some(uid), None) => {
+            let exists: i64 = conn
+                .query_row(
+                    "
+                    SELECT EXISTS(
+                        SELECT 1
+                        FROM usuarios u
+                        WHERE u.id = ?1
+                          AND u.eliminado = 0
+                          AND COALESCE(u.activo, 1) = 1
+                    )
+                    ",
+                    [uid],
+                    |row| row.get(0),
+                )
+                .map_err(AppError::from)
+                .map_err(to_command_error)?;
+            exists == 1
+        }
+        (None, _) => false,
+    };
+
+    Ok(RecuerdoLoginValidacion {
+        usuario_valido,
+        sucursal_valida,
+    })
+}
+
 #[tauri::command]
 async fn buscar_usuarios_login(
     state_db: tauri::State<'_, DbState>,
@@ -11538,11 +11928,11 @@ fn update_mi_perfil_blocking(
         .get()
         .map_err(AppError::from)
         .map_err(to_command_error)?;
-    let stored_password: String = conn
+    let (stored_password, stored_role): (String, String) = conn
         .query_row(
-            "SELECT password_hash FROM usuarios WHERE id = ?1",
+            "SELECT password_hash, role FROM usuarios WHERE id = ?1",
             [&usuario_actual.id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(AppError::from)
         .map_err(to_command_error)?;
@@ -11577,6 +11967,7 @@ fn update_mi_perfil_blocking(
         .filter(|value| !value.is_empty());
 
     if let Some(nueva_password) = nueva_password_limpia {
+        validate_password_policy(&stored_role, nueva_password).map_err(to_command_error)?;
         let password_hash = hash(nueva_password, DEFAULT_COST)
             .map_err(AppError::from)
             .map_err(to_command_error)?;
@@ -11697,6 +12088,8 @@ fn crear_configuracion_inicial_blocking(
     if user_count > 0 {
         return Err("El sistema ya tiene usuarios registrados.".to_string());
     }
+
+    validate_password_policy("SUPERADMIN", &password).map_err(to_command_error)?;
 
     let password_hash = hash(password, DEFAULT_COST)
         .map_err(AppError::from)
@@ -12084,6 +12477,7 @@ fn create_usuario_blocking(
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     ensure_can_manage_usuario(&conn, &actor, None, Some(&usuario))?;
+    validate_password_policy(&usuario.role, &password).map_err(to_command_error)?;
 
     let password_hash = hash(password, DEFAULT_COST)
         .map_err(AppError::from)
@@ -22230,29 +22624,46 @@ async fn cambiar_password_con_token(
 ) -> AppResult<String> {
     let pool = state_db.0.clone();
     run_blocking_task("El cambio de contraseña con token", move || {
-        let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
-        let token = token.trim().to_string();
-        if nueva_password.trim().len() < 6 {
-            return Err("La contraseña debe tener al menos 6 caracteres.".to_string());
-        }
-        let email: String = conn.query_row(
-            "SELECT email FROM tokens_recuperacion WHERE token = ?1 AND usado = 0 AND expira_en > datetime('now')",
-            [&token],
-            |row| row.get(0),
-        ).map_err(|_| to_command_error(AppError::Auth("Token inválido o expirado.".to_string())))?;
-        let password_hash = hash(nueva_password.trim(), DEFAULT_COST)
-            .map_err(|e| format!("Error al generar hash: {e}"))?;
-        conn.execute(
-            "UPDATE usuarios SET password_hash = ?1 WHERE email = ?2",
-            params![password_hash, email],
-        ).map_err(AppError::from).map_err(to_command_error)?;
-        conn.execute(
-            "UPDATE tokens_recuperacion SET usado = 1 WHERE token = ?1",
-            [&token],
-        ).map_err(AppError::from).map_err(to_command_error)?;
-        Ok("Contraseña actualizada exitosamente.".to_string())
+        cambiar_password_con_token_blocking(pool, token, nueva_password)
     })
     .await
+}
+
+fn cambiar_password_con_token_blocking(
+    pool: DbPool,
+    token: String,
+    nueva_password: String,
+) -> AppResult<String> {
+    let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+    let token = token.trim().to_string();
+    let (email, role): (String, String) = conn
+        .query_row(
+            "SELECT t.email, u.role
+             FROM tokens_recuperacion t
+             INNER JOIN usuarios u
+               ON lower(trim(u.email)) = lower(trim(t.email))
+              AND u.eliminado = 0
+             WHERE t.token = ?1 AND t.usado = 0 AND t.expira_en > datetime('now')",
+            [&token],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|_| to_command_error(AppError::Auth("Token inválido o expirado.".to_string())))?;
+    validate_password_policy(&role, &nueva_password).map_err(to_command_error)?;
+    let password_hash = hash(nueva_password.trim(), DEFAULT_COST)
+        .map_err(|e| format!("Error al generar hash: {e}"))?;
+    conn.execute(
+        "UPDATE usuarios SET password_hash = ?1 WHERE lower(trim(email)) = lower(trim(?2)) AND eliminado = 0",
+        params![password_hash, email],
+    )
+    .map_err(AppError::from)
+    .map_err(to_command_error)?;
+    conn.execute(
+        "UPDATE tokens_recuperacion SET usado = 1 WHERE token = ?1",
+        [&token],
+    )
+    .map_err(AppError::from)
+    .map_err(to_command_error)?;
+    Ok("Contraseña actualizada exitosamente.".to_string())
 }
 
 #[tauri::command]
@@ -38463,6 +38874,7 @@ fn try_run() -> Result<(), String> {
             iniciar_sesion,
             iniciar_sesion_por_usuario,
             buscar_usuarios_login,
+            validar_recuerdo_login,
             get_usuarios,
             get_autorizadores_venta,
             listar_usuarios_sucursales_autorizadas,

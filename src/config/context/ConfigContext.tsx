@@ -1,4 +1,6 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+
+const DEFAULT_SYSTEM_NAME = 'Ferre-POS';
 
 interface ConfigContextType {
   systemName: string;
@@ -7,13 +9,14 @@ interface ConfigContextType {
   setLogo: (logo: string | null) => void;
   logoAnimationEnabled: boolean;
   setLogoAnimationEnabled: (enabled: boolean) => void;
+  resetBranding: () => void;
 }
 
 const ConfigContext = createContext<ConfigContextType | undefined>(undefined);
 
 export function ConfigProvider({ children }: { children: React.ReactNode }) {
   const [systemName, setSystemName] = useState(() => {
-    return localStorage.getItem('systemName') || 'Ferre-POS';
+    return localStorage.getItem('systemName') || DEFAULT_SYSTEM_NAME;
   });
   
   const [logo, setLogo] = useState<string | null>(() => {
@@ -25,7 +28,12 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
   });
 
   useEffect(() => {
-    localStorage.setItem('systemName', systemName);
+    const trimmed = systemName.trim();
+    if (trimmed && trimmed !== DEFAULT_SYSTEM_NAME) {
+      localStorage.setItem('systemName', trimmed);
+    } else {
+      localStorage.removeItem('systemName');
+    }
   }, [systemName]);
 
   useEffect(() => {
@@ -40,8 +48,28 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
     localStorage.setItem('logoAnimationEnabled', String(logoAnimationEnabled));
   }, [logoAnimationEnabled]);
 
+  const resetBranding = useCallback(() => {
+    localStorage.removeItem('systemName');
+    localStorage.removeItem('systemLogo');
+    setSystemName(DEFAULT_SYSTEM_NAME);
+    setLogo(null);
+  }, []);
+
+  const value = useMemo(
+    () => ({
+      systemName,
+      setSystemName,
+      logo,
+      setLogo,
+      logoAnimationEnabled,
+      setLogoAnimationEnabled,
+      resetBranding,
+    }),
+    [logo, logoAnimationEnabled, resetBranding, systemName],
+  );
+
   return (
-    <ConfigContext.Provider value={{ systemName, setSystemName, logo, setLogo, logoAnimationEnabled, setLogoAnimationEnabled }}>
+    <ConfigContext.Provider value={value}>
       {children}
     </ConfigContext.Provider>
   );

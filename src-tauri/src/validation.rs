@@ -180,3 +180,52 @@ pub(crate) fn normalize_filter(value: &Option<String>) -> Option<String> {
         .map(|item| item.trim().to_string())
         .filter(|item| !item.is_empty())
 }
+
+
+pub(crate) fn validate_password_policy(role: &str, password: &str) -> Result<(), AppError> {
+    let trimmed = password.trim();
+    let role_upper = role.trim().to_uppercase();
+    if matches!(role_upper.as_str(), "ADMIN" | "SUPERADMIN") {
+        let len = trimmed.chars().count();
+        let has_letter = trimmed.chars().any(|ch| ch.is_alphabetic());
+        let has_digit = trimmed.chars().any(|ch| ch.is_ascii_digit());
+        if len < 8 || !has_letter || !has_digit {
+            return Err(AppError::Validation(
+                "La contraseña de un administrador debe tener al menos 8 caracteres, con letras y números."
+                    .to_string(),
+            ));
+        }
+        return Ok(());
+    }
+
+    if trimmed.chars().count() < 6 {
+        return Err(AppError::Validation(
+            "La contraseña debe tener al menos 6 caracteres.".to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn password_policy_enforces_admin_and_superadmin_rules() {
+        for role in ["ADMIN", "SUPERADMIN", "admin", "superadmin"] {
+            assert!(validate_password_policy(role, "123").is_err());
+            assert!(validate_password_policy(role, "abcdefgh").is_err());
+            assert!(validate_password_policy(role, "12345678").is_err());
+            assert!(validate_password_policy(role, "   1234567a   ").is_ok());
+            assert!(validate_password_policy(role, "abc12345").is_ok());
+        }
+    }
+
+    #[test]
+    fn password_policy_enforces_usuario_rules() {
+        assert!(validate_password_policy("USUARIO", "12345").is_err());
+        assert!(validate_password_policy("USUARIO", "     ").is_err());
+        assert!(validate_password_policy("USUARIO", "123456").is_ok());
+    }
+}
