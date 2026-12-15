@@ -142,6 +142,7 @@ Fuente: `docs/arquitectura/02-roadmap.md` y `03-plan-de-trabajo.md`; órdenes en
 | OT-032 | Rendimiento POS (medir en release + carrito) | Claude · Opus high | Fusionada | perf/OT-032-rendimiento-pos |
 | OT-033 | Error intermitente al guardar (IMMEDIATE) | Claude · Opus high | Fusionada | fix/OT-033-escrituras-immediate |
 | OT-034 | Cotización un solo cobro | Claude · Opus high | Fusionada | fix/OT-034-cotizacion-un-solo-cobro |
-| OT-035 | Caja nunca negativa (D-8) | Claude · Opus medium | APROBADO (2026-12-14): D-8 aplicada en 4 egresos con la validación compartida de egresos manuales | fix/OT-035-caja-no-negativa |
+| OT-035 | Caja nunca negativa (D-8) | Claude · Opus medium | Fusionada | fix/OT-035-caja-no-negativa |
+| OT-036 | DUN y búsqueda por palabras en el POS | Claude · Opus medium | Siguiente | fix/OT-036-busqueda-dun |
 | OT-046 | Refresco de promociones en F4 en una consulta (D-9) | Claude · Opus high | Pendiente (después de OT-032) | fix/OT-046-f4-precios-vigentes |
-| OT-047 | IVA en compras y cuentas por pagar (paso 1: diagnóstico) | Claude · Opus high | Siguiente | fix/OT-047-iva-compras |
+| OT-047 | IVA en compras y cuentas por pagar (paso 1: diagnóstico) | Claude · Opus high | Paso 1 entregado (2026-12-15). Paso 2 BLOQUEADO por D-10 (¿costos con o sin IVA?: dueña y contador) | fix/OT-047-iva-compras |
