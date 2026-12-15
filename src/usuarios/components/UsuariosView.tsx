@@ -51,6 +51,11 @@ import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 import { PasswordField } from '../../shared/components/PasswordField';
+import {
+  getPasswordPolicyHint,
+  isValidEmailFormat,
+  validatePasswordPolicy,
+} from '../../shared/utils/passwordPolicy';
 
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
@@ -371,13 +376,17 @@ export function UsuariosView() {
   });
   const usuariosPager = useLocalPagination(filteredUsuarios);
 
+  const effectiveRole: Role = isAdmin ? 'USUARIO' : role;
+  const emailInvalido = email.trim().length > 0 && !isValidEmailFormat(email);
+  const passwordError = !editMode && password.length > 0 ? validatePasswordPolicy(effectiveRole, password) : null;
   const hasChanges = useDirty({ nombres, apellidoPaterno, apellidoMaterno, email, role, sucursalId, activo }, initialSnapshot);
   const saveDisabled =
     saving ||
     !nombres.trim() ||
     !apellidoPaterno.trim() ||
     !email.trim() ||
-    (!editMode && !password.trim()) ||
+    emailInvalido ||
+    (!editMode && (!password.trim() || Boolean(validatePasswordPolicy(effectiveRole, password)))) ||
     !(isAdmin ? usuarioSesion?.sucursalId : sucursalId) ||
     (editMode && !hasChanges);
 
@@ -393,7 +402,7 @@ export function UsuariosView() {
     <Box sx={{ width: '100%', mt: 2 }}>
       <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 3 }}>
         <Typography variant="h5" sx={{ fontWeight: 700, color: 'text.primary' }}>
-          Gestion de usuarios
+          Gestión de usuarios
         </Typography>
         <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
           <ModuleHelpButton moduleId="usuarios" />
@@ -606,6 +615,8 @@ export function UsuariosView() {
               type="email"
               value={email}
               onChange={(event) => setEmail(event.target.value)}
+              error={emailInvalido}
+              helperText={emailInvalido ? 'Ingresa un correo electrónico válido.' : undefined}
               fullWidth
               required
               disabled={openVerificarEmail}
@@ -647,7 +658,7 @@ export function UsuariosView() {
                             onClick={handleEnviarCodigo}
                             loading={enviandoCodigo}
                             loadingText="Enviando..."
-                            disabled={!email.trim()}
+                            disabled={!email.trim() || emailInvalido}
                             sx={{ minWidth: 0, px: 0.75 }}
                           >
                             Verificar
@@ -660,7 +671,15 @@ export function UsuariosView() {
               }}
             />
             {!editMode && (
-              <PasswordField label="Contrasena" value={password} onChange={(event) => setPassword(event.target.value)} fullWidth required />
+              <PasswordField
+                label="Contraseña"
+                value={password}
+                onChange={(event) => setPassword(event.target.value)}
+                error={Boolean(passwordError)}
+                helperText={passwordError ?? getPasswordPolicyHint(effectiveRole)}
+                fullWidth
+                required
+              />
             )}
             <TextField select label="Rol" value={role} onChange={(event) => setRole(event.target.value as Role)} fullWidth required disabled={isAdmin}>
               {!isAdmin && <MenuItem value="SUPERADMIN">Super Administrador</MenuItem>}

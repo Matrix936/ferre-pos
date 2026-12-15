@@ -27,6 +27,10 @@ import { OtpInput } from '../../shared/components/OtpInput';
 import { PasswordField } from '../../shared/components/PasswordField';
 import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
 import { useFeedback } from '../../shared/hooks/useFeedback';
+import {
+  getPasswordPolicyHint,
+  validatePasswordPolicy,
+} from '../../shared/utils/passwordPolicy';
 
 
 function splitNombreCompleto(nombreCompleto: string) {
@@ -81,8 +85,19 @@ export function MiPerfilView() {
   const emailActualNormalizado = user?.email.trim().toLowerCase() ?? '';
   const emailCapturadoNormalizado = email.trim().toLowerCase();
   const emailPendienteDeGuardar = Boolean(user) && emailCapturadoNormalizado !== emailActualNormalizado;
+  const nuevaPasswordError =
+    nuevaPassword.length > 0 ? validatePasswordPolicy(user?.role, nuevaPassword) : null;
+  const confirmarPasswordMismatch =
+    confirmarPassword.length > 0 && nuevaPassword !== confirmarPassword;
+  const passwordInvalida =
+    Boolean(nuevaPasswordError) || (nuevaPassword.length > 0 && nuevaPassword !== confirmarPassword);
 
   const requestSave = () => {
+    if (nuevaPasswordError) {
+      showFeedback(nuevaPasswordError, 'warning');
+      return;
+    }
+
     if (nuevaPassword && nuevaPassword !== confirmarPassword) {
       showFeedback('La nueva contraseña y su confirmación no coinciden.', 'warning');
       return;
@@ -290,12 +305,16 @@ export function MiPerfilView() {
             label="Nueva contraseña"
             value={nuevaPassword}
             onChange={(event) => setNuevaPassword(event.target.value)}
+            error={Boolean(nuevaPasswordError)}
+            helperText={nuevaPasswordError ?? getPasswordPolicyHint(user?.role)}
             fullWidth
           />
           <PasswordField
             label="Confirmar nueva contraseña"
             value={confirmarPassword}
             onChange={(event) => setConfirmarPassword(event.target.value)}
+            error={confirmarPasswordMismatch}
+            helperText={confirmarPasswordMismatch ? 'Las contraseñas no coinciden.' : ' '}
             fullWidth
           />
         </Box>
@@ -305,7 +324,7 @@ export function MiPerfilView() {
             variant="contained"
             startIcon={<SaveIcon />}
             onClick={requestSave}
-            disabled={!nombres || !apellidoPaterno || !email || saving}
+            disabled={!nombres.trim() || !apellidoPaterno.trim() || !email.trim() || passwordInvalida || saving}
             disableElevation
             sx={{ px: 4 }}
           >

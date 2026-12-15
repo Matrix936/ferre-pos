@@ -24,6 +24,11 @@ import { Usuario } from "../../usuarios/types";
 import { Sucursal } from "../../sucursales/types";
 import { useConfig } from "../../config/context/ConfigContext";
 import { validateLogoFile } from "../../shared/utils/logoValidation";
+import {
+  getPasswordPolicyHint,
+  isValidEmailFormat,
+  validatePasswordPolicy,
+} from "../../shared/utils/passwordPolicy";
 
 interface InitialSetupDialogProps {
   open: boolean;
@@ -49,10 +54,10 @@ function buildFullName(nombres: string, apellidoPaterno: string, apellidoMaterno
 }
 
 export function InitialSetupDialog({ open, onClose, onComplete }: InitialSetupDialogProps) {
-  const { systemName, logo, setSystemName, setLogo } = useConfig();
+  const { setSystemName, setLogo } = useConfig();
   const [activeStep, setActiveStep] = useState(0);
-  const [empresaNombre, setEmpresaNombre] = useState(systemName === "Ferre-POS" ? "" : systemName);
-  const [empresaLogo, setEmpresaLogo] = useState<string | null>(logo);
+  const [empresaNombre, setEmpresaNombre] = useState("");
+  const [empresaLogo, setEmpresaLogo] = useState<string | null>(null);
   const [sucursalId] = useState(() => createClientUuid());
   const [sucursalNombre, setSucursalNombre] = useState("");
   const [direccion, setDireccion] = useState("");
@@ -69,9 +74,18 @@ export function InitialSetupDialog({ open, onClose, onComplete }: InitialSetupDi
   const [saving, setSaving] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  const emailInvalido = email.trim().length > 0 && !isValidEmailFormat(email);
+  const passwordError = password.length > 0 ? validatePasswordPolicy(role, password) : null;
   const canContinueIdentity = Boolean(empresaNombre.trim());
   const canContinueCompany = Boolean(sucursalNombre.trim() && direccion.trim() && codigoPostal.trim());
-  const canCreateUser = Boolean(nombres.trim() && apellidoPaterno.trim() && email.trim() && password.trim());
+  const canCreateUser = Boolean(
+    nombres.trim() &&
+      apellidoPaterno.trim() &&
+      email.trim() &&
+      isValidEmailFormat(email) &&
+      password.trim() &&
+      !validatePasswordPolicy(role, password),
+  );
 
   const sucursalPreview = useMemo<Sucursal>(() => ({
     id: sucursalId.trim(),
@@ -357,6 +371,8 @@ export function InitialSetupDialog({ open, onClose, onComplete }: InitialSetupDi
               type="email"
               value={email}
               onChange={(event) => setEmail(event.target.value)}
+              error={emailInvalido}
+              helperText={emailInvalido ? "Ingresa un correo electrónico válido." : " "}
               required
               fullWidth
             />
@@ -364,6 +380,8 @@ export function InitialSetupDialog({ open, onClose, onComplete }: InitialSetupDi
               label="Contraseña"
               value={password}
               onChange={(event) => setPassword(event.target.value)}
+              error={Boolean(passwordError)}
+              helperText={passwordError ?? getPasswordPolicyHint(role)}
               required
               fullWidth
             />

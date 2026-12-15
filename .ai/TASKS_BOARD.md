@@ -146,6 +146,8 @@ Fuente: `docs/arquitectura/02-roadmap.md` y `03-plan-de-trabajo.md`; órdenes en
 | OT-034 | Cotización un solo cobro | Claude · Opus high | Fusionada | fix/OT-034-cotizacion-un-solo-cobro |
 | OT-035 | Caja nunca negativa (D-8) | Claude · Opus medium | Fusionada | fix/OT-035-caja-no-negativa |
 | OT-036 | DUN y búsqueda por palabras en el POS | Claude · Opus medium | APROBADO (2026-12-15): DUN inner/master con presentación, búsqueda por palabras, 7–60 ms | fix/OT-036-busqueda-dun |
-| OT-038 | El carrito no se pierde (navegación y F8) | Claude · Sonnet medium | Siguiente | fix/OT-038-carrito-persistente |
+| OT-038 | El carrito no se pierde (navegación y F8) | Gemini · Neon medium | Fusionada | fix/OT-038-carrito-persistente |
+| OT-037 | Precio mínimo con autorización y avisos en el renglón (D-12) | Gemini · Neon high | Siguiente (paso 1: diagnóstico) | fix/OT-037-precio-minimo |
+| OT-041 | Login sin datos viejos y contraseñas mínimas (D-11) | Gemini · Neon medium | APROBADO (2026-12-15) | fix/OT-041-login-contrasenas |
 | OT-046 | Refresco de promociones en F4 en una consulta (D-9) | Claude · Opus high | Pendiente (después de OT-032) | fix/OT-046-f4-precios-vigentes |
 | OT-047 | IVA en compras y cuentas por pagar (paso 1: diagnóstico) | Claude · Opus high | Paso 1 entregado (2026-12-15). Paso 2 BLOQUEADO por D-10 (¿costos con o sin IVA?: dueña y contador) | fix/OT-047-iva-compras |

@@ -15,6 +15,10 @@ import {
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { OtpInput } from '../../shared/components/OtpInput';
 import { PasswordField } from '../../shared/components/PasswordField';
+import {
+  PASSWORD_POLICY_RECOVERY_HINT,
+  validatePasswordPolicy,
+} from '../../shared/utils/passwordPolicy';
 
 interface RecuperarPasswordDialogProps {
   open: boolean;
@@ -80,9 +84,15 @@ export function RecuperarPasswordDialog({ open, onClose }: RecuperarPasswordDial
     }
   };
 
+  const passwordError = nuevaPassword.length > 0 ? validatePasswordPolicy('USUARIO', nuevaPassword) : null;
+  const confirmarMismatch = confirmarPassword.length > 0 && nuevaPassword !== confirmarPassword;
+  const cambiarPasswordDisabled =
+    Boolean(validatePasswordPolicy('USUARIO', nuevaPassword)) || nuevaPassword !== confirmarPassword;
+
   const handleCambiarPassword = async () => {
-    if (nuevaPassword.length < 6) {
-      setError('La contraseña debe tener al menos 6 caracteres.');
+    const policyError = validatePasswordPolicy('USUARIO', nuevaPassword);
+    if (policyError) {
+      setError(policyError);
       return;
     }
     if (nuevaPassword !== confirmarPassword) {
@@ -161,6 +171,8 @@ export function RecuperarPasswordDialog({ open, onClose }: RecuperarPasswordDial
               label="Nueva contraseña"
               value={nuevaPassword}
               onChange={(e) => setNuevaPassword(e.target.value)}
+              error={Boolean(passwordError)}
+              helperText={passwordError ?? PASSWORD_POLICY_RECOVERY_HINT}
               autoFocus
               fullWidth
             />
@@ -168,6 +180,8 @@ export function RecuperarPasswordDialog({ open, onClose }: RecuperarPasswordDial
               label="Confirmar contraseña"
               value={confirmarPassword}
               onChange={(e) => setConfirmarPassword(e.target.value)}
+              error={confirmarMismatch}
+              helperText={confirmarMismatch ? 'Las contraseñas no coinciden.' : undefined}
               fullWidth
             />
           </>
@@ -189,7 +203,7 @@ export function RecuperarPasswordDialog({ open, onClose }: RecuperarPasswordDial
           <AsyncButton
             variant="contained"
             onClick={handleCambiarPassword}
-            disabled={nuevaPassword.length < 6 || nuevaPassword !== confirmarPassword}
+            disabled={cambiarPasswordDisabled}
             loading={loading}
             loadingText="Cambiando..."
           >
