@@ -792,6 +792,22 @@ pub fn cancel_sale(
     } = check_cancel_sale(&tx, actor, &input, false)?;
     let auto_autorizado = !is_admin_role(&actor.role) && input.authorized_user_id == actor.id;
 
+    // Regla D-8 (OT-035): antes de escribir, la devolución en efectivo no puede dejar la caja
+    // por debajo de 0. La venta cancelada sigue contando en el esperado (D-1), así que da igual
+    // validar antes o después de marcarla CANCELADA.
+    if input.devolver_dinero
+        && input.metodo_devolucion.as_deref().unwrap_or(&payment_method) == "EFECTIVO"
+    {
+        if let Some(ref session_id) = cash_session_id {
+            crate::cash::ensure_cash_outflow_fits_in_session(
+                &tx,
+                session_id,
+                total,
+                crate::cash::cash_refund_insufficient_message,
+            )?;
+        }
+    }
+
     let affected_sale = tx
         .execute(
             "
@@ -3983,6 +3999,115 @@ mod tests {
             .err()
             .ok_or_else(|| "una cotización inexistente debió rechazarse".to_string())?;
         assert_eq!(error.to_string(), "La cotización indicada no existe.");
+        Ok(())
+    }
+
+    // ---- OT-035 (D-8): la devolución en efectivo de una cancelación no deja la caja en negativo ----
+
+    /// Caja CAJA-1 con $500 (abierta 2026-06-14 08:00) y una venta en efectivo de $700 cobrada
+    /// el día anterior, que por lo tanto no suma al esperado de esta caja (QA-42).
+    fn ot035_db() -> Result<Connection, String> {
+        let conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        create_characterization_db_real(&conn)?;
+        conn.execute_batch(
+            "
+            INSERT INTO ventas (
+                id, usuario_id, sucursal_id, fecha, total, metodo_pago,
+                efectivo_recibido, cambio_entregado, cliente_id, estado,
+                requiere_factura, sync_uuid, sincronizado, updated_at
+            ) VALUES ('VENTA-700', 'USR-1', 'SUC-1', '2026-06-13T10:00:00', 700, 'EFECTIVO',
+                700, 0, NULL, 'COMPLETADA', 0, 'SYNC-VENTA-700', 1, datetime('now'));
+            INSERT INTO detalle_ventas (
+                id, venta_id, producto_id, cantidad, precio_venta_pactado,
+                costo_unitario_pactado, tipo_precio_vendido, precio_original,
+                descuento_aplicado, producto_descripcion, unidad_venta,
+                sync_uuid, sincronizado, updated_at
+            ) VALUES ('VENTA-700-DET', 'VENTA-700', 'PROD-1', 2, 350, 30, 'MOSTRADOR', 350, 0,
+                'Martillo', 'Pieza', 'SYNC-VENTA-700-DET', 1, datetime('now'));
+            ",
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(conn)
+    }
+
+    fn ot035_cancel(metodo: &str) -> CancelSaleInput {
+        let mut input = valid_cancellation();
+        input.sale_id = "VENTA-700".to_string();
+        input.metodo_devolucion = Some(metodo.to_string());
+        input
+    }
+
+    /// (estado de la venta, stock PROD-1, movimientos de caja, kárdex, esperado almacenado, esperado calculado)
+    fn ot035_snapshot(conn: &Connection) -> Result<(String, f64, i64, i64, f64, f64), String> {
+        let (estado, stock, movimientos, kardex, almacenado) = conn
+            .query_row(
+                "
+                SELECT (SELECT estado FROM ventas WHERE id = 'VENTA-700'),
+                       (SELECT stock FROM inventario_sucursal WHERE producto_id = 'PROD-1' AND sucursal_id = 'SUC-1'),
+                       (SELECT COUNT(*) FROM caja_movimientos),
+                       (SELECT COUNT(*) FROM movimientos_inventario),
+                       (SELECT monto_esperado FROM cajas_sesiones WHERE id = 'CAJA-1')
+                ",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .map_err(|error| error.to_string())?;
+        let session = load_cash_session_for_test(conn, "CAJA-1")?;
+        let calculado = crate::cash::calculate_cash_summary(conn, &session)
+            .map_err(|error| error.to_string())?
+            .monto_esperado_actual;
+        Ok((estado, stock, movimientos, kardex, almacenado, calculado))
+    }
+
+    #[test]
+    fn ot035_cancelar_devolviendo_mas_efectivo_del_que_hay_se_rechaza_sin_escribir() -> Result<(), String> {
+        let mut conn = ot035_db()?;
+        let antes = ot035_snapshot(&conn)?;
+        assert_eq!(antes.5, 500.0);
+
+        let error = cancel_sale(&mut conn, &test_actor(), ot035_cancel("EFECTIVO"))
+            .err()
+            .ok_or_else(|| "la devolución de $700 con $500 en caja debió rechazarse".to_string())?;
+        assert_eq!(
+            error.to_string(),
+            "La caja solo tiene $500.00 en efectivo. Devuelve por transferencia o tarjeta, o registra un ingreso a caja primero."
+        );
+        let despues = ot035_snapshot(&conn)?;
+        assert_eq!(despues, antes);
+        assert_eq!(despues.0, "COMPLETADA");
+        Ok(())
+    }
+
+    #[test]
+    fn ot035_cancelar_devolviendo_por_transferencia_se_permite() -> Result<(), String> {
+        let mut conn = ot035_db()?;
+        cancel_sale(&mut conn, &test_actor(), ot035_cancel("TRANSFERENCIA"))
+            .map_err(|error| error.to_string())?;
+        let (estado, stock, _, _, almacenado, calculado) = ot035_snapshot(&conn)?;
+        assert_eq!(estado, "CANCELADA");
+        assert_eq!(stock, 7.0);
+        assert_eq!((almacenado, calculado), (500.0, 500.0));
+        Ok(())
+    }
+
+    #[test]
+    fn ot035_cancelar_devolviendo_efectivo_con_monto_suficiente_pasa() -> Result<(), String> {
+        let mut conn = ot035_db()?;
+        conn.execute(
+            "
+            INSERT INTO caja_movimientos (
+                id, sesion_id, tipo, monto, motivo, origen, afecta_efectivo, sync_uuid, sincronizado
+            ) VALUES ('MOV-ING-1', 'CAJA-1', 'INGRESO', 200, 'Fondo adicional', 'MANUAL', 1, 'S-MOV-ING-1', 1)
+            ",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+        // Esperado: 500 + 200 = 700, justo lo que se devuelve; la caja queda en 0, no en negativo.
+        cancel_sale(&mut conn, &test_actor(), ot035_cancel("EFECTIVO"))
+            .map_err(|error| error.to_string())?;
+        let (estado, _, _, _, almacenado, calculado) = ot035_snapshot(&conn)?;
+        assert_eq!(estado, "CANCELADA");
+        assert_eq!((almacenado, calculado), (0.0, 0.0));
         Ok(())
     }
 }

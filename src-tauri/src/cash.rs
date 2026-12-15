@@ -177,6 +177,81 @@ pub fn calculate_cash_summary(
     })
 }
 
+/// Regla D-8 (OT-035): ningún egreso en efectivo deja el esperado de la caja por debajo de 0.
+/// Compara en centavos contra el esperado calculado (regla D-1), no contra el almacenado.
+/// Debe llamarse dentro de la transacción IMMEDIATE y antes de cualquier escritura; si no
+/// alcanza, devuelve `Validation` con el mensaje que arma `insufficient(esperado)`.
+pub(crate) fn ensure_cash_outflow_fits(
+    conn: &Connection,
+    session: &CashSession,
+    amount: f64,
+    insufficient: impl FnOnce(f64) -> String,
+) -> Result<(), AppError> {
+    let summary = calculate_cash_summary(conn, session)?;
+    if money_to_cents(amount) > money_to_cents(summary.monto_esperado_actual) {
+        return Err(AppError::Validation(insufficient(summary.monto_esperado_actual)));
+    }
+    Ok(())
+}
+
+/// Regla D-8 para egresos que no son movimientos manuales (devoluciones, pagos a proveedor):
+/// carga la sesión ABIERTA por id y aplica `ensure_cash_outflow_fits`.
+pub(crate) fn ensure_cash_outflow_fits_in_session(
+    conn: &Connection,
+    session_id: &str,
+    amount: f64,
+    insufficient: impl FnOnce(f64) -> String,
+) -> Result<(), AppError> {
+    let session = conn
+        .query_row(
+            "
+            SELECT id, usuario_id, sucursal_id, fecha_apertura, monto_inicial,
+                   fecha_cierre, monto_final_real, monto_esperado, estado
+            FROM cajas_sesiones
+            WHERE id = ?1 AND estado = 'ABIERTA'
+            ",
+            [session_id],
+            map_cash_session,
+        )
+        .optional()?
+        .ok_or_else(|| {
+            AppError::Conflict("La caja ya no está ABIERTA. Actualiza e intenta de nuevo.".to_string())
+        })?;
+    ensure_cash_outflow_fits(conn, &session, amount, insufficient)
+}
+
+/// Monto para mensajes al usuario: "$1,234.56" (o "-$200.00" si la caja ya venía negativa).
+pub(crate) fn format_cash_amount(amount: f64) -> String {
+    let cents = money_to_cents(amount);
+    let sign = if cents < 0 { "-" } else { "" };
+    let abs = cents.unsigned_abs();
+    let digits = (abs / 100).to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    format!("{sign}${grouped}.{:02}", abs % 100)
+}
+
+/// Mensaje D-8 para devoluciones en efectivo (cancelación, devolución parcial, apartado).
+pub(crate) fn cash_refund_insufficient_message(expected: f64) -> String {
+    format!(
+        "La caja solo tiene {} en efectivo. Devuelve por transferencia o tarjeta, o registra un ingreso a caja primero.",
+        format_cash_amount(expected)
+    )
+}
+
+/// Mensaje D-8 para pagos a proveedor en efectivo que salen de caja.
+pub(crate) fn supplier_payment_insufficient_message(expected: f64) -> String {
+    format!(
+        "La caja solo tiene {} en efectivo. Registra el pago como 'Pago externo' si sale de otra fuente.",
+        format_cash_amount(expected)
+    )
+}
+
 /// Regla D-1 (OT-010): reescribe `cajas_sesiones.monto_esperado` con el valor de
 /// `calculate_cash_summary`, sin sumas ni restas incrementales. Solo toca sesiones
 /// ABIERTA: el esperado almacenado de una sesión CERRADA es dato de auditoría del corte
@@ -329,14 +404,12 @@ pub fn register_cash_movement(
     let session = load_cash_session(&tx, &input.sesion_id)?;
     ensure_open_owned_session(&session, actor)?;
 
-    let previous_summary = calculate_cash_summary(&tx, &session)?;
-    if input.tipo == "EGRESO"
-        && money_to_cents(amount) > money_to_cents(previous_summary.monto_esperado_actual)
-    {
-        return Err(AppError::Validation(format!(
-            "No puedes registrar un egreso de ${amount:.2} porque el efectivo esperado en caja es ${:.2}.",
-            previous_summary.monto_esperado_actual
-        )));
+    if input.tipo == "EGRESO" {
+        ensure_cash_outflow_fits(&tx, &session, amount, |expected| {
+            format!(
+                "No puedes registrar un egreso de ${amount:.2} porque el efectivo esperado en caja es ${expected:.2}."
+            )
+        })?;
     }
 
     tx.execute(
