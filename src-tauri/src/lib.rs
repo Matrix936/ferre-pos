@@ -20648,15 +20648,29 @@ fn registrar_pago_compra_blocking(pool: DbPool, input: PagoCompraInput, actor: &
     let is_cash = metodo.eq_ignore_ascii_case("EFECTIVO");
     let affects_cash_drawer = input.afecta_caja && is_cash;
 
+    // Regla D-8 (OT-035): antes de escribir, el pago en efectivo desde caja no puede dejarla
+    // por debajo de 0.
+    let sesion_caja = if affects_cash_drawer {
+        let sesion_id = caja_abierta_id_for_user(&tx, &actor.id, &sucursal_id)
+            .map_err(|_| "Abre tu caja o registra el pago como externo.".to_string())?;
+        cash::ensure_cash_outflow_fits_in_session(
+            &tx,
+            &sesion_id,
+            input.monto,
+            cash::supplier_payment_insufficient_message,
+        )
+        .map_err(to_command_error)?;
+        Some(sesion_id)
+    } else {
+        None
+    };
+
     tx.execute(
         "INSERT INTO pagos_compras (id, compra_id, monto, fecha, metodo_pago, afecta_caja, sync_uuid, sincronizado, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, datetime('now'))",
         params![pago_id, input.compra_id, input.monto, fecha, metodo, affects_cash_drawer as i64, generate_uuid_like()],
     ).map_err(AppError::from).map_err(to_command_error)?;
 
-    if affects_cash_drawer {
-        let sesion_id = caja_abierta_id_for_user(&tx, &actor.id, &sucursal_id)
-            .map_err(|_| "Abre tu caja o registra el pago como externo.".to_string())?;
-
+    if let Some(sesion_id) = sesion_caja {
         let movimiento_id = generate_uuid_like();
         let motivo = format!("Pago a proveedor {} - {}", proveedor_nombre, condicion_pago);
         tx.execute(
@@ -33898,6 +33912,20 @@ fn registrar_devolucion_blocking(
         detalles_calculados,
     } = validar_devolucion(&tx, &actor, &devolucion, false)?;
 
+    // Regla D-8 (OT-035): la devolución en efectivo no deja la caja por debajo de 0; se valida
+    // antes de la primera escritura.
+    if metodo_pago == "EFECTIVO" {
+        if let Some(ref sesion_id) = caja_id {
+            cash::ensure_cash_outflow_fits_in_session(
+                &tx,
+                sesion_id,
+                total_devuelto,
+                cash::cash_refund_insufficient_message,
+            )
+            .map_err(to_command_error)?;
+        }
+    }
+
     tx.execute(
         "
         INSERT INTO devoluciones (
@@ -35249,6 +35277,189 @@ mod ot010_regla_caja_tests {
         Ok(())
     }
 
+    // ---------- OT-035 (D-8): ningún egreso en efectivo deja la caja por debajo de 0 ----------
+
+    const OT035_MSG_DEVOLUCION: &str = "Devuelve por transferencia o tarjeta, o registra un ingreso a caja primero.";
+
+    fn ot035_caja(monto_inicial: f64) -> String {
+        format!(
+            "INSERT INTO cajas_sesiones (
+                id, usuario_id, sucursal_id, fecha_apertura, monto_inicial, monto_esperado,
+                estado, sync_uuid, sincronizado
+            ) VALUES ('CAJA-1', 'USR-1', 'SUC-1', '2026-06-14T08:00:00', {monto_inicial}, {monto_inicial}, 'ABIERTA', 'S-CAJA-1', 1);"
+        )
+    }
+
+    /// (devoluciones, stock PROD-1, movimientos de caja, pagos a compras, esperado almacenado, esperado calculado)
+    fn ot035_snapshot(pool: &DbPool) -> Result<(i64, f64, i64, i64, f64, f64), String> {
+        let conn = pool.get().map_err(|e| e.to_string())?;
+        let (devoluciones, stock, movimientos, pagos, almacenado) = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM devoluciones),
+                        COALESCE((SELECT stock FROM inventario_sucursal WHERE producto_id = 'PROD-1' AND sucursal_id = 'SUC-1'), 0),
+                        (SELECT COUNT(*) FROM caja_movimientos),
+                        (SELECT COUNT(*) FROM pagos_compras),
+                        (SELECT monto_esperado FROM cajas_sesiones WHERE id = 'CAJA-1')",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok((devoluciones, stock, movimientos, pagos, almacenado, live_expected(&conn, "CAJA-1")?))
+    }
+
+    #[test]
+    fn ot035_devolucion_parcial_en_efectivo_sin_fondos_se_rechaza_y_con_fondos_pasa() -> Result<(), String> {
+        // Venta de $100 cobrada el día anterior: no suma al esperado de esta caja.
+        let seed = |inicial: f64| {
+            seed_devolucion("EFECTIVO", false).replace("'2026-06-14T10:00:00', 100", "'2026-06-13T10:00:00', 100")
+                + &ot035_caja(inicial)
+        };
+        let (pool, path) = file_pool("ot035_dev_sin", &seed(20.0))?;
+        let antes = ot035_snapshot(&pool)?;
+        let error = match registrar_devolucion_blocking(pool.clone(), actor(), devolucion_un_articulo()) {
+            Ok(()) => return Err("la devolución de $50 con $20 en caja debió rechazarse".to_string()),
+            Err(error) => error,
+        };
+        assert_eq!(error, format!("La caja solo tiene $20.00 en efectivo. {OT035_MSG_DEVOLUCION}"));
+        assert_eq!(ot035_snapshot(&pool)?, antes);
+        cleanup(pool, path);
+
+        let (pool, path) = file_pool("ot035_dev_con", &seed(50.0))?;
+        registrar_devolucion_blocking(pool.clone(), actor(), devolucion_un_articulo())?;
+        let (devoluciones, stock, _, _, almacenado, calculado) = ot035_snapshot(&pool)?;
+        assert_eq!((devoluciones, stock), (1, 4.0));
+        assert_eq!((almacenado, calculado), (0.0, 0.0));
+        cleanup(pool, path);
+        Ok(())
+    }
+
+    #[test]
+    fn ot035_formato_de_monto_en_mensajes() {
+        assert_eq!(crate::cash::format_cash_amount(500.0), "$500.00");
+        assert_eq!(crate::cash::format_cash_amount(230337.25), "$230,337.25");
+        assert_eq!(crate::cash::format_cash_amount(1000000.0), "$1,000,000.00");
+        assert_eq!(crate::cash::format_cash_amount(-228837.25), "-$228,837.25");
+        assert_eq!(crate::cash::format_cash_amount(0.0), "$0.00");
+    }
+
+    fn ot035_pago(monto: f64, afecta_caja: bool) -> PagoCompraInput {
+        PagoCompraInput {
+            compra_id: "CMP-1".to_string(),
+            monto,
+            metodo_pago: "EFECTIVO".to_string(),
+            afecta_caja,
+        }
+    }
+
+    #[test]
+    fn ot035_pago_a_proveedor_en_efectivo_sin_fondos_se_rechaza_y_como_pago_externo_pasa() -> Result<(), String> {
+        let seed = format!(
+            "{SEED_DEVOLUCION}
+            {}
+            INSERT INTO compras (
+                id, proveedor_id, sucursal_id, fecha, total, condicion_pago,
+                estado_pago, sincronizado, updated_at
+            ) VALUES ('CMP-1', 'PROV-1', 'SUC-1', '2026-06-14T09:00:00', 1500.0, 'CREDITO', 'PENDIENTE', 1, '2026-06-14 09:00:00');",
+            ot035_caja(500.0)
+        );
+        let (pool, path) = file_pool("ot035_pago", &seed)?;
+        let antes = ot035_snapshot(&pool)?;
+
+        let error = match registrar_pago_compra_blocking(pool.clone(), ot035_pago(1000.0, true), &actor()) {
+            Ok(()) => return Err("el pago de $1,000 con $500 en caja debió rechazarse".to_string()),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error,
+            "La caja solo tiene $500.00 en efectivo. Registra el pago como 'Pago externo' si sale de otra fuente."
+        );
+        assert_eq!(ot035_snapshot(&pool)?, antes);
+        {
+            let conn = pool.get().map_err(|e| e.to_string())?;
+            let estado_pago: String = conn
+                .query_row("SELECT estado_pago FROM compras WHERE id = 'CMP-1'", [], |row| row.get(0))
+                .map_err(|e| e.to_string())?;
+            assert_eq!(estado_pago, "PENDIENTE");
+        }
+
+        // Pago externo: no sale de caja, se permite y la caja no cambia.
+        registrar_pago_compra_blocking(pool.clone(), ot035_pago(1000.0, false), &actor())?;
+        let (_, _, movimientos, pagos, almacenado, calculado) = ot035_snapshot(&pool)?;
+        assert_eq!((movimientos, pagos), (0, 1));
+        assert_eq!((almacenado, calculado), (500.0, 500.0));
+
+        // Monto suficiente desde caja: pasa y deja la caja en 0.
+        registrar_pago_compra_blocking(pool.clone(), ot035_pago(500.0, true), &actor())?;
+        let (_, _, movimientos, pagos, almacenado, calculado) = ot035_snapshot(&pool)?;
+        assert_eq!((movimientos, pagos), (1, 2));
+        assert_eq!((almacenado, calculado), (0.0, 0.0));
+        cleanup(pool, path);
+        Ok(())
+    }
+
+    fn ot035_cancelar_apartado(pool: &DbPool) -> Result<(), String> {
+        cancelar_apartado_blocking(
+            pool.clone(),
+            actor(),
+            CancelarApartadoInput {
+                apartado_id: "APA-1".to_string(),
+                usuario_id: "USR-1".to_string(),
+                fecha: "2026-06-14T13:00:00".to_string(),
+                motivo: "Cliente desistió".to_string(),
+                devolver_anticipo: true,
+                authorized_user_id: "USR-1".to_string(),
+                authorization_secret: "1234".to_string(),
+            },
+            "Cliente desistió".to_string(),
+        )
+    }
+
+    #[test]
+    fn ot035_cancelar_apartado_devolviendo_mas_efectivo_del_disponible_se_rechaza() -> Result<(), String> {
+        // Anticipo de $700 en efectivo cobrado en un turno anterior: no suma a esta caja.
+        let seed = |inicial: f64| {
+            format!(
+                "{SEED_DEVOLUCION}
+                {}
+                INSERT INTO apartados (
+                    id, sucursal_id, usuario_id, fecha, total, anticipo_total, saldo_pendiente,
+                    estado, sync_uuid, sincronizado
+                ) VALUES ('APA-1', 'SUC-1', 'USR-1', '2026-06-13T09:30:00', 1000, 700, 300, 'ABIERTO', 'S-APA-1', 1);
+                INSERT INTO detalle_apartados (
+                    id, apartado_id, producto_id, sucursal_id, cantidad, precio_venta_pactado, costo_unitario_pactado, sync_uuid, sincronizado
+                ) VALUES ('APA-1-DET', 'APA-1', 'PROD-1', 'SUC-1', 1, 1000, 30, 'S-APA-1-DET', 1);
+                INSERT INTO apartados_pagos (
+                    id, apartado_id, sucursal_id, usuario_id, fecha, monto, metodo_pago, sync_uuid, sincronizado
+                ) VALUES ('APA-1-PAGO', 'APA-1', 'SUC-1', 'USR-1', '2026-06-13T09:30:00', 700, 'EFECTIVO', 'S-APA-1-PAGO', 1);",
+                ot035_caja(inicial)
+            )
+        };
+        let estado_apartado = |pool: &DbPool| -> Result<String, String> {
+            let conn = pool.get().map_err(|e| e.to_string())?;
+            conn.query_row("SELECT estado FROM apartados WHERE id = 'APA-1'", [], |row| row.get(0))
+                .map_err(|e| e.to_string())
+        };
+
+        let (pool, path) = file_pool("ot035_apartado_sin", &seed(500.0))?;
+        let antes = ot035_snapshot(&pool)?;
+        let error = match ot035_cancelar_apartado(&pool) {
+            Ok(()) => return Err("devolver $700 con $500 en caja debió rechazarse".to_string()),
+            Err(error) => error,
+        };
+        assert_eq!(error, format!("La caja solo tiene $500.00 en efectivo. {OT035_MSG_DEVOLUCION}"));
+        assert_eq!(ot035_snapshot(&pool)?, antes);
+        assert_eq!(estado_apartado(&pool)?, "ABIERTO");
+        cleanup(pool, path);
+
+        let (pool, path) = file_pool("ot035_apartado_con", &seed(700.0))?;
+        ot035_cancelar_apartado(&pool)?;
+        assert_eq!(estado_apartado(&pool)?, "CANCELADO");
+        let (_, _, _, _, almacenado, calculado) = ot035_snapshot(&pool)?;
+        assert_eq!((almacenado, calculado), (0.0, 0.0));
+        cleanup(pool, path);
+        Ok(())
+    }
+
     // ---------- Migración ot010_regla_caja_d1 ----------
 
     const SEED_LEGADO: &str = "
@@ -36417,6 +36628,28 @@ fn cancelar_apartado_blocking(
     .map_err(to_command_error)?;
     let auto_autorizado = !is_admin_role(&actor.role) && input.authorized_user_id == actor.id;
 
+    // Regla D-8 (OT-035): antes de devolver stock o escribir en caja, la devolución del anticipo
+    // en efectivo no puede dejar la caja por debajo de 0.
+    let refund_breakdown =
+        layaways::refund_breakdown(&tx, &input.apartado_id).map_err(to_command_error)?;
+    let anticipo_efectivo = refund_breakdown.cash;
+    let anticipo_no_efectivo = refund_breakdown.non_cash;
+    let sesion_devolucion = if input.devolver_anticipo && anticipo_total > 0.0 {
+        let sesion_id = caja_abierta_id_for_user(&tx, &input.usuario_id, &sucursal_id)?;
+        if anticipo_efectivo > 0.0 {
+            cash::ensure_cash_outflow_fits_in_session(
+                &tx,
+                &sesion_id,
+                anticipo_efectivo,
+                cash::cash_refund_insufficient_message,
+            )
+            .map_err(to_command_error)?;
+        }
+        Some(sesion_id)
+    } else {
+        None
+    };
+
     let mut stmt = tx
         .prepare("SELECT da.producto_id, da.cantidad, da.costo_unitario_pactado, COALESCE(NULLIF(p.factor_conversion, 0), 1.0) FROM detalle_apartados da INNER JOIN productos p ON p.id = da.producto_id WHERE da.apartado_id = ?1 AND da.eliminado = 0")
         .map_err(AppError::from)
@@ -36487,12 +36720,7 @@ fn cancelar_apartado_blocking(
         )
         .map_err(to_command_error)?;
     }
-    let refund_breakdown =
-        layaways::refund_breakdown(&tx, &input.apartado_id).map_err(to_command_error)?;
-    let anticipo_efectivo = refund_breakdown.cash;
-    let anticipo_no_efectivo = refund_breakdown.non_cash;
-    if input.devolver_anticipo && anticipo_total > 0.0 {
-        let sesion_id = caja_abierta_id_for_user(&tx, &input.usuario_id, &sucursal_id)?;
+    if let Some(sesion_id) = sesion_devolucion {
         if anticipo_efectivo > 0.0 {
             tx.execute(
                 "

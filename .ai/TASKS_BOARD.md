@@ -141,6 +141,7 @@ Fuente: `docs/arquitectura/02-roadmap.md` y `03-plan-de-trabajo.md`; órdenes en
 | OT-016 | Cuarentena de sync | Neon · High | Fusionada (sale en 0.3.0) | fix/OT-016-sync-cuarentena |
 | OT-032 | Rendimiento POS (medir en release + carrito) | Claude · Opus high | Fusionada | perf/OT-032-rendimiento-pos |
 | OT-033 | Error intermitente al guardar (IMMEDIATE) | Claude · Opus high | Fusionada | fix/OT-033-escrituras-immediate |
-| OT-034 | Cotización un solo cobro | Claude · Opus high | APROBADO (2026-12-14): cobro y vínculo atómicos; ACEPTADA/VENCIDA/CANCELADA no se precargan | fix/OT-034-cotizacion-un-solo-cobro |
-| OT-035 | Caja nunca negativa (D-8) | Claude · Opus medium | Siguiente (Claude · Opus medium) | fix/OT-035-caja-no-negativa |
+| OT-034 | Cotización un solo cobro | Claude · Opus high | Fusionada | fix/OT-034-cotizacion-un-solo-cobro |
+| OT-035 | Caja nunca negativa (D-8) | Claude · Opus medium | APROBADO (2026-12-14): D-8 aplicada en 4 egresos con la validación compartida de egresos manuales | fix/OT-035-caja-no-negativa |
 | OT-046 | Refresco de promociones en F4 en una consulta (D-9) | Claude · Opus high | Pendiente (después de OT-032) | fix/OT-046-f4-precios-vigentes |
+| OT-047 | IVA en compras y cuentas por pagar (paso 1: diagnóstico) | Claude · Opus high | Siguiente | fix/OT-047-iva-compras |

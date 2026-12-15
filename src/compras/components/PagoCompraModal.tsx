@@ -14,6 +14,7 @@ import {
 } from '@mui/material';
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { useFeedback } from '../../shared/hooks/useFeedback';
+import { useConfirm } from '../../shared/context/ConfirmContext';
 
 interface PagoCompraModalProps {
   open: boolean;
@@ -26,9 +27,12 @@ interface PagoCompraModalProps {
   saldoPendiente: number;
 }
 
-import { formatMoney, parseMoneyInput } from '../../utils/money';
+import { formatMoney, parseMoneyInput, toCents } from '../../utils/money';
 
 const fmtMoney = (v: number) => formatMoney(v);
+
+// OT-035: los pagos en efectivo por encima de este monto piden confirmación con el monto.
+const UMBRAL_CONFIRMACION_EFECTIVO_CENTAVOS = 500_000;
 
 export function PagoCompraModal({
   open,
@@ -45,12 +49,24 @@ export function PagoCompraModal({
   const [saleDeCaja, setSaleDeCaja] = useState(true);
   const [loading, setLoading] = useState(false);
   const { showFeedback } = useFeedback();
+  const { confirmAction } = useConfirm();
 
   const montoNumerico = parseMoneyInput(monto);
   const montoValido = !isNaN(montoNumerico) && montoNumerico > 0 && montoNumerico <= saldoPendiente;
 
   const handleSubmit = async () => {
     if (!montoValido || loading) return;
+    if (metodoPago === 'Efectivo' && toCents(montoNumerico) > UMBRAL_CONFIRMACION_EFECTIVO_CENTAVOS) {
+      const confirmed = await confirmAction({
+        title: 'Confirmar pago en efectivo',
+        message: saleDeCaja
+          ? `Vas a registrar un pago en efectivo de ${fmtMoney(montoNumerico)} a ${proveedorNombre}, que sale de tu caja. ¿Continuar?`
+          : `Vas a registrar un pago externo en efectivo de ${fmtMoney(montoNumerico)} a ${proveedorNombre} (no sale de caja). ¿Continuar?`,
+        confirmText: `Pagar ${fmtMoney(montoNumerico)}`,
+        confirmColor: 'warning',
+      });
+      if (!confirmed) return;
+    }
     setLoading(true);
     try {
       await invoke('registrar_pago_compra', {
@@ -72,11 +88,12 @@ export function PagoCompraModal({
 
   useEffect(() => {
     if (open) {
-      setMonto(String(saldoPendiente));
+      // OT-035 (QA-53): el monto no se precarga con el saldo total; el usuario lo captura.
+      setMonto('');
       setMetodoPago('Efectivo');
       setSaleDeCaja(true);
     }
-  }, [open, saldoPendiente]);
+  }, [open]);
 
   return (
     <Dialog open={open} onClose={loading ? undefined : onClose} maxWidth="sm" fullWidth>
@@ -114,6 +131,11 @@ export function PagoCompraModal({
           control={<Switch checked={saleDeCaja} onChange={(e) => setSaleDeCaja(e.target.checked)} />}
           label="¿El pago sale de caja?"
         />
+        <Typography variant="caption" color="text.secondary" sx={{ mt: -1.5 }}>
+          {saleDeCaja
+            ? 'Se descuenta del efectivo de tu caja. Si sale de otra fuente, desactívalo para registrarlo como pago externo.'
+            : 'Pago externo: no se descuenta de tu caja.'}
+        </Typography>
       </DialogContent>
       <DialogActions>
         <Button onClick={onClose} disabled={loading}>Cancelar</Button>
