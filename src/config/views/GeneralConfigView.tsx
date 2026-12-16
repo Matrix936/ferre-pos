@@ -501,7 +501,7 @@ export function GeneralConfigView() {
               type="number"
               value={mayoreoGlobal}
               onChange={(e) => setMayoreoGlobal(Number(e.target.value || 0))}
-              helperText="Respaldo cuando el producto no tiene umbral propio."
+              helperText="0 = mayoreo automático desactivado. Respaldo cuando el producto no tiene umbral propio."
               slotProps={{ htmlInput: { min: 0, step: '1' } }}
             />
 

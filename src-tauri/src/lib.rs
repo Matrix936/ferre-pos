@@ -3585,9 +3585,9 @@ mod tests {
             sucursal_id: "S-1".to_string(),
             usuario_id: "U-1".to_string(),
             fecha: "2026-08-28T10:00:00".to_string(),
-            fecha_vencimiento: None,
-            nombre_referencia: None,
-            telefono_referencia: None,
+            fecha_vencimiento: Some("2099-12-31".to_string()),
+            nombre_referencia: Some("Cliente transferencia".to_string()),
+            telefono_referencia: Some("9511234567".to_string()),
             observaciones: None,
             tipo_precio: Some("MANUAL".to_string()),
             anticipo: 0.0,
@@ -34714,8 +34714,8 @@ fn validate_registrar_devolucion(input: &RegistrarDevolucionInput) -> AppResult<
     {
         return Err("La devolución requiere usuario solicitante y autorización.".to_string());
     }
-    if input.motivo.trim().len() < 5 {
-        return Err("Captura un motivo de devolución más claro.".to_string());
+    if input.motivo.trim().chars().count() < 5 {
+        return Err("El motivo de devolución es obligatorio y debe tener al menos 5 caracteres.".to_string());
     }
     if input.fecha.trim().is_empty() {
         return Err("La devolución requiere fecha.".to_string());
@@ -37070,6 +37070,66 @@ fn caja_abierta_id_for_user(
     .ok_or_else(|| "Necesitas una caja ABIERTA para registrar este movimiento.".to_string())
 }
 
+fn is_publico_general_name(name: &str) -> bool {
+    let normalized = name
+        .trim()
+        .to_lowercase()
+        .replace('ú', "u")
+        .replace('á', "a")
+        .replace('é', "e")
+        .replace('í', "i")
+        .replace('ó', "o");
+    let collapsed = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.is_empty()
+        || collapsed == "publico general"
+        || collapsed == "cliente mostrador"
+        || collapsed == "mostrador"
+}
+
+fn validate_apartado_vencimiento_format(fecha_vencimiento: Option<&str>) -> AppResult<String> {
+    let raw = fecha_vencimiento
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "La fecha de vencimiento del apartado es obligatoria.".to_string())?;
+    normalize_business_datetime_input(raw, "fecha de vencimiento del apartado")
+        .map_err(to_command_error)
+}
+
+fn validate_apartado_vencimiento_not_past(
+    conn: &Connection,
+    fecha_vencimiento: Option<&str>,
+) -> AppResult<String> {
+    let normalized = validate_apartado_vencimiento_format(fecha_vencimiento)?;
+    let date_prefix = normalized.get(..10).unwrap_or("");
+    let status: i64 = conn
+        .query_row(
+            "SELECT CASE
+                WHEN date(?1) IS NULL THEN -1
+                WHEN date(?1) < date('now', 'localtime') THEN 0
+                ELSE 1
+             END",
+            [date_prefix],
+            |row| row.get(0),
+        )
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    match status {
+        -1 => Err("La fecha de vencimiento del apartado es inválida.".to_string()),
+        0 => Err("La fecha de vencimiento del apartado no puede estar en el pasado.".to_string()),
+        _ => Ok(normalized),
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RegistrarPagoApartadoResult {
+    monto_aplicado: f64,
+    efectivo_recibido: f64,
+    cambio: f64,
+    saldo_restante: f64,
+    auto_liquidado: bool,
+}
+
 #[tauri::command]
 async fn crear_apartado(
     state_db: tauri::State<'_, DbState>,
@@ -37089,14 +37149,9 @@ async fn crear_apartado(
         normalize_money(apartado.anticipo, "El anticipo", true).map_err(to_command_error)?;
     apartado.fecha = normalize_business_datetime_input(&apartado.fecha, "fecha del apartado")
         .map_err(to_command_error)?;
-    apartado.fecha_vencimiento = apartado
-        .fecha_vencimiento
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(|value| normalize_business_datetime_input(value, "fecha de vencimiento del apartado"))
-        .transpose()
-        .map_err(to_command_error)?;
+    apartado.fecha_vencimiento = Some(validate_apartado_vencimiento_format(
+        apartado.fecha_vencimiento.as_deref(),
+    )?);
     let actor = current_session_user(&state_sesion)?;
 
     let pool = state_db.0.clone();
@@ -37112,10 +37167,15 @@ fn crear_apartado_blocking(
     apartado: CrearApartadoInput,
     anticipo: f64,
 ) -> AppResult<CrearApartadoResult> {
+    let mut apartado = apartado;
     let mut conn = pool
         .get()
         .map_err(AppError::from)
         .map_err(to_command_error)?;
+    apartado.fecha_vencimiento = Some(validate_apartado_vencimiento_not_past(
+        &conn,
+        apartado.fecha_vencimiento.as_deref(),
+    )?);
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(AppError::from)
@@ -37127,25 +37187,49 @@ fn crear_apartado_blocking(
         .as_ref()
         .filter(|value| !value.trim().is_empty())
     {
-        let exists: i64 = tx
+        let cliente_nombre: String = tx
             .query_row(
-                "SELECT COUNT(*) FROM clientes WHERE id = ?1 AND eliminado = 0",
+                "SELECT nombre FROM clientes WHERE id = ?1 AND eliminado = 0",
                 [cliente_id],
                 |row| row.get(0),
             )
-            .map_err(AppError::from)
-            .map_err(to_command_error)?;
-        if exists == 0 {
-            return Err("El cliente seleccionado no existe.".to_string());
+            .map_err(|_| "El cliente seleccionado no existe.".to_string())?;
+        if is_publico_general_name(&cliente_nombre) {
+            return Err("El apartado requiere un cliente identificado; no se permite Público general.".to_string());
         }
-    } else if apartado
-        .cliente_nombre_rapido
-        .as_deref()
-        .unwrap_or("")
-        .trim()
-        .is_empty()
-    {
-        return Err("Selecciona un cliente o captura un nombre para el apartado.".to_string());
+    } else {
+        let nombre_identificado = apartado
+            .nombre_referencia
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                apartado
+                    .cliente_nombre_rapido
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+            })
+            .unwrap_or("");
+        let telefono_identificado = apartado
+            .telefono_referencia
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("");
+        if is_publico_general_name(nombre_identificado) || telefono_identificado.is_empty() {
+            return Err(
+                "El apartado requiere un cliente del catálogo o nombre y teléfono del cliente. No se permite Público general."
+                    .to_string(),
+            );
+        }
+        if apartado
+            .cliente_nombre_rapido
+            .as_deref()
+            .map(is_publico_general_name)
+            .unwrap_or(true)
+        {
+            apartado.cliente_nombre_rapido = Some(nombre_identificado.to_string());
+        }
     }
 
     let (mayoreo_global, permitir_precio_manual_todos, permite_vender_bajo_costo): (f64, bool, bool) = tx
@@ -37479,7 +37563,7 @@ async fn registrar_pago_apartado(
     state_db: tauri::State<'_, DbState>,
     state_sesion: tauri::State<'_, SesionActual>,
     pago: PagoApartadoInput,
-) -> AppResult<()> {
+) -> AppResult<RegistrarPagoApartadoResult> {
     let mut pago = pago;
     if pago.id.trim().is_empty()
         || pago.apartado_id.trim().is_empty()
@@ -37510,7 +37594,7 @@ fn registrar_pago_apartado_blocking(
     pago: PagoApartadoInput,
     monto: f64,
     metodo: String,
-) -> AppResult<()> {
+) -> AppResult<RegistrarPagoApartadoResult> {
     let mut conn = pool
         .get()
         .map_err(AppError::from)
@@ -37531,10 +37615,25 @@ fn registrar_pago_apartado_blocking(
     if estado != "ABIERTO" {
         return Err("Solo puedes registrar pagos en apartados abiertos.".to_string());
     }
-    if round_money(monto) > round_money(saldo_actual) {
-        return Err("El pago no puede ser mayor al saldo pendiente.".to_string());
+    let saldo_actual = round_money(saldo_actual);
+    if saldo_actual <= 0.0 {
+        return Err("El apartado ya no tiene saldo pendiente.".to_string());
     }
-    let saldo_restante = round_money((saldo_actual - monto).max(0.0));
+    let monto_recibido = round_money(monto);
+    let (monto_aplicado, efectivo_recibido, cambio) = if metodo == "EFECTIVO" {
+        let aplicado = round_money(monto_recibido.min(saldo_actual));
+        let cambio_calc = round_money((monto_recibido - aplicado).max(0.0));
+        (aplicado, monto_recibido, cambio_calc)
+    } else {
+        if monto_recibido > saldo_actual {
+            return Err("El pago con tarjeta o transferencia no puede ser mayor al saldo pendiente.".to_string());
+        }
+        (monto_recibido, 0.0, 0.0)
+    };
+    let saldo_restante = round_money(saldo_actual - monto_aplicado);
+    if saldo_restante < 0.0 {
+        return Err("El pago no puede dejar el saldo del apartado negativo.".to_string());
+    }
     let auto_liquidar = saldo_restante <= 0.0;
     let sesion_id = caja_abierta_id_for_user(&tx, &pago.usuario_id, &sucursal_id)?;
     let movimiento_id = generate_uuid_like();
@@ -37548,7 +37647,7 @@ fn registrar_pago_apartado_blocking(
         params![
             movimiento_id,
             sesion_id,
-            monto,
+            monto_aplicado,
             format!("PAGO DE APARTADO #{}", pago.apartado_id),
             "APARTADO_PAGO",
             if metodo == "EFECTIVO" { 1 } else { 0 },
@@ -37570,7 +37669,7 @@ fn registrar_pago_apartado_blocking(
             sucursal_id,
             pago.usuario_id,
             pago.fecha,
-            monto,
+            monto_aplicado,
             metodo,
             movimiento_id,
             generate_uuid_like()
@@ -37591,9 +37690,9 @@ fn registrar_pago_apartado_blocking(
             END,
             sincronizado = 0,
             updated_at = datetime('now')
-        WHERE id = ?2 AND estado = 'ABIERTO'
+        WHERE id = ?2 AND estado = 'ABIERTO' AND ROUND(saldo_pendiente - ?1, 2) >= 0
         ",
-            params![monto, pago.apartado_id],
+            params![monto_aplicado, pago.apartado_id],
         )
         .map_err(|error| map_write_error(error, "apartado"))
         .map_err(to_command_error)?;
@@ -37647,8 +37746,10 @@ fn registrar_pago_apartado_blocking(
         &pago.usuario_id,
         Some(&sucursal_id),
         &format!(
-            "{{\"monto\":{:.2},\"metodo_pago\":\"{}\",\"saldo_restante\":{:.2},\"auto_liquidado\":{}}}",
-            monto,
+            "{{\"monto\":{:.2},\"efectivo_recibido\":{:.2},\"cambio\":{:.2},\"metodo_pago\":\"{}\",\"saldo_restante\":{:.2},\"auto_liquidado\":{}}}",
+            monto_aplicado,
+            efectivo_recibido,
+            cambio,
             metodo.replace('"', ""),
             saldo_restante,
             if auto_liquidar { "true" } else { "false" }
@@ -37658,7 +37759,13 @@ fn registrar_pago_apartado_blocking(
     tx.commit()
         .map_err(AppError::from)
         .map_err(to_command_error)?;
-    Ok(())
+    Ok(RegistrarPagoApartadoResult {
+        monto_aplicado,
+        efectivo_recibido,
+        cambio,
+        saldo_restante,
+        auto_liquidado: auto_liquidar,
+    })
 }
 
 #[tauri::command]
@@ -41985,6 +42092,353 @@ mod ot049_ensayo_actualizacion_tests {
                 ("P-VACIO".to_string(), "".to_string(), "2026-12-15 10:00:00.000".to_string(), 1),
             ]
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod ot043c_ajustes_funcionales_tests {
+    use super::*;
+    use r2d2_sqlite::SqliteConnectionManager;
+
+    struct TempTestDb {
+        path: std::path::PathBuf,
+        pool: DbPool,
+    }
+
+    impl Drop for TempTestDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_file(format!("{}-wal", self.path.display()));
+            let _ = std::fs::remove_file(format!("{}-shm", self.path.display()));
+        }
+    }
+
+    fn setup_pool(tag: &str) -> Result<(TempTestDb, Usuario), String> {
+        let path = std::env::temp_dir().join(format!("ferre_pos_ot043c_{tag}_{}.db", generate_uuid_like()));
+        let manager = SqliteConnectionManager::file(&path);
+        let pool = r2d2::Pool::builder().max_size(4).build(manager).map_err(|e| e.to_string())?;
+        {
+            let conn = pool.get().map_err(|e| e.to_string())?;
+            init_db(&conn).map_err(|e| e.to_string())?;
+            conn.execute_batch(
+                "
+                INSERT INTO sucursales (id, nombre, direccion, telefono, codigo_postal, sincronizado, updated_at, eliminado)
+                VALUES ('SUC-1', 'Matriz', 'Calle 1', '9511111111', '68000', 1, '2026-12-01 10:00:00', 0);
+                INSERT INTO usuarios (id, email, nombre, role, sucursal_id, password_hash, activo, eliminado, sincronizado, updated_at)
+                VALUES ('U-ADM', 'admin@test.local', 'Admin Matriz', 'ADMIN', 'SUC-1', 'h', 1, 0, 1, '2026-12-01 10:00:00');
+                INSERT INTO configuracion_general (sucursal_id, mayoreo_global, stock_minimo_default, iva_porcentaje, sincronizado, updated_at)
+                VALUES ('SUC-1', 0, 5, 16, 1, '2026-12-01 10:00:00');
+                INSERT INTO proveedores (id, nombre, sincronizado, updated_at, eliminado)
+                VALUES ('PROV-1', 'Truper', 1, '2026-12-01 10:00:00', 0);
+                INSERT INTO marcas (id, nombre, sincronizado, updated_at, eliminado)
+                VALUES ('MAR-1', 'TRUPER', 1, '2026-12-01 10:00:00', 0);
+                INSERT INTO categorias (id, nombre, sincronizado, updated_at, eliminado)
+                VALUES ('CAT-1', 'HERRAMIENTAS', 1, '2026-12-01 10:00:00', 0);
+                INSERT INTO unidades (id, nombre, clave_sat, sincronizado, updated_at, eliminado)
+                VALUES ('UNI-1', 'PIEZA', 'H87', 1, '2026-12-01 10:00:00', 0);
+                INSERT INTO productos (
+                    id, codigo_barras, codigo_proveedor, proveedor_id, clave_producto, descripcion,
+                    marca_id, categoria_id, unidad_id, precio_costo, costo_promedio, precio_venta,
+                    margen_mercado, unidad_venta, unidad_compra, factor_conversion,
+                    sincronizado, updated_at, eliminado
+                ) VALUES (
+                    'P-1', '7501206600001', '10001', 'PROV-1', 'PET-1', 'Martillo Truper',
+                    'MAR-1', 'CAT-1', 'UNI-1', 100.0, 100.0, 1755.0,
+                    '0', 'PIEZA', 'PIEZA', 1.0,
+                    1, '2026-12-01 10:00:00', 0
+                );
+                INSERT INTO inventario_sucursal (
+                    producto_id, sucursal_id, stock, costo_promedio, precio_venta, sincronizado, updated_at, eliminado
+                ) VALUES ('P-1', 'SUC-1', 10.0, 100.0, 1755.0, 1, '2026-12-01 10:00:00', 0);
+                INSERT INTO clientes (id, nombre, telefono, sincronizado, updated_at, eliminado)
+                VALUES
+                    ('CLI-1', 'Juan Perez', '9511234567', 1, '2026-12-01 10:00:00', 0),
+                    ('CLI-PUB', 'Público general', '', 1, '2026-12-01 10:00:00', 0);
+                INSERT INTO cajas_sesiones (
+                    id, usuario_id, sucursal_id, fecha_apertura, monto_inicial, monto_esperado,
+                    estado, sincronizado, updated_at, sync_uuid
+                ) VALUES (
+                    'SES-1', 'U-ADM', 'SUC-1', '2026-12-16T08:00:00.000Z', 1000.0, 1000.0,
+                    'ABIERTA', 1, '2026-12-16 08:00:00', '33333333-3333-4333-8333-333333333301'
+                );
+                ",
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let actor = Usuario {
+            id: "U-ADM".to_string(),
+            email: "admin@test.local".to_string(),
+            nombre: "Admin Matriz".to_string(),
+            role: "ADMIN".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            activo: true,
+            email_verificado: true,
+        };
+        Ok((TempTestDb { path, pool }, actor))
+    }
+
+    fn future_date(pool: &DbPool, days: i64) -> Result<String, String> {
+        let conn = pool.get().map_err(|e| e.to_string())?;
+        let modifier = format!("{days:+} days");
+        conn.query_row("SELECT date('now', 'localtime', ?1)", [modifier], |r| r.get(0))
+            .map_err(|e| e.to_string())
+    }
+
+    fn base_apartado_input(
+        id: &str,
+        cliente_id: Option<&str>,
+        cliente_nombre_rapido: Option<&str>,
+        nombre_referencia: Option<&str>,
+        telefono_referencia: Option<&str>,
+        fecha_vencimiento: Option<String>,
+    ) -> CrearApartadoInput {
+        CrearApartadoInput {
+            id: id.to_string(),
+            cliente_id: cliente_id.map(str::to_string),
+            cliente_nombre_rapido: cliente_nombre_rapido.map(str::to_string),
+            sucursal_id: "SUC-1".to_string(),
+            usuario_id: "U-ADM".to_string(),
+            fecha: "2026-12-16T12:00:00.000Z".to_string(),
+            fecha_vencimiento,
+            nombre_referencia: nombre_referencia.map(str::to_string),
+            telefono_referencia: telefono_referencia.map(str::to_string),
+            observaciones: None,
+            tipo_precio: Some("PUBLICO".to_string()),
+            anticipo: 0.0,
+            detalles: vec![ApartadoDetalleInput {
+                id: format!("DA-{id}"),
+                producto_id: "P-1".to_string(),
+                cantidad: 1.0,
+                precio_venta_pactado: 1755.0,
+                tipo_precio_vendido: Some("MOSTRADOR".to_string()),
+                origen_precio_base: Some("MOSTRADOR".to_string()),
+                producto_descripcion: Some("Martillo Truper".to_string()),
+            }],
+        }
+    }
+
+    #[test]
+    fn ot043c_devolucion_sin_motivo_o_corto_es_rechazada() {
+        let make_input = |motivo: &str| RegistrarDevolucionInput {
+            id: "DEV-1".to_string(),
+            venta_id: "V-1".to_string(),
+            usuario_solicito_id: "U-ADM".to_string(),
+            usuario_autorizo_id: "U-ADM".to_string(),
+            usuario_autorizo_clave: "secret".to_string(),
+            motivo: motivo.to_string(),
+            fecha: "2026-12-16T12:00:00.000Z".to_string(),
+            detalles: vec![DevolucionDetalleInput {
+                id: "DD-1".to_string(),
+                detalle_venta_id: "DV-1".to_string(),
+                producto_id: "P-1".to_string(),
+                cantidad: 1.0,
+                reintegrar_stock: true,
+                motivo: motivo.to_string(),
+            }],
+        };
+
+        assert!(validate_registrar_devolucion(&make_input("")).is_err());
+        assert!(validate_registrar_devolucion(&make_input("   ")).is_err());
+        assert!(validate_registrar_devolucion(&make_input("roto")).is_err());
+        assert!(validate_registrar_devolucion(&make_input("Producto dañado")).is_ok());
+    }
+
+    #[test]
+    fn ot043c_apartado_con_publico_general_sin_vencimiento_o_pasado_se_rechaza() -> Result<(), String> {
+        let (db, actor) = setup_pool("validacion_apartado")?;
+        let venc_ok = Some(future_date(&db.pool, 30)?);
+
+        // Público general sin catálogo
+        let err_pub = crear_apartado_blocking(
+            db.pool.clone(),
+            actor.clone(),
+            base_apartado_input("APA-PUB-1", None, Some("Publico general"), None, None, venc_ok.clone()),
+            0.0,
+        );
+        assert!(err_pub.is_err());
+
+        // Cliente del catálogo llamado "Público general"
+        let err_pub_cat = crear_apartado_blocking(
+            db.pool.clone(),
+            actor.clone(),
+            base_apartado_input("APA-PUB-2", Some("CLI-PUB"), None, None, None, venc_ok.clone()),
+            0.0,
+        );
+        assert!(err_pub_cat.is_err());
+
+        // Sin vencimiento
+        let err_sin_venc = crear_apartado_blocking(
+            db.pool.clone(),
+            actor.clone(),
+            base_apartado_input("APA-SIN-VENC", Some("CLI-1"), None, None, None, None),
+            0.0,
+        );
+        assert!(err_sin_venc.is_err());
+
+        // Vencimiento en el pasado
+        let err_pasado = crear_apartado_blocking(
+            db.pool.clone(),
+            actor.clone(),
+            base_apartado_input("APA-PASADO", Some("CLI-1"), None, None, None, Some(future_date(&db.pool, -1)?)),
+            0.0,
+        );
+        assert!(err_pasado.is_err());
+
+        // Cliente identificado y vencimiento futuro: OK
+        let ok_res = crear_apartado_blocking(
+            db.pool.clone(),
+            actor,
+            base_apartado_input("APA-OK", Some("CLI-1"), None, None, None, venc_ok),
+            0.0,
+        );
+        assert!(ok_res.is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn ot043c_pago_apartado_efectivo_mayor_al_saldo_y_tarjeta_rechazada() -> Result<(), String> {
+        let (db, actor) = setup_pool("pago_apartado")?;
+        let venc_ok = Some(future_date(&db.pool, 30)?);
+        crear_apartado_blocking(
+            db.pool.clone(),
+            actor.clone(),
+            base_apartado_input("APA-1", Some("CLI-1"), None, None, None, venc_ok),
+            0.0,
+        )?;
+
+        // Pago con tarjeta mayor al saldo ($2,000 > $1,755): rechazado
+        let err_tarjeta = registrar_pago_apartado_blocking(
+            db.pool.clone(),
+            actor.clone(),
+            PagoApartadoInput {
+                id: "PAG-TAR-1".to_string(),
+                apartado_id: "APA-1".to_string(),
+                usuario_id: "U-ADM".to_string(),
+                fecha: "2026-12-16T13:00:00.000Z".to_string(),
+                monto: 2000.0,
+                metodo_pago: "TARJETA".to_string(),
+            },
+            2000.0,
+            "TARJETA".to_string(),
+        );
+        assert!(err_tarjeta.is_err());
+
+        // Pago en efectivo mayor al saldo ($2,000 a saldo $1,755): aplica $1,755, cambio $245, caja sube $1,755
+        let res = registrar_pago_apartado_blocking(
+            db.pool.clone(),
+            actor.clone(),
+            PagoApartadoInput {
+                id: "PAG-EF-1".to_string(),
+                apartado_id: "APA-1".to_string(),
+                usuario_id: "U-ADM".to_string(),
+                fecha: "2026-12-16T13:05:00.000Z".to_string(),
+                monto: 2000.0,
+                metodo_pago: "EFECTIVO".to_string(),
+            },
+            2000.0,
+            "EFECTIVO".to_string(),
+        )?;
+        assert_eq!(res.monto_aplicado, 1755.0);
+        assert_eq!(res.efectivo_recibido, 2000.0);
+        assert_eq!(res.cambio, 245.0);
+        assert_eq!(res.saldo_restante, 0.0);
+        assert!(res.auto_liquidado);
+
+        let conn = db.pool.get().map_err(|e| e.to_string())?;
+        let (saldo, estado): (f64, String) = conn
+            .query_row("SELECT saldo_pendiente, estado FROM apartados WHERE id = 'APA-1'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| e.to_string())?;
+        assert_eq!(saldo, 0.0);
+        assert_eq!(estado, "LIQUIDADO");
+
+        let pago_registrado: f64 = conn
+            .query_row("SELECT monto FROM apartados_pagos WHERE id = 'PAG-EF-1'", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        assert_eq!(pago_registrado, 1755.0);
+
+        let mov_caja: f64 = conn
+            .query_row("SELECT monto FROM caja_movimientos WHERE origen = 'APARTADO_PAGO'", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        assert_eq!(mov_caja, 1755.0);
+
+        let esperado_caja: f64 = conn
+            .query_row("SELECT monto_esperado FROM cajas_sesiones WHERE id = 'SES-1'", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        assert_eq!(esperado_caja, 2755.0);
+
+        let meta: String = conn
+            .query_row("SELECT metadata_json FROM bitacora_auditoria WHERE accion = 'REGISTRAR_PAGO' LIMIT 1", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        assert!(meta.contains("\"cambio\":245.00"), "Metadata sin cambio: {meta}");
+
+        // Segundo pago sobre apartado liquidado: rechazado (nunca deja saldo negativo)
+        let err_extra = registrar_pago_apartado_blocking(
+            db.pool.clone(),
+            actor,
+            PagoApartadoInput {
+                id: "PAG-EF-2".to_string(),
+                apartado_id: "APA-1".to_string(),
+                usuario_id: "U-ADM".to_string(),
+                fecha: "2026-12-16T13:10:00.000Z".to_string(),
+                monto: 10.0,
+                metodo_pago: "EFECTIVO".to_string(),
+            },
+            10.0,
+            "EFECTIVO".to_string(),
+        );
+        assert!(err_extra.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ot043c_comprobante_devolucion_escpos_contiene_datos_y_no_es_fiscal() -> Result<(), String> {
+        let ticket = printing::TicketPayloadInput {
+            titulo_documento: Some("COMPROBANTE DE DEVOLUCION".to_string()),
+            folio: "AE3C6EFA".to_string(),
+            fecha: "16/12/2026 13:30".to_string(),
+            cajero: "Admin Matriz".to_string(),
+            sucursal: "Sucursal Matriz".to_string(),
+            direccion: None,
+            logo_bytes: None,
+            empresa_nombre: Some("Ferreteria Matriz".to_string()),
+            rfc: Some("XAXX010101000".to_string()),
+            telefono: None,
+            metodo_pago: "Efectivo".to_string(),
+            estado: None,
+            cliente: None,
+            productos: vec![printing::TicketProductoInput {
+                descripcion: "Llave ajustable 15".to_string(),
+                marca: Some("TRUPER".to_string()),
+                unidad: Some("Pieza".to_string()),
+                cantidad: 2.0,
+                precio_unitario: 150.0,
+                importe: 300.0,
+            }],
+            subtotal: 300.0,
+            descuento: 0.0,
+            total: 300.0,
+            recibido: None,
+            cambio: None,
+            anticipo: None,
+            saldo_pendiente: None,
+            fecha_vencimiento: None,
+            mensaje: Some("Comprobante de devolucion (no fiscal)".to_string()),
+            mostrar_subtotal_iva: Some(false),
+            iva_porcentaje: Some(16.0),
+        };
+
+        let bytes = printing::build_ticket_escpos(&ticket, 42, false, 2)?;
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("COMPROBANTE DE DEVOLUCION"), "Falta título: {text}");
+        assert!(text.contains("FOLIO: AE3C6EFA"), "Falta folio: {text}");
+        assert!(text.contains("Sucursal Matriz"), "Falta sucursal: {text}");
+        assert!(text.contains("Admin Matriz"), "Falta usuario: {text}");
+        assert!(text.contains("LLAVE AJUSTABLE 15"), "Falta producto: {text}");
+        assert!(text.contains("$300.00"), "Falta monto: {text}");
+        assert!(text.contains("Reembolso"), "Falta etiqueta Reembolso: {text}");
+        assert!(text.contains("EFECTIVO"), "Falta forma de reembolso: {text}");
+        assert!(!text.contains("venta global del dia"), "No debe llevar leyenda fiscal: {text}");
         Ok(())
     }
 }

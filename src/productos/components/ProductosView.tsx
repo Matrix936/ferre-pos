@@ -878,7 +878,7 @@ export function ProductosView() {
               type="number"
               value={producto.mayoreoApartir ?? 0}
               onChange={(e) => update('mayoreoApartir', Number(e.target.value || 0))}
-              helperText="Cantidad mínima para activar un precio especial"
+              helperText="0 = mayoreo automático desactivado. Cantidad mínima para activar un precio especial."
               slotProps={{ htmlInput: { min: 0, step: '1' } }}
             />
             <TextField
