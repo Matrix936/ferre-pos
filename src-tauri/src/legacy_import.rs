@@ -426,6 +426,96 @@ pub(crate) fn ensure_import_catalog(
     Ok(id)
 }
 
+pub(crate) fn sat_clave_unidad_for_name(name: &str) -> Option<&'static str> {
+    match name.trim().to_uppercase().as_str() {
+        "PIEZA" => Some("H87"),
+        "KG" => Some("KGM"),
+        "METRO" => Some("MTR"),
+        "CAJA" => Some("XBX"),
+        "BOLSA" => Some("XBG"),
+        "ROLLO" => Some("XRO"),
+        "PAR" => Some("PR"),
+        "SET" | "JUEGO" => Some("SET"),
+        "BULTO" => Some("XSA"),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_granel_unidad(name: &str) -> bool {
+    matches!(name.trim().to_uppercase().as_str(), "METRO" | "KG")
+}
+
+pub(crate) fn ensure_import_unidad(
+    tx: &Transaction<'_>,
+    name: &str,
+) -> Result<(String, String), AppError> {
+    let clean_name = normalize_title_trim(name);
+    let final_name = if clean_name.is_empty() {
+        "PIEZA".to_string()
+    } else {
+        clean_name
+    };
+    let mapped_sat = sat_clave_unidad_for_name(&final_name);
+
+    let existing = tx
+        .query_row(
+            "SELECT id, TRIM(COALESCE(clave_sat, ''))
+             FROM unidades
+             WHERE nombre = ?1 COLLATE NOCASE AND eliminado = 0
+             LIMIT 1",
+            [&final_name],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+
+    if let Some((id, current_sat)) = existing {
+        if current_sat.is_empty() {
+            if let Some(sat) = mapped_sat {
+                tx.execute(
+                    "UPDATE unidades
+                     SET clave_sat = ?1, sincronizado = 0, updated_at = datetime('now')
+                     WHERE id = ?2",
+                    params![sat, id],
+                )
+                .map_err(|error| map_write_error(error, "unidades"))?;
+                return Ok((id, sat.to_string()));
+            }
+        }
+        return Ok((id, current_sat));
+    }
+
+    let id = catalog_id("IMPORT-UNI", &final_name);
+    let sat_insert = mapped_sat.unwrap_or("");
+    tx.execute(
+        "
+        INSERT INTO unidades (id, nombre, clave_sat, sincronizado, updated_at, eliminado)
+        VALUES (?1, ?2, ?3, 0, datetime('now'), 0)
+        ON CONFLICT(id) DO UPDATE SET
+            nombre = excluded.nombre,
+            clave_sat = CASE
+                WHEN TRIM(COALESCE(unidades.clave_sat, '')) = '' THEN excluded.clave_sat
+                ELSE unidades.clave_sat
+            END,
+            eliminado = 0,
+            sincronizado = 0,
+            updated_at = datetime('now')
+        ",
+        params![id, final_name, sat_insert],
+    )
+    .map_err(|error| map_write_error(error, "unidades"))?;
+
+    let final_sat = tx
+        .query_row(
+            "SELECT TRIM(COALESCE(clave_sat, '')) FROM unidades WHERE id = ?1",
+            [&id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .unwrap_or_else(|| sat_insert.to_string());
+
+    Ok((id, final_sat))
+}
+
 fn find_catalog_by_legacy_id(
     tx: &Transaction<'_>,
     table: &str,

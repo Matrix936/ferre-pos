@@ -24,8 +24,10 @@ import {
   TextField,
   Typography,
 } from '@mui/material';
-import { Add as AddIcon, Edit as EditIcon, Inventory2Outlined, Save as SaveIcon } from '@mui/icons-material';
+import { Add as AddIcon, CloudUpload as CloudUploadIcon, Edit as EditIcon, Inventory2Outlined, Save as SaveIcon } from '@mui/icons-material';
+import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
+import { AsistenteCatalogoTruper } from '../../config/views/ImportadorLegacyArticulosView';
 import { ProductoCatalogo } from '../../inventario/types';
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { EmptyState } from '../../shared/components/EmptyState';
@@ -104,7 +106,7 @@ const emptyProduct = (): ProductoCatalogo => ({
   unidadCompra: '',
   unidadVenta: '',
   factorConversion: 1,
-  margenMercado: '0',
+  margenMercado: '',
   esAltaRotacion: false,
   pesoKg: 0,
   volumenCm3: 0,
@@ -113,7 +115,10 @@ const emptyProduct = (): ProductoCatalogo => ({
 });
 
 export function ProductosView() {
+  const { user } = useAuth();
+  const isSuperAdmin = user?.role === 'SUPERADMIN';
   const { proveedores, marcas, categorias, unidades } = useCatalogos();
+  const [openImportTruper, setOpenImportTruper] = useState(false);
   const [productos, setProductos] = useState<ProductoCatalogo[]>([]);
   const [search, setSearch] = useState('');
   // OT-036: filtros con los que se obtuvo la página mostrada, para el mensaje de lista vacía.
@@ -387,8 +392,17 @@ export function ProductosView() {
     <Box sx={{ width: '100%', mt: 2 }}>
       <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 3, gap: 2, flexWrap: 'wrap' }}>
         <Typography variant="h5" sx={{ fontWeight: 700 }}>Productos</Typography>
-        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
           <ModuleHelpButton moduleId="productos" />
+          {isSuperAdmin && (
+            <Button
+              variant="outlined"
+              startIcon={<CloudUploadIcon />}
+              onClick={() => setOpenImportTruper(true)}
+            >
+              Importar catálogo Truper
+            </Button>
+          )}
           <Button variant="contained" startIcon={<AddIcon />} onClick={() => handleOpen()} disableElevation>
             Nuevo producto
           </Button>
@@ -446,6 +460,7 @@ export function ProductosView() {
               filename="productos"
               rows={productos.map((item) => ({
                 codigoProveedor: item.codigoProveedor,
+                claveProducto: item.claveProducto,
                 descripcion: item.descripcion,
                 marca: item.marca,
                 unidad: item.unidad,
@@ -461,6 +476,7 @@ export function ProductosView() {
               }))}
               columns={[
                 { key: 'codigoProveedor', label: 'Código proveedor' },
+                { key: 'claveProducto', label: 'Clave' },
                 { key: 'descripcion', label: 'Descripción' },
                 { key: 'marca', label: 'Marca' },
                 { key: 'unidad', label: 'Unidad' },
@@ -481,6 +497,7 @@ export function ProductosView() {
         headers={[
           { label: 'Foto' },
           { label: 'Código proveedor' },
+          { label: 'Clave' },
           { label: 'Descripción' },
           { label: 'Marca' },
           { label: 'Unidad' },
@@ -512,6 +529,7 @@ export function ProductosView() {
                     <AvatarProductoTruper codigo={item.codigoProveedor} descripcion={item.descripcion} hoverZoom />
                   </TableCell>
                   <TableCell align="center">{item.codigoProveedor || '-'}</TableCell>
+                  <TableCell align="center">{item.claveProducto || '-'}</TableCell>
                   <TableCell align="center">{item.descripcion}</TableCell>
                   <TableCell align="center">{item.marca || '-'}</TableCell>
                   <TableCell align="center">{item.unidad || '-'}</TableCell>
@@ -566,7 +584,7 @@ export function ProductosView() {
                   <TableCell align="center">{item.satClaveProdServ || '-'}</TableCell>
                   <TableCell align="right">{item.pesoKg ? item.pesoKg.toFixed(3) : '-'}</TableCell>
                   <TableCell align="right">{item.volumenCm3 ? item.volumenCm3.toFixed(2) : '-'}</TableCell>
-                  <TableCell align="right">{item.margenMercado ? `${item.margenMercado}%` : '-'}</TableCell>
+                  <TableCell align="right">{item.margenMercado || '-'}</TableCell>
                   <TableCell align="center">
                     <Box sx={{ display: 'flex', justifyContent: 'center', alignItems: 'center', width: '100%' }}>
                       <Button size="small" startIcon={<EditIcon />} onClick={() => handleOpen(item)}>
@@ -578,7 +596,7 @@ export function ProductosView() {
               ))}
               {!loadingRows && productos.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={14} align="center">
+                  <TableCell colSpan={15} align="center">
                     {filtrosAplicados.query ? (
                       <EmptyState
                         icon={<Inventory2Outlined />}
@@ -885,11 +903,9 @@ export function ProductosView() {
               slotProps={{ htmlInput: { min: 0, step: '0.01' } }}
             />
             <TextField
-              label="Margen de mercado (%)"
-              type="number"
-              value={producto.margenMercado ?? '0'}
+              label="Margen de mercado (código)"
+              value={producto.margenMercado ?? ''}
               onChange={(e) => update('margenMercado', e.target.value)}
-              slotProps={{ htmlInput: { min: 0, step: '0.01' } }}
             />
             <TextField
               label="Peso (kg)"
@@ -988,6 +1004,18 @@ export function ProductosView() {
           </AsyncButton>
         </DialogActions>
       </Dialog>
+
+      {isSuperAdmin && (
+        <Dialog open={openImportTruper} onClose={() => setOpenImportTruper(false)} maxWidth="lg" fullWidth>
+          <DialogTitle>Importar catálogo Truper</DialogTitle>
+          <DialogContent dividers>
+            <AsistenteCatalogoTruper onImported={() => { void fetchProductos(); }} />
+          </DialogContent>
+          <DialogActions>
+            <Button onClick={() => setOpenImportTruper(false)}>Cerrar</Button>
+          </DialogActions>
+        </Dialog>
+      )}
     </Box>
   );
 }
