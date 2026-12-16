@@ -651,18 +651,29 @@ export function InventarioView() {
               helperText={precioVentaInvalido ? 'Máximo 2 decimales.' : undefined}
               slotProps={{ htmlInput: { min: 0, step: '0.01', inputMode: 'decimal' } }}
             />
-            {productoSeleccionado?.margenMercado && (
-              <Box sx={{ gridColumn: { xs: 'auto', md: '1 / -1' }, display: 'flex', gap: 2, flexWrap: 'wrap' }}>
-                <Typography variant="caption" color="text.secondary">
-                  Margen Trupper: {productoSeleccionado.margenMercado}%
-                </Typography>
-                {Number(costoPromedio) > 0 && (
-                  <Typography variant="caption" color={(() => { const real = ((Number(precioVenta) - Number(costoPromedio)) / Number(precioVenta)) * 100; return real < Number(productoSeleccionado.margenMercado) ? 'error.main' : 'success.main'; })()}>
-                    Margen actual: {((Number(precioVenta) - Number(costoPromedio)) / Number(precioVenta) * 100).toFixed(1)}%
+            {productoSeleccionado?.margenMercado && (() => {
+              const rawMargen = productoSeleccionado.margenMercado.trim();
+              const margenNum = Number(rawMargen);
+              const esNumerico = rawMargen !== '' && Number.isFinite(margenNum);
+              const ventaNum = Number(precioVenta);
+              const costoNum = Number(costoPromedio);
+              const real = ventaNum > 0 ? ((ventaNum - costoNum) / ventaNum) * 100 : null;
+              return (
+                <Box sx={{ gridColumn: { xs: 'auto', md: '1 / -1' }, display: 'flex', gap: 2, flexWrap: 'wrap' }}>
+                  <Typography variant="caption" color="text.secondary">
+                    Margen Truper: {esNumerico ? `${rawMargen}%` : rawMargen}
                   </Typography>
-                )}
-              </Box>
-            )}
+                  {costoNum > 0 && real !== null && (
+                    <Typography
+                      variant="caption"
+                      color={esNumerico ? (real < margenNum ? 'error.main' : 'success.main') : 'text.secondary'}
+                    >
+                      Margen actual: {real.toFixed(1)}%
+                    </Typography>
+                  )}
+                </Box>
+              );
+            })()}
             <TextField
               label="Precio distribuidor (con IVA)"
               type="number"
