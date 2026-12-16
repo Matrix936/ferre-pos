@@ -10,12 +10,14 @@ use crate::money::{cents_to_money, money_to_cents, normalize_money};
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CreditPaymentInput {
-    id: String,
-    cliente_id: String,
+    pub(crate) id: String,
+    pub(crate) cliente_id: String,
     #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
-    monto: f64,
-    fecha: String,
-    usuario_id: String,
+    pub(crate) monto: f64,
+    pub(crate) fecha: String,
+    pub(crate) usuario_id: String,
+    #[serde(default)]
+    pub(crate) operacion_id: Option<String>,
 }
 
 fn validate_payment(input: &CreditPaymentInput) -> Result<(), AppError> {
@@ -51,6 +53,34 @@ pub(crate) fn register_payment(
 
     authorization::require_active_user_in_branch(&tx, &actor_id, &actor_branch_id)?;
 
+    let op_id = input
+        .operacion_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Some(op_id) = op_id {
+        let existing: Option<(String, f64, String)> = tx
+            .query_row(
+                "SELECT cliente_id, monto, usuario_id FROM creditos_abonos WHERE id = ?1",
+                [op_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        if let Some((existing_cliente, existing_monto, existing_usuario)) = existing {
+            if existing_cliente == input.cliente_id
+                && money_to_cents(existing_monto) == money_to_cents(amount)
+                && existing_usuario == input.usuario_id
+            {
+                return Ok(());
+            }
+            return Err(AppError::Conflict(
+                "El identificador de operación ya fue utilizado para un abono con datos distintos."
+                    .to_string(),
+            ));
+        }
+    }
+    let abono_id = op_id.unwrap_or(&input.id);
+
     let cash_session_id = tx
         .query_row(
             "
@@ -78,7 +108,7 @@ pub(crate) fn register_payment(
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, datetime('now'))
         ",
         params![
-            input.id,
+            abono_id,
             input.cliente_id,
             amount,
             input.fecha,
@@ -266,6 +296,7 @@ mod tests {
                 monto: 100.25,
                 fecha: "2026-06-15 09:00:00".to_string(),
                 usuario_id: "USR-1".to_string(),
+                operacion_id: None,
             },
         )
         .map_err(|error| error.to_string())?;
@@ -309,6 +340,7 @@ mod tests {
                 monto: 300.00,
                 fecha: "2026-06-15 09:00:00".to_string(),
                 usuario_id: "USR-1".to_string(),
+                operacion_id: None,
             },
         );
         assert!(result.is_err());

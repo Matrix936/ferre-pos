@@ -1283,6 +1283,9 @@ const [ventaRapidaDescripcion, setVentaRapidaDescripcion] = useState('');
   const cajaRequestIdRef = useRef(0);
   const prepararCobroLockRef = useRef(false);
   const confirmarCobroLockRef = useRef(false);
+  const cobroOperacionIdRef = useRef('');
+  const apartarLockRef = useRef(false);
+  const apartarOperacionIdRef = useRef('');
   const shortcutHandlerRef = useRef<(event: KeyboardEvent) => void>(() => {});
   const cotizacionPrecargadaIdRef = useRef<string | null>(null);
   const consultaPrecioClearedRef = useRef(false);
@@ -2224,6 +2227,7 @@ void cargar();
     }
     setEfectivoTocado(false);
     setIntentoCobro(false);
+    cobroOperacionIdRef.current = crypto.randomUUID();
     setOpenCobrar(true);
   };
 
@@ -2996,19 +3000,23 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
     setApartarClienteSeleccionado(clienteValido);
     setApartarAnticipo('0');
     setApartarVencimiento(fechaLocalOffsetDias(30));
+    apartarOperacionIdRef.current = crypto.randomUUID();
     setOpenApartar(true);
   };
 
   const handleGuardarApartado = async () => {
-    if (guardandoApartado || apartadoDisabled) return;
+    if (apartarLockRef.current || guardandoApartado || apartadoDisabled) return;
+    apartarLockRef.current = true;
     setGuardandoApartado(true);
     try {
       const anticipo = Math.max(0, Number(apartarAnticipo || 0));
       const totalApartado = totalApartadoPreview;
-      const apartadoId = crypto.randomUUID();
+      const apartadoId = apartarOperacionIdRef.current || crypto.randomUUID();
+      apartarOperacionIdRef.current = apartadoId;
       const result = await invoke<{ folio: string }>('crear_apartado', {
         apartado: {
           id: apartadoId,
+          operacionId: apartadoId,
           clienteId: apartarClienteId || null,
           clienteNombreRapido: apartarClienteId
             ? apartarClienteNombre.trim()
@@ -3033,6 +3041,7 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
           })),
         },
       });
+      apartarOperacionIdRef.current = '';
       setOpenApartar(false);
       try {
         const printerName = await imprimirTicketApartado(
@@ -3059,6 +3068,7 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
     } catch (error) {
       showToast(`Error al crear apartado: ${error}`, 'error');
     } finally {
+      apartarLockRef.current = false;
       setGuardandoApartado(false);
     }
   };
@@ -3107,8 +3117,11 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
     setLoading(true);
     setAutorizacionError('');
     try {
+      const cobroOperacionId = cobroOperacionIdRef.current || crypto.randomUUID();
+      cobroOperacionIdRef.current = cobroOperacionId;
       const payload: RegistrarVentaPayload = {
-        id: crypto.randomUUID(),
+        id: cobroOperacionId,
+        operacionId: cobroOperacionId,
         usuarioId: user.id,
         sucursalId,
         fecha: new Date().toISOString(),
@@ -3147,6 +3160,7 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
       } catch (printError) {
         showToast(`Venta registrada, pero la impresora de tickets no está disponible. ${String(printError)}`, 'error');
       }
+      cobroOperacionIdRef.current = '';
       setOpenCobrar(false);
       setOpenAutorizacionDiverso(false);
       setAutorizacionError('');
@@ -3354,7 +3368,8 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
 
       if (key === 'F2') {
         event.preventDefault();
-        setOpenCobrar(false);
+        cobroOperacionIdRef.current = '';
+      setOpenCobrar(false);
         setOpenConfirmNuevaVenta(false);
         setOpenEspera(false);
         setEsperaMenuAnchor(null);

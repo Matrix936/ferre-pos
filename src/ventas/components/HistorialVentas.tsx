@@ -192,6 +192,10 @@ export function HistorialVentasView() {
   const [totalRows, setTotalRows] = useState(0);
   const debouncedFolioSearch = useDebouncedValue(folioSearch, 250);
   const detalleRequestRef = useRef(0);
+  const cancelLockRef = useRef(false);
+  const cancelOperacionIdRef = useRef('');
+  const devolucionLockRef = useRef(false);
+  const devolucionOperacionIdRef = useRef('');
 
   const fetchVentas = useCallback(async (active: () => boolean = () => true) => {
     const rango = rangoDiaLocalIso(fechaInicio, fechaFin);
@@ -361,10 +365,14 @@ export function HistorialVentasView() {
   };
 
   const handleCancelarVenta = async () => {
+    if (cancelLockRef.current || loadingCancel) return;
     if (!selectedVenta || !user) return;
+    cancelLockRef.current = true;
     setLoadingCancel(true);
     setCancelError('');
     try {
+      const operacionId = cancelOperacionIdRef.current || crypto.randomUUID();
+      cancelOperacionIdRef.current = operacionId;
       if (selectedVenta.tipoOrigen === 'APARTADO') {
         await invoke('cancelar_apartado', {
           input: {
@@ -375,6 +383,7 @@ export function HistorialVentasView() {
             devolverAnticipo,
             authorizedUserId: user.id,
             authorizationSecret: usuarioAutorizoClave.trim(),
+            operacionId,
           },
         });
       } else {
@@ -387,8 +396,10 @@ export function HistorialVentasView() {
           reintegrarStock,
           devolverDinero,
           metodoDevolucion: devolverDinero ? metodoDevolucion : null,
+          operacionId,
         });
       }
+      cancelOperacionIdRef.current = '';
       const ventaActualizada = { ...selectedVenta, estado: selectedVenta.tipoOrigen === 'APARTADO' ? 'CANCELADO' : 'CANCELADA' };
       setSelectedVenta(ventaActualizada);
       setVentas((prev) => prev.map((v) => (v.id === ventaActualizada.id ? ventaActualizada : v)));
@@ -403,6 +414,7 @@ export function HistorialVentasView() {
         setCancelStep(1);
       }
     } finally {
+      cancelLockRef.current = false;
       setLoadingCancel(false);
     }
   };
@@ -420,6 +432,7 @@ export function HistorialVentasView() {
   const resetPage = () => setPage(0);
 
   const openCancelacion = () => {
+    cancelOperacionIdRef.current = crypto.randomUUID();
     setMotivoCancelacion('');
     setUsuarioAutorizoClave('');
     setCancelError('');
@@ -431,6 +444,7 @@ export function HistorialVentasView() {
   };
   const openDevolucion = () => {
     if (!selectedVenta || detalle.length === 0) return;
+    devolucionOperacionIdRef.current = crypto.randomUUID();
     setDevolucionRows(
       detalle.map((item) => ({
         detalleVentaId: item.id,
@@ -543,11 +557,15 @@ export function HistorialVentasView() {
   };
 
   const handleRegistrarDevolucion = async () => {
+    if (devolucionLockRef.current || loadingDevolucion) return;
     if (!selectedVenta || !user || devolucionDisabled) return;
+    devolucionLockRef.current = true;
     setLoadingDevolucion(true);
     setDetailError('');
     try {
       const fechaIso = new Date().toISOString();
+      const operacionId = devolucionOperacionIdRef.current || crypto.randomUUID();
+      devolucionOperacionIdRef.current = operacionId;
       const comprobante: ComprobanteDevolucionData = {
         folio: selectedVenta.folio || selectedVenta.id.slice(0, 8).toUpperCase(),
         fecha: new Date(fechaIso).toLocaleString(),
@@ -568,7 +586,8 @@ export function HistorialVentasView() {
       };
       await invoke('registrar_devolucion', {
         devolucion: {
-          id: crypto.randomUUID(),
+          id: operacionId,
+          operacionId,
           ventaId: selectedVenta.id,
           usuarioSolicitoId: user.id,
           usuarioAutorizoId: user.id,
@@ -585,6 +604,7 @@ export function HistorialVentasView() {
           })),
         },
       });
+      devolucionOperacionIdRef.current = '';
       setOpenDevolucionDialog(false);
       setOpenConfirmarDevolucion(false);
       setComprobanteDevolucion(comprobante);
@@ -593,6 +613,7 @@ export function HistorialVentasView() {
     } catch (error) {
       showFeedback(`Error al registrar devolución: ${error}`, 'error');
     } finally {
+      devolucionLockRef.current = false;
       setLoadingDevolucion(false);
     }
   };
@@ -603,6 +624,13 @@ export function HistorialVentasView() {
     cancelDisabled: loadingCancel,
     onConfirm: handleCancelarVenta,
     onCancel: () => setOpenCancelDialog(false),
+  });
+  useDialogHotkeys({
+    open: openConfirmarDevolucion,
+    disabled: loadingDevolucion || devolucionDisabled || !claveDevolucion.trim(),
+    cancelDisabled: loadingDevolucion,
+    onConfirm: handleRegistrarDevolucion,
+    onCancel: () => setOpenConfirmarDevolucion(false),
   });
 
   return (
@@ -1079,7 +1107,7 @@ export function HistorialVentasView() {
         </DialogActions>
       </Dialog>
 
-      <Dialog open={openConfirmarDevolucion} onClose={() => setOpenConfirmarDevolucion(false)} maxWidth="xs" fullWidth>
+      <Dialog open={openConfirmarDevolucion} onClose={loadingDevolucion ? undefined : () => setOpenConfirmarDevolucion(false)} maxWidth="xs" fullWidth>
         <DialogTitle sx={{ fontWeight: 600 }}>Confirmar devolución</DialogTitle>
         <DialogContent>
           <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>

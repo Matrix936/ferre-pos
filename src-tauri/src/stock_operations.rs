@@ -52,6 +52,8 @@ pub(crate) struct RegistrarCompraInput {
     pub(crate) total_con_iva: Option<f64>,
     #[serde(default)]
     pub(crate) iva_porcentaje: Option<f64>,
+    #[serde(default)]
+    pub(crate) operacion_id: Option<String>,
 }
 
 fn default_condicion_pago() -> String {
@@ -861,6 +863,7 @@ mod tests {
             iva_total: None,
             total_con_iva: None,
             iva_porcentaje: None,
+            operacion_id: None,
         }
     }
 

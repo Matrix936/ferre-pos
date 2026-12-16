@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
   Box,
@@ -295,9 +295,13 @@ export function ClientesView() {
     }
   };
 
+  const abonoLockRef = useRef(false);
+  const abonoOperacionIdRef = useRef('');
+
   const handleOpenAbono = (cliente: Cliente) => {
     setClienteAbono(cliente);
     setMontoAbono('');
+    abonoOperacionIdRef.current = crypto.randomUUID();
     setOpenAbono(true);
   };
 
@@ -358,30 +362,36 @@ export function ClientesView() {
   };
 
   const handleRegistrarAbono = async () => {
+    if (abonoLockRef.current || savingAbono) return;
     if (!clienteAbono || !user?.id) return;
     if (!montoAbonoValido) {
       showFeedback('Captura un abono válido, mayor a cero y no superior al saldo deudor.', 'warning');
       return;
     }
 
-    const confirmed = await confirmAction({
-      title: 'Registrar abono',
-      message: `¿Confirmas registrar un abono por ${formatMoney(parseMoneyInput(montoAbono))} a "${clienteAbono.nombre}"?`,
-      confirmText: 'Registrar',
-    });
-    if (!confirmed) return;
-
-    setSavingAbono(true);
+    abonoLockRef.current = true;
     try {
+      const confirmed = await confirmAction({
+        title: 'Registrar abono',
+        message: `¿Confirmas registrar un abono por ${formatMoney(parseMoneyInput(montoAbono))} a "${clienteAbono.nombre}"?`,
+        confirmText: 'Registrar',
+      });
+      if (!confirmed) return;
+
+      setSavingAbono(true);
+      const operacionId = abonoOperacionIdRef.current || crypto.randomUUID();
+      abonoOperacionIdRef.current = operacionId;
       await invoke('registrar_abono', {
         abono: {
-          id: crypto.randomUUID(),
+          id: operacionId,
+          operacionId,
           clienteId: clienteAbono.id,
           monto: parseMoneyInput(montoAbono),
           fecha: new Date().toISOString(),
           usuarioId: user.id,
         },
       });
+      abonoOperacionIdRef.current = '';
       setOpenAbono(false);
       setClienteAbono(null);
       fetchClientes();
@@ -389,6 +399,7 @@ export function ClientesView() {
     } catch (error) {
       showFeedback(`Error al registrar abono: ${error}`, 'error');
     } finally {
+      abonoLockRef.current = false;
       setSavingAbono(false);
     }
   };

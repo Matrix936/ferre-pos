@@ -175,6 +175,10 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
   const [detailPagos, setDetailPagos] = useState<PagoApartado[]>([]);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const activeRef = useRef(true);
+  const pagoLockRef = useRef(false);
+  const pagoOperacionIdRef = useRef('');
+  const cancelLockRef = useRef(false);
+  const cancelOperacionIdRef = useRef('');
   const isSuperAdmin = user?.role === 'SUPERADMIN';
   const canCancelOrLiquidate = user?.role === 'SUPERADMIN' || user?.role === 'ADMIN';
   const canSelfAuthCancel = user?.role === 'USUARIO' && permitirCancelacionUsuario;
@@ -356,14 +360,18 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
   };
 
   const handleRegistrarPago = async () => {
+    if (pagoLockRef.current || saving) return;
     if (!user || !pagoTarget) return;
     const montoPago = parseMoneyInput(pagoMonto);
     if (pagoMetodo !== 'EFECTIVO' && montoPago > pagoTarget.saldoPendiente + 0.001) {
       showFeedback('El pago con tarjeta o transferencia no puede ser mayor al saldo pendiente.', 'warning');
       return;
     }
+    pagoLockRef.current = true;
     setSaving(true);
     try {
+      const operacionId = pagoOperacionIdRef.current || crypto.randomUUID();
+      pagoOperacionIdRef.current = operacionId;
       const resultado = await invoke<{
         montoAplicado: number;
         efectivoRecibido: number;
@@ -372,7 +380,8 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
         autoLiquidado: boolean;
       }>('registrar_pago_apartado', {
         pago: {
-          id: crypto.randomUUID(),
+          id: operacionId,
+          operacionId,
           apartadoId: pagoTarget.id,
           usuarioId: user.id,
           fecha: new Date().toISOString(),
@@ -380,6 +389,7 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
           metodoPago: pagoMetodo,
         },
       });
+      pagoOperacionIdRef.current = '';
       const montoAplicado = resultado?.montoAplicado ?? Math.min(montoPago, pagoTarget.saldoPendiente);
       const cambioEntregado = resultado?.cambio ?? (pagoMetodo === 'EFECTIVO' ? Math.max(0, montoPago - montoAplicado) : 0);
       const efectivoRecibido = resultado?.efectivoRecibido ?? (pagoMetodo === 'EFECTIVO' ? montoPago : 0);
@@ -428,6 +438,7 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
     } catch (error) {
       showFeedback(`Error al registrar pago: ${error}`, 'error');
     } finally {
+      pagoLockRef.current = false;
       setSaving(false);
     }
   };
@@ -453,9 +464,13 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
   };
 
   const handleCancelar = async () => {
+    if (cancelLockRef.current || saving) return;
     if (!user || !cancelTarget) return;
+    cancelLockRef.current = true;
     setSaving(true);
     try {
+      const operacionId = cancelOperacionIdRef.current || crypto.randomUUID();
+      cancelOperacionIdRef.current = operacionId;
       await invoke('cancelar_apartado', {
         input: {
           apartadoId: cancelTarget.id,
@@ -465,8 +480,10 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
           devolverAnticipo,
           authorizedUserId: user.id,
           authorizationSecret: cancelPassword.trim(),
+          operacionId,
         },
       });
+      cancelOperacionIdRef.current = '';
       resetCancelDialog();
       fetchApartados();
       onVentaChange?.();
@@ -477,6 +494,7 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
     } catch (error) {
       showFeedback(`Error al cancelar apartado: ${error}`, 'error');
     } finally {
+      cancelLockRef.current = false;
       setSaving(false);
     }
   };
@@ -583,7 +601,7 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
                         size="small"
                         startIcon={<PaymentsIcon />}
                         disabled={apartado.estado !== 'ABIERTO'}
-                        onClick={() => { setPagoTarget(apartado); setPagoMonto(''); }}
+                        onClick={() => { pagoOperacionIdRef.current = crypto.randomUUID(); setPagoTarget(apartado); setPagoMonto(''); }}
                       >
                         Pago
                       </Button>
@@ -592,7 +610,7 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
                           size="small"
                           color="error"
                           disabled={apartado.estado !== 'ABIERTO'}
-                          onClick={() => { setCancelTarget(apartado); setCancelMotivo(''); setDevolverAnticipo(true); setCancelAuthOpen(false); setCancelPassword(''); }}
+                          onClick={() => { cancelOperacionIdRef.current = crypto.randomUUID(); setCancelTarget(apartado); setCancelMotivo(''); setDevolverAnticipo(true); setCancelAuthOpen(false); setCancelPassword(''); }}
                         >
                           Cancelar
                         </Button>
@@ -803,7 +821,7 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
         <DialogActions>
           {detailTarget?.estado === 'ABIERTO' && detailTarget.saldoPendiente > 0 && (
             <Button
-              onClick={() => { const t = detailTarget; setDetailTarget(null); setPagoTarget(t); setPagoMonto(''); }}
+              onClick={() => { const t = detailTarget; pagoOperacionIdRef.current = crypto.randomUUID(); setDetailTarget(null); setPagoTarget(t); setPagoMonto(''); }}
               startIcon={<PaymentsIcon />}
             >
               Registrar pago

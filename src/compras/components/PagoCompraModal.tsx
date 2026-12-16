@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
   Dialog,
@@ -48,6 +48,8 @@ export function PagoCompraModal({
   const [metodoPago, setMetodoPago] = useState('Efectivo');
   const [saleDeCaja, setSaleDeCaja] = useState(true);
   const [loading, setLoading] = useState(false);
+  const submitLockRef = useRef(false);
+  const operacionIdRef = useRef('');
   const { showFeedback } = useFeedback();
   const { confirmAction } = useConfirm();
 
@@ -55,33 +57,39 @@ export function PagoCompraModal({
   const montoValido = !isNaN(montoNumerico) && montoNumerico > 0 && montoNumerico <= saldoPendiente;
 
   const handleSubmit = async () => {
-    if (!montoValido || loading) return;
-    if (metodoPago === 'Efectivo' && toCents(montoNumerico) > UMBRAL_CONFIRMACION_EFECTIVO_CENTAVOS) {
-      const confirmed = await confirmAction({
-        title: 'Confirmar pago en efectivo',
-        message: saleDeCaja
-          ? `Vas a registrar un pago en efectivo de ${fmtMoney(montoNumerico)} a ${proveedorNombre}, que sale de tu caja. ¿Continuar?`
-          : `Vas a registrar un pago externo en efectivo de ${fmtMoney(montoNumerico)} a ${proveedorNombre} (no sale de caja). ¿Continuar?`,
-        confirmText: `Pagar ${fmtMoney(montoNumerico)}`,
-        confirmColor: 'warning',
-      });
-      if (!confirmed) return;
-    }
-    setLoading(true);
+    if (submitLockRef.current || !montoValido || loading) return;
+    submitLockRef.current = true;
     try {
+      if (metodoPago === 'Efectivo' && toCents(montoNumerico) > UMBRAL_CONFIRMACION_EFECTIVO_CENTAVOS) {
+        const confirmed = await confirmAction({
+          title: 'Confirmar pago en efectivo',
+          message: saleDeCaja
+            ? `Vas a registrar un pago en efectivo de ${fmtMoney(montoNumerico)} a ${proveedorNombre}, que sale de tu caja. ¿Continuar?`
+            : `Vas a registrar un pago externo en efectivo de ${fmtMoney(montoNumerico)} a ${proveedorNombre} (no sale de caja). ¿Continuar?`,
+          confirmText: `Pagar ${fmtMoney(montoNumerico)}`,
+          confirmColor: 'warning',
+        });
+        if (!confirmed) return;
+      }
+      setLoading(true);
+      const operacionId = operacionIdRef.current || crypto.randomUUID();
+      operacionIdRef.current = operacionId;
       await invoke('registrar_pago_compra', {
         input: {
           compraId,
           monto: montoNumerico,
           metodoPago,
           afectaCaja: saleDeCaja,
+          operacionId,
         },
       });
+      operacionIdRef.current = '';
       onPagoRegistrado();
       onClose();
     } catch (error) {
       showFeedback(`Error al registrar pago: ${error}`, 'error');
     } finally {
+      submitLockRef.current = false;
       setLoading(false);
     }
   };
@@ -92,6 +100,7 @@ export function PagoCompraModal({
       setMonto('');
       setMetodoPago('Efectivo');
       setSaleDeCaja(true);
+      operacionIdRef.current = crypto.randomUUID();
     }
   }, [open]);
 

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
   Box,
@@ -144,32 +144,47 @@ export function CajaView() {
     return catalogos.sucursales.find((s) => s.id === cajaActual.sesion.sucursalId)?.nombre || cajaActual.sesion.sucursalId;
   }, [cajaActual, catalogos.sucursales]);
 
+  const abrirCajaLockRef = useRef(false);
+  const abrirCajaOperacionIdRef = useRef(crypto.randomUUID());
+  const movimientoLockRef = useRef(false);
+  const movimientoOperacionIdRef = useRef('');
+  const cerrarCajaLockRef = useRef(false);
+  const cerrarCajaOperacionIdRef = useRef('');
+
   const handleAbrirCaja = async () => {
+    if (abrirCajaLockRef.current || loading) return;
     if (!user?.id || !user?.sucursalId) return;
+    abrirCajaLockRef.current = true;
     setLoading(true);
     try {
       const fondoInicial = parseMoneyInput(montoInicial || '0', 'El fondo inicial');
+      const operacionId = abrirCajaOperacionIdRef.current || crypto.randomUUID();
+      abrirCajaOperacionIdRef.current = operacionId;
       const data = await invoke<CajaEstado>('abrir_caja', {
         apertura: {
-          id: crypto.randomUUID(),
+          id: operacionId,
+          operacionId,
           usuarioId: user.id,
           sucursalId: user.sucursalId,
           fechaApertura: new Date().toISOString(),
           montoInicial: fondoInicial,
         },
       });
+      abrirCajaOperacionIdRef.current = crypto.randomUUID();
       setCajaActual(data);
       showFeedback('Caja abierta correctamente.');
     } catch (error) {
       showFeedback(`Error al abrir caja: ${error}`, 'error');
     } finally {
+      abrirCajaLockRef.current = false;
       setLoading(false);
     }
   };
 
   const handleGuardarMovimiento = async () => {
-    if (loading) return;
+    if (movimientoLockRef.current || loading) return;
     if (!cajaActual) return;
+    movimientoLockRef.current = true;
     setLoading(true);
     try {
       const monto = parseMoneyInput(montoMovimiento, 'El monto del movimiento', false);
@@ -182,15 +197,19 @@ export function CajaView() {
           `No puedes registrar un egreso mayor al efectivo esperado en caja ($${cajaActual.montoEsperadoActual.toFixed(2)}).`
         );
       }
+      const operacionId = movimientoOperacionIdRef.current || crypto.randomUUID();
+      movimientoOperacionIdRef.current = operacionId;
       const data = await invoke<CajaEstado>('registrar_movimiento_caja', {
         movimiento: {
-          id: crypto.randomUUID(),
+          id: operacionId,
+          operacionId,
           sesionId: cajaActual.sesion.id,
           tipo: tipoMovimiento,
           monto,
           motivo: motivoMovimiento.trim(),
         },
       });
+      movimientoOperacionIdRef.current = '';
       setCajaActual(data);
       setOpenMovimiento(false);
       setMontoMovimiento('');
@@ -199,22 +218,29 @@ export function CajaView() {
     } catch (error) {
       showFeedback(`Error al registrar movimiento: ${error}`, 'error');
     } finally {
+      movimientoLockRef.current = false;
       setLoading(false);
     }
   };
 
   const cerrarCajaConMonto = async (montoContado: number) => {
-    if (loading) return;
+    if (cerrarCajaLockRef.current || loading) return;
     if (!cajaActual) return;
+    cerrarCajaLockRef.current = true;
     setLoading(true);
     try {
+      const operacionId = cerrarCajaOperacionIdRef.current || crypto.randomUUID();
+      cerrarCajaOperacionIdRef.current = operacionId;
       await invoke('cerrar_caja', {
         cierre: {
           sesionId: cajaActual.sesion.id,
           fechaCierre: new Date().toISOString(),
           montoFinalReal: montoContado,
+          operacionId,
         },
       });
+      cerrarCajaOperacionIdRef.current = '';
+      abrirCajaOperacionIdRef.current = crypto.randomUUID();
       setOpenCorte(false);
       setMontoFinalReal('');
       setCajaActual(null);
@@ -223,11 +249,13 @@ export function CajaView() {
     } catch (error) {
       showFeedback(`Error al cerrar caja: ${error}`, 'error');
     } finally {
+      cerrarCajaLockRef.current = false;
       setLoading(false);
     }
   };
 
   const handleCerrarCaja = async () => {
+    if (cerrarCajaLockRef.current || loading) return;
     if (!cajaActual) return;
     try {
       const montoContado = parseMoneyInput(montoFinalReal || '0', 'El monto contado físicamente');
@@ -256,7 +284,7 @@ export function CajaView() {
   });
   useDialogHotkeys({
     open: openCorte,
-    disabled: corteDisabled,
+    disabled: corteDisabled || pendingCloseAmount !== null,
     cancelDisabled: loading,
     onConfirm: handleCerrarCaja,
     onCancel: () => setOpenCorte(false),
@@ -373,6 +401,7 @@ export function CajaView() {
               startIcon={<AddIcon />}
               onClick={() => {
                 setTipoMovimiento('INGRESO');
+                movimientoOperacionIdRef.current = crypto.randomUUID();
                 setOpenMovimiento(true);
               }}
             >
@@ -384,12 +413,13 @@ export function CajaView() {
               startIcon={<RemoveIcon />}
               onClick={() => {
                 setTipoMovimiento('EGRESO');
+                movimientoOperacionIdRef.current = crypto.randomUUID();
                 setOpenMovimiento(true);
               }}
             >
               Registrar egreso
             </Button>
-            <Button variant="contained" color="error" size="large" startIcon={<CorteIcon />} onClick={() => setOpenCorte(true)}>
+            <Button variant="contained" color="error" size="large" startIcon={<CorteIcon />} onClick={() => { cerrarCajaOperacionIdRef.current = crypto.randomUUID(); setOpenCorte(true); }}>
               Corte de caja
             </Button>
           </Box>
