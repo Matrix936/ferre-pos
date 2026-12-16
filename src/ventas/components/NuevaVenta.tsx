@@ -1212,6 +1212,7 @@ export function NuevaVenta() {
   const [apartarClienteSeleccionado, setApartarClienteSeleccionado] = useState<Cliente | null>(null);
   const [apartarResolviendoClientes, setApartarResolviendoClientes] = useState(false);
   const [openCobrar, setOpenCobrar] = useState(false);
+  const [preciosCambiadosCount, setPreciosCambiadosCount] = useState(0);
   const [openConfirmNuevaVenta, setOpenConfirmNuevaVenta] = useState(false);
   const [openAtajos, setOpenAtajos] = useState(false);
   const [lineaRecienAgregada, setLineaRecienAgregada] = useState<string | null>(null);
@@ -2122,63 +2123,77 @@ void cargar();
   };
 
   const refreshCarritoPromociones = async () => {
-    if (!sucursalId || carrito.length === 0) return;
-    const productosActualizados = await Promise.all(
-      carrito
-        .filter((row) => row.productoId !== 'VENTA-DIVERSA')
-        .map(async (row) => {
-          const results = await invoke<ProductoInventario[]>('buscar_productos_por_sucursal', {
-            sucursalId,
-            query: row.productoId,
-          });
-          return results.find((producto) => producto.id === row.productoId) ?? null;
-        }),
+    if (!sucursalId || carrito.length === 0) {
+      setPreciosCambiadosCount(0);
+      return;
+    }
+    const productoIds = Array.from(
+      new Set(
+        carrito
+          .filter((row) => row.productoId !== 'VENTA-DIVERSA')
+          .map((row) => row.productoId),
+      ),
     );
-    const index = new Map(productosActualizados.filter(Boolean).map((producto) => [producto!.id, producto!]));
-    setCarrito((prev) =>
-      prev.map((row) => {
-        if (row.productoId === 'VENTA-DIVERSA') return row;
-        const producto = index.get(row.productoId);
-        if (!producto) return row;
-        if (row.precioYaResuelto) return row;
-        if (row.origenPrecioBase === 'MANUAL') {
-          return { ...row, stockDisponible: producto.stock };
-        }
-        if (row.tipoPrecioSeleccionado) {
-          const baseRow = ventaRowFromProducto(producto, Number(row.cantidad || 0), tipoClienteActivo, mayoreoGlobal, {
-            lineId: row.lineId,
-            presentacion: row.presentacion,
-            modoCaptura: row.modoCaptura,
-          }, ventaConfig.promocionesAcumulables, ventaConfig.permitirVentaBajoCostoGeneral);
-          const tier = row.tipoPrecioSeleccionado;
-          let price = 0;
-          switch (tier) {
-            case 'MOSTRADOR': price = producto.precioOriginal ?? producto.precioVenta ?? 0; break;
-            case 'MEDIO_MAYOREO': price = producto.precioMedioMayoreoConIva ?? 0; break;
-            case 'MAYOREO': price = producto.precioMayoreoConIva ?? 0; break;
-            case 'DISTRIBUIDOR': price = producto.precioDistribuidorConIva ?? 0; break;
-          }
-          const resolved = aplicarPromoPreview(baseRow, price, tier,
-            tier === 'MOSTRADOR' ? 'MOSTRADOR' : 'CLIENTE',
-            ventaConfig.promocionesAcumulables, ventaConfig.permitirVentaBajoCostoGeneral);
-          return {
-            ...baseRow,
-            precioVenta: String(resolved.precioVenta || 0),
-            precioOriginal: resolved.precioOriginal,
-            precioDescontado: null,
-            tipoPrecioSeleccionado: tier,
-            tipoPrecioVendido: resolved.tipoPrecioVendido,
-            origenPrecioBase: resolved.origenPrecioBase,
-            promoDescartada: resolved.promoDescartada ?? [],
-          };
-        }
-        return ventaRowFromProducto(producto, Number(row.cantidad || 0), tipoClienteActivo, mayoreoGlobal, {
+    if (productoIds.length === 0) {
+      setPreciosCambiadosCount(0);
+      return;
+    }
+    const productosActualizados = await invoke<ProductoInventario[]>(
+      'get_productos_vigentes_carrito',
+      { sucursalId, productoIds },
+    );
+    const index = new Map(productosActualizados.map((producto) => [producto.id, producto]));
+    const changedProductIds = new Set<string>();
+    const nextCarrito = carrito.map((row) => {
+      if (row.productoId === 'VENTA-DIVERSA') return row;
+      const producto = index.get(row.productoId);
+      if (!producto) return row;
+      if (row.precioYaResuelto) return row;
+      if (row.origenPrecioBase === 'MANUAL') {
+        return { ...row, stockDisponible: producto.stock };
+      }
+      let nextRow: VentaRow;
+      if (row.tipoPrecioSeleccionado) {
+        const baseRow = ventaRowFromProducto(producto, Number(row.cantidad || 0), tipoClienteActivo, mayoreoGlobal, {
           lineId: row.lineId,
           presentacion: row.presentacion,
           modoCaptura: row.modoCaptura,
         }, ventaConfig.promocionesAcumulables, ventaConfig.permitirVentaBajoCostoGeneral);
-      }),
-    );
+        const tier = row.tipoPrecioSeleccionado;
+        let price = 0;
+        switch (tier) {
+          case 'MOSTRADOR': price = producto.precioOriginal ?? producto.precioVenta ?? 0; break;
+          case 'MEDIO_MAYOREO': price = producto.precioMedioMayoreoConIva ?? 0; break;
+          case 'MAYOREO': price = producto.precioMayoreoConIva ?? 0; break;
+          case 'DISTRIBUIDOR': price = producto.precioDistribuidorConIva ?? 0; break;
+        }
+        const resolved = aplicarPromoPreview(baseRow, price, tier,
+          tier === 'MOSTRADOR' ? 'MOSTRADOR' : 'CLIENTE',
+          ventaConfig.promocionesAcumulables, ventaConfig.permitirVentaBajoCostoGeneral);
+        nextRow = {
+          ...baseRow,
+          precioVenta: String(resolved.precioVenta || 0),
+          precioOriginal: resolved.precioOriginal,
+          precioDescontado: null,
+          tipoPrecioSeleccionado: tier,
+          tipoPrecioVendido: resolved.tipoPrecioVendido,
+          origenPrecioBase: resolved.origenPrecioBase,
+          promoDescartada: resolved.promoDescartada ?? [],
+        };
+      } else {
+        nextRow = ventaRowFromProducto(producto, Number(row.cantidad || 0), tipoClienteActivo, mayoreoGlobal, {
+          lineId: row.lineId,
+          presentacion: row.presentacion,
+          modoCaptura: row.modoCaptura,
+        }, ventaConfig.promocionesAcumulables, ventaConfig.permitirVentaBajoCostoGeneral);
+      }
+      if (toCents(Number(nextRow.precioVenta || 0)) !== toCents(Number(row.precioVenta || 0))) {
+        changedProductIds.add(row.productoId);
+      }
+      return nextRow;
+    });
+    setPreciosCambiadosCount(changedProductIds.size);
+    setCarrito(nextCarrito);
   };
 
   const prepararCobro = async () => {
@@ -2468,6 +2483,7 @@ void cargar();
     setCotizacionNombreReferencia('');
     setCotizacionTelefonoReferencia('');
     setOpenCotizacion(false);
+    setPreciosCambiadosCount(0);
     setSelectedRowIndex(null);
   };
 
@@ -4890,9 +4906,14 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
         </DialogActions>
       </Dialog>
 
-      <Dialog open={openCobrar} onClose={loading ? undefined : () => setOpenCobrar(false)} maxWidth="xs" fullWidth>
+      <Dialog open={openCobrar} onClose={loading ? undefined : () => { setOpenCobrar(false); setPreciosCambiadosCount(0); }} maxWidth="xs" fullWidth>
         <DialogTitle sx={{ pb: 1 }}>Cobrar venta</DialogTitle>
         <DialogContent sx={{ gap: 2 }}>
+          {preciosCambiadosCount > 0 && (
+            <Alert severity="warning">
+              {`El precio de ${preciosCambiadosCount} ${preciosCambiadosCount === 1 ? 'producto cambió desde que se agregó' : 'productos cambió desde que se agregaron'}`}
+            </Alert>
+          )}
           <Paper elevation={0} sx={{ p: 2, borderRadius: 2, textAlign: 'center' }}>
             <Typography variant="caption" color="text.secondary">Total a cobrar</Typography>
             <Typography variant="h4" sx={{ fontWeight: 900, color: 'primary.main' }}>{formatMoney(total)}</Typography>
