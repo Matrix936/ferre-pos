@@ -76,8 +76,10 @@ export function InitialSetupDialog({ open, onClose, onComplete }: InitialSetupDi
 
   const emailInvalido = email.trim().length > 0 && !isValidEmailFormat(email);
   const passwordError = password.length > 0 ? validatePasswordPolicy(role, password) : null;
+  const cpLimpio = codigoPostal.trim();
+  const cpInvalido = cpLimpio.length > 0 && !/^\d{5}$/.test(cpLimpio);
   const canContinueIdentity = Boolean(empresaNombre.trim());
-  const canContinueCompany = Boolean(sucursalNombre.trim() && direccion.trim() && codigoPostal.trim());
+  const canContinueCompany = Boolean(sucursalNombre.trim() && direccion.trim() && /^\d{5}$/.test(cpLimpio));
   const canCreateUser = Boolean(
     nombres.trim() &&
       apellidoPaterno.trim() &&
@@ -323,10 +325,12 @@ export function InitialSetupDialog({ open, onClose, onComplete }: InitialSetupDi
             <TextField
               label="Código postal"
               value={codigoPostal}
-              onChange={(event) => setCodigoPostal(event.target.value)}
+              onChange={(event) => setCodigoPostal(event.target.value.slice(0, 5))}
               required
               fullWidth
-              slotProps={{ htmlInput: { maxLength: 5 } }}
+              error={cpInvalido}
+              helperText={cpInvalido ? "El código postal debe tener exactamente 5 dígitos." : "5 dígitos numéricos (ej. 68000)"}
+              slotProps={{ htmlInput: { maxLength: 5, inputMode: "numeric" } }}
             />
           </Box>
         )}

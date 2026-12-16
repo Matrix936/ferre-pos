@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Box, Divider, Paper, TextField, Typography } from '@mui/material';
+import { Box, Divider, MenuItem, Paper, TextField, Typography } from '@mui/material';
 import { Business as BusinessIcon, Save as SaveIcon } from '@mui/icons-material';
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { configActionButtonSx, configIconBadgeSx, configPanelSx, configSectionHeaderSx } from '../components/configSectionStyles';
@@ -15,6 +15,13 @@ interface EmpresaConfigFiscal {
   actualizadoAt: string;
 }
 
+interface SatCatalogItem {
+  codigo: string;
+  descripcion: string;
+}
+
+const RFC_SAT_PATTERN = /^[A-ZÑ&]{3,4}\d{6}[A-Z0-9]{3}$/;
+
 export function ConfiguracionFiscalView() {
   const { confirmAction } = useConfirm();
   const { showFeedback } = useFeedback();
@@ -22,22 +29,39 @@ export function ConfiguracionFiscalView() {
   const [razonSocial, setRazonSocial] = useState('');
   const [regimenFiscal, setRegimenFiscal] = useState('');
   const [registroPatronal, setRegistroPatronal] = useState('');
+  const [regimenesFiscales, setRegimenesFiscales] = useState<SatCatalogItem[]>([]);
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
-    invoke<EmpresaConfigFiscal | null>('get_empresa_config')
-      .then((config) => {
+    let active = true;
+    Promise.all([
+      invoke<EmpresaConfigFiscal | null>('get_empresa_config'),
+      invoke<SatCatalogItem[]>('get_regimenes_fiscales_sat'),
+    ])
+      .then(([config, regimenes]) => {
+        if (!active) return;
+        setRegimenesFiscales(regimenes);
         if (!config) return;
-        setRfc(config.rfc || '');
+        setRfc((config.rfc || '').replace(/\s+/g, '').toUpperCase());
         setRazonSocial(config.razonSocial || '');
-        setRegimenFiscal(config.regimenFiscal || '');
+        setRegimenFiscal((config.regimenFiscal || '').trim());
         setRegistroPatronal(config.registroPatronal || '');
       })
       .catch((err) => {
+        if (!active) return;
         console.error('Error al cargar configuración fiscal:', err);
         showFeedback(`Error al cargar configuración fiscal: ${String(err)}`, 'error');
       });
+    return () => {
+      active = false;
+    };
   }, [showFeedback]);
+
+  const rfcLimpio = rfc.replace(/\s+/g, '').toUpperCase();
+  const rfcValido = RFC_SAT_PATTERN.test(rfcLimpio);
+  const rfcInvalido = rfcLimpio.length > 0 && !rfcValido;
+  const regimenValido = regimenesFiscales.some((item) => item.codigo === regimenFiscal);
+  const regimenInvalido = regimenFiscal.trim().length > 0 && regimenesFiscales.length > 0 && !regimenValido;
 
   const handleSave = async () => {
     const confirmed = await confirmAction({
@@ -90,17 +114,31 @@ export function ConfiguracionFiscalView() {
         <TextField
           label="RFC"
           value={rfc}
-          onChange={(e) => setRfc(e.target.value.toUpperCase())}
+          onChange={(e) => setRfc(e.target.value.replace(/\s+/g, '').toUpperCase().slice(0, 13))}
           required
+          error={rfcInvalido}
+          helperText={rfcInvalido ? 'Formato SAT inválido (12 caracteres moral o 13 física, ej. ABC010101AB1).' : 'Mayúsculas y sin espacios (12 o 13 caracteres)'}
           slotProps={{ htmlInput: { maxLength: 13 } }}
         />
         <TextField
+          select
           label="Régimen fiscal"
-          value={regimenFiscal}
-          onChange={(e) => setRegimenFiscal(e.target.value.replace(/\D/g, '').slice(0, 3))}
+          value={regimenValido ? regimenFiscal : ''}
+          onChange={(e) => setRegimenFiscal(e.target.value)}
           required
-          slotProps={{ htmlInput: { maxLength: 3 } }}
-        />
+          error={regimenInvalido}
+          helperText={
+            regimenInvalido
+              ? `El régimen "${regimenFiscal}" no está en el catálogo SAT vigente; selecciona uno válido.`
+              : 'Catálogo oficial SAT c_RegimenFiscal'
+          }
+        >
+          {regimenesFiscales.map((regimen) => (
+            <MenuItem key={regimen.codigo} value={regimen.codigo}>
+              {regimen.codigo} - {regimen.descripcion}
+            </MenuItem>
+          ))}
+        </TextField>
         <TextField
           label="Razón social"
           value={razonSocial}
@@ -121,7 +159,7 @@ export function ConfiguracionFiscalView() {
           variant="contained"
           startIcon={<SaveIcon />}
           onClick={handleSave}
-          disabled={!rfc.trim() || !razonSocial.trim() || !regimenFiscal.trim()}
+          disabled={!rfcValido || !razonSocial.trim() || !regimenValido}
           loading={loading}
           loadingText="Guardando..."
           disableElevation

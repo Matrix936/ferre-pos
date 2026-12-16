@@ -1,4 +1,66 @@
 use crate::errors::AppError;
+use serde::Serialize;
+
+#[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SatCatalogItem {
+    pub codigo: &'static str,
+    pub descripcion: &'static str,
+}
+
+pub(crate) const SAT_REGIMENES_FISCALES: &[SatCatalogItem] = &[
+    SatCatalogItem { codigo: "601", descripcion: "General de Ley Personas Morales" },
+    SatCatalogItem { codigo: "603", descripcion: "Personas Morales con Fines no Lucrativos" },
+    SatCatalogItem { codigo: "605", descripcion: "Sueldos y Salarios e Ingresos Asimilados a Salarios" },
+    SatCatalogItem { codigo: "606", descripcion: "Arrendamiento" },
+    SatCatalogItem { codigo: "607", descripcion: "Régimen de Enajenación o Adquisición de Bienes" },
+    SatCatalogItem { codigo: "608", descripcion: "Demás ingresos" },
+    SatCatalogItem { codigo: "610", descripcion: "Residentes en el Extranjero sin Establecimiento Permanente en México" },
+    SatCatalogItem { codigo: "611", descripcion: "Ingresos por Dividendos (socios y accionistas)" },
+    SatCatalogItem { codigo: "612", descripcion: "Personas Físicas con Actividades Empresariales y Profesionales" },
+    SatCatalogItem { codigo: "614", descripcion: "Ingresos por intereses" },
+    SatCatalogItem { codigo: "615", descripcion: "Régimen de los ingresos por obtención de premios" },
+    SatCatalogItem { codigo: "616", descripcion: "Sin obligaciones fiscales" },
+    SatCatalogItem { codigo: "620", descripcion: "Sociedades Cooperativas de Producción que optan por diferir sus ingresos" },
+    SatCatalogItem { codigo: "621", descripcion: "Incorporación Fiscal" },
+    SatCatalogItem { codigo: "622", descripcion: "Actividades Agrícolas, Ganaderas, Silvícolas y Pesqueras" },
+    SatCatalogItem { codigo: "623", descripcion: "Opcional para Grupos de Sociedades" },
+    SatCatalogItem { codigo: "624", descripcion: "Coordinados" },
+    SatCatalogItem { codigo: "625", descripcion: "Régimen de las Actividades Empresariales con ingresos a través de Plataformas Tecnológicas" },
+    SatCatalogItem { codigo: "626", descripcion: "Régimen Simplificado de Confianza" },
+];
+
+pub(crate) const SAT_CLAVES_UNIDAD: &[SatCatalogItem] = &[
+    SatCatalogItem { codigo: "H87", descripcion: "Pieza" },
+    SatCatalogItem { codigo: "EA", descripcion: "Elemento" },
+    SatCatalogItem { codigo: "XUN", descripcion: "Unidad" },
+    SatCatalogItem { codigo: "KGM", descripcion: "Kilogramo" },
+    SatCatalogItem { codigo: "GRM", descripcion: "Gramo" },
+    SatCatalogItem { codigo: "TNE", descripcion: "Tonelada" },
+    SatCatalogItem { codigo: "MTR", descripcion: "Metro" },
+    SatCatalogItem { codigo: "CMT", descripcion: "Centímetro" },
+    SatCatalogItem { codigo: "MMT", descripcion: "Milímetro" },
+    SatCatalogItem { codigo: "LM", descripcion: "Metro lineal" },
+    SatCatalogItem { codigo: "FOT", descripcion: "Pie" },
+    SatCatalogItem { codigo: "INH", descripcion: "Pulgada" },
+    SatCatalogItem { codigo: "MTK", descripcion: "Metro cuadrado" },
+    SatCatalogItem { codigo: "MTQ", descripcion: "Metro cúbico" },
+    SatCatalogItem { codigo: "LTR", descripcion: "Litro" },
+    SatCatalogItem { codigo: "MLT", descripcion: "Mililitro" },
+    SatCatalogItem { codigo: "GLL", descripcion: "Galón" },
+    SatCatalogItem { codigo: "XBX", descripcion: "Caja" },
+    SatCatalogItem { codigo: "XPK", descripcion: "Paquete" },
+    SatCatalogItem { codigo: "XBG", descripcion: "Bolsa" },
+    SatCatalogItem { codigo: "XRO", descripcion: "Rollo" },
+    SatCatalogItem { codigo: "XSA", descripcion: "Saco" },
+    SatCatalogItem { codigo: "XBO", descripcion: "Botella" },
+    SatCatalogItem { codigo: "PR", descripcion: "Par" },
+    SatCatalogItem { codigo: "SET", descripcion: "Conjunto" },
+    SatCatalogItem { codigo: "KT", descripcion: "Kit" },
+    SatCatalogItem { codigo: "DZN", descripcion: "Docena" },
+    SatCatalogItem { codigo: "E48", descripcion: "Unidad de servicio" },
+    SatCatalogItem { codigo: "ACT", descripcion: "Actividad" },
+];
 
 pub(crate) fn normalize_upper_trim(value: &str) -> String {
     value.trim().to_uppercase()
@@ -120,30 +182,74 @@ pub(crate) fn validate_digits_exact(
     Ok(())
 }
 
+fn is_sat_rfc_letter(ch: char) -> bool {
+    ch.is_ascii_uppercase() || ch == 'Ñ' || ch == '&'
+}
+
 pub(crate) fn validate_rfc_sat(rfc: &str) -> Result<(), AppError> {
-    let len = rfc.chars().count();
-    if !(12..=13).contains(&len) {
+    let clean = rfc.trim();
+    if clean.chars().any(char::is_whitespace) {
         return Err(AppError::Validation(
-            "El RFC debe tener entre 12 y 13 caracteres.".to_string(),
+            "El RFC no debe contener espacios.".to_string(),
+        ));
+    }
+    let chars: Vec<char> = clean.chars().collect();
+    let prefix_len = match chars.len() {
+        12 => 3,
+        13 => 4,
+        _ => {
+            return Err(AppError::Validation(
+                "El RFC debe tener 12 caracteres (persona moral) o 13 (persona física).".to_string(),
+            ));
+        }
+    };
+    let valid_prefix = chars[..prefix_len].iter().copied().all(is_sat_rfc_letter);
+    let valid_date = chars[prefix_len..prefix_len + 6]
+        .iter()
+        .all(char::is_ascii_digit);
+    let valid_homoclave = chars[prefix_len + 6..]
+        .iter()
+        .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit());
+    if !valid_prefix || !valid_date || !valid_homoclave {
+        return Err(AppError::Validation(
+            "El RFC no cumple con el formato oficial del SAT (ej. ABC010101AB1 o ABCD010101AB1)."
+                .to_string(),
         ));
     }
     Ok(())
 }
 
 pub(crate) fn validate_regimen_fiscal_sat(regimen_fiscal: &str) -> Result<(), AppError> {
-    validate_digits_exact(
-        regimen_fiscal,
-        3,
-        "El Régimen Fiscal debe tener exactamente 3 dígitos.",
-    )
+    let code = regimen_fiscal.trim();
+    if !SAT_REGIMENES_FISCALES.iter().any(|item| item.codigo == code) {
+        return Err(AppError::Validation(
+            "El Régimen Fiscal no es válido según el catálogo SAT c_RegimenFiscal.".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_codigo_postal_sat(codigo_postal: &str) -> Result<(), AppError> {
     validate_digits_exact(
-        codigo_postal,
+        codigo_postal.trim(),
         5,
         "El Código Postal fiscal debe tener exactamente 5 dígitos.",
     )
+}
+
+pub(crate) fn validate_clave_unidad_sat(clave_sat: &str) -> Result<(), AppError> {
+    let clean = clave_sat.trim();
+    if clean.is_empty() {
+        return Ok(());
+    }
+    let normalized = clean.to_uppercase();
+    if !SAT_CLAVES_UNIDAD.iter().any(|item| item.codigo == normalized) {
+        return Err(AppError::Validation(
+            "La Clave de Unidad SAT no está en el catálogo permitido (Ej: H87, KGM, EA)."
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_uuid_sat_like(uuid: &str) -> Result<(), AppError> {
@@ -227,5 +333,47 @@ mod tests {
         assert!(validate_password_policy("USUARIO", "12345").is_err());
         assert!(validate_password_policy("USUARIO", "     ").is_err());
         assert!(validate_password_policy("USUARIO", "123456").is_ok());
+    }
+
+    #[test]
+    fn ot043a_sat_rfc_pattern_accepts_valid_and_rejects_invalid() {
+        assert!(validate_rfc_sat("ABC010101AB1").is_ok());
+        assert!(validate_rfc_sat("ABCD010101AB1").is_ok());
+        assert!(validate_rfc_sat("XAXX010101000").is_ok());
+        assert!(validate_rfc_sat("XEXX010101000").is_ok());
+        assert!(validate_rfc_sat("Ñ&C010101AB1").is_ok());
+
+        assert!(validate_rfc_sat("ABC").is_err());
+        assert!(validate_rfc_sat("ABC01010AB12").is_err());
+        assert!(validate_rfc_sat("1BC010101AB1").is_err());
+        assert!(validate_rfc_sat("abc010101ab1").is_err());
+        assert!(validate_rfc_sat("ABC 010101AB1").is_err());
+    }
+
+    #[test]
+    fn ot043a_sat_regimen_fiscal_validates_against_catalog() {
+        assert!(validate_regimen_fiscal_sat("601").is_ok());
+        assert!(validate_regimen_fiscal_sat("626").is_ok());
+        assert!(validate_regimen_fiscal_sat("999").is_err());
+        assert!(validate_regimen_fiscal_sat("60A").is_err());
+        assert!(validate_regimen_fiscal_sat("").is_err());
+    }
+
+    #[test]
+    fn ot043a_sat_codigo_postal_requires_five_digits() {
+        assert!(validate_codigo_postal_sat("68000").is_ok());
+        assert!(validate_codigo_postal_sat("680").is_err());
+        assert!(validate_codigo_postal_sat("ABC12").is_err());
+        assert!(validate_codigo_postal_sat("7a100").is_err());
+        assert!(validate_codigo_postal_sat("").is_err());
+    }
+
+    #[test]
+    fn ot043a_sat_clave_unidad_allows_empty_and_validates_curated_list() {
+        assert!(validate_clave_unidad_sat("").is_ok());
+        assert!(validate_clave_unidad_sat("   ").is_ok());
+        assert!(validate_clave_unidad_sat("KGM").is_ok());
+        assert!(validate_clave_unidad_sat("EA").is_ok());
+        assert!(validate_clave_unidad_sat("ZZ9").is_err());
     }
 }

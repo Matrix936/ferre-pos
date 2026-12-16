@@ -119,8 +119,9 @@ use validation::{
     normalize_email_trim, normalize_filter, normalize_page_args,
     normalize_business_datetime_input, normalize_plain_trim, normalize_title_trim, normalize_upper_trim,
     round_quantity,
-    validate_codigo_postal_sat, validate_digits_exact, validate_exact_len,
+    validate_clave_unidad_sat, validate_codigo_postal_sat, validate_digits_exact, validate_exact_len,
     validate_password_policy, validate_regimen_fiscal_sat, validate_rfc_sat, validate_uuid_sat_like,
+    SatCatalogItem, SAT_CLAVES_UNIDAD, SAT_REGIMENES_FISCALES,
 };
 use money::{
     cents_to_money, money_to_cents, normalize_money, round_money,
@@ -2886,11 +2887,7 @@ fn validate_sucursal(sucursal: &Sucursal) -> Result<(), AppError> {
         ));
     }
 
-    if !sucursal.codigo_postal.trim().is_empty() && sucursal.codigo_postal.trim().len() != 5 {
-        return Err(AppError::Validation(
-            "El código postal de la sucursal debe tener 5 dígitos.".to_string(),
-        ));
-    }
+    validate_codigo_postal_sat(&sucursal.codigo_postal)?;
 
     Ok(())
 }
@@ -2950,13 +2947,7 @@ fn validate_unidad(unidad: &UnidadMedida) -> Result<(), AppError> {
             "La unidad necesita nombre.".to_string(),
         ));
     }
-    if !unidad.clave_sat.trim().is_empty() {
-        validate_exact_len(
-            &normalize_upper_trim(&unidad.clave_sat),
-            3,
-            "La Clave de Unidad SAT debe tener exactamente 3 caracteres (Ej: H87).",
-        )?;
-    }
+    validate_clave_unidad_sat(&unidad.clave_sat)?;
     Ok(())
 }
 
@@ -12317,10 +12308,13 @@ async fn crear_configuracion_inicial(
 
 fn crear_configuracion_inicial_blocking(
     pool: DbPool,
-    sucursal: Sucursal,
+    mut sucursal: Sucursal,
     usuario: Usuario,
     password: String,
 ) -> AppResult<()> {
+    sucursal.codigo_postal = sucursal.codigo_postal.trim().to_string();
+    validate_sucursal(&sucursal).map_err(to_command_error)?;
+    validate_usuario(&usuario, true).map_err(to_command_error)?;
     let mut conn = pool
         .get()
         .map_err(AppError::from)
@@ -29325,6 +29319,22 @@ fn get_detalle_venta_blocking(
 }
 
 #[tauri::command]
+async fn get_regimenes_fiscales_sat(
+    state_sesion: tauri::State<'_, SesionActual>,
+) -> AppResult<Vec<SatCatalogItem>> {
+    current_session_user(&state_sesion)?;
+    Ok(SAT_REGIMENES_FISCALES.to_vec())
+}
+
+#[tauri::command]
+async fn get_claves_unidad_sat(
+    state_sesion: tauri::State<'_, SesionActual>,
+) -> AppResult<Vec<SatCatalogItem>> {
+    current_session_user(&state_sesion)?;
+    Ok(SAT_CLAVES_UNIDAD.to_vec())
+}
+
+#[tauri::command]
 async fn get_empresa_config(
     state_db: tauri::State<'_, DbState>,
     state_sesion: tauri::State<'_, SesionActual>,
@@ -39570,9 +39580,10 @@ fn registrar_venta_blocking(
 async fn create_sucursal(
     state_db: tauri::State<'_, DbState>,
     state_sesion: tauri::State<'_, SesionActual>,
-    sucursal: Sucursal,
+    mut sucursal: Sucursal,
 ) -> AppResult<()> {
     require_superadmin(&state_sesion)?;
+    sucursal.codigo_postal = sucursal.codigo_postal.trim().to_string();
     validate_sucursal(&sucursal).map_err(to_command_error)?;
     let pool = state_db.0.clone();
     run_blocking_task("La creación de sucursal", move || {
@@ -39581,7 +39592,9 @@ async fn create_sucursal(
     .await
 }
 
-fn create_sucursal_blocking(pool: DbPool, sucursal: Sucursal) -> AppResult<()> {
+fn create_sucursal_blocking(pool: DbPool, mut sucursal: Sucursal) -> AppResult<()> {
+    sucursal.codigo_postal = sucursal.codigo_postal.trim().to_string();
+    validate_sucursal(&sucursal).map_err(to_command_error)?;
     let conn = pool
         .get()
         .map_err(AppError::from)
@@ -39612,9 +39625,10 @@ async fn update_sucursal(
     state_db: tauri::State<'_, DbState>,
     state_sesion: tauri::State<'_, SesionActual>,
     id: String,
-    sucursal: Sucursal,
+    mut sucursal: Sucursal,
 ) -> AppResult<()> {
     require_superadmin(&state_sesion)?;
+    sucursal.codigo_postal = sucursal.codigo_postal.trim().to_string();
     validate_sucursal(&sucursal).map_err(to_command_error)?;
     let pool = state_db.0.clone();
     run_blocking_task("La actualización de sucursal", move || {
@@ -39623,7 +39637,9 @@ async fn update_sucursal(
     .await
 }
 
-fn update_sucursal_blocking(pool: DbPool, id: String, sucursal: Sucursal) -> AppResult<()> {
+fn update_sucursal_blocking(pool: DbPool, id: String, mut sucursal: Sucursal) -> AppResult<()> {
+    sucursal.codigo_postal = sucursal.codigo_postal.trim().to_string();
+    validate_sucursal(&sucursal).map_err(to_command_error)?;
     let conn = pool
         .get()
         .map_err(AppError::from)
@@ -39789,6 +39805,8 @@ fn try_run() -> Result<(), String> {
             get_sucursales,
             get_sucursales_para_traspaso,
             get_sucursales_configuracion_inicial,
+            get_regimenes_fiscales_sat,
+            get_claves_unidad_sat,
             get_proveedores,
             create_proveedor,
             update_proveedor,
@@ -40842,6 +40860,111 @@ mod ot044_indicador_financiero_tests {
         assert_eq!(dia16.ventas_efectivo, 250.0);
         assert_eq!(dia16.venta_neta_rentabilidad, 250.0);
         assert_eq!(dia16.flujo_neto_estimado, 250.0);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod ot043a_validaciones_sat_tests {
+    use super::*;
+    use r2d2::Pool;
+    use r2d2_sqlite::SqliteConnectionManager;
+
+    fn setup_pool(name: &str) -> Result<DbPool, String> {
+        let path = std::env::temp_dir().join(format!(
+            "ferre_pos_ot043a_{name}_{}.db",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|e| e.to_string())?
+                .as_nanos()
+        ));
+        let manager = SqliteConnectionManager::file(&path);
+        let pool = Pool::builder()
+            .max_size(2)
+            .build(manager)
+            .map_err(|e| e.to_string())?;
+        let conn = pool.get().map_err(|e| e.to_string())?;
+        init_db(&conn).map_err(|e| e.to_string())?;
+        Ok(pool)
+    }
+
+    #[test]
+    fn ot043a_sucursal_y_config_inicial_rechazan_cp_invalido_sin_crear_nada() -> Result<(), String> {
+        let pool = setup_pool("cp")?;
+
+        for cp in ["680", "ABC12", "7a100", ""] {
+            let sucursal = Sucursal {
+                id: "SUC-1".to_string(),
+                nombre: "Matriz".to_string(),
+                direccion: "Av. 1".to_string(),
+                telefono: "555".to_string(),
+                codigo_postal: cp.to_string(),
+            };
+            let usuario = Usuario {
+                id: "SUPER-1".to_string(),
+                email: "super@test.local".to_string(),
+                nombre: "Super Admin".to_string(),
+                role: "SUPERADMIN".to_string(),
+                sucursal_id: "SUC-1".to_string(),
+                activo: true,
+                email_verificado: true,
+            };
+
+            let init_res = crear_configuracion_inicial_blocking(
+                pool.clone(),
+                sucursal.clone(),
+                usuario,
+                "abc12345".to_string(),
+            );
+            assert!(init_res.is_err(), "config inicial debe rechazar CP {cp:?}");
+
+            let create_res = create_sucursal_blocking(pool.clone(), sucursal);
+            assert!(create_res.is_err(), "create_sucursal debe rechazar CP {cp:?}");
+        }
+
+        let conn = pool.get().map_err(|e| e.to_string())?;
+        let suc_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sucursales", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        let usr_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM usuarios", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        assert_eq!(suc_count, 0);
+        assert_eq!(usr_count, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn ot043a_unidad_acepta_vacia_y_kgm_y_rechaza_zz9() -> Result<(), String> {
+        let vacia = UnidadMedida {
+            id: "U-1".to_string(),
+            nombre: "CARRO".to_string(),
+            clave_sat: "".to_string(),
+        };
+        assert!(validate_unidad(&vacia).is_ok());
+
+        let kgm = UnidadMedida {
+            id: "U-2".to_string(),
+            nombre: "KILO".to_string(),
+            clave_sat: "KGM".to_string(),
+        };
+        assert!(validate_unidad(&kgm).is_ok());
+
+        let zz9 = UnidadMedida {
+            id: "U-3".to_string(),
+            nombre: "INVALIDA".to_string(),
+            clave_sat: "ZZ9".to_string(),
+        };
+        assert!(validate_unidad(&zz9).is_err());
+
+        let pool = setup_pool("unidad")?;
+        create_unidad_blocking(pool.clone(), vacia)?;
+        create_unidad_blocking(pool.clone(), kgm)?;
+        let conn = pool.get().map_err(|e| e.to_string())?;
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM unidades WHERE eliminado = 0", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        assert_eq!(count, 2);
         Ok(())
     }
 }

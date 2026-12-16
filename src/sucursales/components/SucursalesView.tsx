@@ -81,10 +81,10 @@ export function SucursalesView() {
     if (saving) return;
     const sucursal: Sucursal = {
       id: currentId,
-      nombre,
-      direccion,
-      telefono,
-      codigoPostal,
+      nombre: nombre.trim(),
+      direccion: direccion.trim(),
+      telefono: telefono.trim(),
+      codigoPostal: codigoPostal.trim(),
     };
 
     const confirmed = await confirmAction({
@@ -139,8 +139,11 @@ export function SucursalesView() {
   });
   const sucursalesPager = useLocalPagination(filteredSucursales);
 
+  const cpLimpio = codigoPostal.trim();
+  const cpValido = /^\d{5}$/.test(cpLimpio);
+  const cpInvalido = cpLimpio.length > 0 && !cpValido;
   const hasChanges = useDirty({ nombre, direccion, telefono, codigoPostal }, initialSnapshot);
-  const saveDisabled = saving || !nombre || !direccion || !codigoPostal || !currentId || (editMode && !hasChanges);
+  const saveDisabled = saving || !nombre.trim() || !direccion.trim() || !cpValido || !currentId || (editMode && !hasChanges);
 
   useDialogHotkeys({
     open,
@@ -282,10 +285,12 @@ export function SucursalesView() {
             <TextField
               label="Código postal"
               value={codigoPostal}
-              onChange={(e) => setCodigoPostal(e.target.value)}
+              onChange={(e) => setCodigoPostal(e.target.value.slice(0, 5))}
               fullWidth
               required
-              slotProps={{ htmlInput: { maxLength: 5 } }}
+              error={cpInvalido}
+              helperText={cpInvalido ? 'El código postal debe tener exactamente 5 dígitos.' : '5 dígitos numéricos (ej. 68000)'}
+              slotProps={{ htmlInput: { maxLength: 5, inputMode: 'numeric' } }}
             />
           </Box>
         </DialogContent>
