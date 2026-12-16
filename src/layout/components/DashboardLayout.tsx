@@ -4,14 +4,28 @@ import { Sidebar } from "./Sidebar";
 import { Topbar } from "./Topbar";
 
 export function DashboardLayout({ children }: { children: React.ReactNode }) {
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("sidebar-collapsed") !== "true";
+    } catch {
+      return true;
+    }
+  });
 
   const closeSidebar = () => {
-    setSidebarOpen(false);
+    // No colapsar al navegar; el usuario controla el estado con la hamburguesa.
   };
 
   const toggleSidebar = () => {
-    setSidebarOpen((prev) => !prev);
+    setSidebarOpen((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("sidebar-collapsed", String(!next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
   };
 
   return (

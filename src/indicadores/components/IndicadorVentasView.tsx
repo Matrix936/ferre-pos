@@ -13,6 +13,7 @@ import { TablePager } from '../../shared/components/TablePager';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { downloadCsv } from '../../shared/utils/csv';
 import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
+import { etiquetaMetodoPago } from '../../shared/utils/etiquetas';
 
 interface MetodoPagoResumen {
   metodoPago: string;
@@ -102,7 +103,7 @@ export function IndicadorVentasView() {
         <SimpleDonutChart
           title="Métodos de pago"
           subtitle="Participación por importe"
-          data={(data?.metodos ?? []).map((item) => ({ label: item.metodoPago, value: item.total }))}
+          data={(data?.metodos ?? []).map((item) => ({ label: etiquetaMetodoPago(item.metodoPago), value: item.total }))}
           formatValue={money}
         />
         <SimpleBarChart
@@ -120,8 +121,8 @@ export function IndicadorVentasView() {
           disabled={loading || (!data?.productosMasVendidos.length && !data?.metodos.length)}
           onClick={() => downloadCsv('indicador-ventas.csv', [
             ...(data?.metodos ?? []).map((item) => ({
-              seccion: 'Metodo de pago',
-              concepto: item.metodoPago,
+              seccion: 'Método de pago',
+              concepto: etiquetaMetodoPago(item.metodoPago),
               total: item.total,
               tickets: item.transacciones,
               unidades: '',
@@ -153,7 +154,7 @@ export function IndicadorVentasView() {
               {(data?.metodos ?? []).map((item, index) => (
                 <TableRow key={item.metodoPago}>
                   <RowNumberCell index={index} />
-                  <TableCell>{item.metodoPago}</TableCell>
+                  <TableCell>{etiquetaMetodoPago(item.metodoPago)}</TableCell>
                   <TableCell>{money(item.total)}</TableCell>
                   <TableCell>{item.transacciones}</TableCell>
                 </TableRow>

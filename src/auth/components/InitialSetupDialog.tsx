@@ -293,7 +293,7 @@ export function InitialSetupDialog({ open, onClose, onComplete }: InitialSetupDi
               <Business color="primary" />
               <Box>
                 <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
-                  Ingresa la primer sucursal
+                  Ingresa la primera sucursal
                 </Typography>
                 <Typography variant="body2" color="text.secondary">
                   Esta será la base donde se asociará el primer administrador.

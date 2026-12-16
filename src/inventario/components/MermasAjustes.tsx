@@ -18,13 +18,22 @@ import { ProductoInventario } from '../types';
 import { useDebouncedValue } from '../../shared/hooks/useDebouncedValue';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useConfirm } from '../../shared/context/ConfirmContext';
+import { etiquetaTipoAjuste } from '../../shared/utils/etiquetas';
 
-const motivosSugeridos = [
+const motivosSalida = [
   'Defecto de fábrica',
   'Daño por humedad',
   'Robo/Extravío',
   'Caducidad',
   'Ajuste por conteo físico',
+  'Otro (especificar)',
+];
+
+const motivosEntrada = [
+  'Sobrante en conteo físico',
+  'Mercancía encontrada',
+  'Corrección de captura',
+  'Otro (especificar)',
 ];
 
 const QUANTITY_PATTERN = /^\d+(\.\d{0,3})?$/;
@@ -38,7 +47,8 @@ export function MermasAjustesView() {
   const [productos, setProductos] = useState<ProductoInventario[]>([]);
   const [productoSeleccionado, setProductoSeleccionado] = useState<ProductoInventario | null>(null);
   const [tipoMovimiento, setTipoMovimiento] = useState<TipoMovimiento>('MERMA');
-  const [motivo, setMotivo] = useState(motivosSugeridos[0]);
+  const [motivo, setMotivo] = useState(motivosSalida[0]);
+  const [motivoOtro, setMotivoOtro] = useState('');
   const [cantidad, setCantidad] = useState('');
   const [loading, setLoading] = useState(false);
   const { showFeedback } = useFeedback();
@@ -47,6 +57,8 @@ export function MermasAjustesView() {
   const isSuperAdmin = user?.role === 'SUPERADMIN';
   const sucursalTrabajo = isSuperAdmin ? selectedSucursalId : user?.sucursalId ?? '';
   const searchDebounced = useDebouncedValue(search, 300);
+  const motivosDisponibles = tipoMovimiento === 'AJUSTE_ENTRADA' ? motivosEntrada : motivosSalida;
+  const motivoFinal = motivo === 'Otro (especificar)' ? motivoOtro.trim() : motivo.trim();
   const cantidadValida =
     QUANTITY_PATTERN.test(cantidad.trim()) &&
     Number(cantidad) > 0 &&
@@ -88,7 +100,8 @@ export function MermasAjustesView() {
     setProductos([]);
     setCantidad('');
     setTipoMovimiento('MERMA');
-    setMotivo(motivosSugeridos[0]);
+    setMotivo(motivosSalida[0]);
+    setMotivoOtro('');
   };
 
   const handleRegistrar = async () => {
@@ -106,9 +119,14 @@ export function MermasAjustesView() {
       return;
     }
 
+    if (!motivoFinal) {
+      showFeedback('Especifica el motivo del ajuste.', 'warning');
+      return;
+    }
+
     const confirmed = await confirmAction({
       title: 'Registrar ajuste de inventario',
-      message: `¿Confirmas registrar ${tipoMovimiento} por ${qty} pieza(s) de "${productoSeleccionado.descripcion}"? El stock se actualizará inmediatamente.`,
+      message: `¿Confirmas registrar ${etiquetaTipoAjuste(tipoMovimiento).toLowerCase()} por ${qty} pieza(s) de "${productoSeleccionado.descripcion}"? El stock se actualizará inmediatamente.`,
       confirmText: 'Registrar',
       confirmColor: tipoMovimiento === 'AJUSTE_ENTRADA' ? 'primary' : 'warning',
     });
@@ -124,7 +142,7 @@ export function MermasAjustesView() {
           usuarioId: user.id,
           cantidad: qty,
           tipoMovimiento,
-          motivo,
+          motivo: motivoFinal,
           fecha: new Date().toISOString(),
         },
       });
@@ -219,7 +237,7 @@ export function MermasAjustesView() {
               <TextField
                 {...params}
                 label="Buscar producto por descripción, código o clave"
-                helperText="Selecciona un producto válido de la lista."
+                helperText={productoSeleccionado ? ' ' : 'Selecciona un producto válido de la lista.'}
                 fullWidth
               />
             )}
@@ -296,7 +314,15 @@ export function MermasAjustesView() {
               select
               label="Tipo de movimiento"
               value={tipoMovimiento}
-              onChange={(e) => setTipoMovimiento(e.target.value as TipoMovimiento)}
+              onChange={(e) => {
+                const nextTipo = e.target.value as TipoMovimiento;
+                setTipoMovimiento(nextTipo);
+                const nextMotivos = nextTipo === 'AJUSTE_ENTRADA' ? motivosEntrada : motivosSalida;
+                if (!nextMotivos.includes(motivo)) {
+                  setMotivo(nextMotivos[0]);
+                  setMotivoOtro('');
+                }
+              }}
               fullWidth
             >
               <MenuItem value="MERMA">Merma</MenuItem>
@@ -325,13 +351,27 @@ export function MermasAjustesView() {
               select
               label="Motivo"
               value={motivo}
-              onChange={(e) => setMotivo(e.target.value)}
+              onChange={(e) => {
+                setMotivo(e.target.value);
+                if (e.target.value !== 'Otro (especificar)') {
+                  setMotivoOtro('');
+                }
+              }}
               fullWidth
             >
-              {motivosSugeridos.map((item) => (
+              {motivosDisponibles.map((item) => (
                 <MenuItem key={item} value={item}>{item}</MenuItem>
               ))}
             </TextField>
+            {motivo === 'Otro (especificar)' && (
+              <TextField
+                label="Especificar motivo"
+                value={motivoOtro}
+                onChange={(e) => setMotivoOtro(e.target.value)}
+                fullWidth
+                sx={{ gridColumn: { xs: '1', md: '1 / -1' } }}
+              />
+            )}
           </Box>
         </Box>
 
@@ -340,7 +380,7 @@ export function MermasAjustesView() {
             variant="contained"
             startIcon={<AjusteIcon />}
             onClick={handleRegistrar}
-            disabled={!productoSeleccionado?.id || !cantidadValida || !motivo.trim()}
+            disabled={!productoSeleccionado?.id || !cantidadValida || !motivoFinal}
             loading={loading}
             loadingText="Registrando..."
             sx={{ minWidth: 220 }}

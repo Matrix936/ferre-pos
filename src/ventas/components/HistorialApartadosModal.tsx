@@ -23,6 +23,7 @@ import {
   RequestQuoteOutlined,
   Visibility as ViewIcon,
 } from '@mui/icons-material';
+import { etiquetaClienteMostrador, etiquetaMetodoPago, etiquetaNivelPrecio } from '../../shared/utils/etiquetas';
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { useConfig } from '../../config/context/ConfigContext';
@@ -238,7 +239,7 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
           metodoPago,
           estado: apartado.estado,
           cliente: apartado.clienteId
-            ? apartado.clienteNombre
+            ? etiquetaClienteMostrador(apartado.clienteNombre)
             : (apartado.nombreReferencia || undefined),
           productos: productos.map((item) => ({
             descripcion: item.descripcion,
@@ -269,7 +270,7 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
     const s = searchQuery.trim().toLowerCase();
     if (!s) return apartados;
     return apartados.filter((apartado) =>
-      (apartado.clienteNombre || 'Mostrador').toLowerCase().includes(s)
+      etiquetaClienteMostrador(apartado.clienteNombre).toLowerCase().includes(s)
       || (apartado.nombreReferencia || '').toLowerCase().includes(s)
       || (apartado.telefonoReferencia || '').toLowerCase().includes(s)
       || (apartado.folio || apartado.id.slice(0, 8).toUpperCase()).toLowerCase().includes(s)
@@ -540,7 +541,7 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
                 <TableRow key={apartado.id} hover>
                   <RowNumberCell index={index} />
                   <TableCell>{apartado.folio || apartado.id.slice(0, 8).toUpperCase()}</TableCell>
-                  <TableCell>{apartado.clienteNombre || 'Mostrador'}{apartado.nombreReferencia ? ` — ${apartado.nombreReferencia}` : ''}</TableCell>
+                  <TableCell>{etiquetaClienteMostrador(apartado.clienteNombre)}{apartado.nombreReferencia ? ` — ${apartado.nombreReferencia}` : ''}</TableCell>
                   {isSuperAdmin && <TableCell>{apartado.sucursalNombre}</TableCell>}
                   <TableCell>{apartado.usuarioNombre}</TableCell>
                   <TableCell align="right">{money(apartado.anticipoTotal)}</TableCell>
@@ -613,7 +614,7 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
       </Dialog>
 
       <Dialog open={Boolean(detailTarget)} onClose={() => setDetailTarget(null)} maxWidth="lg" fullWidth>
-        <DialogTitle>{detailTarget?.clienteNombre || 'Detalle de apartado'}</DialogTitle>
+        <DialogTitle>{detailTarget ? etiquetaClienteMostrador(detailTarget.clienteNombre) : 'Detalle de apartado'}</DialogTitle>
         <DialogContent dividers>
           {loadingDetail ? (
             <Typography color="text.secondary">Cargando detalle...</Typography>
@@ -624,7 +625,7 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
                 <Typography variant="body2">Sucursal: {detailTarget.sucursalNombre}</Typography>
                 <Typography variant="body2">Usuario: {detailTarget.usuarioNombre}</Typography>
                 <Typography variant="body2">Fecha: {formatDateSafe(detailTarget.fecha)}</Typography>
-                <Typography variant="body2">Lista: {detailTarget.tipoPrecio}</Typography>
+                <Typography variant="body2">Lista: {etiquetaNivelPrecio(detailTarget.tipoPrecio)}</Typography>
                 {detailTarget.fechaVencimiento && (
                   <Typography variant="body2">
                     Vence: {formatDateSafe(detailTarget.fechaVencimiento)}
@@ -768,7 +769,7 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
                         <TableCell align="right" sx={{ fontWeight: 600 }}>
                           {money(pago.monto)}
                         </TableCell>
-                        <TableCell align="center">{pago.metodoPago}</TableCell>
+                        <TableCell align="center">{etiquetaMetodoPago(pago.metodoPago)}</TableCell>
                       </TableRow>
                     ))
                   )}
