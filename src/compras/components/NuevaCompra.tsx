@@ -769,9 +769,13 @@ export function NuevaCompra() {
 
   const clearForm = () => {
     setSearch('');
+    setDetalleSearch('');
     setDetalle([]);
     setProveedorId('');
     setProveedorBusqueda('');
+    setCondicionPago('CONTADO');
+    setFechaVencimientoPersonalizada('');
+    setSelectedSucursalId(user?.sucursalId ?? '');
     setCsvTruperSubtotalSinIva(0);
     setCsvTruperTotalConIva(0);
     clearOrdenReabasto();
@@ -1229,9 +1233,11 @@ export function NuevaCompra() {
         </Box>
       </Paper>
 
-      <Alert severity="info" sx={{ mb: 2 }}>
-        En compras y recepciones captura siempre la cantidad en la unidad base del inventario. Las conversiones comerciales se usan al vender, no al ingresar mercancía.
-      </Alert>
+      {detalle.length > 0 && (
+        <Alert severity="info" sx={{ mb: 2 }}>
+          En compras y recepciones captura siempre la cantidad en la unidad base del inventario. Las conversiones comerciales se usan al vender, no al ingresar mercancía.
+        </Alert>
+      )}
 
       <Box sx={{ display: 'flex', justifyContent: 'flex-end', mb: 1 }}>
         <TextField

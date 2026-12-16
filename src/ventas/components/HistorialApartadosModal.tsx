@@ -200,6 +200,7 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
       productos: ApartadoDetalleProducto[],
       metodoPago: string,
       mensaje: string,
+      efectivoInfo?: { recibido: number; cambio: number },
     ) => {
       const [config, empresaConfig, generalConfig] = await Promise.all([
         invoke<PerifericosConfig>('get_perifericos_config'),
@@ -254,6 +255,8 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
           total: apartado.total,
           anticipo: apartado.anticipoTotal,
           saldoPendiente: apartado.saldoPendiente,
+          recibido: efectivoInfo && efectivoInfo.recibido > 0 ? efectivoInfo.recibido : undefined,
+          cambio: efectivoInfo && efectivoInfo.recibido > 0 ? efectivoInfo.cambio : undefined,
           fechaVencimiento: apartado.fechaVencimiento || undefined,
           mensaje,
           mostrarSubtotalIva: config.mostrarSubtotalIva ?? true,
@@ -354,10 +357,20 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
 
   const handleRegistrarPago = async () => {
     if (!user || !pagoTarget) return;
+    const montoPago = parseMoneyInput(pagoMonto);
+    if (pagoMetodo !== 'EFECTIVO' && montoPago > pagoTarget.saldoPendiente + 0.001) {
+      showFeedback('El pago con tarjeta o transferencia no puede ser mayor al saldo pendiente.', 'warning');
+      return;
+    }
     setSaving(true);
     try {
-      const montoPago = parseMoneyInput(pagoMonto);
-      await invoke('registrar_pago_apartado', {
+      const resultado = await invoke<{
+        montoAplicado: number;
+        efectivoRecibido: number;
+        cambio: number;
+        saldoRestante: number;
+        autoLiquidado: boolean;
+      }>('registrar_pago_apartado', {
         pago: {
           id: crypto.randomUUID(),
           apartadoId: pagoTarget.id,
@@ -367,11 +380,14 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
           metodoPago: pagoMetodo,
         },
       });
+      const montoAplicado = resultado?.montoAplicado ?? Math.min(montoPago, pagoTarget.saldoPendiente);
+      const cambioEntregado = resultado?.cambio ?? (pagoMetodo === 'EFECTIVO' ? Math.max(0, montoPago - montoAplicado) : 0);
+      const efectivoRecibido = resultado?.efectivoRecibido ?? (pagoMetodo === 'EFECTIVO' ? montoPago : 0);
       const apartadoActualizado: ApartadoResumen = {
         ...pagoTarget,
-        anticipoTotal: pagoTarget.anticipoTotal + montoPago,
-        saldoPendiente: Math.max(0, pagoTarget.saldoPendiente - montoPago),
-        estado: pagoTarget.saldoPendiente - montoPago <= 0 ? 'LIQUIDADO' : 'ABIERTO',
+        anticipoTotal: pagoTarget.anticipoTotal + montoAplicado,
+        saldoPendiente: resultado?.saldoRestante ?? Math.max(0, pagoTarget.saldoPendiente - montoAplicado),
+        estado: (resultado?.autoLiquidado ?? pagoTarget.saldoPendiente - montoAplicado <= 0) ? 'LIQUIDADO' : 'ABIERTO',
       };
       const productosParaTicket =
         detailTarget?.id === pagoTarget.id && detailProductos.length > 0
@@ -396,16 +412,18 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
           setLoadingDetail(false);
         }
       }
+      const cambioTexto = cambioEntregado > 0 ? ` Cambio: ${money(cambioEntregado)}.` : '';
       try {
         const printerName = await imprimirComprobanteApartado(
           apartadoActualizado,
           productosParaTicket,
           pagoMetodo,
           'Gracias por su pago',
+          pagoMetodo === 'EFECTIVO' ? { recibido: efectivoRecibido, cambio: cambioEntregado } : undefined,
         );
-        showFeedback(`Pago registrado correctamente. Ticket enviado a ${printerName}.`);
+        showFeedback(`Pago registrado correctamente.${cambioTexto} Ticket enviado a ${printerName}.`);
       } catch (printError) {
-        showFeedback(`Pago registrado, pero no se pudo imprimir: ${String(printError)}`, 'warning');
+        showFeedback(`Pago registrado.${cambioTexto} No se pudo imprimir: ${String(printError)}`, 'warning');
       }
     } catch (error) {
       showFeedback(`Error al registrar pago: ${error}`, 'error');
@@ -463,7 +481,11 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
     }
   };
 
-  const pagoDisabled = saving || Number(pagoMonto || 0) <= 0;
+  const pagoMontoNumerico = parseMoneyInput(pagoMonto);
+  const pagoExcedeSaldoNoEfectivo = Boolean(
+    pagoTarget && pagoMetodo !== 'EFECTIVO' && pagoMontoNumerico > pagoTarget.saldoPendiente + 0.001,
+  );
+  const pagoDisabled = saving || pagoMontoNumerico <= 0 || pagoExcedeSaldoNoEfectivo;
   const cancelMotivoDisabled =
     saving || cancelMotivo.trim().length < 5 || cancelNeedsAdminAuth;
   const cancelAuthDisabled = saving || !cancelPassword.trim();
@@ -814,23 +836,51 @@ export function HistorialApartadosModal({ open, onClose, onVentaChange }: Histor
                 <Typography variant="body2" sx={{ fontWeight: 700, color: 'warning.main' }}>{money(pagoTarget.saldoPendiente)}</Typography>
               </Box>
               <Box sx={{ borderTop: 1, borderColor: 'divider', my: 0.5 }} />
-              <TextField label="Monto a pagar" type="number" value={pagoMonto} onChange={(event) => setPagoMonto(event.target.value)} fullWidth />
+              <TextField
+                label="Monto a pagar"
+                type="number"
+                value={pagoMonto}
+                onChange={(event) => setPagoMonto(event.target.value)}
+                error={pagoExcedeSaldoNoEfectivo}
+                helperText={
+                  pagoExcedeSaldoNoEfectivo
+                    ? `Con ${etiquetaMetodoPago(pagoMetodo).toLowerCase()} no puedes rebasar el saldo pendiente (${money(pagoTarget.saldoPendiente)}).`
+                    : undefined
+                }
+                fullWidth
+              />
               <TextField select label="Método" value={pagoMetodo} onChange={(event) => setPagoMetodo(event.target.value)} fullWidth>
                 <MenuItem value="EFECTIVO">Efectivo</MenuItem>
                 <MenuItem value="TARJETA">Tarjeta</MenuItem>
                 <MenuItem value="TRANSFERENCIA">Transferencia</MenuItem>
               </TextField>
               {(() => {
-                const monto = Number(pagoMonto || 0);
+                const monto = parseMoneyInput(pagoMonto);
                 if (monto <= 0) return null;
-                const nuevoSaldo = Math.max(0, pagoTarget.saldoPendiente - monto);
+                if (pagoExcedeSaldoNoEfectivo) {
+                  return (
+                    <Alert severity="error">
+                      El monto excede el saldo pendiente ({money(pagoTarget.saldoPendiente)}). Ajusta el monto o cobra en efectivo.
+                    </Alert>
+                  );
+                }
+                const montoAplicado = Math.min(monto, pagoTarget.saldoPendiente);
+                const cambio = pagoMetodo === 'EFECTIVO' ? Math.max(0, monto - pagoTarget.saldoPendiente) : 0;
+                const nuevoSaldo = Math.max(0, pagoTarget.saldoPendiente - montoAplicado);
                 const liquida = nuevoSaldo <= 0;
                 return (
-                  <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, p: 1.5, bgcolor: 'grey.100', border: 1, borderColor: 'divider', borderRadius: 1, mt: 1 }}>
-                    <Typography variant="body2" sx={{ fontWeight: 700 }}>
-                      Nuevo saldo: {money(nuevoSaldo)}
-                    </Typography>
-                    {liquida && <Chip label="LIQUIDADO" size="small" color="success" sx={{ fontWeight: 700 }} />}
+                  <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.75, p: 1.5, bgcolor: 'grey.100', border: 1, borderColor: 'divider', borderRadius: 1, mt: 1 }}>
+                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                      <Typography variant="body2" sx={{ fontWeight: 700 }}>
+                        Nuevo saldo: {money(nuevoSaldo)}
+                      </Typography>
+                      {liquida && <Chip label="LIQUIDADO" size="small" color="success" sx={{ fontWeight: 700 }} />}
+                    </Box>
+                    {cambio > 0 && (
+                      <Typography variant="body2" sx={{ fontWeight: 700, color: 'success.main' }}>
+                        Aplicado al saldo: {money(montoAplicado)} · Cambio a entregar: {money(cambio)}
+                      </Typography>
+                    )}
                   </Box>
                 );
               })()}

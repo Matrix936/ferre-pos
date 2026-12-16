@@ -945,6 +945,12 @@ const CarritoRowPOS = memo(function CarritoRowPOS({
             />
           </Box>
 
+          {Number(row.mayoreoApartir || 0) > 0 && row.productoId !== 'VENTA-DIVERSA' ? (
+            <Typography variant="caption" color="text.secondary" sx={{ fontSize: '0.7rem', lineHeight: 1.1 }}>
+              Mayoreo desde {formatCantidadCompacta(Number(row.mayoreoApartir))}
+            </Typography>
+          ) : null}
+
           {stockExcedido && typeof row.stockDisponible === 'number' ? (
             <Tooltip
               title={`Solicitado en ticket: ${formatCantidadCompacta(stockSolicitadoProducto)} ${cleanUnitLabel(row.unidadCompra, row.unidad || 'unidad')} · Disponible: ${formatCantidadCompacta(row.stockDisponible)}`}
@@ -1231,6 +1237,7 @@ const [ventaRapidaDescripcion, setVentaRapidaDescripcion] = useState('');
   const [unidadesVentaRapida, setUnidadesVentaRapida] = useState<UnidadMedida[]>([]);
   const [ventaRapidaUnidad, setVentaRapidaUnidad] = useState<UnidadMedida | null>(null);
   const [openAutorizacionDiverso, setOpenAutorizacionDiverso] = useState(false);
+  const [autorizacionError, setAutorizacionError] = useState('');
   const [efectivoTocado, setEfectivoTocado] = useState(false);
   const [intentoCobro, setIntentoCobro] = useState(false);
   const [autorizadoresVenta, setAutorizadoresVenta] = useState<UsuarioSistema[]>([]);
@@ -2946,6 +2953,25 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
     }
   };
 
+  const fechaLocalOffsetDias = (dias: number) => {
+    const fecha = new Date();
+    fecha.setDate(fecha.getDate() + dias);
+    const y = fecha.getFullYear();
+    const m = String(fecha.getMonth() + 1).padStart(2, '0');
+    const d = String(fecha.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  };
+
+  const esPublicoGeneralNombre = (value: string) => {
+    const normalized = value
+      .trim()
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/\s+/g, ' ');
+    return !normalized || normalized === 'publico general' || normalized === 'cliente mostrador' || normalized === 'mostrador';
+  };
+
   const prepararApartar = () => {
     if (carrito.length === 0) return;
     const tipoSugerido = normalizeTipoPrecio(clienteSeleccionado?.tipoCliente);
@@ -2957,21 +2983,24 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
       if (tierUniforme !== tier) { tierUniforme = null; break; }
     }
     const initialTier = normalizeTipoPrecio(tierUniforme) || tipoSugerido;
-    setApartarClienteId(clienteId || '');
-    setApartarClienteNombre(clienteSeleccionado?.nombre || 'Publico general');
+    const clienteValido = clienteSeleccionado && !esPublicoGeneralNombre(clienteSeleccionado.nombre)
+      ? clienteSeleccionado
+      : null;
+    setApartarClienteId(clienteValido?.id || '');
+    setApartarClienteNombre(clienteValido?.nombre || '');
     setApartarNombreReferencia('');
-    setApartarTelefonoReferencia(clienteSeleccionado?.telefono || '');
+    setApartarTelefonoReferencia(clienteValido?.telefono || '');
     setApartarObservaciones('');
     setApartarTipoPrecio(initialTier);
-    setApartarClienteBusqueda(clienteSeleccionado?.nombre || '');
-    setApartarClienteSeleccionado(clienteSeleccionado || null);
+    setApartarClienteBusqueda(clienteValido?.nombre || '');
+    setApartarClienteSeleccionado(clienteValido);
     setApartarAnticipo('0');
-    setApartarVencimiento('');
+    setApartarVencimiento(fechaLocalOffsetDias(30));
     setOpenApartar(true);
   };
 
   const handleGuardarApartado = async () => {
-    if (guardandoApartado) return;
+    if (guardandoApartado || apartadoDisabled) return;
     setGuardandoApartado(true);
     try {
       const anticipo = Math.max(0, Number(apartarAnticipo || 0));
@@ -2981,7 +3010,9 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
         apartado: {
           id: apartadoId,
           clienteId: apartarClienteId || null,
-          clienteNombreRapido: apartarClienteNombre.trim() || 'Publico general',
+          clienteNombreRapido: apartarClienteId
+            ? apartarClienteNombre.trim()
+            : apartarNombreReferencia.trim(),
           nombreReferencia: apartarNombreReferencia.trim() || undefined,
           telefonoReferencia: apartarTelefonoReferencia.trim() || undefined,
           observaciones: apartarObservaciones.trim() || undefined,
@@ -3062,16 +3093,19 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
       return;
     }
     if (requiereAutorizacionVenta && !confirmacionForzada) {
+      setAutorizacionError('');
       setOpenAutorizacionDiverso(true);
       return;
     }
     if (requiereAutorizacionVenta && !autorizacionDiversoCompleta) {
+      setAutorizacionError('');
       setOpenAutorizacionDiverso(true);
       return;
     }
 
     confirmarCobroLockRef.current = true;
     setLoading(true);
+    setAutorizacionError('');
     try {
       const payload: RegistrarVentaPayload = {
         id: crypto.randomUUID(),
@@ -3115,6 +3149,7 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
       }
       setOpenCobrar(false);
       setOpenAutorizacionDiverso(false);
+      setAutorizacionError('');
       setAutorizadorDiversoBusqueda('');
       setAutorizadorDiversoSeleccionado(null);
       setAutorizadorDiversoClave('');
@@ -3124,7 +3159,13 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
       focusSearch();
     } catch (error) {
       console.error('Error al registrar venta:', error);
-      showToast(`Error al registrar venta: ${error}`, 'error');
+      const mensajeError = String(error);
+      if (openAutorizacionDiverso || requiereAutorizacionVenta) {
+        setAutorizacionError(mensajeError);
+        setAutorizadorDiversoClave('');
+        setOpenAutorizacionDiverso(true);
+      }
+      showToast(`Error al registrar venta: ${mensajeError}`, 'error');
     } finally {
       confirmarCobroLockRef.current = false;
       setLoading(false);
@@ -3144,10 +3185,18 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
     carrito.length === 0 ||
     carritoInvalido ||
     cotizacionDetallesPreview.some((item) => item.cantidad <= 0 || item.precioUnitario <= 0);
+  const hoyLocalApartado = fechaLocalOffsetDias(0);
+  const apartadoClienteIdentificado = Boolean(
+    (apartarClienteId && !esPublicoGeneralNombre(apartarClienteSeleccionado?.nombre || apartarClienteNombre))
+    || (!esPublicoGeneralNombre(apartarNombreReferencia) && apartarTelefonoReferencia.trim().length > 0),
+  );
+  const apartadoVencimientoValido = Boolean(apartarVencimiento) && apartarVencimiento >= hoyLocalApartado;
   const apartadoDisabled =
     guardandoApartado ||
     carrito.length === 0 ||
     carritoInvalido ||
+    !apartadoClienteIdentificado ||
+    !apartadoVencimientoValido ||
     apartadoDetallesPreview.some((item) => item.cantidad <= 0 || item.precioUnitario <= 0);
   const consultaPrecioAddDisabled =
     !consultaPrecioProducto || Number(consultaPrecioProducto.stock || 0) <= 0;
@@ -3168,10 +3217,12 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
     disabled: !autorizacionDiversoCompleta || loading,
     cancelDisabled: loading,
     onConfirm: () => {
-      setOpenAutorizacionDiverso(false);
       void confirmarCobro(true);
     },
-    onCancel: () => setOpenAutorizacionDiverso(false),
+    onCancel: () => {
+      setAutorizacionError('');
+      setOpenAutorizacionDiverso(false);
+    },
   });
   useDialogHotkeys({
     open: Boolean(productoGranel),
@@ -4218,28 +4269,42 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
               <PasswordField
                 label="Contraseña o PIN"
                 value={autorizadorDiversoClave}
-                onChange={(event) => setAutorizadorDiversoClave(event.target.value)}
+                onChange={(event) => {
+                  setAutorizadorDiversoClave(event.target.value);
+                  if (autorizacionError) setAutorizacionError('');
+                }}
+                error={Boolean(autorizacionError)}
               />
             </>
           )}
           <TextField
             label="Motivo de autorización"
             value={motivoAutorizacionDiverso}
-            onChange={(event) => setMotivoAutorizacionDiverso(event.target.value)}
+            onChange={(event) => {
+              setMotivoAutorizacionDiverso(event.target.value);
+              if (autorizacionError) setAutorizacionError('');
+            }}
             autoFocus={!requiereAutorizadorExterno}
             helperText="Mínimo 5 caracteres. Ej. Descuento autorizado por volumen o cliente frecuente."
             multiline
             minRows={2}
           />
+          {autorizacionError && <Alert severity="error">{autorizacionError}</Alert>}
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => setOpenAutorizacionDiverso(false)} color="inherit">
+          <Button
+            onClick={() => {
+              setAutorizacionError('');
+              setOpenAutorizacionDiverso(false);
+            }}
+            disabled={loading}
+            color="inherit"
+          >
             Cancelar
           </Button>
           <AsyncButton
             variant="contained"
             onClick={() => {
-              setOpenAutorizacionDiverso(false);
               void confirmarCobro(true);
             }}
             loading={loading}
@@ -4452,13 +4517,13 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
                 if (!value.trim()) {
                   setApartarClienteSeleccionado(null);
                   setApartarClienteId('');
-                  setApartarClienteNombre('Publico general');
+                  setApartarClienteNombre('');
                 }
               }}
               onChange={(_, newValue) => {
                 setApartarClienteSeleccionado(newValue);
                 setApartarClienteId(newValue?.id ?? '');
-                setApartarClienteNombre(newValue?.nombre ?? 'Publico general');
+                setApartarClienteNombre(newValue?.nombre ?? '');
                 setApartarTelefonoReferencia(newValue?.telefono ?? '');
                 setApartarClienteBusqueda(newValue ? newValue.nombre : '');
                 setApartarTipoPrecio(normalizeTipoPrecio(newValue?.tipoCliente));
@@ -4484,26 +4549,30 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
               renderInput={(params) => (
                 <TextField
                   {...params}
-                  label="Cliente registrado (opcional)"
+                  label="Cliente registrado"
                   placeholder="Buscar cliente registrado..."
-                  helperText="Si no eliges cliente, el apartado se guardará como público general."
+                  helperText="Elige un cliente del catálogo o captura nombre y teléfono abajo. No se permite Público general."
                 />
               )}
               fullWidth
             />
             <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', sm: '1fr 1fr' } }}>
               <TextField
-                label="Nombre de referencia"
+                label={apartarClienteId ? 'Nombre de referencia (opcional)' : 'Nombre del cliente *'}
                 value={apartarNombreReferencia}
                 onChange={(event) => setApartarNombreReferencia(event.target.value)}
                 inputRef={apartadoNombreInputRef}
-                placeholder="Ej: Encargado de la obra"
+                placeholder="Ej: Juan Pérez"
+                error={!apartarClienteId && esPublicoGeneralNombre(apartarNombreReferencia)}
+                helperText={!apartarClienteId && esPublicoGeneralNombre(apartarNombreReferencia) ? 'Obligatorio si no seleccionas cliente del catálogo.' : undefined}
               />
               <TextField
-                label="Teléfono de referencia"
+                label={apartarClienteId ? 'Teléfono de referencia (opcional)' : 'Teléfono del cliente *'}
                 value={apartarTelefonoReferencia}
                 onChange={(event) => setApartarTelefonoReferencia(event.target.value)}
-                placeholder="Opcional"
+                placeholder="Ej: 9511234567"
+                error={!apartarClienteId && !apartarTelefonoReferencia.trim()}
+                helperText={!apartarClienteId && !apartarTelefonoReferencia.trim() ? 'Obligatorio si no seleccionas cliente del catálogo.' : undefined}
               />
             </Box>
             <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', sm: '1fr 180px' } }}>
@@ -4518,11 +4587,13 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
                 ))}
               </TextField>
               <TextField
-                label="Vencimiento"
+                label="Vencimiento *"
                 type="date"
                 value={apartarVencimiento}
                 onChange={(e) => setApartarVencimiento(e.target.value)}
-                slotProps={{ inputLabel: { shrink: true } }}
+                error={!apartadoVencimientoValido}
+                helperText={!apartadoVencimientoValido ? 'Obligatorio y no puede ser pasado.' : undefined}
+                slotProps={{ inputLabel: { shrink: true }, htmlInput: { min: hoyLocalApartado } }}
               />
             </Box>
             <TextField

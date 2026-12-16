@@ -675,6 +675,11 @@ pub(crate) fn build_ticket_escpos(
     escpos_text_line(&mut buffer, &fit_text(&format!("FOLIO: {}", ticket.folio), width));
     escpos_text_line(&mut buffer, &separator);
 
+    let es_devolucion = ticket
+        .titulo_documento
+        .as_deref()
+        .is_some_and(|t| t.to_ascii_uppercase().contains("DEVOLUCI"));
+
     buffer.extend_from_slice(&[0x1B, 0x61, 0x00]);
     escpos_text_line(
         &mut buffer,
@@ -682,7 +687,7 @@ pub(crate) fn build_ticket_escpos(
     );
     escpos_text_line(
         &mut buffer,
-        &ticket_two_columns("Cajero", &ticket.cajero, width),
+        &ticket_two_columns(if es_devolucion { "Usuario" } else { "Cajero" }, &ticket.cajero, width),
     );
     if let Some(cliente) = ticket
         .cliente
@@ -696,7 +701,7 @@ pub(crate) fn build_ticket_escpos(
     }
     escpos_text_line(
         &mut buffer,
-        &ticket_two_columns("Pago", &metodo_pago, width),
+        &ticket_two_columns(if es_devolucion { "Reembolso" } else { "Pago" }, &metodo_pago, width),
     );
     if let Some(estado) = ticket
         .estado
@@ -834,11 +839,13 @@ pub(crate) fn build_ticket_escpos(
     }
 
     buffer.extend_from_slice(&[0x1B, 0x61, 0x01]);
-    escpos_text_line(
-        &mut buffer,
-        &fit_text("Este ticket forma parte de la venta", width),
-    );
-    escpos_text_line(&mut buffer, &fit_text("global del dia.", width));
+    if !es_devolucion {
+        escpos_text_line(
+            &mut buffer,
+            &fit_text("Este ticket forma parte de la venta", width),
+        );
+        escpos_text_line(&mut buffer, &fit_text("global del dia.", width));
+    }
 
     if let Some(mensaje) = ticket
         .mensaje

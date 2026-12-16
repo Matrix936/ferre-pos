@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
+  Alert,
   Autocomplete,
   Box,
   MenuItem,
@@ -45,7 +46,10 @@ export function MermasAjustesView() {
   const [selectedSucursalId, setSelectedSucursalId] = useState(user?.sucursalId ?? '');
   const [search, setSearch] = useState('');
   const [productos, setProductos] = useState<ProductoInventario[]>([]);
+  const [loadingProductos, setLoadingProductos] = useState(false);
+  const [productosError, setProductosError] = useState('');
   const [productoSeleccionado, setProductoSeleccionado] = useState<ProductoInventario | null>(null);
+  const searchRequestRef = useRef(0);
   const [tipoMovimiento, setTipoMovimiento] = useState<TipoMovimiento>('MERMA');
   const [motivo, setMotivo] = useState(motivosSalida[0]);
   const [motivoOtro, setMotivoOtro] = useState('');
@@ -77,17 +81,34 @@ export function MermasAjustesView() {
   useEffect(() => {
     const query = searchDebounced.trim();
     if (!sucursalTrabajo || query.length <= 2) {
+      searchRequestRef.current += 1;
       setProductos([]);
+      setLoadingProductos(false);
+      setProductosError('');
       return;
     }
     let active = true;
+    const requestId = searchRequestRef.current + 1;
+    searchRequestRef.current = requestId;
+    setLoadingProductos(true);
+    setProductosError('');
     invoke<ProductoInventario[]>('buscar_productos_por_sucursal', { sucursalId: sucursalTrabajo, query })
       .then((data) => {
-        if (active) setProductos(data);
+        if (active && searchRequestRef.current === requestId) {
+          setProductos(data);
+        }
       })
       .catch((error) => {
         console.error('Error productos:', error);
-        if (active) setProductos([]);
+        if (active && searchRequestRef.current === requestId) {
+          setProductos([]);
+          setProductosError(`No se pudo cargar la lista de productos: ${String(error)}`);
+        }
+      })
+      .finally(() => {
+        if (active && searchRequestRef.current === requestId) {
+          setLoadingProductos(false);
+        }
       });
     return () => {
       active = false;
@@ -95,9 +116,12 @@ export function MermasAjustesView() {
   }, [sucursalTrabajo, searchDebounced]);
 
   const clearForm = () => {
+    searchRequestRef.current += 1;
     setProductoSeleccionado(null);
     setSearch('');
     setProductos([]);
+    setLoadingProductos(false);
+    setProductosError('');
     setCantidad('');
     setTipoMovimiento('MERMA');
     setMotivo(motivosSalida[0]);
@@ -183,29 +207,36 @@ export function MermasAjustesView() {
           <Autocomplete
             options={productos}
             value={productoSeleccionado}
+            loading={loadingProductos}
+            loadingText="Buscando productos..."
             getOptionLabel={(option) => option.descripcion}
             isOptionEqualToValue={(option, value) => option.id === value.id}
             filterOptions={(options) => options}
-            noOptionsText="Escribe al menos 3 caracteres para buscar coincidencias"
+            noOptionsText={
+              search.trim().length <= 2
+                ? 'Escribe al menos 3 caracteres para buscar coincidencias'
+                : 'No se encontraron productos'
+            }
             inputValue={search}
             onInputChange={(_, value, reason) => {
               if (reason === 'reset') {
-                setSearch(value);
-                setProductos([]);
                 return;
               }
               setSearch(value);
               if (reason === 'input') {
                 setProductoSeleccionado(null);
+                setProductosError('');
               }
-              if (reason !== 'input' || !value.trim()) {
+              if (reason === 'clear' || !value.trim()) {
+                setProductoSeleccionado(null);
                 setProductos([]);
+                setProductosError('');
               }
             }}
             onChange={(_, value) => {
               setProductoSeleccionado(value);
               setSearch(value?.descripcion ?? '');
-              setProductos([]);
+              if (!value) setProductos([]);
             }}
             renderOption={(props, option) => {
               const { key, ...boxProps } = props;
@@ -237,12 +268,24 @@ export function MermasAjustesView() {
               <TextField
                 {...params}
                 label="Buscar producto por descripción, código o clave"
-                helperText={productoSeleccionado ? ' ' : 'Selecciona un producto válido de la lista.'}
+                error={Boolean(productosError)}
+                helperText={
+                  productosError
+                    ? productosError
+                    : productoSeleccionado
+                      ? ' '
+                      : 'Selecciona un producto válido de la lista.'
+                }
                 fullWidth
               />
             )}
           />
         </Box>
+        {productosError && (
+          <Alert severity="error" sx={{ mt: 2 }}>
+            {productosError}
+          </Alert>
+        )}
       </Paper>
 
       <Paper elevation={0} sx={{ p: 2.25, borderRadius: 2, border: '1px solid', borderColor: 'divider' }}>

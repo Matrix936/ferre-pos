@@ -82,12 +82,34 @@ interface DevolucionFormRow {
   detalleVentaId: string;
   productoId: string;
   descripcion: string;
+  marca: string;
+  unidad?: string;
   cantidadVendida: number;
   cantidadDevuelta: number;
   precioVentaPactado: number;
   cantidad: string;
+  agregado: boolean;
   reintegrarStock: boolean;
   motivo: string;
+}
+
+interface ComprobanteDevolucionData {
+  folio: string;
+  fecha: string;
+  sucursalId: string;
+  sucursal: string;
+  usuario: string;
+  metodoReembolso: string;
+  total: number;
+  motivo: string;
+  productos: Array<{
+    descripcion: string;
+    marca: string;
+    unidad?: string;
+    cantidad: number;
+    precioUnitario: number;
+    importe: number;
+  }>;
 }
 
 interface EmpresaConfigFiscal {
@@ -159,6 +181,8 @@ export function HistorialVentasView() {
   const [openCotizaciones, setOpenCotizaciones] = useState(false);
   const [openApartados, setOpenApartados] = useState(false);
   const [openConfirmarDevolucion, setOpenConfirmarDevolucion] = useState(false);
+  const [comprobanteDevolucion, setComprobanteDevolucion] = useState<ComprobanteDevolucionData | null>(null);
+  const [printingComprobante, setPrintingComprobante] = useState(false);
   const [busquedaDevolucion, setBusquedaDevolucion] = useState('');
   const [empresaConfig, setEmpresaConfig] = useState<EmpresaConfigFiscal | null>(null);
   const [mostrarSubtotalIva, setMostrarSubtotalIva] = useState(true);
@@ -412,10 +436,13 @@ export function HistorialVentasView() {
         detalleVentaId: item.id,
         productoId: item.productoId,
         descripcion: item.descripcion,
+        marca: item.marca,
+        unidad: item.unidad,
         cantidadVendida: item.cantidad,
         cantidadDevuelta: item.cantidadDevuelta ?? 0,
         precioVentaPactado: item.precioVentaPactado,
-        cantidad: '',
+        cantidad: '0',
+        agregado: false,
         reintegrarStock: true,
         motivo: '',
       })),
@@ -430,31 +457,37 @@ export function HistorialVentasView() {
   };
 
   const devolucionSeleccionada = devolucionRows
+    .filter((row) => row.agregado)
     .map((row) => ({ ...row, cantidadNumber: Number(row.cantidad || 0), disponible: row.cantidadVendida - row.cantidadDevuelta }))
     .filter((row) => Number.isFinite(row.cantidadNumber) && row.cantidadNumber > 0);
   const totalDevolucionPreview = devolucionSeleccionada.reduce(
     (sum, row) => sum + (row.cantidadNumber * row.precioVentaPactado),
     0,
   );
+  const motivoCombinadoDevolucion = devolucionSeleccionada
+    .map((r) => r.motivo.trim())
+    .filter(Boolean)
+    .join('; ');
   const devolucionDisabled =
     loadingDevolucion ||
     devolucionSeleccionada.length === 0 ||
     devolucionSeleccionada.some((row) => row.cantidadNumber > row.disponible) ||
-    devolucionSeleccionada.some((row) => !row.motivo.trim());
+    devolucionSeleccionada.some((row) => row.motivo.trim().length < 5) ||
+    motivoCombinadoDevolucion.trim().length < 5;
 
-  const addedDetalleIds = useMemo(() => new Set(devolucionRows.filter((r) => Number(r.cantidad || 0) > 0).map((r) => r.detalleVentaId)), [devolucionRows]);
+  const addedDetalleIds = useMemo(() => new Set(devolucionRows.filter((r) => r.agregado).map((r) => r.detalleVentaId)), [devolucionRows]);
 
   const busquedaExcede = devolucionSeleccionada.some((row) => row.cantidadNumber > row.disponible);
 
   const addDevolucionRow = (detalleVentaId: string) => {
     setDevolucionRows((prev) => prev.map((row) =>
-      row.detalleVentaId === detalleVentaId ? { ...row, cantidad: String(row.cantidadVendida - row.cantidadDevuelta) } : row
+      row.detalleVentaId === detalleVentaId ? { ...row, agregado: true, cantidad: '0' } : row
     ));
   };
 
   const removeDevolucionRow = (detalleVentaId: string) => {
     setDevolucionRows((prev) => prev.map((row) =>
-      row.detalleVentaId === detalleVentaId ? { ...row, cantidad: '', motivo: '' } : row
+      row.detalleVentaId === detalleVentaId ? { ...row, agregado: false, cantidad: '0', motivo: '' } : row
     ));
   };
 
@@ -463,11 +496,76 @@ export function HistorialVentasView() {
     setOpenConfirmarDevolucion(true);
   };
 
+  const handleImprimirComprobanteDevolucion = async (comprobante: ComprobanteDevolucionData) => {
+    setPrintingComprobante(true);
+    try {
+      const config = await invoke<PerifericosConfig>('get_perifericos_config');
+      const printerName = config.impresoraTickets?.trim();
+      if (!printerName) {
+        throw new Error('No hay impresora de tickets configurada.');
+      }
+      const sucursal = sucursales.find((item) => item.id === comprobante.sucursalId);
+      const paperWidth = config.ticketPaperWidth || 42;
+      const logoBytes = await buildEscposLogoRaster(logo, paperWidth, config.ticketLogoWidthDots || 384).catch(() => undefined);
+      await invoke('imprimir_ticket_y_abrir_caja', {
+        printerName,
+        paperWidth,
+        ticketDensity: config.ticketDensity ?? 2,
+        abrirCajon: false,
+        ticket: {
+          tituloDocumento: 'COMPROBANTE DE DEVOLUCION',
+          folio: comprobante.folio,
+          fecha: comprobante.fecha,
+          cajero: comprobante.usuario,
+          sucursal: comprobante.sucursal,
+          direccion: sucursal?.direccion,
+          logoBytes,
+          empresaNombre: empresaConfig?.razonSocial,
+          rfc: empresaConfig?.rfc,
+          codigoPostal: sucursal?.codigoPostal,
+          telefono: sucursal?.telefono,
+          metodoPago: etiquetaMetodoPago(comprobante.metodoReembolso),
+          productos: comprobante.productos,
+          subtotal: comprobante.total,
+          descuento: 0,
+          total: comprobante.total,
+          mensaje: 'Comprobante de devolucion (no fiscal)',
+          mostrarSubtotalIva: false,
+          ivaPorcentaje,
+        },
+      });
+      showFeedback(`Comprobante enviado a ${printerName}.`);
+    } catch (error) {
+      showFeedback(error instanceof Error ? error.message : String(error), 'error');
+    } finally {
+      setPrintingComprobante(false);
+    }
+  };
+
   const handleRegistrarDevolucion = async () => {
     if (!selectedVenta || !user || devolucionDisabled) return;
     setLoadingDevolucion(true);
     setDetailError('');
     try {
+      const fechaIso = new Date().toISOString();
+      const comprobante: ComprobanteDevolucionData = {
+        folio: selectedVenta.folio || selectedVenta.id.slice(0, 8).toUpperCase(),
+        fecha: new Date(fechaIso).toLocaleString(),
+        sucursalId: selectedVenta.sucursalId,
+        sucursal: selectedVenta.sucursalNombre,
+        usuario: user.nombre,
+        metodoReembolso: selectedVenta.metodoPago,
+        total: totalDevolucionPreview,
+        motivo: motivoCombinadoDevolucion,
+        productos: devolucionSeleccionada.map((row) => ({
+          descripcion: row.descripcion,
+          marca: row.marca,
+          unidad: row.unidad,
+          cantidad: row.cantidadNumber,
+          precioUnitario: row.precioVentaPactado,
+          importe: row.cantidadNumber * row.precioVentaPactado,
+        })),
+      };
       await invoke('registrar_devolucion', {
         devolucion: {
           id: crypto.randomUUID(),
@@ -475,20 +573,21 @@ export function HistorialVentasView() {
           usuarioSolicitoId: user.id,
           usuarioAutorizoId: user.id,
           usuarioAutorizoClave: claveDevolucion.trim(),
-          motivo: devolucionSeleccionada.map((r) => r.motivo).filter(Boolean).join('; ') || 'Devolución de productos',
-          fecha: new Date().toISOString(),
+          motivo: motivoCombinadoDevolucion,
+          fecha: fechaIso,
           detalles: devolucionSeleccionada.map((row) => ({
             id: crypto.randomUUID(),
             detalleVentaId: row.detalleVentaId,
             productoId: row.productoId,
             cantidad: row.cantidadNumber,
             reintegrarStock: row.reintegrarStock,
-            motivo: row.motivo,
+            motivo: row.motivo.trim(),
           })),
         },
       });
       setOpenDevolucionDialog(false);
       setOpenConfirmarDevolucion(false);
+      setComprobanteDevolucion(comprobante);
       if (selectedVenta) openDetalle(selectedVenta);
       showFeedback('Devolución registrada correctamente.');
     } catch (error) {
@@ -942,9 +1041,11 @@ export function HistorialVentasView() {
                         />
                         <TextField
                           size="small"
-                          label="Motivo"
+                          label="Motivo *"
                           value={row.motivo}
                           onChange={(e) => updateDevolucionRow(row.detalleVentaId, { motivo: e.target.value })}
+                          error={cantidadNum > 0 && row.motivo.trim().length < 5}
+                          helperText={cantidadNum > 0 && row.motivo.trim().length < 5 ? 'Obligatorio (mínimo 5 caracteres)' : undefined}
                           sx={{ flex: 1, minWidth: 200 }}
                         />
                       </Box>
@@ -1003,6 +1104,83 @@ export function HistorialVentasView() {
           >
             Confirmar devolución
           </AsyncButton>
+        </DialogActions>
+      </Dialog>
+
+      <Dialog
+        open={Boolean(comprobanteDevolucion)}
+        onClose={printingComprobante ? undefined : () => setComprobanteDevolucion(null)}
+        maxWidth="xs"
+        fullWidth
+      >
+        <DialogTitle sx={{ fontWeight: 700 }}>Comprobante de devolución</DialogTitle>
+        <DialogContent>
+          {comprobanteDevolucion && (
+            <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1.25 }}>
+              <Alert severity="info" sx={{ py: 0.5 }}>
+                Comprobante interno de devolución (documento no fiscal).
+              </Alert>
+              <Box sx={{ display: 'flex', justifyContent: 'space-between' }}>
+                <Typography variant="body2" color="text.secondary">Folio venta</Typography>
+                <Typography variant="body2" sx={{ fontWeight: 700 }}>{comprobanteDevolucion.folio}</Typography>
+              </Box>
+              <Box sx={{ display: 'flex', justifyContent: 'space-between' }}>
+                <Typography variant="body2" color="text.secondary">Fecha y hora</Typography>
+                <Typography variant="body2">{comprobanteDevolucion.fecha}</Typography>
+              </Box>
+              <Box sx={{ display: 'flex', justifyContent: 'space-between' }}>
+                <Typography variant="body2" color="text.secondary">Sucursal</Typography>
+                <Typography variant="body2">{comprobanteDevolucion.sucursal}</Typography>
+              </Box>
+              <Box sx={{ display: 'flex', justifyContent: 'space-between' }}>
+                <Typography variant="body2" color="text.secondary">Usuario</Typography>
+                <Typography variant="body2">{comprobanteDevolucion.usuario}</Typography>
+              </Box>
+              <Box sx={{ display: 'flex', justifyContent: 'space-between' }}>
+                <Typography variant="body2" color="text.secondary">Forma de reembolso</Typography>
+                <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                  {etiquetaMetodoPago(comprobanteDevolucion.metodoReembolso)}
+                </Typography>
+              </Box>
+              <Box sx={{ borderTop: 1, borderColor: 'divider', pt: 1 }}>
+                <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 700 }}>
+                  Productos devueltos
+                </Typography>
+                {comprobanteDevolucion.productos.map((item, idx) => (
+                  <Box key={`${item.descripcion}-${idx}`} sx={{ display: 'flex', justifyContent: 'space-between', gap: 1, mt: 0.5 }}>
+                    <Typography variant="body2">
+                      {item.cantidad} x {item.descripcion}
+                    </Typography>
+                    <Typography variant="body2" sx={{ fontWeight: 600, whiteSpace: 'nowrap' }}>
+                      {formatMoney(item.importe)}
+                    </Typography>
+                  </Box>
+                ))}
+              </Box>
+              <Box sx={{ borderTop: 1, borderColor: 'divider', pt: 1, display: 'flex', justifyContent: 'space-between' }}>
+                <Typography variant="subtitle1" sx={{ fontWeight: 800 }}>Total devuelto</Typography>
+                <Typography variant="subtitle1" sx={{ fontWeight: 800 }}>
+                  {formatMoney(comprobanteDevolucion.total)}
+                </Typography>
+              </Box>
+            </Box>
+          )}
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setComprobanteDevolucion(null)} disabled={printingComprobante} color="inherit">
+            Cerrar
+          </Button>
+          {comprobanteDevolucion && (
+            <AsyncButton
+              variant="contained"
+              startIcon={<PrintIcon />}
+              onClick={() => void handleImprimirComprobanteDevolucion(comprobanteDevolucion)}
+              loading={printingComprobante}
+              loadingText="Imprimiendo..."
+            >
+              Imprimir comprobante
+            </AsyncButton>
+          )}
         </DialogActions>
       </Dialog>
 
