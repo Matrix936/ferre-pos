@@ -2068,6 +2068,24 @@ pub struct ProductoMasVendido {
     unidades_vendidas: f64,
 }
 
+pub(crate) const DIVERSE_PRODUCT_CLAVE: &str = "VENTA_DIVERSA";
+
+/// Condición SQL única (D-14) para excluir el producto técnico de artículo diverso
+/// por `clave_producto` sin distinguir mayúsculas/minúsculas.
+pub(crate) fn sql_exclude_diverse_product(table_alias: &str) -> String {
+    format!(
+        "UPPER(TRIM(COALESCE({table_alias}.clave_producto, ''))) <> '{DIVERSE_PRODUCT_CLAVE}'"
+    )
+}
+
+/// Condición SQL única (D-14) para identificar el producto técnico de artículo diverso
+/// por `clave_producto` sin distinguir mayúsculas/minúsculas.
+pub(crate) fn sql_is_diverse_product(table_alias: &str) -> String {
+    format!(
+        "UPPER(TRIM(COALESCE({table_alias}.clave_producto, ''))) = '{DIVERSE_PRODUCT_CLAVE}'"
+    )
+}
+
 fn query_productos_bajo_stock(
     conn: &Connection,
     user: &Usuario,
@@ -2078,7 +2096,8 @@ fn query_productos_bajo_stock(
     let sid = scoped_sucursal_for_read(conn, user, sucursal_id)?;
     let (page, page_size) = normalize_page_args(page, page_size);
     let offset = page * page_size;
-    let mut where_sql = String::from(
+    let exclude_diverse = sql_exclude_diverse_product("p");
+    let mut where_sql = format!(
         "
         WHERE i.stock_minimo > 0
           AND i.stock <= i.stock_minimo
@@ -2086,6 +2105,7 @@ fn query_productos_bajo_stock(
           AND i.eliminado = 0
           AND s.eliminado = 0
           AND COALESCE(p.no_en_catalogo, 0) = 0
+          AND {exclude_diverse}
         ",
     );
     let mut params_vec: Vec<String> = Vec::new();
@@ -2285,7 +2305,8 @@ fn query_reabasto_sugerido(
     let sid = scoped_sucursal_for_read(conn, user, sucursal_id)?;
     let (page, page_size) = normalize_page_args(page, page_size);
     let offset = page * page_size;
-    let mut where_sql = String::from(
+    let exclude_diverse = sql_exclude_diverse_product("p");
+    let mut where_sql = format!(
         "
         WHERE i.stock_minimo > 0
           AND i.stock <= i.stock_minimo
@@ -2293,6 +2314,7 @@ fn query_reabasto_sugerido(
           AND i.eliminado = 0
           AND s.eliminado = 0
           AND COALESCE(p.no_en_catalogo, 0) = 0
+          AND {exclude_diverse}
         ",
     );
     let mut params_vec: Vec<String> = Vec::new();
@@ -2455,6 +2477,7 @@ pub struct ProductoRentabilidad {
 #[serde(rename_all = "camelCase")]
 pub struct RentabilidadResumen {
     venta_total: f64,
+    venta_articulo_diverso: f64,
     costo_total: f64,
     utilidad_bruta: f64,
     margen_porcentaje: f64,
@@ -7004,6 +7027,7 @@ mod tests {
             CREATE TABLE productos (
                 id TEXT PRIMARY KEY,
                 codigo_proveedor TEXT,
+                clave_producto TEXT DEFAULT '',
                 descripcion TEXT NOT NULL,
                 marca_id TEXT,
                 unidad_id TEXT,
@@ -7770,6 +7794,7 @@ mod tests {
         CREATE TABLE productos (
             id TEXT PRIMARY KEY,
             codigo_proveedor TEXT,
+            clave_producto TEXT DEFAULT '',
             descripcion TEXT,
             marca_id TEXT,
             categoria_id TEXT,
@@ -7891,7 +7916,7 @@ mod tests {
             &pool,
             "
             INSERT INTO marcas VALUES ('M1', 'MARCA A');
-            INSERT INTO productos VALUES
+            INSERT INTO productos (id, codigo_proveedor, descripcion, marca_id, categoria_id, proveedor_id, precio_costo, costo_promedio, eliminado) VALUES
                 ('P1', 'CD-01', 'TALADRO', 'M1', NULL, NULL, 40, 50, 0),
                 ('P2', 'CD-02', 'CLAVO', 'M1', NULL, NULL, 15, 0, 0),
                 ('P3', 'DV-01', 'ARTICULO DIVERSO', 'M1', NULL, NULL, 0, 0, 0);
@@ -8001,7 +8026,7 @@ mod tests {
         rentabilidad_seed(
             &pool,
             "
-            INSERT INTO productos VALUES ('P1', 'CD-01', 'TALADRO', NULL, NULL, NULL, 40, 50, 0);
+            INSERT INTO productos (id, codigo_proveedor, descripcion, marca_id, categoria_id, proveedor_id, precio_costo, costo_promedio, eliminado) VALUES ('P1', 'CD-01', 'TALADRO', NULL, NULL, NULL, 40, 50, 0);
             INSERT INTO ventas VALUES
                 ('V4', 'COMPLETADA', 'S1', 'U1', 'EFECTIVO', '2024-01-05'),
                 ('V5', 'COMPLETADA', 'S2', 'U1', 'CREDITO', '2024-02-10');
@@ -14120,6 +14145,7 @@ fn buscar_productos_para_compra_blocking(
     ensure_can_read_sucursal(&conn, &actor, &sucursal_id)?;
     let prefix_pattern = format!("{}%", exact_query);
     let contains_pattern = format!("%{}%", exact_query);
+    let exclude_diverse = sql_exclude_diverse_product("p");
 
     let proveedor_filter = if proveedor_id.as_ref().is_some_and(|id| !id.is_empty()) {
         " AND p.proveedor_id = ?5"
@@ -14190,6 +14216,7 @@ fn buscar_productos_para_compra_blocking(
             LEFT JOIN categorias c ON c.id = p.categoria_id
             LEFT JOIN unidades u ON u.id = p.unidad_id
             WHERE p.eliminado = 0
+              AND {exclude_diverse}
               AND (
                 p.codigo_barras = ?2
                 OR p.id = ?2
@@ -14459,6 +14486,7 @@ fn buscar_productos_por_sucursal_blocking(
         word_patterns.len(),
     );
 
+    let exclude_diverse = sql_exclude_diverse_product("p");
     let sql = format!(
             "
             SELECT
@@ -14525,6 +14553,7 @@ fn buscar_productos_por_sucursal_blocking(
           AND p.eliminado = 0
           AND i.eliminado = 0
           AND COALESCE(p.no_en_catalogo, 0) = 0
+          AND {exclude_diverse}
           AND (
                 p.codigo_barras = ?2
                 OR p.codigo_proveedor = ?2
@@ -14757,9 +14786,10 @@ fn get_productos_por_sucursal_page_blocking(
     let exact_query = query;
     let prefix_pattern = format!("{}%", exact_query);
     let contains_pattern = format!("%{}%", exact_query);
+    let exclude_diverse = sql_exclude_diverse_product("p");
 
     let total: i64 = if exact_query.is_empty() {
-        conn.query_row(
+        let count_sql = format!(
             "
             SELECT COUNT(*)
             FROM productos p
@@ -14768,14 +14798,18 @@ fn get_productos_por_sucursal_page_blocking(
               AND p.eliminado = 0
               AND i.eliminado = 0
               AND COALESCE(p.no_en_catalogo, 0) = 0
-            ",
+              AND {exclude_diverse}
+            "
+        );
+        conn.query_row(
+            &count_sql,
             [&sucursal_id],
             |row| row.get(0),
         )
         .map_err(AppError::from)
         .map_err(to_command_error)?
     } else {
-        conn.query_row(
+        let count_sql = format!(
             "
             SELECT COUNT(*)
             FROM productos p
@@ -14787,6 +14821,7 @@ fn get_productos_por_sucursal_page_blocking(
               AND p.eliminado = 0
               AND i.eliminado = 0
               AND COALESCE(p.no_en_catalogo, 0) = 0
+              AND {exclude_diverse}
               AND (
                 p.codigo_barras = ?2
                 OR p.id = ?2
@@ -14802,7 +14837,10 @@ fn get_productos_por_sucursal_page_blocking(
                 OR u.nombre LIKE ?3 COLLATE NOCASE
                 OR p.descripcion LIKE ?4 COLLATE NOCASE
               )
-            ",
+            "
+        );
+        conn.query_row(
+            &count_sql,
             params![sucursal_id, exact_query, prefix_pattern, contains_pattern],
             |row| row.get(0),
         )
@@ -14811,6 +14849,7 @@ fn get_productos_por_sucursal_page_blocking(
     };
 
     let sql = if exact_query.is_empty() {
+        format!(
         "
         SELECT
             p.id,
@@ -14876,10 +14915,13 @@ fn get_productos_por_sucursal_page_blocking(
           AND p.eliminado = 0
           AND i.eliminado = 0
           AND COALESCE(p.no_en_catalogo, 0) = 0
+          AND {exclude_diverse}
         ORDER BY p.descripcion COLLATE NOCASE
         LIMIT ?2 OFFSET ?3
         "
+        )
     } else {
+        format!(
         "
         SELECT
             p.id,
@@ -14945,6 +14987,7 @@ fn get_productos_por_sucursal_page_blocking(
           AND p.eliminado = 0
           AND i.eliminado = 0
           AND COALESCE(p.no_en_catalogo, 0) = 0
+          AND {exclude_diverse}
           AND (
             p.codigo_barras = ?2
             OR p.codigo_proveedor = ?2
@@ -14977,10 +15020,11 @@ fn get_productos_por_sucursal_page_blocking(
             p.descripcion COLLATE NOCASE
         LIMIT ?5 OFFSET ?6
         "
+        )
     };
 
     let mut stmt = conn
-        .prepare(sql)
+        .prepare(&sql)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let iter = if exact_query.is_empty() {
@@ -19743,11 +19787,12 @@ fn get_productos_catalogo_page_blocking(
     search_params.extend(word_patterns.into_iter().map(rusqlite::types::Value::Text));
     let limit_param = word_count + 2;
     let offset_param = word_count + 3;
+    let exclude_diverse = sql_exclude_diverse_product("p");
     let catalog_status = catalog_status.trim().to_ascii_uppercase();
     let status_filter_sql = match catalog_status.as_str() {
-        "ACTIVOS" => " AND COALESCE(p.no_en_catalogo, 0) = 0 ",
-        "FUERA" => " AND COALESCE(p.no_en_catalogo, 0) = 1 ",
-        _ => "",
+        "ACTIVOS" => format!(" AND COALESCE(p.no_en_catalogo, 0) = 0 AND {exclude_diverse} "),
+        "FUERA" => format!(" AND COALESCE(p.no_en_catalogo, 0) = 1 AND {exclude_diverse} "),
+        _ => format!(" AND {exclude_diverse} "),
     };
 
     let total: i64 = if query.is_empty() {
@@ -19923,9 +19968,9 @@ fn get_productos_catalogo_blocking(pool: DbPool) -> AppResult<Vec<Producto>> {
         .get()
         .map_err(AppError::from)
         .map_err(to_command_error)?;
-    let mut stmt = conn
-        .prepare(
-            "
+    let exclude_diverse = sql_exclude_diverse_product("p");
+    let sql = format!(
+        "
             SELECT p.id, TRIM(COALESCE(p.codigo_barras, '')), TRIM(COALESCE(p.codigo_proveedor, '')),
                    TRIM(COALESCE(p.proveedor_id, '')), TRIM(COALESCE(p.clave_producto, '')),
                    TRIM(COALESCE(p.descripcion, '')), COALESCE(m.nombre, ''),
@@ -19965,9 +20010,12 @@ fn get_productos_catalogo_blocking(pool: DbPool) -> AppResult<Vec<Producto>> {
               LEFT JOIN categorias c ON c.id = p.categoria_id
               LEFT JOIN unidades u ON u.id = p.unidad_id
              WHERE p.eliminado = 0
+               AND {exclude_diverse}
              ORDER BY TRIM(p.descripcion)
-            ",
-        )
+            "
+    );
+    let mut stmt = conn
+        .prepare(&sql)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
 
@@ -25110,90 +25158,130 @@ fn get_rentabilidad_blocking(
         .get()
         .map_err(AppError::from)
         .map_err(to_command_error)?;
-    let sucursal_id = scoped_sucursal_for_read(&conn, &user, sucursal_id)?;
-    let (venta_total, costo_total): (f64, f64) = if let Some(sid) = sucursal_id.clone() {
-        conn.query_row(
-            "
-            SELECT COALESCE(SUM(MAX(dv.cantidad - COALESCE(dr.cantidad_devuelta, 0), 0) * dv.precio_venta_pactado), 0),
-                   COALESCE(SUM(MAX(dv.cantidad - COALESCE(dr.cantidad_devuelta, 0), 0) * COALESCE(NULLIF(dv.costo_unitario_pactado, 0), p.precio_costo, 0)), 0)
-            FROM detalle_ventas dv
-            INNER JOIN ventas v ON v.id = dv.venta_id
-            INNER JOIN productos p ON p.id = dv.producto_id
-            LEFT JOIN (
-                SELECT dd.detalle_venta_id, COALESCE(SUM(dd.cantidad), 0) AS cantidad_devuelta
-                FROM detalle_devoluciones dd
-                INNER JOIN devoluciones d ON d.id = dd.devolucion_id
-                WHERE d.estado = 'REGISTRADA' AND COALESCE(dd.eliminado, 0) = 0
-                GROUP BY dd.detalle_venta_id
-            ) dr ON dr.detalle_venta_id = dv.id
-            WHERE v.estado = 'COMPLETADA' AND v.sucursal_id = ?1 AND v.fecha >= ?2 AND v.fecha <= ?3
-              AND (?4 IS NULL OR p.marca_id = ?4)
-              AND (?5 IS NULL OR p.categoria_id = ?5)
-              AND (?6 IS NULL OR p.proveedor_id = ?6)
-              AND (?7 IS NULL OR v.metodo_pago = ?7)
-              AND (?8 IS NULL OR v.usuario_id = ?8)
-            ",
-            params![
-                sid,
-                fi,
-                ff,
-                marca,
-                categoria,
-                proveedor_id,
-                metodo_pago,
-                usuario_id
-            ],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-    } else {
-        conn.query_row(
-            "
-            SELECT COALESCE(SUM(MAX(dv.cantidad - COALESCE(dr.cantidad_devuelta, 0), 0) * dv.precio_venta_pactado), 0),
-                   COALESCE(SUM(MAX(dv.cantidad - COALESCE(dr.cantidad_devuelta, 0), 0) * COALESCE(NULLIF(dv.costo_unitario_pactado, 0), p.precio_costo, 0)), 0)
-            FROM detalle_ventas dv
-            INNER JOIN ventas v ON v.id = dv.venta_id
-            INNER JOIN productos p ON p.id = dv.producto_id
-            LEFT JOIN (
-                SELECT dd.detalle_venta_id, COALESCE(SUM(dd.cantidad), 0) AS cantidad_devuelta
-                FROM detalle_devoluciones dd
-                INNER JOIN devoluciones d ON d.id = dd.devolucion_id
-                WHERE d.estado = 'REGISTRADA' AND COALESCE(dd.eliminado, 0) = 0
-                GROUP BY dd.detalle_venta_id
-            ) dr ON dr.detalle_venta_id = dv.id
-            WHERE v.estado = 'COMPLETADA' AND v.fecha >= ?1 AND v.fecha <= ?2
-              AND (?3 IS NULL OR p.marca_id = ?3)
-              AND (?4 IS NULL OR p.categoria_id = ?4)
-              AND (?5 IS NULL OR p.proveedor_id = ?5)
-              AND (?6 IS NULL OR v.metodo_pago = ?6)
-              AND (?7 IS NULL OR v.usuario_id = ?7)
-            ",
-            params![
-                fi,
-                ff,
-                marca,
-                categoria,
-                proveedor_id,
-                metodo_pago,
-                usuario_id
-            ],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-    }
-    .map_err(AppError::from)
-    .map_err(to_command_error)?;
+    get_rentabilidad_conn(
+        &conn,
+        &user,
+        sucursal_id,
+        &fi,
+        &ff,
+        marca.as_deref(),
+        categoria.as_deref(),
+        proveedor_id.as_deref(),
+        metodo_pago.as_deref(),
+        usuario_id.as_deref(),
+    )
+}
 
-    let utilidad = round_money(venta_total - costo_total);
-    let margen = if venta_total > 0.0 {
-        round_money((utilidad / venta_total) * 100.0)
+fn get_rentabilidad_conn(
+    conn: &Connection,
+    user: &Usuario,
+    sucursal_id: Option<String>,
+    fi: &str,
+    ff: &str,
+    marca: Option<&str>,
+    categoria: Option<&str>,
+    proveedor_id: Option<&str>,
+    metodo_pago: Option<&str>,
+    usuario_id: Option<&str>,
+) -> AppResult<RentabilidadResumen> {
+    let sucursal_id = scoped_sucursal_for_read(conn, user, sucursal_id)?;
+    let exclude_diverse = sql_exclude_diverse_product("p");
+    let is_diverse = sql_is_diverse_product("p");
+
+    let (venta_total, venta_articulo_diverso, costo_total): (f64, f64, f64) =
+        if let Some(sid) = sucursal_id.clone() {
+            let sql = format!(
+                "
+                SELECT
+                    COALESCE(SUM(MAX(dv.cantidad - COALESCE(dr.cantidad_devuelta, 0), 0) * dv.precio_venta_pactado), 0),
+                    COALESCE(SUM(CASE WHEN {is_diverse} THEN MAX(dv.cantidad - COALESCE(dr.cantidad_devuelta, 0), 0) * dv.precio_venta_pactado ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN {exclude_diverse} THEN MAX(dv.cantidad - COALESCE(dr.cantidad_devuelta, 0), 0) * COALESCE(NULLIF(dv.costo_unitario_pactado, 0), p.precio_costo, 0) ELSE 0 END), 0)
+                FROM detalle_ventas dv
+                INNER JOIN ventas v ON v.id = dv.venta_id
+                INNER JOIN productos p ON p.id = dv.producto_id
+                LEFT JOIN (
+                    SELECT dd.detalle_venta_id, COALESCE(SUM(dd.cantidad), 0) AS cantidad_devuelta
+                    FROM detalle_devoluciones dd
+                    INNER JOIN devoluciones d ON d.id = dd.devolucion_id
+                    WHERE d.estado = 'REGISTRADA' AND COALESCE(dd.eliminado, 0) = 0
+                    GROUP BY dd.detalle_venta_id
+                ) dr ON dr.detalle_venta_id = dv.id
+                WHERE v.estado = 'COMPLETADA' AND v.sucursal_id = ?1 AND v.fecha >= ?2 AND v.fecha <= ?3
+                  AND (?4 IS NULL OR p.marca_id = ?4)
+                  AND (?5 IS NULL OR p.categoria_id = ?5)
+                  AND (?6 IS NULL OR p.proveedor_id = ?6)
+                  AND (?7 IS NULL OR v.metodo_pago = ?7)
+                  AND (?8 IS NULL OR v.usuario_id = ?8)
+                "
+            );
+            conn.query_row(
+                &sql,
+                params![
+                    sid,
+                    fi,
+                    ff,
+                    marca,
+                    categoria,
+                    proveedor_id,
+                    metodo_pago,
+                    usuario_id
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+        } else {
+            let sql = format!(
+                "
+                SELECT
+                    COALESCE(SUM(MAX(dv.cantidad - COALESCE(dr.cantidad_devuelta, 0), 0) * dv.precio_venta_pactado), 0),
+                    COALESCE(SUM(CASE WHEN {is_diverse} THEN MAX(dv.cantidad - COALESCE(dr.cantidad_devuelta, 0), 0) * dv.precio_venta_pactado ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN {exclude_diverse} THEN MAX(dv.cantidad - COALESCE(dr.cantidad_devuelta, 0), 0) * COALESCE(NULLIF(dv.costo_unitario_pactado, 0), p.precio_costo, 0) ELSE 0 END), 0)
+                FROM detalle_ventas dv
+                INNER JOIN ventas v ON v.id = dv.venta_id
+                INNER JOIN productos p ON p.id = dv.producto_id
+                LEFT JOIN (
+                    SELECT dd.detalle_venta_id, COALESCE(SUM(dd.cantidad), 0) AS cantidad_devuelta
+                    FROM detalle_devoluciones dd
+                    INNER JOIN devoluciones d ON d.id = dd.devolucion_id
+                    WHERE d.estado = 'REGISTRADA' AND COALESCE(dd.eliminado, 0) = 0
+                    GROUP BY dd.detalle_venta_id
+                ) dr ON dr.detalle_venta_id = dv.id
+                WHERE v.estado = 'COMPLETADA' AND v.fecha >= ?1 AND v.fecha <= ?2
+                  AND (?3 IS NULL OR p.marca_id = ?3)
+                  AND (?4 IS NULL OR p.categoria_id = ?4)
+                  AND (?5 IS NULL OR p.proveedor_id = ?5)
+                  AND (?6 IS NULL OR v.metodo_pago = ?6)
+                  AND (?7 IS NULL OR v.usuario_id = ?7)
+                "
+            );
+            conn.query_row(
+                &sql,
+                params![
+                    fi,
+                    ff,
+                    marca,
+                    categoria,
+                    proveedor_id,
+                    metodo_pago,
+                    usuario_id
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+        }
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+
+    let venta_sin_diverso = round_money((venta_total - venta_articulo_diverso).max(0.0));
+    let utilidad = round_money(venta_sin_diverso - costo_total);
+    let margen = if venta_sin_diverso > 0.0 {
+        round_money((utilidad / venta_sin_diverso) * 100.0)
     } else {
         0.0
     };
 
     let mut productos = Vec::new();
     if let Some(sid) = sucursal_id {
-        let mut stmt = conn
-            .prepare(
-                "
+        let sql = format!(
+            "
                 SELECT p.id, COALESCE(p.codigo_proveedor, ''), p.descripcion, COALESCE(m.nombre, ''),
                        COALESCE(SUM(MAX(dv.cantidad - COALESCE(dr.cantidad_devuelta, 0), 0)), 0) AS unidades,
                        COALESCE(SUM(MAX(dv.cantidad - COALESCE(dr.cantidad_devuelta, 0), 0) * dv.precio_venta_pactado), 0) AS venta,
@@ -25210,6 +25298,7 @@ fn get_rentabilidad_blocking(
                     GROUP BY dd.detalle_venta_id
                 ) dr ON dr.detalle_venta_id = dv.id
                 WHERE v.estado = 'COMPLETADA' AND v.sucursal_id = ?1 AND v.fecha >= ?2 AND v.fecha <= ?3
+                  AND {exclude_diverse}
                   AND (?4 IS NULL OR p.marca_id = ?4)
                   AND (?5 IS NULL OR p.categoria_id = ?5)
                   AND (?6 IS NULL OR p.proveedor_id = ?6)
@@ -25218,8 +25307,10 @@ fn get_rentabilidad_blocking(
                 GROUP BY p.id, p.codigo_proveedor, p.descripcion, p.marca_id
                 ORDER BY (venta - costo) DESC
                 LIMIT 50
-                ",
-            )
+                "
+        );
+        let mut stmt = conn
+            .prepare(&sql)
             .map_err(AppError::from)
             .map_err(to_command_error)?;
         let iter = stmt
@@ -25242,9 +25333,8 @@ fn get_rentabilidad_blocking(
             productos.push(item.map_err(AppError::from).map_err(to_command_error)?);
         }
     } else {
-        let mut stmt = conn
-            .prepare(
-                "
+        let sql = format!(
+            "
                 SELECT p.id, COALESCE(p.codigo_proveedor, ''), p.descripcion, COALESCE(m.nombre, ''),
                        COALESCE(SUM(MAX(dv.cantidad - COALESCE(dr.cantidad_devuelta, 0), 0)), 0) AS unidades,
                        COALESCE(SUM(MAX(dv.cantidad - COALESCE(dr.cantidad_devuelta, 0), 0) * dv.precio_venta_pactado), 0) AS venta,
@@ -25261,6 +25351,7 @@ fn get_rentabilidad_blocking(
                     GROUP BY dd.detalle_venta_id
                 ) dr ON dr.detalle_venta_id = dv.id
                 WHERE v.estado = 'COMPLETADA' AND v.fecha >= ?1 AND v.fecha <= ?2
+                  AND {exclude_diverse}
                   AND (?3 IS NULL OR p.marca_id = ?3)
                   AND (?4 IS NULL OR p.categoria_id = ?4)
                   AND (?5 IS NULL OR p.proveedor_id = ?5)
@@ -25269,8 +25360,10 @@ fn get_rentabilidad_blocking(
                 GROUP BY p.id, p.codigo_proveedor, p.descripcion, p.marca_id
                 ORDER BY (venta - costo) DESC
                 LIMIT 50
-                ",
-            )
+                "
+        );
+        let mut stmt = conn
+            .prepare(&sql)
             .map_err(AppError::from)
             .map_err(to_command_error)?;
         let iter = stmt
@@ -25295,6 +25388,7 @@ fn get_rentabilidad_blocking(
 
     Ok(RentabilidadResumen {
         venta_total: round_money(venta_total),
+        venta_articulo_diverso: round_money(venta_articulo_diverso),
         costo_total: round_money(costo_total),
         utilidad_bruta: utilidad,
         margen_porcentaje: margen,
@@ -25489,10 +25583,30 @@ fn get_indicador_inventario_blocking(
         .get()
         .map_err(AppError::from)
         .map_err(to_command_error)?;
-    let sid = scoped_sucursal_for_read(&conn, &user, sucursal_filtrada)?;
-    let (productos, valor, stock, bajo, sin_stock, sobre): (i64, f64, f64, i64, i64, i64) = if let Some(sucursal) = sid.clone() {
-        conn.query_row(
-            "
+    get_indicador_inventario_conn(
+        &conn,
+        &user,
+        sucursal_filtrada,
+        marca.as_deref(),
+        categoria.as_deref(),
+        proveedor_id.as_deref(),
+    )
+}
+
+fn get_indicador_inventario_conn(
+    conn: &Connection,
+    user: &Usuario,
+    sucursal_filtrada: Option<String>,
+    marca: Option<&str>,
+    categoria: Option<&str>,
+    proveedor_id: Option<&str>,
+) -> AppResult<IndicadorInventarioResumen> {
+    let sid = scoped_sucursal_for_read(conn, user, sucursal_filtrada)?;
+    let exclude_diverse = sql_exclude_diverse_product("p");
+    let (productos, valor, stock, bajo, sin_stock, sobre): (i64, f64, f64, i64, i64, i64) =
+        if let Some(sucursal) = sid.clone() {
+            let sql = format!(
+                "
             SELECT COUNT(*),
                    COALESCE(SUM(i.stock * COALESCE(NULLIF(i.costo_promedio, 0), p.precio_costo, 0)), 0),
                    COALESCE(SUM(i.stock), 0),
@@ -25503,16 +25617,20 @@ fn get_indicador_inventario_blocking(
             INNER JOIN productos p ON p.id = i.producto_id
             WHERE i.eliminado = 0 AND p.eliminado = 0 AND i.sucursal_id = ?1
               AND COALESCE(p.no_en_catalogo, 0) = 0
+              AND {exclude_diverse}
               AND (?2 IS NULL OR p.marca_id = ?2)
               AND (?3 IS NULL OR p.categoria_id = ?3)
               AND (?4 IS NULL OR p.proveedor_id = ?4)
-            ",
-            params![sucursal, marca, categoria, proveedor_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
-        )
-    } else {
-        conn.query_row(
             "
+            );
+            conn.query_row(
+                &sql,
+                params![sucursal, marca, categoria, proveedor_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+            )
+        } else {
+            let sql = format!(
+                "
             SELECT COUNT(*),
                    COALESCE(SUM(i.stock * COALESCE(NULLIF(i.costo_promedio, 0), p.precio_costo, 0)), 0),
                    COALESCE(SUM(i.stock), 0),
@@ -25523,18 +25641,22 @@ fn get_indicador_inventario_blocking(
             INNER JOIN productos p ON p.id = i.producto_id
             WHERE i.eliminado = 0 AND p.eliminado = 0
               AND COALESCE(p.no_en_catalogo, 0) = 0
+              AND {exclude_diverse}
               AND (?1 IS NULL OR p.marca_id = ?1)
               AND (?2 IS NULL OR p.categoria_id = ?2)
               AND (?3 IS NULL OR p.proveedor_id = ?3)
-            ",
-            params![marca, categoria, proveedor_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
-        )
-    }
-    .map_err(AppError::from)
-    .map_err(to_command_error)?;
+            "
+            );
+            conn.query_row(
+                &sql,
+                params![marca, categoria, proveedor_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+            )
+        }
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
 
-    let bajo_stock = query_productos_bajo_stock(&conn, &user, sid, 0, 50)?.rows;
+    let bajo_stock = query_productos_bajo_stock(conn, user, sid, 0, 50)?.rows;
     Ok(IndicadorInventarioResumen {
         productos_en_inventario: productos,
         valor_inventario: round_money(valor),
@@ -27022,8 +27144,9 @@ fn get_inventario_consolidado_conn(
         }
     };
 
+    let exclude_diverse = sql_exclude_diverse_product("p");
     let sql = format!(
-        "SELECT i.producto_id, p.descripcion, COALESCE(m.nombre, ''), COALESCE(c.nombre, ''), COALESCE(u.nombre, ''), SUM(i.stock) AS stock_total, SUM(i.stock_minimo) AS stock_minimo_total, AVG(i.costo_promedio) AS precio_costo FROM inventario_sucursal i INNER JOIN productos p ON i.producto_id = p.id LEFT JOIN marcas m ON m.id = p.marca_id LEFT JOIN categorias c ON c.id = p.categoria_id LEFT JOIN unidades u ON u.id = p.unidad_id WHERE p.eliminado = 0 AND i.eliminado = 0 AND COALESCE(p.no_en_catalogo, 0) = 0 AND (p.descripcion LIKE ?1 OR p.codigo_barras LIKE ?1 OR p.clave_producto LIKE ?1){branch_filter} GROUP BY i.producto_id ORDER BY stock_total ASC LIMIT 100"
+        "SELECT i.producto_id, p.descripcion, COALESCE(m.nombre, ''), COALESCE(c.nombre, ''), COALESCE(u.nombre, ''), SUM(i.stock) AS stock_total, SUM(i.stock_minimo) AS stock_minimo_total, AVG(i.costo_promedio) AS precio_costo FROM inventario_sucursal i INNER JOIN productos p ON i.producto_id = p.id LEFT JOIN marcas m ON m.id = p.marca_id LEFT JOIN categorias c ON c.id = p.categoria_id LEFT JOIN unidades u ON u.id = p.unidad_id WHERE p.eliminado = 0 AND i.eliminado = 0 AND COALESCE(p.no_en_catalogo, 0) = 0 AND {exclude_diverse} AND (p.descripcion LIKE ?1 OR p.codigo_barras LIKE ?1 OR p.clave_producto LIKE ?1){branch_filter} GROUP BY i.producto_id ORDER BY stock_total ASC LIMIT 100"
     );
     let mut stmt = conn.prepare(&sql).map_err(AppError::from).map_err(to_command_error)?;
     let iter = stmt.query_map(params_from_iter(params_vec.iter()), |row| {
@@ -27139,8 +27262,9 @@ fn get_stock_critico_conn(
         }
     };
 
+    let exclude_diverse = sql_exclude_diverse_product("p");
     let sql = format!(
-        "SELECT i.producto_id, COALESCE(p.codigo_proveedor, ''), p.descripcion, COALESCE(m.nombre, ''), i.sucursal_id, s.nombre, i.stock, i.stock_minimo, COALESCE(u.nombre, '') FROM inventario_sucursal i INNER JOIN productos p ON i.producto_id = p.id INNER JOIN sucursales s ON i.sucursal_id = s.id LEFT JOIN marcas m ON m.id = p.marca_id LEFT JOIN unidades u ON u.id = p.unidad_id WHERE {branch_filter}i.stock_minimo > 0 AND i.stock <= i.stock_minimo AND i.eliminado = 0 AND p.eliminado = 0 AND COALESCE(p.no_en_catalogo, 0) = 0 ORDER BY (i.stock - i.stock_minimo) ASC LIMIT 50"
+        "SELECT i.producto_id, COALESCE(p.codigo_proveedor, ''), p.descripcion, COALESCE(m.nombre, ''), i.sucursal_id, s.nombre, i.stock, i.stock_minimo, COALESCE(u.nombre, '') FROM inventario_sucursal i INNER JOIN productos p ON i.producto_id = p.id INNER JOIN sucursales s ON i.sucursal_id = s.id LEFT JOIN marcas m ON m.id = p.marca_id LEFT JOIN unidades u ON u.id = p.unidad_id WHERE {branch_filter}i.stock_minimo > 0 AND i.stock <= i.stock_minimo AND i.eliminado = 0 AND p.eliminado = 0 AND COALESCE(p.no_en_catalogo, 0) = 0 AND {exclude_diverse} ORDER BY (i.stock - i.stock_minimo) ASC LIMIT 50"
     );
     let mut stmt = conn.prepare(&sql).map_err(AppError::from).map_err(to_command_error)?;
 
@@ -39609,5 +39733,202 @@ mod ot036_busqueda_tests {
             assert!(page.rows.is_empty());
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod ot040_articulo_diverso_tests {
+    use super::*;
+
+    fn setup_ot040_db(conn: &Connection) -> Result<Usuario, String> {
+        crate::init_db(conn).map_err(|error| error.to_string())?;
+        conn.execute_batch(
+            "
+            INSERT INTO sucursales (id, nombre, direccion, sincronizado)
+            VALUES ('SUC-1', 'Matriz', 'Calle 1', 1);
+
+            INSERT INTO usuarios (
+                id, email, nombre, role, sucursal_id, password_hash,
+                activo, eliminado, sincronizado
+            ) VALUES (
+                'USR-ADMIN', 'admin@test.local', 'Admin Matriz', 'ADMIN', 'SUC-1', 'hash',
+                1, 0, 1
+            );
+
+            INSERT INTO proveedores (id, nombre, sincronizado)
+            VALUES ('PROV-1', 'Proveedor Test', 1);
+            INSERT INTO marcas (id, nombre, sincronizado)
+            VALUES ('MAR-1', 'Marca Test', 1);
+            INSERT INTO categorias (id, nombre, sincronizado)
+            VALUES ('CAT-1', 'Herramientas', 1);
+            INSERT INTO unidades (id, nombre, sincronizado)
+            VALUES ('UNI-1', 'Pieza', 1);
+
+            INSERT INTO productos (
+                id, codigo_barras, codigo_proveedor, proveedor_id, clave_producto,
+                descripcion, marca_id, categoria_id, unidad_id,
+                precio_costo, costo_promedio, precio_venta, no_en_catalogo, eliminado, sincronizado
+            ) VALUES
+                ('PROD-1', '750100000001', 'P-01', 'PROV-1', 'CLV-01',
+                 'Martillo 16oz', 'MAR-1', 'CAT-1', 'UNI-1',
+                 60.0, 60.0, 100.0, 0, 0, 1),
+                ('VENTA-DIVERSA', 'VENTA-DIVERSA', 'VENTA-DIVERSA', 'PROV-1', 'venta_diversa',
+                 'Artículo diverso', 'MAR-1', 'CAT-1', 'UNI-1',
+                 0.0, 0.0, 0.0, 0, 0, 1);
+
+            INSERT INTO inventario_sucursal (
+                producto_id, sucursal_id, stock, stock_minimo, costo_promedio, precio_venta,
+                eliminado, sincronizado
+            ) VALUES
+                ('PROD-1', 'SUC-1', 5.0, 10.0, 50.0, 100.0, 0, 1),
+                ('VENTA-DIVERSA', 'SUC-1', 1.0, 5.0, 100.0, 0.0, 0, 1);
+            ",
+        )
+        .map_err(|error| error.to_string())?;
+
+        Ok(Usuario {
+            id: "USR-ADMIN".to_string(),
+            email: "admin@test.local".to_string(),
+            nombre: "Admin Matriz".to_string(),
+            role: "ADMIN".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            activo: true,
+            email_verificado: true,
+        })
+    }
+
+    #[test]
+    fn ot040_inventario_stock_critico_y_valuacion_excluyen_articulo_diverso() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        let admin = setup_ot040_db(&conn)?;
+
+        let consolidado = get_inventario_consolidado_conn(&conn, &admin, None)?;
+        assert_eq!(consolidado.len(), 1);
+        assert_eq!(consolidado[0].producto_id, "PROD-1");
+
+        let critico = get_stock_critico_conn(&conn, &admin, Some("SUC-1".to_string()))?;
+        assert_eq!(critico.len(), 1);
+        assert_eq!(critico[0].producto_id, "PROD-1");
+
+        let bajo_stock = query_productos_bajo_stock(&conn, &admin, Some("SUC-1".to_string()), 0, 50)?;
+        assert_eq!(bajo_stock.total, 1);
+        assert_eq!(bajo_stock.rows[0].producto_id, "PROD-1");
+
+        let reabasto = query_reabasto_sugerido(&conn, &admin, Some("SUC-1".to_string()), 0, 50)?;
+        assert_eq!(reabasto.total, 1);
+        assert_eq!(reabasto.rows[0].producto_id, "PROD-1");
+
+        let indicador = get_indicador_inventario_conn(
+            &conn,
+            &admin,
+            Some("SUC-1".to_string()),
+            None,
+            None,
+            None,
+        )?;
+        assert_eq!(indicador.productos_en_inventario, 1);
+        assert_eq!(indicador.stock_total, 5.0);
+        assert_eq!(indicador.valor_inventario, 250.0);
+        assert_eq!(indicador.bajo_stock.len(), 1);
+        assert_eq!(indicador.bajo_stock[0].producto_id, "PROD-1");
+
+        Ok(())
+    }
+
+    #[test]
+    fn ot040_rentabilidad_excluye_diverso_del_ranking_y_lo_devuelve_aparte() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        let admin = setup_ot040_db(&conn)?;
+
+        conn.execute_batch(
+            "
+            INSERT INTO ventas (
+                id, sucursal_id, usuario_id, metodo_pago, estado,
+                total, fecha, sincronizado
+            ) VALUES (
+                'VTA-1', 'SUC-1', 'USR-ADMIN', 'EFECTIVO', 'COMPLETADA',
+                550.0, '2026-12-15T12:00:00', 1
+            );
+            INSERT INTO detalle_ventas (
+                id, venta_id, producto_id, cantidad, precio_venta_pactado,
+                costo_unitario_pactado, descuento_aplicado, producto_descripcion, sincronizado
+            ) VALUES
+                ('DV-1', 'VTA-1', 'PROD-1', 2.0, 100.0, 60.0, 0.0, 'Martillo 16oz', 1),
+                ('DV-2', 'VTA-1', 'VENTA-DIVERSA', 1.0, 350.0, 0.0, 0.0, 'Artículo diverso', 1);
+            ",
+        )
+        .map_err(|error| error.to_string())?;
+
+        let resumen = get_rentabilidad_conn(
+            &conn,
+            &admin,
+            Some("SUC-1".to_string()),
+            "2026-12-01T00:00:00",
+            "2026-12-31T23:59:59",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )?;
+
+        assert_eq!(resumen.venta_total, 550.0);
+        assert_eq!(resumen.venta_articulo_diverso, 350.0);
+        assert_eq!(resumen.costo_total, 120.0);
+        assert_eq!(resumen.utilidad_bruta, 80.0);
+        assert_eq!(resumen.margen_porcentaje, 40.0);
+        assert_eq!(resumen.productos.len(), 1);
+        assert_eq!(resumen.productos[0].producto_id, "PROD-1");
+
+        Ok(())
+    }
+
+    #[test]
+    fn ot040_venta_con_articulo_diverso_cuenta_en_historial_y_corte() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        let _admin = setup_ot040_db(&conn)?;
+
+        conn.execute_batch(
+            "
+            INSERT INTO cajas_sesiones (
+                id, sucursal_id, usuario_id, monto_inicial, monto_esperado,
+                estado, fecha_apertura, sincronizado
+            ) VALUES (
+                'CAJA-1', 'SUC-1', 'USR-ADMIN', 1000.0, 1550.0,
+                'ABIERTA', '2026-12-15T08:00:00', 1
+            );
+            INSERT INTO ventas (
+                id, sucursal_id, usuario_id, metodo_pago, estado,
+                total, fecha, sincronizado
+            ) VALUES (
+                'VTA-DIV-1', 'SUC-1', 'USR-ADMIN', 'EFECTIVO', 'COMPLETADA',
+                550.0, '2026-12-15T12:00:00', 1
+            );
+            INSERT INTO detalle_ventas (
+                id, venta_id, producto_id, cantidad, precio_venta_pactado,
+                costo_unitario_pactado, descuento_aplicado, producto_descripcion, sincronizado
+            ) VALUES
+                ('DV-D1', 'VTA-DIV-1', 'PROD-1', 2.0, 100.0, 60.0, 0.0, 'Martillo 16oz', 1),
+                ('DV-D2', 'VTA-DIV-1', 'VENTA-DIVERSA', 1.0, 350.0, 0.0, 0.0, 'Artículo diverso', 1);
+            ",
+        )
+        .map_err(|error| error.to_string())?;
+
+        let total_historial: f64 = conn
+            .query_row(
+                "SELECT total FROM ventas WHERE id = 'VTA-DIV-1' AND estado = 'COMPLETADA'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        assert_eq!(total_historial, 550.0);
+
+        let caja_state = cash::get_open_cash_state(&conn, "USR-ADMIN", "SUC-1")
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "se esperaba sesión de caja abierta".to_string())?;
+        assert_eq!(caja_state.ventas_efectivo, 550.0);
+        assert_eq!(caja_state.monto_esperado_actual, 1550.0);
+
+        Ok(())
     }
 }

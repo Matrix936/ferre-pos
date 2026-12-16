@@ -64,9 +64,9 @@ pub(crate) fn get_conciliacion_inventario_conn(
 
     ensure_can_read_sucursal(conn, user, branch_id)?;
 
-    let mut stmt = conn
-        .prepare(
-            "
+    let exclude_diverse = crate::sql_exclude_diverse_product("p");
+    let sql = format!(
+        "
             SELECT
                 i.producto_id,
                 COALESCE(
@@ -88,6 +88,7 @@ pub(crate) fn get_conciliacion_inventario_conn(
                AND m.sucursal_id = i.sucursal_id
             WHERE i.sucursal_id = ?1
               AND COALESCE(i.eliminado, 0) = 0
+              AND {exclude_diverse}
             GROUP BY
                 i.producto_id,
                 p.clave_producto,
@@ -97,8 +98,10 @@ pub(crate) fn get_conciliacion_inventario_conn(
                 i.stock
             HAVING ABS(i.stock - COALESCE(SUM(m.cantidad), 0.0)) > 0.0005
             ORDER BY ABS(i.stock - COALESCE(SUM(m.cantidad), 0.0)) DESC, i.producto_id ASC
-            ",
-        )
+            "
+    );
+    let mut stmt = conn
+        .prepare(&sql)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
 
@@ -259,6 +262,36 @@ mod tests {
         assert_eq!(super_rows.len(), 1);
         assert_eq!(super_rows[0].producto_id, "PROD-NOMOV");
         assert_eq!(super_rows[0].diferencia, 3.0);
+        Ok(())
+    }
+
+    #[test]
+    fn ot040_reconciliation_excludes_diverse_technical_product() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+        create_reconciliation_db_real(&conn)?;
+        conn.execute_batch(
+            "
+            INSERT INTO productos (
+                id, codigo_barras, codigo_proveedor, proveedor_id, clave_producto,
+                descripcion, marca_id, categoria_id, unidad_id, no_en_catalogo, eliminado, sincronizado
+            ) VALUES (
+                'VENTA-DIVERSA', 'VENTA-DIVERSA', 'VENTA-DIVERSA', 'PROV-1', 'venta_diversa',
+                'Artículo diverso', 'MARCA-1', 'CAT-1', 'UNI-1', 1, 0, 1
+            );
+            INSERT INTO inventario_sucursal (
+                producto_id, sucursal_id, stock, stock_minimo, eliminado, sincronizado
+            ) VALUES ('VENTA-DIVERSA', 'SUC-1', 1.0, 0.0, 0, 1);
+            ",
+        )
+        .map_err(|error| error.to_string())?;
+        let admin = make_user("USR-ADMIN", "ADMIN", "SUC-1");
+
+        let rows = get_conciliacion_inventario_conn(&conn, &admin, "SUC-1")?;
+        assert!(
+            rows.iter().all(|row| row.producto_id != "VENTA-DIVERSA"),
+            "el producto técnico VENTA_DIVERSA no debe aparecer como descuadrado en conciliación"
+        );
+        assert_eq!(rows.len(), 2);
         Ok(())
     }
 }
