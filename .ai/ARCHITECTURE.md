@@ -12,6 +12,7 @@ Fecha de diagnóstico: 2026-12-09. Fuente: código y `docs/arquitectura/`. Donde
 
 ## Flujo de datos
 UI (React) → `invoke()` → comando Tauri (Rust) → SQLite local (fuente de verdad) → sincronización por lotes → Supabase.
+- Desde OT-037, `ventas.usuario_autorizo_diverso_id` y `ventas.motivo_autorizacion_diverso` guardan la autorización única de la venta (artículo diverso fuera de tope y/o precio manual bajo el mínimo); el detalle por renglón se registra en `bitacora_auditoria` con la acción `AUTORIZACION_VENTA`.
 
 ## Seguridad (estado actual)
 - Llave de SQLCipher en keyring del SO.

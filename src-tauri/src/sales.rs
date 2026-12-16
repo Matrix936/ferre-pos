@@ -247,18 +247,23 @@ pub fn register_sale(
         ));
     }
 
+    // OT-037 / OT-033: si la venta tiene excepciones que requieren autorizador externo,
+    // verificamos su contraseña con bcrypt ANTES de abrir la transacción IMMEDIATE.
+    // Si la venta no tiene excepciones, cualquier autorizador enviado se ignora sin validar.
+    let preverified_authorizer = pre_verify_sale_authorizer_if_needed(conn, &sale)?;
+
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let user_role: String = tx
+    let (user_role, user_home_branch_id): (String, String) = tx
         .query_row(
             "
-            SELECT role
+            SELECT role, sucursal_id
             FROM usuarios
             WHERE id = ?1
               AND eliminado = 0
               AND COALESCE(activo, 1) = 1
             ",
             [&sale.usuario_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(|_| {
             AppError::Auth("El usuario de la venta ya no existe o está bloqueado.".to_string())
@@ -333,6 +338,7 @@ pub fn register_sale(
 
     let mut articulo_diverso_max_linea = 0.0_f64;
     let mut articulo_diverso_total = 0.0_f64;
+    let mut manual_below_min_lines: Vec<ManualBelowMinException> = Vec::new();
 
     for line in &sale.detalles {
         let mut product: ProductoConStock =
@@ -402,6 +408,14 @@ pub fn register_sale(
                     manual_price, product.descripcion, product.costo_promedio
                 )));
             }
+            if product.precio_minimo_venta > 0.0 && manual_price + 0.0001 < product.precio_minimo_venta {
+                manual_below_min_lines.push(ManualBelowMinException {
+                    producto_id: product.id.clone(),
+                    descripcion: product.descripcion.clone(),
+                    precio_pactado: manual_price,
+                    precio_minimo: round_money(product.precio_minimo_venta),
+                });
+            }
             (manual_price, "MANUAL".to_string(), manual_price, 0.0)
         } else {
             let (base_price, base_type) = {
@@ -465,10 +479,19 @@ pub fn register_sale(
                 "El total de la venta excede el monto máximo permitido.".to_string(),
             )
         })?;
+        let unidad_base = if !product.unidad_compra.trim().is_empty() {
+            product.unidad_compra.trim().to_string()
+        } else if !product.unidad.trim().is_empty() {
+            product.unidad.trim().to_string()
+        } else {
+            "unidad".to_string()
+        };
         calculated_lines.push(CalculatedSaleLine {
             id: line.id.clone(),
             product_id: line.producto_id.clone(),
             description: captured_description,
+            db_description: product.descripcion.clone(),
+            unidad_base,
             quantity: line.cantidad,
             factor_conversion: product.factor_conversion,
             server_price,
@@ -488,17 +511,88 @@ pub fn register_sale(
     }
 
     let total = cents_to_money(total_cents);
-    let requiere_autorizacion_diverso = !is_admin_role(&user_role)
-        && ((articulo_diverso_tope_linea > 0.0
-            && articulo_diverso_max_linea > articulo_diverso_tope_linea)
-            || (articulo_diverso_tope_venta > 0.0
-                && articulo_diverso_total > articulo_diverso_tope_venta));
-    if requiere_autorizacion_diverso {
-        validate_diverse_sale_authorization(&tx, &sale, &sale.sucursal_id)?;
-    }
+    let diverso_excede_tope = (articulo_diverso_tope_linea > 0.0
+        && articulo_diverso_max_linea > articulo_diverso_tope_linea)
+        || (articulo_diverso_tope_venta > 0.0
+            && articulo_diverso_total > articulo_diverso_tope_venta);
+    let requiere_autorizacion_diverso = !is_admin_role(&user_role) && diverso_excede_tope;
+    let requiere_autorizacion_minimo = !manual_below_min_lines.is_empty();
+    let requiere_autorizacion = requiere_autorizacion_diverso || requiere_autorizacion_minimo;
+
+    let seller_can_self_authorize_min = user_role.eq_ignore_ascii_case("SUPERADMIN")
+        || (user_role.eq_ignore_ascii_case("ADMIN") && user_home_branch_id == sale.sucursal_id);
+
+    let effective_authorization = if requiere_autorizacion {
+        let reason = validate_authorization_reason(&sale)?;
+        let authorizer_id = if !requiere_autorizacion_diverso && seller_can_self_authorize_min {
+            sale.usuario_id.clone()
+        } else {
+            let preverified = preverified_authorizer.as_ref().ok_or_else(|| {
+                AppError::Auth(
+                    "Esta venta requiere autorización de un ADMIN de la sucursal o SUPERADMIN."
+                        .to_string(),
+                )
+            })?;
+            revalidate_preverified_authorizer(&tx, preverified, &sale.sucursal_id)?;
+            preverified.user_id.clone()
+        };
+        Some((authorizer_id, reason))
+    } else {
+        None
+    };
+
     let (cash_received, change_given) = calculate_cash_payment(&sale, total)?;
     apply_credit_charge(&tx, &sale, &user_role, total)?;
-    insert_sale_header(&tx, &sale, total, cash_received, change_given)?;
+    insert_sale_header(
+        &tx,
+        &sale,
+        total,
+        cash_received,
+        change_given,
+        effective_authorization
+            .as_ref()
+            .map(|(user_id, reason)| (user_id.as_str(), reason.as_str())),
+    )?;
+    if let Some((ref authorizer_id, ref reason)) = effective_authorization {
+        let metadata_json = build_sale_authorization_audit_metadata(
+            &sale.usuario_id,
+            authorizer_id,
+            reason,
+            diverso_excede_tope,
+            articulo_diverso_max_linea,
+            articulo_diverso_total,
+            &manual_below_min_lines,
+        );
+        let audit_desc = match (diverso_excede_tope, !manual_below_min_lines.is_empty()) {
+            (true, true) => format!(
+                "Autorización de venta {}: artículo diverso fuera de tope y {} renglón(es) bajo precio mínimo. Motivo: {}",
+                sale_folio(&sale.id),
+                manual_below_min_lines.len(),
+                reason
+            ),
+            (false, true) => format!(
+                "Autorización de venta {}: {} renglón(es) con precio manual bajo mínimo. Motivo: {}",
+                sale_folio(&sale.id),
+                manual_below_min_lines.len(),
+                reason
+            ),
+            _ => format!(
+                "Autorización de venta {}: artículo diverso fuera de tope. Motivo: {}",
+                sale_folio(&sale.id),
+                reason
+            ),
+        };
+        audit::record(
+            &tx,
+            "VENTA",
+            &sale.id,
+            "AUTORIZACION_VENTA",
+            &audit_desc,
+            authorizer_id,
+            Some(&sale.sucursal_id),
+            &metadata_json,
+        )?;
+    }
     if sale.metodo_pago == "CREDITO" && cliente_dias_credito > 0 {
         tx.execute(
             "UPDATE ventas SET fecha_vencimiento = datetime(?1, '+' || ?2 || ' days') WHERE id = ?3",
@@ -1140,6 +1234,8 @@ struct CalculatedSaleLine {
     id: String,
     product_id: String,
     description: String,
+    db_description: String,
+    unidad_base: String,
     quantity: f64,
     factor_conversion: f64,
     server_price: f64,
@@ -1150,6 +1246,19 @@ struct CalculatedSaleLine {
     allows_negative_stock: bool,
     unidad_venta: String,
     is_virtual: bool,
+}
+
+struct ManualBelowMinException {
+    producto_id: String,
+    descripcion: String,
+    precio_pactado: f64,
+    precio_minimo: f64,
+}
+
+#[derive(Debug, Clone)]
+struct PreVerifiedAuthorizer {
+    user_id: String,
+    password_hash: String,
 }
 
 pub(crate) fn stock_quantity(quantity: f64, factor_conversion: f64) -> f64 {
@@ -1190,33 +1299,7 @@ fn calculate_cash_payment(
     Ok((Some(received), Some(change)))
 }
 
-fn validate_diverse_sale_authorization(
-    tx: &rusqlite::Transaction<'_>,
-    sale: &RegisterSaleInput,
-    branch_id: &str,
-) -> Result<(), AppError> {
-    let authorized_user_id = sale
-        .diverse_authorized_user_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            AppError::Auth(
-                "La venta con artículo diverso excede el tope permitido y requiere autorizador."
-                    .to_string(),
-            )
-        })?;
-    let authorization_secret = sale
-        .diverse_authorization_secret
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            AppError::Auth(
-                "Captura la contraseña o PIN del autorizador para aprobar el artículo diverso."
-                    .to_string(),
-            )
-        })?;
+fn validate_authorization_reason(sale: &RegisterSaleInput) -> Result<String, AppError> {
     let authorization_reason = sale
         .diverse_authorization_reason
         .as_deref()
@@ -1224,16 +1307,103 @@ fn validate_diverse_sale_authorization(
         .filter(|value| !value.is_empty())
         .ok_or_else(|| {
             AppError::Validation(
-                "Captura un motivo claro para autorizar el artículo diverso.".to_string(),
+                "Captura un motivo claro (mínimo 5 caracteres) para autorizar la venta."
+                    .to_string(),
             )
         })?;
-    if authorization_reason.len() < 5 {
+    if authorization_reason.chars().count() < 5 {
         return Err(AppError::Validation(
-            "Captura un motivo claro para autorizar el artículo diverso.".to_string(),
+            "Captura un motivo claro (mínimo 5 caracteres) para autorizar la venta.".to_string(),
         ));
     }
+    Ok(authorization_reason)
+}
 
-    let (role, authorizer_branch_id, password_hash): (String, String, String) = tx
+/// OT-037: verifica con bcrypt ANTES de abrir la transacción IMMEDIATE solo cuando la venta
+/// realmente presenta una excepción que requiere autorizador externo (diverso fuera de tope
+/// para USUARIO, o precio manual bajo mínimo para USUARIO / ADMIN de otra sucursal).
+fn pre_verify_sale_authorizer_if_needed(
+    conn: &Connection,
+    sale: &RegisterSaleInput,
+) -> Result<Option<PreVerifiedAuthorizer>, AppError> {
+    let authorized_user_id = match sale
+        .diverse_authorized_user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(value) => value,
+        None => return Ok(None),
+    };
+
+    let seller: Option<(String, String)> = conn
+        .query_row(
+            "SELECT role, sucursal_id FROM usuarios WHERE id = ?1 AND eliminado = 0 AND COALESCE(activo, 1) = 1",
+            [&sale.usuario_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((seller_role, seller_home_branch_id)) = seller else {
+        return Ok(None);
+    };
+
+    let seller_can_self_authorize_min = seller_role.eq_ignore_ascii_case("SUPERADMIN")
+        || (seller_role.eq_ignore_ascii_case("ADMIN") && seller_home_branch_id == sale.sucursal_id);
+
+    let (tope_linea, tope_venta): (f64, f64) = conn
+        .query_row(
+            "SELECT COALESCE(articulo_diverso_tope_linea, 0), COALESCE(articulo_diverso_tope_venta, 0) FROM configuracion_general WHERE sucursal_id = ?1",
+            [&sale.sucursal_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .unwrap_or((0.0, 0.0));
+
+    let mut diverse_max = 0.0_f64;
+    let mut diverse_total = 0.0_f64;
+    let mut has_manual_below_min = false;
+
+    for line in &sale.detalles {
+        let product = match query_producto_con_stock(conn, &line.producto_id, &sale.sucursal_id, false) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        if product.clave_producto == "VENTA_DIVERSA" {
+            let line_total = line.cantidad * round_money(line.precio_venta_pactado);
+            if line_total.is_finite() {
+                diverse_total += line_total;
+                diverse_max = diverse_max.max(line_total);
+            }
+        } else if line.origen_precio_base.as_deref() == Some("MANUAL") {
+            let manual_price = round_money(line.precio_venta_pactado);
+            if product.precio_minimo_venta > 0.0 && manual_price + 0.0001 < product.precio_minimo_venta {
+                has_manual_below_min = true;
+            }
+        }
+    }
+
+    let needs_diverse_auth = !is_admin_role(&seller_role)
+        && ((tope_linea > 0.0 && diverse_max > tope_linea)
+            || (tope_venta > 0.0 && diverse_total > tope_venta));
+    let needs_external_authorizer =
+        needs_diverse_auth || (has_manual_below_min && !seller_can_self_authorize_min);
+
+    if !needs_external_authorizer {
+        return Ok(None);
+    }
+
+    let authorization_secret = sale
+        .diverse_authorization_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            AppError::Auth(
+                "Captura la contraseña o PIN del autorizador para aprobar la venta.".to_string(),
+            )
+        })?;
+
+    let (role, authorizer_branch_id, password_hash): (String, String, String) = conn
         .query_row(
             "
             SELECT role, sucursal_id, password_hash
@@ -1250,29 +1420,108 @@ fn validate_diverse_sale_authorization(
         })?;
     if !is_admin_role(&role) {
         return Err(AppError::Auth(
-            "Solo ADMIN o SUPERADMIN pueden autorizar artículos diversos fuera de tope."
-                .to_string(),
+            "Solo ADMIN o SUPERADMIN pueden autorizar esta venta.".to_string(),
         ));
     }
-    if !matches!(role.to_ascii_uppercase().as_str(), "SUPERADMIN")
-        && authorizer_branch_id != branch_id
-    {
+    if !role.eq_ignore_ascii_case("SUPERADMIN") && authorizer_branch_id != sale.sucursal_id {
         return Err(AppError::Auth(
             "El ADMIN autorizador solo puede aprobar ventas de su propia sucursal.".to_string(),
         ));
     }
-    if !verify_password_and_migrate(
-        tx,
-        authorized_user_id,
-        authorization_secret,
-        &password_hash,
-    )? {
+    if !verify_password_and_migrate(conn, authorized_user_id, authorization_secret, &password_hash)? {
         return Err(AppError::Auth(
             "La contraseña o PIN del autorizador es inválido.".to_string(),
         ));
     }
 
+    // Releer el hash actual tras una posible migración legacy para compararlo dentro de la tx.
+    let current_hash: String = conn
+        .query_row(
+            "SELECT password_hash FROM usuarios WHERE id = ?1 AND eliminado = 0 AND COALESCE(activo, 1) = 1",
+            [authorized_user_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| {
+            AppError::Auth("El usuario autorizador no existe o está bloqueado.".to_string())
+        })?;
+
+    Ok(Some(PreVerifiedAuthorizer {
+        user_id: authorized_user_id.to_string(),
+        password_hash: current_hash,
+    }))
+}
+
+/// OT-037: revalidación rápida dentro de la transacción IMMEDIATE (sin bcrypt).
+/// Rechaza si el autorizador fue desactivado, degradado, cambió de sucursal o cambió su contraseña.
+fn revalidate_preverified_authorizer(
+    tx: &Connection,
+    preverified: &PreVerifiedAuthorizer,
+    branch_id: &str,
+) -> Result<(), AppError> {
+    let (role, authorizer_branch_id, current_hash): (String, String, String) = tx
+        .query_row(
+            "
+            SELECT role, sucursal_id, password_hash
+            FROM usuarios
+            WHERE id = ?1
+              AND eliminado = 0
+              AND COALESCE(activo, 1) = 1
+            ",
+            [&preverified.user_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|_| {
+            AppError::Auth("El usuario autorizador no existe o está bloqueado.".to_string())
+        })?;
+    if !is_admin_role(&role) {
+        return Err(AppError::Auth(
+            "Solo ADMIN o SUPERADMIN pueden autorizar esta venta.".to_string(),
+        ));
+    }
+    if !role.eq_ignore_ascii_case("SUPERADMIN") && authorizer_branch_id != branch_id {
+        return Err(AppError::Auth(
+            "El ADMIN autorizador solo puede aprobar ventas de su propia sucursal.".to_string(),
+        ));
+    }
+    if current_hash != preverified.password_hash {
+        return Err(AppError::Auth(
+            "Las credenciales del autorizador cambiaron durante la operación. Intenta de nuevo."
+                .to_string(),
+        ));
+    }
     Ok(())
+}
+
+fn build_sale_authorization_audit_metadata(
+    seller_id: &str,
+    authorizer_id: &str,
+    reason: &str,
+    diverso_excede_tope: bool,
+    diverso_max_linea: f64,
+    diverso_total: f64,
+    manual_below_min_lines: &[ManualBelowMinException],
+) -> String {
+    let renglones_minimo: Vec<serde_json::Value> = manual_below_min_lines
+        .iter()
+        .map(|item| {
+            serde_json::json!({
+                "productoId": item.producto_id,
+                "descripcion": item.descripcion,
+                "precioPactado": format!("{:.2}", item.precio_pactado),
+                "precioMinimo": format!("{:.2}", item.precio_minimo),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "vendedorId": seller_id,
+        "autorizadorId": authorizer_id,
+        "motivo": reason,
+        "diversoFueraDeTope": diverso_excede_tope,
+        "diversoMaxLinea": format!("{:.2}", round_money(diverso_max_linea)),
+        "diversoTotal": format!("{:.2}", round_money(diverso_total)),
+        "renglonesBajoMinimo": renglones_minimo,
+    })
+    .to_string()
 }
 
 fn apply_credit_charge(
@@ -1350,7 +1599,12 @@ fn insert_sale_header(
     total: f64,
     cash_received: Option<f64>,
     change_given: Option<f64>,
+    effective_authorization: Option<(&str, &str)>,
 ) -> Result<(), AppError> {
+    let (auth_user_id, auth_reason) = match effective_authorization {
+        Some((user_id, reason)) => (Some(user_id), Some(reason)),
+        None => (None, None),
+    };
     tx.execute(
         "
         INSERT INTO ventas (
@@ -1388,14 +1642,8 @@ fn insert_sale_header(
                 .filter(|value| !value.is_empty()),
             if sale.requiere_factura { 1 } else { 0 },
             sale.proyecto_id.as_deref(),
-            sale.diverse_authorized_user_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty()),
-            sale.diverse_authorization_reason
-                .as_deref()
-                .map(normalize_plain_trim)
-                .filter(|value| !value.is_empty()),
+            auth_user_id,
+            auth_reason,
             generate_uuid_like()
         ],
     )
@@ -1485,12 +1733,37 @@ fn decrease_inventory(
     .map_err(|error| map_write_error(error, "inventario"))?;
 
     if affected != 1 {
+        let available: f64 = tx
+            .query_row(
+                "SELECT COALESCE(stock, 0) FROM inventario_sucursal WHERE producto_id = ?1 AND sucursal_id = ?2",
+                params![line.product_id, branch_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(0.0);
         return Err(AppError::Conflict(format!(
-            "Stock insuficiente para producto {}. Operación cancelada.",
-            line.product_id
+            "Stock insuficiente para {}. Disponible: {} {}, solicitado: {} {}.",
+            line.db_description,
+            format_stock_qty(available),
+            line.unidad_base,
+            format_stock_qty(qty),
+            line.unidad_base,
         )));
     }
     Ok(())
+}
+
+fn format_stock_qty(value: f64) -> String {
+    let rounded = round_quantity(value);
+    if (rounded - rounded.round()).abs() < 0.000_5 {
+        format!("{}", rounded.round() as i64)
+    } else {
+        let formatted = format!("{rounded:.3}");
+        formatted
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    }
 }
 
 pub(crate) fn is_admin_role(role: &str) -> bool {
@@ -2361,14 +2634,14 @@ mod tests {
             producto_id: "PROD-1".to_string(),
             descripcion: None,
             cantidad: 1.0,
-            precio_venta_pactado: 35.0,
+            precio_venta_pactado: 46.0,
             tipo_precio_vendido: Some("MAYOREO".to_string()),
             precio_original: None,
             descuento_aplicado: None,
             origen_precio_base: Some("MANUAL".to_string()),
             unidad: None,
         }];
-        sale.efectivo_recibido = Some(35.0);
+        sale.efectivo_recibido = Some(46.0);
         sale.cambio_entregado = Some(0.0);
         register_sale(&mut conn, &test_actor(), sale).map_err(|error| error.to_string())?;
         let (precio_venta_pactado, tipo_precio_vendido): (f64, String) = conn
@@ -2382,7 +2655,7 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .map_err(|error| error.to_string())?;
-        assert_eq!(precio_venta_pactado, 35.0);
+        assert_eq!(precio_venta_pactado, 46.0);
         assert_eq!(tipo_precio_vendido, "MANUAL");
         let stock: f64 = conn
             .query_row(
@@ -4108,6 +4381,498 @@ mod tests {
         let (estado, _, _, _, almacenado, calculado) = ot035_snapshot(&conn)?;
         assert_eq!(estado, "CANCELADA");
         assert_eq!((almacenado, calculado), (0.0, 0.0));
+        Ok(())
+    }
+
+    fn ot037_db() -> Result<Connection, String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        crate::init_db(&conn).map_err(|e| e.to_string())?;
+        let admin_hash = bcrypt::hash("Admin1234", 4).map_err(|e| e.to_string())?;
+        let super_hash = bcrypt::hash("Super1234", 4).map_err(|e| e.to_string())?;
+        let user_hash = bcrypt::hash("User1234", 4).map_err(|e| e.to_string())?;
+        conn.execute_batch(
+            "
+            INSERT INTO sucursales (id, nombre, direccion, telefono, codigo_postal, eliminado)
+            VALUES
+              ('SUC-1', 'Centro', 'Dir 1', '111', '01000', 0),
+              ('SUC-2', 'Norte', 'Dir 2', '222', '02000', 0);
+            INSERT INTO proveedores (id, nombre, eliminado) VALUES ('PROV-1', 'Prov', 0);
+            INSERT INTO marcas (id, nombre, eliminado) VALUES ('MAR-1', 'Truper', 0);
+            INSERT INTO categorias (id, nombre, eliminado) VALUES ('CAT-1', 'Herramienta', 0);
+            INSERT INTO unidades (id, nombre, clave_sat, eliminado) VALUES ('UNI-1', 'Pieza', 'H87', 0);
+            INSERT INTO productos (
+                id, codigo_barras, codigo_proveedor, proveedor_id, clave_producto, descripcion,
+                marca_id, categoria_id, unidad_id, precio_costo, precio_venta, precio_minimo_venta,
+                sat_clave_prod_serv, sat_clave_unidad, a_granel, ventas_negativas, unidad_compra, unidad_venta,
+                factor_conversion, eliminado
+            ) VALUES
+              ('PROD-1', '7501', 'CP-1', 'PROV-1', 'CLV-1', 'TALADRO PERCUTOR 1/2', 'MAR-1', 'CAT-1', 'UNI-1', 300.0, 450.0, 375.0, '01010101', 'H87', 0, 0, 'Pieza', 'Pieza', 1.0, 0),
+              ('VENTA-DIVERSA', 'DIV-0', 'DIV-0', 'PROV-1', 'VENTA_DIVERSA', 'ARTICULO DIVERSO', 'MAR-1', 'CAT-1', 'UNI-1', 0.0, 1.0, 0.0, '01010101', 'H87', 1, 1, 'Pieza', 'Pieza', 1.0, 0);
+            INSERT INTO inventario_sucursal (producto_id, sucursal_id, stock, stock_minimo, costo_promedio)
+            VALUES
+              ('PROD-1', 'SUC-1', 5.0, 1.0, 300.0),
+              ('VENTA-DIVERSA', 'SUC-1', 0.0, 0.0, 0.0);
+            INSERT INTO configuracion_general (
+                sucursal_id, mayoreo_global, articulo_diverso_tope_linea, articulo_diverso_tope_venta,
+                permitir_precio_manual_todos, permitir_venta_bajo_costo_general
+            ) VALUES ('SUC-1', 0, 100.0, 200.0, 1, 0);
+            ",
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.execute(
+            "INSERT INTO usuarios (id, email, nombre, role, sucursal_id, password_hash, activo, eliminado)
+             VALUES ('USR-1', 'u1@x.com', 'Cajera Uno', 'USUARIO', 'SUC-1', ?1, 1, 0)",
+            [&user_hash],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO usuarios (id, email, nombre, role, sucursal_id, password_hash, activo, eliminado)
+             VALUES ('ADM-1', 'a1@x.com', 'Admin Suc 1', 'ADMIN', 'SUC-1', ?1, 1, 0)",
+            [&admin_hash],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO usuarios (id, email, nombre, role, sucursal_id, password_hash, activo, eliminado)
+             VALUES ('ADM-2', 'a2@x.com', 'Admin Suc 2', 'ADMIN', 'SUC-2', ?1, 1, 0)",
+            [&admin_hash],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO usuarios (id, email, nombre, role, sucursal_id, password_hash, activo, eliminado)
+             VALUES ('SUPER-1', 's1@x.com', 'Super Admin', 'SUPERADMIN', 'SUC-2', ?1, 1, 0)",
+            [&super_hash],
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.execute_batch(
+            "
+            INSERT INTO cajas_sesiones (id, usuario_id, sucursal_id, fecha_apertura, monto_inicial, monto_esperado, estado)
+            VALUES
+              ('CAJA-U1', 'USR-1', 'SUC-1', '2026-12-15T08:00:00Z', 500, 500, 'ABIERTA'),
+              ('CAJA-A1', 'ADM-1', 'SUC-1', '2026-12-15T08:00:00Z', 500, 500, 'ABIERTA'),
+              ('CAJA-A2', 'ADM-2', 'SUC-1', '2026-12-15T08:00:00Z', 500, 500, 'ABIERTA');
+            ",
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(conn)
+    }
+
+    fn ot037_actor(id: &str, role: &str, branch: &str) -> SaleActor {
+        SaleActor {
+            id: id.to_string(),
+            branch_id: branch.to_string(),
+            role: role.to_string(),
+        }
+    }
+
+    fn ot037_manual_sale(
+        sale_id: &str,
+        seller_id: &str,
+        manual_price: f64,
+        auth_user: Option<&str>,
+        auth_secret: Option<&str>,
+        auth_reason: Option<&str>,
+    ) -> RegisterSaleInput {
+        RegisterSaleInput {
+            id: sale_id.to_string(),
+            usuario_id: seller_id.to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            fecha: "2026-12-15T12:00:00Z".to_string(),
+            metodo_pago: "EFECTIVO".to_string(),
+            cliente_id: None,
+            cliente_rapido_nombre: None,
+            cliente_rapido_telefono: None,
+            cliente_rapido_domicilio: None,
+            requiere_factura: false,
+            efectivo_recibido: Some(manual_price),
+            cambio_entregado: Some(0.0),
+            diverse_authorized_user_id: auth_user.map(str::to_string),
+            diverse_authorization_secret: auth_secret.map(str::to_string),
+            diverse_authorization_reason: auth_reason.map(str::to_string),
+            detalles: vec![SaleLineInput {
+                id: format!("DET-{sale_id}"),
+                producto_id: "PROD-1".to_string(),
+                descripcion: Some("Descripcion alterada frontend".to_string()),
+                cantidad: 1.0,
+                precio_venta_pactado: manual_price,
+                tipo_precio_vendido: Some("MANUAL".to_string()),
+                precio_original: Some(manual_price),
+                descuento_aplicado: Some(0.0),
+                origen_precio_base: Some("MANUAL".to_string()),
+                unidad: None,
+            }],
+            proyecto_id: None,
+            cotizacion_id: None,
+        }
+    }
+
+    #[test]
+    fn ot037_usuario_precio_manual_bajo_minimo_sin_autorizacion_rechazado() -> Result<(), String> {
+        let mut conn = ot037_db()?;
+        let actor = ot037_actor("USR-1", "USUARIO", "SUC-1");
+        let sale = ot037_manual_sale("V-1", "USR-1", 350.0, None, None, None);
+
+        assert!(register_sale(&mut conn, &actor, sale).is_err());
+        let ventas: i64 = conn.query_row("SELECT COUNT(*) FROM ventas", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        let movs: i64 = conn.query_row("SELECT COUNT(*) FROM movimientos_inventario", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        assert_eq!(ventas, 0);
+        assert_eq!(movs, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn ot037_usuario_precio_manual_bajo_minimo_con_autorizacion_valida_se_registra_y_audita() -> Result<(), String> {
+        let mut conn = ot037_db()?;
+        let actor = ot037_actor("USR-1", "USUARIO", "SUC-1");
+        let sale = ot037_manual_sale(
+            "V-2",
+            "USR-1",
+            350.0,
+            Some("ADM-1"),
+            Some("Admin1234"),
+            Some("Descuento por cliente frecuente"),
+        );
+
+        register_sale(&mut conn, &actor, sale).map_err(|e| e.to_string())?;
+        let (auth_id, motivo): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT usuario_autorizo_diverso_id, motivo_autorizacion_diverso FROM ventas WHERE id = 'V-2'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(auth_id.as_deref(), Some("ADM-1"));
+        assert_eq!(motivo.as_deref(), Some("Descuento por cliente frecuente"));
+
+        let meta: String = conn
+            .query_row(
+                "SELECT metadata_json FROM bitacora_auditoria WHERE entidad_id = 'V-2' AND accion = 'AUTORIZACION_VENTA'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        assert!(meta.contains("350.00") && meta.contains("375.00"));
+        assert!(!meta.contains("Admin1234"), "nunca debe guardar contraseña en bitácora");
+        Ok(())
+    }
+
+    #[test]
+    fn ot037_autorizador_invalido_usuario_otra_sucursal_o_clave_incorrecta_rechazado() -> Result<(), String> {
+        let mut conn = ot037_db()?;
+        let actor = ot037_actor("USR-1", "USUARIO", "SUC-1");
+
+        // Autorizador con rol USUARIO
+        let s1 = ot037_manual_sale("V-3A", "USR-1", 350.0, Some("USR-1"), Some("User1234"), Some("Motivo valido"));
+        assert!(register_sale(&mut conn, &actor, s1).is_err());
+
+        // Autorizador ADMIN de otra sucursal (SUC-2)
+        let s2 = ot037_manual_sale("V-3B", "USR-1", 350.0, Some("ADM-2"), Some("Admin1234"), Some("Motivo valido"));
+        assert!(register_sale(&mut conn, &actor, s2).is_err());
+
+        // Contraseña incorrecta
+        let s3 = ot037_manual_sale("V-3C", "USR-1", 350.0, Some("ADM-1"), Some("Incorrecta"), Some("Motivo valido"));
+        assert!(register_sale(&mut conn, &actor, s3).is_err());
+
+        // SUPERADMIN de otra sucursal sí puede autorizar
+        let s4 = ot037_manual_sale("V-3D", "USR-1", 350.0, Some("SUPER-1"), Some("Super1234"), Some("Autorizado por gerencia"));
+        register_sale(&mut conn, &actor, s4).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn ot037_admin_vendedor_bajo_minimo_requiere_motivo_y_se_registra_a_su_nombre() -> Result<(), String> {
+        let mut conn = ot037_db()?;
+        let admin_suc1 = ot037_actor("ADM-1", "ADMIN", "SUC-1");
+
+        // Sin motivo -> rechazada
+        let sin_motivo = ot037_manual_sale("V-4A", "ADM-1", 350.0, None, None, None);
+        assert!(register_sale(&mut conn, &admin_suc1, sin_motivo).is_err());
+
+        // Con motivo -> registrada a su nombre sin pedir segundo autorizador
+        let con_motivo = ot037_manual_sale("V-4B", "ADM-1", 350.0, None, None, Some("Ajuste por empaque dañado"));
+        register_sale(&mut conn, &admin_suc1, con_motivo).map_err(|e| e.to_string())?;
+        let auth_id: Option<String> = conn
+            .query_row("SELECT usuario_autorizo_diverso_id FROM ventas WHERE id = 'V-4B'", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        assert_eq!(auth_id.as_deref(), Some("ADM-1"));
+
+        // ADMIN de otra sucursal (SUC-2) vendiendo en SUC-1 necesita autorizador externo
+        let admin_suc2 = ot037_actor("ADM-2", "ADMIN", "SUC-1");
+        let sin_ext = ot037_manual_sale("V-4C", "ADM-2", 350.0, None, None, Some("Motivo propio"));
+        assert!(register_sale(&mut conn, &admin_suc2, sin_ext).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ot037_precio_manual_igual_al_minimo_no_pide_autorizacion() -> Result<(), String> {
+        let mut conn = ot037_db()?;
+        let actor = ot037_actor("USR-1", "USUARIO", "SUC-1");
+        let sale = ot037_manual_sale("V-5", "USR-1", 375.0, None, None, None);
+        register_sale(&mut conn, &actor, sale).map_err(|e| e.to_string())?;
+
+        let auth_id: Option<String> = conn
+            .query_row("SELECT usuario_autorizo_diverso_id FROM ventas WHERE id = 'V-5'", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        assert!(auth_id.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn ot037_bajo_costo_sin_permiso_rechazado_aun_con_autorizacion() -> Result<(), String> {
+        let mut conn = ot037_db()?;
+        let actor = ot037_actor("USR-1", "USUARIO", "SUC-1");
+        let sale = ot037_manual_sale(
+            "V-6",
+            "USR-1",
+            250.0,
+            Some("ADM-1"),
+            Some("Admin1234"),
+            Some("Intento bajo costo"),
+        );
+        assert!(register_sale(&mut conn, &actor, sale).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ot037_ticket_diverso_y_bajo_minimo_una_sola_autorizacion_y_auditoria_completa() -> Result<(), String> {
+        let mut conn = ot037_db()?;
+        let actor = ot037_actor("USR-1", "USUARIO", "SUC-1");
+        let mut sale = ot037_manual_sale(
+            "V-7",
+            "USR-1",
+            350.0,
+            Some("ADM-1"),
+            Some("Admin1234"),
+            Some("Pedido especial autorizado"),
+        );
+        sale.detalles.push(SaleLineInput {
+            id: "DET-V-7-DIV".to_string(),
+            producto_id: "VENTA-DIVERSA".to_string(),
+            descripcion: Some("Tornillería especial".to_string()),
+            cantidad: 1.0,
+            precio_venta_pactado: 150.0,
+            tipo_precio_vendido: Some("DIVERSO".to_string()),
+            precio_original: Some(150.0),
+            descuento_aplicado: Some(0.0),
+            origen_precio_base: Some("DIVERSO".to_string()),
+            unidad: Some("Pieza".to_string()),
+        });
+        sale.efectivo_recibido = Some(500.0);
+
+        register_sale(&mut conn, &actor, sale).map_err(|e| e.to_string())?;
+        let meta: String = conn
+            .query_row(
+                "SELECT metadata_json FROM bitacora_auditoria WHERE entidad_id = 'V-7' AND accion = 'AUTORIZACION_VENTA'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        assert!(meta.contains("\"diversoFueraDeTope\":true"));
+        assert!(meta.contains("150.00"));
+        assert!(meta.contains("350.00"));
+        Ok(())
+    }
+
+    #[test]
+    fn ot037_stock_insuficiente_usa_descripcion_db_disponible_solicitado_y_unidad_base() -> Result<(), String> {
+        let mut conn = ot037_db()?;
+        let actor = ot037_actor("USR-1", "USUARIO", "SUC-1");
+        let mut sale = ot037_manual_sale("V-8", "USR-1", 450.0, None, None, None);
+        sale.detalles[0].cantidad = 8.0;
+        sale.efectivo_recibido = Some(3600.0);
+
+        let err = register_sale(&mut conn, &actor, sale)
+            .err()
+            .ok_or_else(|| "debió fallar por stock insuficiente".to_string())?;
+        let msg = err.to_string();
+        assert!(msg.contains("TALADRO PERCUTOR 1/2"), "debe usar descripción de la BD: {msg}");
+        assert!(!msg.contains("Descripcion alterada frontend"), "no debe usar descripción del frontend: {msg}");
+        assert!(msg.contains("5 Pieza") && msg.contains("8 Pieza"), "debe mostrar disponible y solicitado con unidad base: {msg}");
+        Ok(())
+    }
+
+    #[test]
+    fn ot037_venta_normal_sin_excepciones_identica_a_hoy() -> Result<(), String> {
+        let mut conn = ot037_db()?;
+        let actor = ot037_actor("USR-1", "USUARIO", "SUC-1");
+        let sale = RegisterSaleInput {
+            id: "V-9".to_string(),
+            usuario_id: "USR-1".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            fecha: "2026-12-15T12:00:00Z".to_string(),
+            metodo_pago: "EFECTIVO".to_string(),
+            cliente_id: None,
+            cliente_rapido_nombre: None,
+            cliente_rapido_telefono: None,
+            cliente_rapido_domicilio: None,
+            requiere_factura: false,
+            efectivo_recibido: Some(450.0),
+            cambio_entregado: Some(0.0),
+            diverse_authorized_user_id: None,
+            diverse_authorization_secret: None,
+            diverse_authorization_reason: None,
+            detalles: vec![SaleLineInput {
+                id: "DET-V-9".to_string(),
+                producto_id: "PROD-1".to_string(),
+                descripcion: None,
+                cantidad: 1.0,
+                precio_venta_pactado: 450.0,
+                tipo_precio_vendido: Some("MOSTRADOR".to_string()),
+                precio_original: Some(450.0),
+                descuento_aplicado: Some(0.0),
+                origen_precio_base: Some("MOSTRADOR".to_string()),
+                unidad: None,
+            }],
+            proyecto_id: None,
+            cotizacion_id: None,
+        };
+        register_sale(&mut conn, &actor, sale).map_err(|e| e.to_string())?;
+        let audit_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM bitacora_auditoria WHERE entidad_id = 'V-9'", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        assert_eq!(audit_count, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn ot037_revalidacion_rechaza_si_password_hash_cambio_tras_verificacion_previa() -> Result<(), String> {
+        let conn = ot037_db()?;
+        let sale = ot037_manual_sale(
+            "V-10",
+            "USR-1",
+            350.0,
+            Some("ADM-1"),
+            Some("Admin1234"),
+            Some("Motivo valido"),
+        );
+        let preverified = pre_verify_sale_authorizer_if_needed(&conn, &sale)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "debió devolver PreVerifiedAuthorizer".to_string())?;
+
+        // Simular cambio de contraseña entre verificación previa y transacción
+        let nuevo_hash = bcrypt::hash("OtraClave99", 4).map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE usuarios SET password_hash = ?1 WHERE id = 'ADM-1'",
+            [&nuevo_hash],
+        )
+        .map_err(|e| e.to_string())?;
+
+        let err = revalidate_preverified_authorizer(&conn, &preverified, "SUC-1");
+        assert!(err.is_err(), "revalidación debe rechazar si password_hash cambió");
+        Ok(())
+    }
+
+    #[test]
+    fn ot037_admin_vendedor_con_diverso_fuera_de_tope_sin_motivo_se_registra_igual_que_hoy() -> Result<(), String> {
+        let mut conn = ot037_db()?;
+        let admin = ot037_actor("ADM-1", "ADMIN", "SUC-1");
+        let sale = RegisterSaleInput {
+            id: "V-11".to_string(),
+            usuario_id: "ADM-1".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            fecha: "2026-12-15T12:00:00Z".to_string(),
+            metodo_pago: "EFECTIVO".to_string(),
+            cliente_id: None,
+            cliente_rapido_nombre: None,
+            cliente_rapido_telefono: None,
+            cliente_rapido_domicilio: None,
+            requiere_factura: false,
+            efectivo_recibido: Some(500.0),
+            cambio_entregado: Some(0.0),
+            diverse_authorized_user_id: None,
+            diverse_authorization_secret: None,
+            diverse_authorization_reason: None,
+            detalles: vec![SaleLineInput {
+                id: "DET-V-11".to_string(),
+                producto_id: "VENTA-DIVERSA".to_string(),
+                descripcion: Some("Lote de material variado".to_string()),
+                cantidad: 1.0,
+                precio_venta_pactado: 500.0,
+                tipo_precio_vendido: Some("DIVERSO".to_string()),
+                precio_original: Some(500.0),
+                descuento_aplicado: Some(0.0),
+                origen_precio_base: Some("DIVERSO".to_string()),
+                unidad: Some("Pieza".to_string()),
+            }],
+            proyecto_id: None,
+            cotizacion_id: None,
+        };
+        register_sale(&mut conn, &admin, sale).map_err(|e| e.to_string())?;
+        let audit_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM bitacora_auditoria WHERE entidad_id = 'V-11'", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        assert_eq!(audit_count, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn ot037_autorizador_en_venta_sin_excepciones_se_ignora() -> Result<(), String> {
+        let mut conn = ot037_db()?;
+        let actor = ot037_actor("USR-1", "USUARIO", "SUC-1");
+        // Precio manual >= mínimo (sin excepciones), con autorizador y contraseña INCORRECTA:
+        // debe ignorarse sin error, sin guardar autorizador y sin evento de bitácora.
+        let sale = ot037_manual_sale(
+            "V-12",
+            "USR-1",
+            400.0,
+            Some("ADM-1"),
+            Some("CLAVE-INCORRECTA"),
+            Some("Motivo sobrante"),
+        );
+        register_sale(&mut conn, &actor, sale).map_err(|e| e.to_string())?;
+
+        let (auth_id, motivo): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT usuario_autorizo_diverso_id, motivo_autorizacion_diverso FROM ventas WHERE id = 'V-12'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        assert!(auth_id.is_none());
+        assert!(motivo.is_none());
+        let audit_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM bitacora_auditoria WHERE entidad_id = 'V-12'", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        assert_eq!(audit_count, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn ot037_admin_otra_sucursal_bajo_minimo_requiere_autorizador_sucursal_venta() -> Result<(), String> {
+        let mut conn = ot037_db()?;
+        // ADM-2 pertenece a SUC-2 pero vende en SUC-1.
+        let admin_suc2 = ot037_actor("ADM-2", "ADMIN", "SUC-1");
+
+        // Solo con motivo (sin autorizador externo): debe rechazarse con el mensaje de autorización requerida.
+        let solo_motivo = ot037_manual_sale("V-13A", "ADM-2", 350.0, None, None, Some("Descuento en sucursal ajena"));
+        let err = register_sale(&mut conn, &admin_suc2, solo_motivo)
+            .err()
+            .ok_or_else(|| "ADMIN de otra sucursal solo con motivo debió rechazarse".to_string())?;
+        assert_eq!(
+            err.to_string(),
+            "Esta venta requiere autorización de un ADMIN de la sucursal o SUPERADMIN."
+        );
+
+        // Con ADM-1 (ADMIN de la sucursal de la venta SUC-1) + clave + motivo: debe registrarse.
+        let con_admin_suc1 = ot037_manual_sale(
+            "V-13B",
+            "ADM-2",
+            350.0,
+            Some("ADM-1"),
+            Some("Admin1234"),
+            Some("Autorizado por gerente de sucursal"),
+        );
+        register_sale(&mut conn, &admin_suc2, con_admin_suc1).map_err(|e| e.to_string())?;
+
+        let auth_id: Option<String> = conn
+            .query_row("SELECT usuario_autorizo_diverso_id FROM ventas WHERE id = 'V-13B'", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        assert_eq!(auth_id.as_deref(), Some("ADM-1"));
+        let audit_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM bitacora_auditoria WHERE entidad_id = 'V-13B' AND accion = 'AUTORIZACION_VENTA'", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        assert_eq!(audit_count, 1);
         Ok(())
     }
 }

@@ -125,6 +125,7 @@ export interface VentaRow {
   modoCaptura?: ModoCapturaDimensional;
   tipoPrecioSeleccionado?: CotizacionTipoPrecio;
   precioYaResuelto?: boolean;
+  stockDisponible?: number;
 }
 
 type ModoCapturaDimensional = 'venta' | 'base';
@@ -412,9 +413,31 @@ const precioPorTipoCliente = (row: VentaRow, tipoCliente?: string | null) => {
   }
   return { precio: Number(row.precioMostrador || row.precioOriginal || row.precioVenta || 0), tipo: 'MOSTRADOR' };
 };
+const isRowUnderCostBlocked = (row: VentaRow, permitirVentaBajoCostoGeneral: boolean): boolean => {
+  if (row.productoId === 'VENTA-DIVERSA') return false;
+  const precio = Number(row.precioVenta || 0);
+  const costo = Number(row.costoPromedio || 0);
+  if (precio <= 0 || costo <= 0) return false;
+  if (precio + 0.001 >= costo) return false;
+  if (permitirVentaBajoCostoGeneral) return false;
+  if (row.origenPrecioBase !== 'MANUAL' && Boolean(row.promocionId) && Boolean(row.permitePerdida)) {
+    return false;
+  }
+  return true;
+};
+
+const isRowManualBelowMin = (row: VentaRow): boolean => {
+  if (row.productoId === 'VENTA-DIVERSA' || row.origenPrecioBase !== 'MANUAL') return false;
+  const precio = Number(row.precioVenta || 0);
+  const precioMinimo = Number(row.precioMinimoVenta || 0);
+  return precio > 0 && precioMinimo > 0 && precio + 0.0001 < precioMinimo;
+};
+
 const getMotivosPrecio = (row: VentaRow) => {
-  if (row.origenPrecioBase === 'MANUAL') return [];
-  const chips: Array<{ label: string; color: 'success' | 'primary'; tachado?: boolean; tooltip?: string }> = [];
+  if (row.origenPrecioBase === 'MANUAL') {
+    return [{ label: 'Manual', color: 'default' as const, tooltip: 'Precio capturado manualmente.' }];
+  }
+  const chips: Array<{ label: string; color: 'success' | 'primary' | 'default'; tachado?: boolean; tooltip?: string }> = [];
   const tipoBase = getBaseTipoPrecio(row.tipoPrecioVendido);
   const descartadasNombres = new Set(row.promoDescartada?.map(d => d.nombre) ?? []);
   const descartadasMap = new Map(row.promoDescartada?.map(d => [d.nombre, d]) ?? []);
@@ -580,6 +603,20 @@ const resolvePrecioVentaRow = (row: VentaRow, cantidad: number, tipoCliente?: st
       promoDescartada: [],
     };
   }
+  // OT-037 (QA-28): conservar el nivel explícito elegido distinto de Púb (MOSTRADOR)
+  // al cambiar la cantidad o recalcular, evitando desincronizar etiqueta y precio.
+  if (row.tipoPrecioSeleccionado && row.tipoPrecioSeleccionado !== 'MOSTRADOR') {
+    const tier = row.tipoPrecioSeleccionado;
+    const tierPrice =
+      tier === 'MEDIO_MAYOREO'
+        ? (row.precioMedioMayoreoConIva ?? Number(row.precioMedioMayoreo ?? 0))
+        : tier === 'MAYOREO'
+          ? (row.precioMayoreoConIva ?? Number(row.precioMayoreo ?? 0))
+          : (row.precioDistribuidorConIva ?? Number(row.precioDistribuidor ?? 0));
+    if (tierPrice > 0) {
+      return aplicarPromoPreview(row, tierPrice, tier, 'CLIENTE', promocionesAcumulables, permitirVentaBajoCostoGeneral);
+    }
+  }
   const precioMostrador = row.precioMostrador ?? row.precioOriginal ?? Number(row.precioVenta || 0);
   const precioCliente = precioPorTipoCliente(row, tipoCliente);
   if (normalizeTipoCliente(tipoCliente) !== 'CONSUMIDOR' && precioCliente.tipo !== 'MOSTRADOR') {
@@ -701,6 +738,7 @@ const ventaRowFromProducto = (
     unidadVenta: unidades.unidadVenta,
     factorConversion: unidades.factorConversion,
     modoCaptura: overrides?.modoCaptura ?? 'venta',
+    stockDisponible: producto.stock,
   };
    const resolved = resolvePrecioVentaRow(baseRow, cantidad, tipoCliente, mayoreoGlobal, promocionesAcumulables, permitirVentaBajoCostoGeneral);
   return {
@@ -715,9 +753,7 @@ const ventaRowFromProducto = (
 const normalizeQuantityInput = (value: string, allowDecimal: boolean) => {
   const normalized = value.replace(',', '.');
   if (allowDecimal || normalized.trim() === '') return normalized;
-  const parsed = Number(normalized);
-  if (!Number.isFinite(parsed)) return normalized;
-  return String(Math.max(0, Math.round(parsed)));
+  return normalized;
 };
 
 const isValidQuantity = (value: string, allowDecimal = true) => {
@@ -777,6 +813,8 @@ interface CarritoRowPOSProps {
   recienAgregada: boolean;
   isSmallScreen: boolean;
   precioEditable: boolean;
+  permitirVentaBajoCostoGeneral: boolean;
+  stockSolicitadoProducto: number;
   acciones: CarritoRowAcciones;
 }
 
@@ -790,10 +828,19 @@ const CarritoRowPOS = memo(function CarritoRowPOS({
   recienAgregada,
   isSmallScreen,
   precioEditable,
+  permitirVentaBajoCostoGeneral,
+  stockSolicitadoProducto,
   acciones,
 }: CarritoRowPOSProps) {
   const theme = useTheme();
   const motivosPrecio = getMotivosPrecio(row);
+  const bajoCostoBloqueado = isRowUnderCostBlocked(row, permitirVentaBajoCostoGeneral);
+  const manualBajoMinimo = !bajoCostoBloqueado && isRowManualBelowMin(row);
+  const stockExcedido =
+    row.productoId !== 'VENTA-DIVERSA' &&
+    !row.ventasNegativas &&
+    typeof row.stockDisponible === 'number' &&
+    stockSolicitadoProducto > row.stockDisponible + 0.0001;
   return (
     <TableRow
       hover
@@ -904,6 +951,20 @@ const CarritoRowPOS = memo(function CarritoRowPOS({
             />
           </Box>
 
+          {stockExcedido && typeof row.stockDisponible === 'number' ? (
+            <Tooltip
+              title={`Solicitado en ticket: ${formatCantidadCompacta(stockSolicitadoProducto)} ${cleanUnitLabel(row.unidadCompra, row.unidad || 'unidad')} · Disponible: ${formatCantidadCompacta(row.stockDisponible)}`}
+            >
+              <Chip
+                label={`Disponible: ${formatCantidadCompacta(row.stockDisponible)}`}
+                size="small"
+                color="error"
+                variant="outlined"
+                sx={{ height: 22, borderRadius: '6px', fontWeight: 700 }}
+              />
+            </Tooltip>
+          ) : null}
+
           {isDimensionalProduct(row) ? (
             <Stack
               spacing={0.6}
@@ -981,15 +1042,42 @@ const CarritoRowPOS = memo(function CarritoRowPOS({
               <MenuItem value="MAYOREO">May</MenuItem>
               <MenuItem value="DISTRIBUIDOR">Dis</MenuItem>
             </Select>
-            {(Number(row.precioVenta || 0) > 0
+            {(bajoCostoBloqueado || (Number(row.precioVenta || 0) > 0
               && Number(row.precioMinimoVenta || 0) > 0
               && Number(row.precioVenta || 0) + 0.0001 < Number(row.precioMinimoVenta || 0)
               && !(row.promocionId && row.permitePerdida)
-              && row.origenPrecioBase !== 'MANUAL')
+              && row.origenPrecioBase !== 'MANUAL'))
               ? <WarningAmberIcon sx={{ fontSize: 18, color: 'error.main', ml: 0.5 }} />
-              : null}
+              : manualBajoMinimo
+                ? <WarningAmberIcon sx={{ fontSize: 18, color: 'warning.main', ml: 0.5 }} />
+                : null}
           </Box>
         </Box>
+        {bajoCostoBloqueado ? (
+          <Box sx={{ display: 'flex', justifyContent: 'center', mt: 0.5 }}>
+            <Tooltip title={`El precio (${formatMoney(Number(row.precioVenta || 0))}) es menor al costo (${formatMoney(Number(row.costoPromedio || 0))}).`}>
+              <Chip
+                label="Bajo el costo"
+                size="small"
+                color="error"
+                variant="outlined"
+                sx={{ height: 22, borderRadius: '6px', fontWeight: 700 }}
+              />
+            </Tooltip>
+          </Box>
+        ) : manualBajoMinimo ? (
+          <Box sx={{ display: 'flex', justifyContent: 'center', mt: 0.5 }}>
+            <Tooltip title={`Precio menor al mínimo configurado (${formatMoney(Number(row.precioMinimoVenta || 0))}).`}>
+              <Chip
+                label="Requiere autorización"
+                size="small"
+                color="warning"
+                variant="outlined"
+                sx={{ height: 22, borderRadius: '6px', fontWeight: 700 }}
+              />
+            </Tooltip>
+          </Box>
+        ) : null}
       </TableCell>
       <TableCell sx={{ width: 150 }}>
         {getDescuentoUnitario(row) > 0 ? (
@@ -1591,8 +1679,18 @@ void cargar();
       total: fromCents(totalDiverso),
     };
   }, [carrito]);
+  const renglonesBajoMinimo = useMemo(
+    () =>
+      carrito.filter(
+        (row) =>
+          isRowManualBelowMin(row) &&
+          !isRowUnderCostBlocked(row, ventaConfig.permitirVentaBajoCostoGeneral),
+      ),
+    [carrito, ventaConfig.permitirVentaBajoCostoGeneral],
+  );
+  const normalizedUserRole = user?.role?.trim().toUpperCase() ?? '';
   const requiereAutorizacionDiverso = useMemo(() => {
-    if (user?.role !== 'USUARIO' || resumenArticulosDiversos.cantidad === 0) return false;
+    if (normalizedUserRole !== 'USUARIO' || resumenArticulosDiversos.cantidad === 0) return false;
     const excedeLinea =
       ventaConfig.articuloDiversoTopeLinea > 0 &&
       resumenArticulosDiversos.lineaMaxima > ventaConfig.articuloDiversoTopeLinea;
@@ -1600,18 +1698,29 @@ void cargar();
       ventaConfig.articuloDiversoTopeVenta > 0 &&
       resumenArticulosDiversos.total > ventaConfig.articuloDiversoTopeVenta;
     return excedeLinea || excedeVenta;
-  }, [resumenArticulosDiversos, user?.role, ventaConfig.articuloDiversoTopeLinea, ventaConfig.articuloDiversoTopeVenta]);
-  const autorizacionDiversoCompleta = Boolean(
-    autorizadorDiversoSeleccionado?.id?.trim() && autorizadorDiversoClave.trim() && motivoAutorizacionDiverso.trim().length >= 5,
-  );
+  }, [resumenArticulosDiversos, normalizedUserRole, ventaConfig.articuloDiversoTopeLinea, ventaConfig.articuloDiversoTopeVenta]);
+  const requiereAutorizacionVenta = requiereAutorizacionDiverso || renglonesBajoMinimo.length > 0;
+  const vendedorPuedeAutoautorizarMinimo =
+    normalizedUserRole === 'SUPERADMIN' ||
+    (normalizedUserRole === 'ADMIN' && Boolean(user?.sucursalId) && user?.sucursalId === sucursalId);
+  const requiereAutorizadorExterno =
+    requiereAutorizacionDiverso ||
+    (renglonesBajoMinimo.length > 0 && !vendedorPuedeAutoautorizarMinimo);
+  const autorizacionDiversoCompleta = requiereAutorizadorExterno
+    ? Boolean(
+        autorizadorDiversoSeleccionado?.id?.trim() &&
+          autorizadorDiversoClave.trim() &&
+          motivoAutorizacionDiverso.trim().length >= 5,
+      )
+    : motivoAutorizacionDiverso.trim().length >= 5;
   useEffect(() => {
-    if (requiereAutorizacionDiverso) return;
+    if (requiereAutorizacionVenta) return;
     setOpenAutorizacionDiverso(false);
     setAutorizadorDiversoBusqueda('');
     setAutorizadorDiversoSeleccionado(null);
     setAutorizadorDiversoClave('');
     setMotivoAutorizacionDiverso('');
-  }, [requiereAutorizacionDiverso]);
+  }, [requiereAutorizacionVenta]);
   const selectedCliente = clienteSeleccionado;
   const tipoClienteActivo = useMemo(() => normalizeTipoCliente(selectedCliente?.tipoCliente), [selectedCliente]);
   const creditoDisponible = selectedCliente
@@ -1750,6 +1859,19 @@ void cargar();
     () => carrito.some((row) => !isValidQuantity(row.cantidad, Boolean(row.aGranel)) || !isValidMoney(row.precioVenta)),
     [carrito],
   );
+  const stockSolicitadoPorProducto = useMemo(() => {
+    const totals = new Map<string, number>();
+    for (const row of carrito) {
+      if (row.productoId === 'VENTA-DIVERSA') continue;
+      const qtyBase = getRowStockBaseQuantity(row);
+      totals.set(row.productoId, Number(((totals.get(row.productoId) ?? 0) + qtyBase).toFixed(3)));
+    }
+    return totals;
+  }, [carrito]);
+  const tienePrecioBajoCostoBloqueado = useMemo(
+    () => carrito.some((row) => isRowUnderCostBlocked(row, ventaConfig.permitirVentaBajoCostoGeneral)),
+    [carrito, ventaConfig.permitirVentaBajoCostoGeneral],
+  );
   const tieneAdvertenciaMinimo = useMemo(
     () => carrito.some(row => {
       if (row.productoId === 'VENTA-DIVERSA' || row.origenPrecioBase === 'MANUAL') return false;
@@ -1771,6 +1893,7 @@ void cargar();
     carrito.length === 0 ||
     !cajaAbierta ||
     carritoInvalido ||
+    tienePrecioBajoCostoBloqueado ||
     tieneAdvertenciaMinimo ||
     efectivoFormatoInvalido ||
     (metodoPago === 'EFECTIVO' && cambio < 0) ||
@@ -2019,7 +2142,7 @@ void cargar();
         if (!producto) return row;
         if (row.precioYaResuelto) return row;
         if (row.origenPrecioBase === 'MANUAL') {
-          return row;
+          return { ...row, stockDisponible: producto.stock };
         }
         if (row.tipoPrecioSeleccionado) {
           const baseRow = ventaRowFromProducto(producto, Number(row.cantidad || 0), tipoClienteActivo, mayoreoGlobal, {
@@ -2061,6 +2184,10 @@ void cargar();
   const prepararCobro = async () => {
     if (prepararCobroLockRef.current) return;
     if (loading || checkingCaja || carrito.length === 0 || !cajaAbierta) return;
+    if (tienePrecioBajoCostoBloqueado) {
+      showToast('Hay productos con precio por debajo del costo. Corrige o elimina esas líneas para cobrar.', 'warning');
+      return;
+    }
     if (tieneAdvertenciaMinimo) {
       showToast('Hay productos con precio por debajo del mínimo permitido. Corrige o elimina esas líneas para cobrar.', 'warning');
       return;
@@ -2230,6 +2357,13 @@ void cargar();
   }, []);
 
   const updateRow = (lineId: string, field: 'cantidad' | 'precioVenta', value: string) => {
+    if (field === 'cantidad') {
+      const targetRow = carrito.find((row) => row.lineId === lineId);
+      if (targetRow && !targetRow.aGranel && value.replace(',', '.').includes('.')) {
+        showToast('Este producto no admite fracciones', 'warning');
+        return;
+      }
+    }
     setCarrito((prev) =>
       prev.map((row) => {
         if (row.lineId !== lineId) return row;
@@ -2245,6 +2379,9 @@ void cargar();
         }
         const allowDecimal = Boolean(row.aGranel);
         const normalizedValue = normalizeQuantityInput(value, allowDecimal);
+        if (!allowDecimal && normalizedValue.includes('.')) {
+          return row;
+        }
         const cantidadCapturada = Number(normalizedValue || 0);
         const cantidadInterna = isDimensionalProduct(row)
           ? toInternalSaleQuantity(cantidadCapturada, row.factorConversion, getRowMode(row))
@@ -2307,7 +2444,7 @@ void cargar();
           ...row,
           precioVenta: String(resolved.precioVenta || 0),
           precioOriginal: resolved.precioOriginal,
-          tipoPrecioSeleccionado: tier,
+          tipoPrecioSeleccionado: tier === 'MOSTRADOR' ? undefined : tier,
           tipoPrecioVendido: resolved.tipoPrecioVendido,
           origenPrecioBase: resolved.origenPrecioBase,
           promoDescartada: resolved.promoDescartada ?? [],
@@ -2909,11 +3046,11 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
       showToast('El crédito disponible del cliente no alcanza para esta venta.', 'warning');
       return;
     }
-    if (requiereAutorizacionDiverso && !confirmacionForzada) {
+    if (requiereAutorizacionVenta && !confirmacionForzada) {
       setOpenAutorizacionDiverso(true);
       return;
     }
-    if (requiereAutorizacionDiverso && !autorizacionDiversoCompleta) {
+    if (requiereAutorizacionVenta && !autorizacionDiversoCompleta) {
       setOpenAutorizacionDiverso(true);
       return;
     }
@@ -2933,9 +3070,9 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
         clienteRapidoNombre: clienteRapidoNombreCompleto || clienteRapidoNombre.trim() || undefined,
         clienteRapidoTelefono: clienteRapidoTelefono.trim() || undefined,
         clienteRapidoDomicilio: clienteRapidoDomicilio.trim() || undefined,
-        diverseAuthorizedUserId: requiereAutorizacionDiverso ? autorizadorDiversoSeleccionado?.id?.trim() || undefined : undefined,
-        diverseAuthorizationSecret: requiereAutorizacionDiverso ? autorizadorDiversoClave.trim() || undefined : undefined,
-        diverseAuthorizationReason: requiereAutorizacionDiverso ? motivoAutorizacionDiverso.trim() || undefined : undefined,
+        diverseAuthorizedUserId: requiereAutorizacionVenta && requiereAutorizadorExterno ? autorizadorDiversoSeleccionado?.id?.trim() || undefined : undefined,
+        diverseAuthorizationSecret: requiereAutorizacionVenta && requiereAutorizadorExterno ? autorizadorDiversoClave.trim() || undefined : undefined,
+        diverseAuthorizationReason: requiereAutorizacionVenta ? motivoAutorizacionDiverso.trim() || undefined : undefined,
         detalles: carrito.map((row) => ({
           id: crypto.randomUUID(),
           productoId: row.productoId,
@@ -3337,6 +3474,8 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
                     recienAgregada={lineaRecienAgregada === row.lineId}
                     isSmallScreen={isSmallScreen}
                     precioEditable={precioEditable}
+                    permitirVentaBajoCostoGeneral={ventaConfig.permitirVentaBajoCostoGeneral}
+                    stockSolicitadoProducto={stockSolicitadoPorProducto.get(row.productoId) ?? 0}
                     acciones={carritoRowAcciones}
                   />
                 );
@@ -3578,7 +3717,7 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
               </Tooltip>
             </Box>
             <Box sx={{ display: 'flex', justifyContent: { xs: 'stretch', md: 'flex-end' } }}>
-              <Tooltip title={tieneAdvertenciaMinimo ? 'Hay productos con precio por debajo del mínimo. Corrige o elimina esas líneas para cobrar.' : 'Cobrar venta (F4)'} disableHoverListener={!compactFooterActions}>
+              <Tooltip title={tienePrecioBajoCostoBloqueado ? 'Hay productos con precio por debajo del costo. Corrige o elimina esas líneas para cobrar.' : tieneAdvertenciaMinimo ? 'Hay productos con precio por debajo del mínimo. Corrige o elimina esas líneas para cobrar.' : 'Cobrar venta (F4)'} disableHoverListener={!compactFooterActions}>
                 <span style={{ width: isSmallScreen ? '100%' : undefined }}>
                   <Button
                     variant="contained"
@@ -3586,7 +3725,7 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
                     fullWidth={isSmallScreen}
                     startIcon={compactFooterActions ? undefined : <PaymentsIcon />}
                     onClick={() => void prepararCobro()}
-                    disabled={loading || checkingCaja || carrito.length === 0 || !cajaAbierta || carritoInvalido || tieneAdvertenciaMinimo}
+                    disabled={loading || checkingCaja || carrito.length === 0 || !cajaAbierta || carritoInvalido || tienePrecioBajoCostoBloqueado || tieneAdvertenciaMinimo}
                     sx={{
                       minHeight: 64,
                       minWidth: compactFooterActions ? 76 : 240,
@@ -4000,56 +4139,83 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
       </Dialog>
 
       <Dialog open={openAutorizacionDiverso} onClose={loading ? undefined : () => setOpenAutorizacionDiverso(false)} maxWidth="xs" fullWidth>
-        <DialogTitle>Autorizar artículo diverso</DialogTitle>
+        <DialogTitle>
+          {requiereAutorizacionDiverso && renglonesBajoMinimo.length > 0
+            ? 'Autorizar excepciones de venta'
+            : renglonesBajoMinimo.length > 0
+              ? 'Autorizar precio bajo el mínimo'
+              : 'Autorizar artículo diverso'}
+        </DialogTitle>
         <DialogContent sx={{ gap: 2 }}>
           <Alert severity="warning">
-            El ticket rebasa el tope permitido para artículo diverso en mostrador. Se requiere autorización de ADMIN o SUPERADMIN.
+            {requiereAutorizadorExterno
+              ? 'Esta venta requiere autorización de un ADMIN de la sucursal o SUPERADMIN.'
+              : 'Captura el motivo para registrar esta excepción a tu nombre.'}
           </Alert>
-          <Autocomplete
-            options={autorizadoresVenta}
-            value={autorizadorDiversoSeleccionado}
-            inputValue={autorizadorDiversoBusqueda}
-            onInputChange={(_, value) => setAutorizadorDiversoBusqueda(value)}
-            onChange={(_, value) => setAutorizadorDiversoSeleccionado(value)}
-            loading={cargandoAutorizadoresVenta}
-            getOptionLabel={(option) => `${option.nombre} (${option.role})`}
-            isOptionEqualToValue={(option, value) => option.id === value.id}
-            noOptionsText={
-              autorizadorDiversoBusqueda.trim().length < 2 ? (
-                'Escribe al menos 2 letras para buscar autorizador'
-              ) : (
-                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, justifyContent: 'center' }}>
-                  <SearchOffIcon sx={{ fontSize: 18, opacity: 0.35 }} />
-                  <Typography variant="body2">No se encontraron autorizadores</Typography>
-                </Box>
-              )
-            }
-            renderInput={(params) => (
-              <TextField
-                {...params}
-                label="Autorizador"
-                placeholder="Busca por nombre o correo"
-                autoFocus
-                helperText="Selecciona un ADMIN o SUPERADMIN activo de la sucursal."
+          {requiereAutorizacionDiverso && (
+            <Typography variant="caption" color="text.secondary">
+              Artículo diverso fuera de tope — Línea mayor: {formatMoney(resumenArticulosDiversos.lineaMaxima)} · Total diverso: {formatMoney(resumenArticulosDiversos.total)}
+            </Typography>
+          )}
+          {renglonesBajoMinimo.length > 0 && (
+            <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.5 }}>
+              <Typography variant="caption" sx={{ fontWeight: 700, color: 'text.primary' }}>
+                Renglones con precio manual bajo el mínimo ({renglonesBajoMinimo.length}):
+              </Typography>
+              {renglonesBajoMinimo.map((row) => (
+                <Typography key={row.lineId} variant="caption" color="text.secondary">
+                  • {row.descripcion}: {formatMoney(Number(row.precioVenta || 0))} (mínimo {formatMoney(Number(row.precioMinimoVenta || 0))})
+                </Typography>
+              ))}
+            </Box>
+          )}
+          {requiereAutorizadorExterno && (
+            <>
+              <Autocomplete
+                options={autorizadoresVenta}
+                value={autorizadorDiversoSeleccionado}
+                inputValue={autorizadorDiversoBusqueda}
+                onInputChange={(_, value) => setAutorizadorDiversoBusqueda(value)}
+                onChange={(_, value) => setAutorizadorDiversoSeleccionado(value)}
+                loading={cargandoAutorizadoresVenta}
+                getOptionLabel={(option) => `${option.nombre} (${option.role})`}
+                isOptionEqualToValue={(option, value) => option.id === value.id}
+                noOptionsText={
+                  autorizadorDiversoBusqueda.trim().length < 2 ? (
+                    'Escribe al menos 2 letras para buscar autorizador'
+                  ) : (
+                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, justifyContent: 'center' }}>
+                      <SearchOffIcon sx={{ fontSize: 18, opacity: 0.35 }} />
+                      <Typography variant="body2">No se encontraron autorizadores</Typography>
+                    </Box>
+                  )
+                }
+                renderInput={(params) => (
+                  <TextField
+                    {...params}
+                    label="Autorizador"
+                    placeholder="Busca por nombre o correo"
+                    autoFocus
+                    helperText="Selecciona un ADMIN o SUPERADMIN activo de la sucursal."
+                  />
+                )}
               />
-            )}
-          />
-          <PasswordField
-            label="Contraseña o PIN"
-            value={autorizadorDiversoClave}
-            onChange={(event) => setAutorizadorDiversoClave(event.target.value)}
-          />
+              <PasswordField
+                label="Contraseña o PIN"
+                value={autorizadorDiversoClave}
+                onChange={(event) => setAutorizadorDiversoClave(event.target.value)}
+              />
+            </>
+          )}
           <TextField
             label="Motivo de autorización"
             value={motivoAutorizacionDiverso}
             onChange={(event) => setMotivoAutorizacionDiverso(event.target.value)}
-            helperText="Ej. Venta rápida de material suelto no catalogado."
+            autoFocus={!requiereAutorizadorExterno}
+            helperText="Mínimo 5 caracteres. Ej. Descuento autorizado por volumen o cliente frecuente."
             multiline
             minRows={2}
           />
-          <Typography variant="caption" color="text.secondary">
-            Línea mayor de diverso: {formatMoney(resumenArticulosDiversos.lineaMaxima)} · Total diverso en ticket: {formatMoney(resumenArticulosDiversos.total)}
-          </Typography>
         </DialogContent>
         <DialogActions>
           <Button onClick={() => setOpenAutorizacionDiverso(false)} color="inherit">
