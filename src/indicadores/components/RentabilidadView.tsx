@@ -27,6 +27,7 @@ interface ProductoRentabilidad {
 
 interface RentabilidadResumen {
   ventaTotal: number;
+  ventaArticuloDiverso?: number;
   costoTotal: number;
   utilidadBruta: number;
   margenPorcentaje: number;
@@ -87,10 +88,23 @@ export function RentabilidadView() {
       <MetricGrid>
         <MetricCard label="Venta neta" value={money(data?.ventaTotal ?? 0)} helper={comparisonText(data?.ventaTotal ?? 0, previousData?.ventaTotal)} />
         <MetricCard label="Costo vendido" value={money(data?.costoTotal ?? 0)} helper={comparisonText(data?.costoTotal ?? 0, previousData?.costoTotal)} />
-        <MetricCard label="Utilidad bruta" value={money(data?.utilidadBruta ?? 0)} helper={comparisonText(data?.utilidadBruta ?? 0, previousData?.utilidadBruta)} />
-        <MetricCard label="Margen" value={percent(data?.margenPorcentaje ?? 0)} helper={comparisonText(data?.margenPorcentaje ?? 0, previousData?.margenPorcentaje)} />
+        <MetricCard
+          label="Utilidad bruta"
+          value={money(data?.utilidadBruta ?? 0)}
+          helper={`${comparisonText(data?.utilidadBruta ?? 0, previousData?.utilidadBruta)} · no incluye artículo diverso`}
+        />
+        <MetricCard
+          label="Margen"
+          value={percent(data?.margenPorcentaje ?? 0)}
+          helper={`${comparisonText(data?.margenPorcentaje ?? 0, previousData?.margenPorcentaje)} · no incluye artículo diverso`}
+        />
         <MetricCard label="Productos evaluados" value={numberText(data?.productos.length ?? 0)} />
       </MetricGrid>
+      {(data?.ventaArticuloDiverso ?? 0) > 0 && (
+        <Alert severity="info" sx={{ mb: 2 }}>
+          Artículo diverso: {money(data?.ventaArticuloDiverso ?? 0)} vendidos (sin costo registrado)
+        </Alert>
+      )}
       <Box sx={{ mb: 2 }}>
         <SimpleBarChart
           title="Utilidad por producto"

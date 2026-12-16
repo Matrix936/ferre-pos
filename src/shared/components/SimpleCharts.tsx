@@ -57,10 +57,22 @@ export function SimpleBarChart({ title, subtitle, data, formatValue = defaultFor
               <YAxis
                 type="category"
                 dataKey="shortLabel"
-                width={118}
+                width={165}
                 axisLine={false}
                 tickLine={false}
-                tick={{ fill: theme.palette.text.secondary, fontSize: 12, fontWeight: 600 }}
+                tick={({ x, y, payload }: { x?: number | string; y?: number | string; payload?: { value?: string } }) => (
+                  <text
+                    x={Number(x ?? 0)}
+                    y={Number(y ?? 0)}
+                    dy={4}
+                    textAnchor="end"
+                    fill={theme.palette.text.secondary}
+                    fontSize={12}
+                    fontWeight={600}
+                  >
+                    {String(payload?.value ?? '')}
+                  </text>
+                )}
               />
               <Tooltip
                 cursor={{ fill: alpha(theme.palette.primary.main, 0.06) }}
@@ -214,7 +226,7 @@ function EmptyChart({ height }: { height: number }) {
 }
 
 function shortenLabel(label: string) {
-  const clean = label.trim();
-  if (clean.length <= 18) return clean;
-  return `${clean.slice(0, 17)}…`;
+  const clean = label.trim().replace(/\s+/g, ' ');
+  if (clean.length <= 22) return clean;
+  return `${clean.slice(0, 21).trimEnd()}…`;
 }

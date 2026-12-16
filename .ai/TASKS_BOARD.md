@@ -150,6 +150,7 @@ Fuente: `docs/arquitectura/02-roadmap.md` y `03-plan-de-trabajo.md`; órdenes en
 | OT-037 | Precio mínimo con autorización y avisos en el renglón (D-12) | Gemini · Neon high | Fusionada | fix/OT-037-precio-minimo |
 | OT-041 | Login sin datos viejos y contraseñas mínimas (D-11) | Gemini · Neon medium | Fusionada | fix/OT-041-login-contrasenas |
 | OT-046 | Refresco de precios, promociones y existencia en F4 en una consulta (D-9) | Gemini · Neon high | Fusionada | fix/OT-046-f4-precios-vigentes |
-| OT-039 | Subtotal, IVA y total en ticket, vista y PDF de cotización (D-13) | Gemini · Neon medium | APROBADO (2026-12-15): pie en centavos, S + I = T, PDF legible | fix/OT-039-ticket-subtotal-iva |
-| OT-040 | Artículo diverso fuera de inventario, conciliación y rentabilidad (D-14) | Gemini · Neon medium | Siguiente | fix/OT-040-articulo-diverso-reportes |
+| OT-039 | Subtotal, IVA y total en ticket, vista y PDF de cotización (D-13) | Gemini · Neon medium | Fusionada | fix/OT-039-ticket-subtotal-iva |
+| OT-040 | Artículo diverso fuera de inventario, conciliación y rentabilidad (D-14) | Gemini · Neon medium | APROBADO (2026-12-15): un helper SQL, 10 consultas, rentabilidad aparte | fix/OT-040-articulo-diverso-reportes |
+| OT-044 | Indicador financiero sin doble conteo, apartados liquidados y rótulos (D-15) | Gemini · Neon high | Siguiente (paso 1: diagnóstico) | fix/OT-044-indicador-financiero |
 | OT-047 | IVA en compras y cuentas por pagar (paso 1: diagnóstico) | Claude · Opus high | Paso 1 entregado (2026-12-15). Paso 2 BLOQUEADO por D-10 (¿costos con o sin IVA?: dueña y contador) | fix/OT-047-iva-compras |
