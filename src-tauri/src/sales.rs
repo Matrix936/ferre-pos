@@ -367,6 +367,9 @@ pub fn register_sale(
         )
         .optional()?
         .unwrap_or((0.0, 0.0, 0.0, true, false));
+    let iva_porcentaje = crate::billing::branch_iva_porcentaje_or_default(&tx, Some(&sale.sucursal_id));
+    let iva_rate = crate::iva_rate_from_porcentaje(iva_porcentaje);
+    let acredita_iva = crate::billing::company_acredita_iva(&tx)?;
     let price_level_roles = load_price_level_roles(&tx, &sale.sucursal_id)?;
 
     let mut articulo_diverso_max_linea = 0.0_f64;
@@ -435,7 +438,14 @@ pub fn register_sale(
                     "No tienes permiso para aplicar precios personalizados.".to_string(),
                 ));
             }
-            if product.costo_promedio > 0.0 && manual_price + 0.001 < product.costo_promedio && !permite_vender_bajo_costo {
+            if !permite_vender_bajo_costo
+                && crate::money::is_price_below_effective_cost(
+                    manual_price,
+                    product.costo_promedio,
+                    iva_rate,
+                    acredita_iva,
+                )
+            {
                 return Err(AppError::Validation(format!(
                     "El precio personalizado (${:.2}) para {} no puede ser menor al costo del producto (${:.2}).",
                     manual_price, product.descripcion, product.costo_promedio

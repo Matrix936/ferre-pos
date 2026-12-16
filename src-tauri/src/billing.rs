@@ -108,6 +108,14 @@ pub struct UpdateInvoiceStatusInput {
     pub xml_path: Option<String>,
 }
 
+fn default_captura_costo_base() -> String {
+    "CON_IVA".to_string()
+}
+
+fn default_acredita_iva() -> bool {
+    true
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct CompanyFiscalConfig {
@@ -115,12 +123,22 @@ pub struct CompanyFiscalConfig {
     pub razon_social: String,
     pub regimen_fiscal: String,
     pub registro_patronal: Option<String>,
+    #[serde(default = "default_captura_costo_base")]
+    pub captura_costo_base: String,
+    #[serde(default = "default_acredita_iva")]
+    pub acredita_iva: bool,
     pub actualizado_at: String,
 }
 
 pub fn normalize_company_config(
     input: CompanyFiscalConfig,
 ) -> Result<CompanyFiscalConfig, AppError> {
+    let captura_raw = input.captura_costo_base.trim().to_uppercase();
+    let captura_costo_base = if captura_raw.is_empty() {
+        default_captura_costo_base()
+    } else {
+        captura_raw
+    };
     let normalized = CompanyFiscalConfig {
         rfc: normalize_upper_trim(&input.rfc),
         razon_social: input.razon_social.trim().to_string(),
@@ -131,6 +149,8 @@ pub fn normalize_company_config(
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(ToString::to_string),
+        captura_costo_base,
+        acredita_iva: input.acredita_iva,
         actualizado_at: String::new(),
     };
     validate_company_config(&normalized)?;
@@ -145,6 +165,11 @@ pub fn validate_company_config(input: &CompanyFiscalConfig) -> Result<(), AppErr
     }
     validate_rfc_sat(&input.rfc)?;
     validate_regimen_fiscal_sat(&input.regimen_fiscal)?;
+    if input.captura_costo_base != "CON_IVA" && input.captura_costo_base != "SIN_IVA" {
+        return Err(AppError::Validation(
+            "La base de captura de costos en compras debe ser CON_IVA o SIN_IVA.".to_string(),
+        ));
+    }
     Ok(())
 }
 
@@ -194,7 +219,14 @@ pub fn cfdi_payment_method(payment_method: &str) -> String {
 pub fn get_company_config(conn: &Connection) -> Result<Option<CompanyFiscalConfig>, AppError> {
     conn.query_row(
         "
-        SELECT rfc, razon_social, regimen_fiscal, registro_patronal, actualizado_at
+        SELECT
+            rfc,
+            razon_social,
+            regimen_fiscal,
+            registro_patronal,
+            COALESCE(NULLIF(TRIM(captura_costo_base), ''), 'CON_IVA'),
+            COALESCE(acredita_iva, 1),
+            actualizado_at
         FROM empresa_config_fiscal
         WHERE id = 1
         ",
@@ -205,6 +237,69 @@ pub fn get_company_config(conn: &Connection) -> Result<Option<CompanyFiscalConfi
     .map_err(AppError::from)
 }
 
+pub fn company_acredita_iva(conn: &Connection) -> Result<bool, AppError> {
+    match conn
+        .query_row(
+            "SELECT COALESCE(acredita_iva, 1) FROM empresa_config_fiscal WHERE id = 1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+    {
+        Ok(val) => Ok(val.unwrap_or(1) != 0),
+        Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+            if msg.contains("no such table") || msg.contains("no such column") =>
+        {
+            Ok(true)
+        }
+        Err(err) => Err(AppError::from(err)),
+    }
+}
+
+pub fn company_captura_costo_base(conn: &Connection) -> Result<String, AppError> {
+    match conn
+        .query_row(
+            "SELECT COALESCE(NULLIF(TRIM(captura_costo_base), ''), 'CON_IVA') FROM empresa_config_fiscal WHERE id = 1",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+    {
+        Ok(val) => Ok(match val.as_deref().map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("SIN_IVA") => "SIN_IVA".to_string(),
+            _ => "CON_IVA".to_string(),
+        }),
+        Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+            if msg.contains("no such table") || msg.contains("no such column") =>
+        {
+            Ok("CON_IVA".to_string())
+        }
+        Err(err) => Err(AppError::from(err)),
+    }
+}
+
+pub fn branch_iva_porcentaje_or_default(conn: &Connection, sucursal_id: Option<&str>) -> f64 {
+    let result = if let Some(sid) = sucursal_id {
+        conn.query_row(
+            "SELECT COALESCE(iva_porcentaje, ?2) FROM configuracion_general WHERE sucursal_id = ?1",
+            params![sid, DEFAULT_IVA_PORCENTAJE],
+            |row| row.get::<_, f64>(0),
+        )
+        .optional()
+    } else {
+        conn.query_row(
+            "SELECT COALESCE(AVG(COALESCE(iva_porcentaje, ?1)), ?1) FROM configuracion_general",
+            params![DEFAULT_IVA_PORCENTAJE],
+            |row| row.get::<_, f64>(0),
+        )
+        .optional()
+    };
+    match result {
+        Ok(Some(v)) if v.is_finite() => normalize_iva_porcentaje(v),
+        _ => DEFAULT_IVA_PORCENTAJE,
+    }
+}
+
 pub fn save_company_config(
     conn: &Connection,
     config: &CompanyFiscalConfig,
@@ -212,20 +307,25 @@ pub fn save_company_config(
     conn.execute(
         "
         INSERT INTO empresa_config_fiscal (
-            id, rfc, razon_social, regimen_fiscal, registro_patronal, actualizado_at
-        ) VALUES (1, ?1, ?2, ?3, ?4, datetime('now'))
+            id, rfc, razon_social, regimen_fiscal, registro_patronal,
+            captura_costo_base, acredita_iva, actualizado_at
+        ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, datetime('now'))
         ON CONFLICT(id) DO UPDATE SET
             rfc = excluded.rfc,
             razon_social = excluded.razon_social,
             regimen_fiscal = excluded.regimen_fiscal,
             registro_patronal = excluded.registro_patronal,
+            captura_costo_base = excluded.captura_costo_base,
+            acredita_iva = excluded.acredita_iva,
             actualizado_at = datetime('now')
         ",
         params![
             config.rfc,
             config.razon_social,
             config.regimen_fiscal,
-            config.registro_patronal
+            config.registro_patronal,
+            config.captura_costo_base,
+            if config.acredita_iva { 1 } else { 0 },
         ],
     )
     .map_err(|error| map_write_error(error, "configuración fiscal de empresa"))?;
@@ -653,7 +753,9 @@ fn map_company_config(row: &Row<'_>) -> rusqlite::Result<CompanyFiscalConfig> {
         razon_social: row.get(1)?,
         regimen_fiscal: row.get(2)?,
         registro_patronal: row.get(3)?,
-        actualizado_at: row.get(4)?,
+        captura_costo_base: row.get(4)?,
+        acredita_iva: row.get::<_, i64>(5)? != 0,
+        actualizado_at: row.get(6)?,
     })
 }
 
@@ -696,6 +798,8 @@ mod tests {
             razon_social: "  Ferretería Demo  ".to_string(),
             regimen_fiscal: " 601 ".to_string(),
             registro_patronal: Some("   ".to_string()),
+            captura_costo_base: "CON_IVA".to_string(),
+            acredita_iva: true,
             actualizado_at: "fecha manipulada".to_string(),
         })?;
 

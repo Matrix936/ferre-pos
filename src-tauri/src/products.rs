@@ -290,6 +290,10 @@ pub(crate) fn apply_active_promotion(
         promociones_acumulables_para_sucursal(conn, &product.sucursal_id)?;
     let permite_vender_bajo_costo =
         config_permite_venta_bajo_costo_general(conn, &product.sucursal_id)?;
+    let iva_porcentaje =
+        crate::billing::branch_iva_porcentaje_or_default(conn, Some(&product.sucursal_id));
+    let iva_rate = crate::iva_rate_from_porcentaje(iva_porcentaje);
+    let acredita_iva = crate::billing::company_acredita_iva(conn)?;
     let mut valid_promos: Vec<(ActivePromotion, f64)> = Vec::new();
 
     for promo in promociones {
@@ -297,7 +301,15 @@ pub(crate) fn apply_active_promotion(
         if discounted >= original {
             continue;
         }
-        if !permite_vender_bajo_costo && !promo.permite_perdida && discounted + 0.0001 < product.costo_promedio {
+        if !permite_vender_bajo_costo
+            && !promo.permite_perdida
+            && crate::money::is_price_below_effective_cost(
+                discounted,
+                product.costo_promedio,
+                iva_rate,
+                acredita_iva,
+            )
+        {
             continue;
         }
         if !promo.permite_perdida && product.precio_minimo_venta > 0.0 && discounted + 0.0001 < product.precio_minimo_venta {
@@ -319,7 +331,15 @@ pub(crate) fn apply_active_promotion(
             if discounted >= current_price {
                 continue;
             }
-            if !permite_vender_bajo_costo && !promo.permite_perdida && discounted + 0.0001 < product.costo_promedio {
+            if !permite_vender_bajo_costo
+                && !promo.permite_perdida
+                && crate::money::is_price_below_effective_cost(
+                    discounted,
+                    product.costo_promedio,
+                    iva_rate,
+                    acredita_iva,
+                )
+            {
                 continue;
             }
             if !promo.permite_perdida && product.precio_minimo_venta > 0.0 && discounted + 0.0001 < product.precio_minimo_venta {
@@ -371,8 +391,15 @@ pub(crate) fn apply_active_promotion(
 
     let (promo, discounted) = &valid_promos[best_index];
     if *discounted < original
-        && (promo.permite_perdida || permite_vender_bajo_costo || (*discounted + 0.0001 >= product.costo_promedio
-            && (product.precio_minimo_venta <= 0.0 || *discounted + 0.0001 >= product.precio_minimo_venta)))
+        && (promo.permite_perdida
+            || permite_vender_bajo_costo
+            || (!crate::money::is_price_below_effective_cost(
+                *discounted,
+                product.costo_promedio,
+                iva_rate,
+                acredita_iva,
+            ) && (product.precio_minimo_venta <= 0.0
+                || *discounted + 0.0001 >= product.precio_minimo_venta)))
     {
         product.promociones_activas = vec![promo.nombre.clone()];
         product.promociones_aplicadas = vec![PromocionAplicadaPreview {

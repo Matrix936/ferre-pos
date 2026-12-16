@@ -6,7 +6,10 @@ use serde::Deserialize;
 use crate::errors::{map_write_error, AppError};
 use crate::ids::generate_uuid_like;
 use crate::inventory::insertar_movimiento_inventario;
-use crate::money::{cents_to_money, money_to_cents, round_money};
+use crate::money::{
+    add_iva_cents, cents_to_money, money_to_cents, round_cost_4, round_money,
+    split_iva_included_cents,
+};
 use crate::validation::{normalize_business_datetime_input, normalize_plain_trim};
 use crate::{iva_rate_from_porcentaje, normalize_iva_porcentaje, DEFAULT_IVA_PORCENTAJE};
 
@@ -52,6 +55,8 @@ pub(crate) struct RegistrarCompraInput {
     pub(crate) total_con_iva: Option<f64>,
     #[serde(default)]
     pub(crate) iva_porcentaje: Option<f64>,
+    #[serde(default)]
+    pub(crate) costo_base: Option<String>,
     #[serde(default)]
     pub(crate) operacion_id: Option<String>,
 }
@@ -225,7 +230,7 @@ fn resolve_purchase_tax_totals(
     tx: &Transaction<'_>,
     input: &RegistrarCompraInput,
     details: &[CompraDetalleInput],
-) -> Result<(f64, f64, f64, f64), AppError> {
+) -> Result<(f64, f64, f64, f64, bool), AppError> {
     let configured_iva: Option<f64> = tx
         .query_row(
             "SELECT COALESCE(iva_porcentaje, ?2) FROM configuracion_general WHERE sucursal_id = ?1",
@@ -240,22 +245,51 @@ fn resolve_purchase_tax_totals(
             .unwrap_or(DEFAULT_IVA_PORCENTAJE),
     );
     let iva_rate = iva_rate_from_porcentaje(iva_porcentaje);
-    let subtotal_from_lines = cents_to_money(purchase_total_cents(details)?);
-    let subtotal_sin_iva = input
-        .subtotal_sin_iva
-        .filter(|value| value.is_finite() && *value > 0.0)
-        .map(round_money)
-        .unwrap_or(subtotal_from_lines);
-    let total_con_iva = input
-        .total_con_iva
-        .filter(|value| value.is_finite() && *value > 0.0)
-        .map(round_money)
-        .unwrap_or_else(|| round_money(subtotal_sin_iva * (1.0 + iva_rate)));
-    let iva_total = input
-        .iva_total
-        .filter(|value| value.is_finite() && *value >= 0.0)
-        .map(round_money)
-        .unwrap_or_else(|| round_money((total_con_iva - subtotal_sin_iva).max(0.0)));
+    let lines_cents = purchase_total_cents(details)?;
+    let costo_base = match input.costo_base.as_deref().map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("SIN_IVA") => "SIN_IVA".to_string(),
+        Some(v) if v.eq_ignore_ascii_case("CON_IVA") => "CON_IVA".to_string(),
+        Some(v) if !v.is_empty() => {
+            return Err(AppError::Validation(
+                "La base de costo de la compra debe ser CON_IVA o SIN_IVA.".to_string(),
+            ));
+        }
+        _ => crate::billing::company_captura_costo_base(tx)?,
+    };
+    let is_sin_iva = costo_base == "SIN_IVA";
+
+    let (subtotal_cents, iva_cents, total_cents) = if is_sin_iva {
+        let explicit_sub = input
+            .subtotal_sin_iva
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(money_to_cents);
+        let explicit_tot = input
+            .total_con_iva
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(money_to_cents);
+        match (explicit_sub, explicit_tot) {
+            (Some(sub_c), Some(tot_c)) if tot_c >= sub_c => {
+                let iva_c = input
+                    .iva_total
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .map(money_to_cents)
+                    .unwrap_or_else(|| (tot_c - sub_c).max(0));
+                (sub_c, iva_c, tot_c)
+            }
+            _ => {
+                let (iva_c, tot_c) = add_iva_cents(lines_cents, iva_rate);
+                (lines_cents, iva_c, tot_c)
+            }
+        }
+    } else {
+        // CON_IVA: la suma de renglones YA incluye IVA; nunca se aplica IVA doble.
+        let (sub_c, iva_c) = split_iva_included_cents(lines_cents, iva_rate);
+        (sub_c, iva_c, lines_cents)
+    };
+
+    let subtotal_sin_iva = cents_to_money(subtotal_cents);
+    let iva_total = cents_to_money(iva_cents);
+    let total_con_iva = cents_to_money(total_cents);
 
     if subtotal_sin_iva <= 0.0 || total_con_iva <= 0.0 || total_con_iva + 0.01 < subtotal_sin_iva {
         return Err(AppError::Validation(
@@ -263,7 +297,7 @@ fn resolve_purchase_tax_totals(
         ));
     }
 
-    Ok((subtotal_sin_iva, iva_total, total_con_iva, iva_porcentaje))
+    Ok((subtotal_sin_iva, iva_total, total_con_iva, iva_porcentaje, is_sin_iva))
 }
 
 pub(crate) fn post_purchase(
@@ -273,8 +307,9 @@ pub(crate) fn post_purchase(
 ) -> Result<PurchasePostingResult, AppError> {
     validate_purchase(input)?;
     let details = consolidate_purchase_lines(&input.detalles)?;
-    let (subtotal_sin_iva, iva_total, total_con_iva, iva_porcentaje) =
+    let (subtotal_sin_iva, iva_total, total_con_iva, iva_porcentaje, costo_base_is_sin_iva) =
         resolve_purchase_tax_totals(tx, input, &details)?;
+    let iva_rate = iva_rate_from_porcentaje(iva_porcentaje);
     if !total_con_iva.is_finite() || total_con_iva <= 0.0 {
         return Err(AppError::Validation(
             "La compra tiene un total inválido.".to_string(),
@@ -372,10 +407,16 @@ pub(crate) fn post_purchase(
         // en la unidad base del inventario. Las conversiones comerciales se aplican
         // únicamente al vender o reservar mercancía desde mostrador.
         let stock_qty = detail.cantidad;
-        let unit_cost = if let Some(subtotal_pactado) = detail.subtotal_pactado {
+        let raw_unit_cost = if let Some(subtotal_pactado) = detail.subtotal_pactado {
             subtotal_pactado / stock_qty
         } else {
             detail.precio_costo_pactado
+        };
+        // OT-047 (D-19): la base interna del costo guardado es siempre CON IVA (4 decimales, D-2).
+        let unit_cost = if costo_base_is_sin_iva {
+            round_cost_4(raw_unit_cost * (1.0 + iva_rate))
+        } else {
+            round_cost_4(raw_unit_cost)
         };
         let (current_stock, current_cost) =
             inventory_average_cost(tx, &detail.producto_id, &input.sucursal_id)?;
@@ -863,6 +904,7 @@ mod tests {
             iva_total: None,
             total_con_iva: None,
             iva_porcentaje: None,
+            costo_base: None,
             operacion_id: None,
         }
     }
@@ -951,7 +993,8 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .map_err(|error| error.to_string())?;
-        assert_eq!(result.total, 696.0);
+        // OT-047 (D-19): por defecto captura_costo_base = CON_IVA (10 x $60.00 = $600.00 con IVA).
+        assert_eq!(result.total, 600.0);
         let fiscal_totals: (f64, f64, f64, f64) = conn
             .query_row(
                 "SELECT subtotal_sin_iva, iva_total, total_con_iva, iva_porcentaje FROM compras WHERE id = 'COMPRA-1'",
@@ -959,7 +1002,7 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .map_err(|error| error.to_string())?;
-        assert_eq!(fiscal_totals, (600.0, 96.0, 696.0, 16.0));
+        assert_eq!(fiscal_totals, (517.24, 82.76, 600.0, 16.0));
         assert_eq!(inventory, (20.0, 50.0));
         assert_eq!(
             movement,
