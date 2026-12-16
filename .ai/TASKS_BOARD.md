@@ -117,6 +117,7 @@ Nota: `npm run qa` se detiene en el primer fallo (check:rust-panics). Los pasos 
 
 ## Plan de la Arquitecta (2026-12-11)
 Tanda QA (0.5.0): ver `docs/qa/TRIAGE-QA-2026-12-12.md` (OT-032 a OT-045, decisión D-8: la caja nunca queda en negativo).
+**Liberación:** ninguna sucursal tiene cambios aún; se instala una sola versión 0.5.0. Puerta de liberación y ensayo general en `docs/operacion/plan-liberacion-0.5.0.md` (objetivo: dom 10 ene 2027).
 Implementador desde 2026-12-15: **Gemini en Antigravity** (de 2026-12-12 a 2026-12-15 fue Claude Code) (lee AGENTS.md; permisos de git en `.claude/settings.json`). Equivalencias: Hydrogen → Sonnet · medium; Neon → Opus · medium/high/xhigh.
 Deuda registrada en revisión de OT-012: `registrar_cambio` escribe con permiso de lectura de sucursal (→ OT-028); copia en línea de `stock_quantity` en `sales.rs:~693` (→ OT-026).
 Fuente: `docs/arquitectura/02-roadmap.md` y `03-plan-de-trabajo.md`; órdenes en `docs/ordenes/`.
@@ -157,4 +158,5 @@ Fuente: `docs/arquitectura/02-roadmap.md` y `03-plan-de-trabajo.md`; órdenes en
 | OT-043b | Textos, mensajes y detalles de interfaz (QA-02/08/11/56/61/63/64/65) | Gemini · Hydrogen medium | Fusionada: helper etiquetas.ts, menú persistente, autorizadores con SUPERADMIN | fix/OT-043b-textos-ui |
 | OT-042 | Importación Truper: reimportar sin pisar costos, ambiguos, unidades SAT, granel, cifras (D-17) | Gemini · Neon high | Fusionada: costos intocables en existentes, 0 escrituras sin cambios, solo SUPERADMIN | fix/OT-042-importacion-truper |
 | OT-048 | Filtros por día con hora local (no UTC): ~9 % de ventas caían en el día siguiente | Gemini · Neon medium | APROBADO (2026-12-16): helper fechas.ts en 6 pantallas, dashboard y bitácora con localtime | fix/OT-048-dia-local |
+| OT-049 | Ensayo de actualización desde la versión en producción (SQL único de Supabase, prueba de upgrade, protocolo) | Gemini · Neon high | Siguiente (paso 1: diagnóstico) | chore/OT-049-ensayo-actualizacion |
 | OT-047 | IVA en compras y cuentas por pagar (paso 1: diagnóstico) | Claude · Opus high | Paso 1 entregado (2026-12-15). Paso 2 BLOQUEADO por D-10 (¿costos con o sin IVA?: dueña y contador) | fix/OT-047-iva-compras |
