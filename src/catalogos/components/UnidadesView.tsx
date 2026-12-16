@@ -1,6 +1,7 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
+  Autocomplete,
   Box,
   Button,
   CircularProgress,
@@ -34,20 +35,41 @@ import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 
 
+interface SatCatalogItem {
+  codigo: string;
+  descripcion: string;
+}
+
 export function UnidadesView() {
   const { unidades, refreshCatalogos } = useCatalogos();
+  const [clavesUnidadSat, setClavesUnidadSat] = useState<SatCatalogItem[]>([]);
   const [search, setSearch] = useState('');
   const [open, setOpen] = useState(false);
   const [editMode, setEditMode] = useState(false);
   const [currentId, setCurrentId] = useState('');
   const [nombre, setNombre] = useState('');
   const [claveSat, setClaveSat] = useState('');
+  const [claveSatInput, setClaveSatInput] = useState('');
   const [initialSnapshot, setInitialSnapshot] = useState<{ nombre: string; claveSat: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const [deletingId, setDeletingId] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<UnidadMedida | null>(null);
   const { showFeedback } = useFeedback();
   const { confirmAction } = useConfirm();
+
+  useEffect(() => {
+    let active = true;
+    invoke<SatCatalogItem[]>('get_claves_unidad_sat')
+      .then((items) => {
+        if (active) setClavesUnidadSat(items);
+      })
+      .catch(() => {
+        if (active) setClavesUnidadSat([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -58,10 +80,13 @@ export function UnidadesView() {
   const unidadesPager = useLocalPagination(filtered);
 
   const handleOpen = (unidad?: UnidadMedida) => {
+    const code = (unidad?.claveSat ?? '').trim().toUpperCase();
+    const match = clavesUnidadSat.find((item) => item.codigo === code);
     setEditMode(Boolean(unidad));
     setCurrentId(unidad?.id ?? crypto.randomUUID());
     setNombre(unidad?.nombre ?? '');
-    setClaveSat(unidad?.claveSat ?? '');
+    setClaveSat(code);
+    setClaveSatInput(match ? `${match.codigo} - ${match.descripcion}` : code);
     setInitialSnapshot(unidad ? { nombre: unidad.nombre, claveSat: unidad.claveSat } : null);
     setOpen(true);
   };
@@ -106,8 +131,12 @@ export function UnidadesView() {
     }
   };
 
-  const claveSatLimpia = claveSat.trim();
-  const claveSatInvalida = claveSatLimpia.length > 0 && claveSatLimpia.length !== 3;
+  const claveSatLimpia = claveSat.trim().toUpperCase();
+  const claveSatInvalida =
+    claveSatLimpia.length > 0 &&
+    clavesUnidadSat.length > 0 &&
+    !clavesUnidadSat.some((item) => item.codigo === claveSatLimpia);
+  const selectedClaveSat = clavesUnidadSat.find((item) => item.codigo === claveSatLimpia) ?? null;
   const hasChanges = useDirty({ nombre, claveSat: claveSatLimpia }, initialSnapshot);
   const saveDisabled = saving || !nombre.trim() || claveSatInvalida || (editMode && !hasChanges);
 
@@ -200,14 +229,53 @@ export function UnidadesView() {
         <Divider />
         <DialogContent sx={{ gap: 2 }}>
           <TextField label="Nombre" value={nombre} onChange={(event) => setNombre(event.target.value)} fullWidth required />
-          <TextField
-            label="Clave Unidad SAT"
-            value={claveSat}
-            onChange={(event) => setClaveSat(event.target.value.toUpperCase())}
-            fullWidth
-            error={claveSatInvalida}
-            helperText={claveSatInvalida ? 'Si capturas clave SAT debe tener exactamente 3 caracteres.' : 'Opcional. Ej. H87, KGM'}
-            slotProps={{ htmlInput: { maxLength: 3 } }}
+          <Autocomplete<SatCatalogItem, false, false, true>
+            freeSolo
+            options={clavesUnidadSat}
+            value={selectedClaveSat ?? (claveSatLimpia || null)}
+            inputValue={claveSatInput}
+            getOptionLabel={(option) =>
+              typeof option === 'string' ? option : `${option.codigo} - ${option.descripcion}`
+            }
+            isOptionEqualToValue={(option, value) =>
+              typeof value === 'string' ? option.codigo === value : option.codigo === value.codigo
+            }
+            onChange={(_, newValue) => {
+              if (!newValue) {
+                setClaveSat('');
+                setClaveSatInput('');
+              } else if (typeof newValue === 'string') {
+                const clean = newValue.trim().toUpperCase();
+                setClaveSat(clean);
+                setClaveSatInput(clean);
+              } else {
+                setClaveSat(newValue.codigo);
+                setClaveSatInput(`${newValue.codigo} - ${newValue.descripcion}`);
+              }
+            }}
+            onInputChange={(_, newInput, reason) => {
+              if (reason === 'input') {
+                setClaveSatInput(newInput);
+                const code = newInput.split(' - ')[0].trim().toUpperCase();
+                setClaveSat(code);
+              } else if (reason === 'clear') {
+                setClaveSat('');
+                setClaveSatInput('');
+              }
+            }}
+            renderInput={(params) => (
+              <TextField
+                {...params}
+                label="Clave Unidad SAT"
+                fullWidth
+                error={claveSatInvalida}
+                helperText={
+                  claveSatInvalida
+                    ? `La clave "${claveSatLimpia}" no está en el catálogo permitido; elige una de la lista o déjala vacía.`
+                    : 'Opcional. Busca por clave o descripción (ej. H87, KGM)'
+                }
+              />
+            )}
           />
         </DialogContent>
         <DialogActions sx={{ p: 3, pt: 1 }}>

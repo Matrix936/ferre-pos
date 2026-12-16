@@ -55,13 +55,12 @@ interface ArAgingRow {
   limiteCredito: number;
 }
 
-const regimenesFiscales = [
-  { value: '601', label: '601 - General de Ley Personas Morales' },
-  { value: '605', label: '605 - Sueldos y Salarios' },
-  { value: '612', label: '612 - Personas Físicas con Actividades Empresariales' },
-  { value: '626', label: '626 - Régimen Simplificado de Confianza' },
-];
+interface SatCatalogItem {
+  codigo: string;
+  descripcion: string;
+}
 
+const RFC_SAT_PATTERN = /^[A-ZÑ&]{3,4}\d{6}[A-Z0-9]{3}$/;
 const MONEY_PATTERN = /^\d+(\.\d{0,2})?$/;
 
 function buildNombreCompleto(nombres: string, apellidoPaterno: string, apellidoMaterno: string) {
@@ -114,6 +113,7 @@ export function ClientesView() {
   const [razonSocial, setRazonSocial] = useState('');
   const [regimenFiscal, setRegimenFiscal] = useState('626');
   const [codigoPostalFiscal, setCodigoPostalFiscal] = useState('');
+  const [regimenesFiscales, setRegimenesFiscales] = useState<SatCatalogItem[]>([]);
   const [savingCliente, setSavingCliente] = useState(false);
   const [deletingClienteId, setDeletingClienteId] = useState('');
   const [savingFiscal, setSavingFiscal] = useState(false);
@@ -153,6 +153,20 @@ export function ClientesView() {
   useEffect(() => {
     fetchClientes();
   }, [user?.role, user?.sucursalId]);
+
+  useEffect(() => {
+    let active = true;
+    invoke<SatCatalogItem[]>('get_regimenes_fiscales_sat')
+      .then((items) => {
+        if (active) setRegimenesFiscales(items);
+      })
+      .catch(() => {
+        if (active) setRegimenesFiscales([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const agingMap = new Map(agingRows.map((row) => [row.clienteId, row]));
 
@@ -415,8 +429,16 @@ export function ClientesView() {
   const clienteSaveDisabled = savingCliente || clienteFormInvalido || (editMode && !clienteHasChanges);
   const abonoSaveDisabled = savingAbono || !montoAbonoValido;
   const fiscalHasChanges = useDirty({ rfc, razonSocial, regimenFiscal, codigoPostalFiscal }, initialSnapshotFiscal);
+  const rfcLimpio = rfc.replace(/\s+/g, '').toUpperCase();
+  const rfcValido = RFC_SAT_PATTERN.test(rfcLimpio);
+  const rfcInvalido = rfcLimpio.length > 0 && !rfcValido;
+  const regimenValido = regimenesFiscales.some((item) => item.codigo === regimenFiscal);
+  const regimenInvalido = regimenFiscal.trim().length > 0 && regimenesFiscales.length > 0 && !regimenValido;
+  const cpFiscalLimpio = codigoPostalFiscal.trim();
+  const cpFiscalValido = /^\d{5}$/.test(cpFiscalLimpio);
+  const cpFiscalInvalido = cpFiscalLimpio.length > 0 && !cpFiscalValido;
   const fiscalSaveDisabled =
-    savingFiscal || rfc.trim().length < 12 || !razonSocial.trim() || !regimenFiscal || codigoPostalFiscal.trim().length !== 5 || !fiscalHasChanges;
+    savingFiscal || !rfcValido || !razonSocial.trim() || !regimenValido || !cpFiscalValido || !fiscalHasChanges;
 
   useDialogHotkeys({
     open: openCliente,
@@ -673,20 +695,24 @@ export function ClientesView() {
             <TextField
               label="RFC"
               value={rfc}
-              onChange={(e) => setRfc(e.target.value.toUpperCase())}
+              onChange={(e) => setRfc(e.target.value.replace(/\s+/g, '').toUpperCase().slice(0, 13))}
               required
+              error={rfcInvalido}
+              helperText={rfcInvalido ? 'Formato SAT inválido (12 o 13 caracteres, ej. ABC010101AB1).' : 'Mayúsculas y sin espacios'}
               slotProps={{ htmlInput: { maxLength: 13 } }}
             />
             <TextField
               select
               label="Régimen fiscal"
-              value={regimenFiscal}
+              value={regimenValido ? regimenFiscal : ''}
               onChange={(e) => setRegimenFiscal(e.target.value)}
               required
+              error={regimenInvalido}
+              helperText={regimenInvalido ? `El régimen "${regimenFiscal}" no es válido; selecciona uno del catálogo.` : undefined}
             >
               {regimenesFiscales.map((regimen) => (
-                <MenuItem key={regimen.value} value={regimen.value}>
-                  {regimen.label}
+                <MenuItem key={regimen.codigo} value={regimen.codigo}>
+                  {regimen.codigo} - {regimen.descripcion}
                 </MenuItem>
               ))}
             </TextField>
@@ -700,9 +726,11 @@ export function ClientesView() {
             <TextField
               label="Código postal fiscal"
               value={codigoPostalFiscal}
-              onChange={(e) => setCodigoPostalFiscal(e.target.value.replace(/\D/g, '').slice(0, 5))}
+              onChange={(e) => setCodigoPostalFiscal(e.target.value.slice(0, 5))}
               required
-              slotProps={{ htmlInput: { maxLength: 5 } }}
+              error={cpFiscalInvalido}
+              helperText={cpFiscalInvalido ? 'El código postal debe tener exactamente 5 dígitos.' : '5 dígitos numéricos'}
+              slotProps={{ htmlInput: { maxLength: 5, inputMode: 'numeric' } }}
             />
           </Box>
         </DialogContent>
