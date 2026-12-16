@@ -114,7 +114,44 @@ fn escpos_text_line(buffer: &mut Vec<u8>, text: &str) {
 }
 
 fn money_text(value: f64) -> String {
-    format!("${:.2}", round_money(value))
+    let rounded = round_money(value);
+    let cents = (rounded * 100.0).round() as i64;
+    let negative = cents < 0;
+    let abs_cents = cents.unsigned_abs();
+    let whole = abs_cents / 100;
+    let frac = abs_cents % 100;
+    let whole_str = whole.to_string();
+    let mut grouped = String::with_capacity(whole_str.len() + whole_str.len() / 3);
+    for (idx, ch) in whole_str.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(ch);
+    }
+    let whole_formatted: String = grouped.chars().rev().collect();
+    if negative {
+        format!("-${whole_formatted}.{frac:02}")
+    } else {
+        format!("${whole_formatted}.{frac:02}")
+    }
+}
+
+pub(crate) fn split_iva_included(total: f64, iva_porcentaje: f64) -> (f64, f64) {
+    if !total.is_finite() {
+        return (0.0, 0.0);
+    }
+    let total_cents = (round_money(total) * 100.0).round() as i64;
+    if total_cents == 0 {
+        return (0.0, 0.0);
+    }
+    let normalized_pct = normalize_iva_porcentaje(iva_porcentaje);
+    let rate = iva_rate_from_porcentaje(normalized_pct);
+    if rate <= 0.0 {
+        return (total_cents as f64 / 100.0, 0.0);
+    }
+    let subtotal_cents = ((total_cents as f64) / (1.0 + rate)).round() as i64;
+    let iva_cents = total_cents - subtotal_cents;
+    (subtotal_cents as f64 / 100.0, iva_cents as f64 / 100.0)
 }
 
 fn quantity_text(value: f64) -> String {
@@ -594,10 +631,7 @@ pub(crate) fn build_ticket_escpos(
             .iva_porcentaje
             .unwrap_or(DEFAULT_IVA_PORCENTAJE),
     );
-    let iva_rate = iva_rate_from_porcentaje(iva_porcentaje);
-    let iva_factor = 1.0 + iva_rate;
-    let subtotal_iva_incluido = round_money(ticket.total / iva_factor);
-    let iva_incluido = round_money(ticket.total - subtotal_iva_incluido);
+    let (subtotal_iva_incluido, iva_incluido) = split_iva_included(ticket.total, iva_porcentaje);
     let iva_label = if (iva_porcentaje.fract()).abs() < f64::EPSILON {
         format!("IVA {:.0}%", iva_porcentaje)
     } else {
@@ -719,18 +753,13 @@ pub(crate) fn build_ticket_escpos(
 
     escpos_text_line(&mut buffer, &separator);
     let mostrar_detalle = ticket.mostrar_subtotal_iva.unwrap_or(true);
-    let subtotal_con_iva = round_money(ticket.total + ticket.descuento);
-    if mostrar_detalle {
+    let descuento_cents = (round_money(ticket.descuento) * 100.0).round() as i64;
+    if descuento_cents > 0 {
+        let importe_bruto = round_money(ticket.total + ticket.descuento);
         escpos_text_line(
             &mut buffer,
-            &ticket_two_columns(&iva_label, &money_text(iva_incluido), width),
+            &ticket_two_columns("Importe", &money_text(importe_bruto), width),
         );
-        escpos_text_line(
-            &mut buffer,
-            &ticket_two_columns("Subtotal", &money_text(subtotal_con_iva), width),
-        );
-    }
-    if ticket.descuento > 0.0 {
         escpos_text_line(
             &mut buffer,
             &ticket_two_columns(
@@ -740,6 +769,24 @@ pub(crate) fn build_ticket_escpos(
             ),
         );
     }
+    if mostrar_detalle {
+        escpos_text_line(
+            &mut buffer,
+            &ticket_two_columns(
+                "Subtotal (sin IVA)",
+                &money_text(subtotal_iva_incluido),
+                width,
+            ),
+        );
+        escpos_text_line(
+            &mut buffer,
+            &ticket_two_columns(&iva_label, &money_text(iva_incluido), width),
+        );
+    }
+    escpos_text_line(
+        &mut buffer,
+        &ticket_two_columns("TOTAL", &money_text(ticket.total), width),
+    );
     if let Some(anticipo) = ticket.anticipo.filter(|a| *a > 0.0) {
         escpos_text_line(
             &mut buffer,
@@ -758,10 +805,6 @@ pub(crate) fn build_ticket_escpos(
             );
         }
     }
-    escpos_text_line(
-        &mut buffer,
-        &ticket_two_columns("TOTAL", &money_text(ticket.total), width),
-    );
     if let Some(recibido) = ticket.recibido {
         escpos_text_line(
             &mut buffer,
@@ -1044,5 +1087,169 @@ metodo_pago: "EFECTIVO".to_string(),
             !bytes.windows(old_left.len()).any(|window| window == old_left),
             "el formato antiguo 'Cliente: nombre' pegado a la izquierda no debe existir"
         );
+    }
+
+    #[test]
+    fn ot039_split_iva_included_cuadra_al_centavo_en_todos_los_casos() {
+        let casos: [(f64, f64, f64, f64); 6] = [
+            (10460.00, 16.0, 9017.24, 1442.76),
+            (465.00, 16.0, 400.86, 64.14),
+            (0.01, 16.0, 0.01, 0.00),
+            (0.00, 16.0, 0.00, 0.00),
+            (465.00, 0.0, 465.00, 0.00),
+            (465.00, 8.0, 430.56, 34.44),
+        ];
+
+        for (total, tasa, expected_sub, expected_iva) in casos {
+            let (sub, iva) = split_iva_included(total, tasa);
+            let total_cents = (round_money(total) * 100.0).round() as i64;
+            let sub_cents = (round_money(sub) * 100.0).round() as i64;
+            let iva_cents = (round_money(iva) * 100.0).round() as i64;
+            let expected_sub_cents = (expected_sub * 100.0).round() as i64;
+            let expected_iva_cents = (expected_iva * 100.0).round() as i64;
+
+            assert_eq!(
+                sub_cents, expected_sub_cents,
+                "subtotal incorrecto para total={total}, tasa={tasa}"
+            );
+            assert_eq!(
+                iva_cents, expected_iva_cents,
+                "iva incorrecto para total={total}, tasa={tasa}"
+            );
+            assert_eq!(
+                sub_cents + iva_cents,
+                total_cents,
+                "S + I debe cuadrar al centavo con T para total={total}, tasa={tasa}"
+            );
+        }
+
+        assert_eq!(money_text(10460.00), "$10,460.00");
+        assert_eq!(money_text(9017.24), "$9,017.24");
+        assert_eq!(money_text(0.01), "$0.01");
+        assert_eq!(money_text(0.0), "$0.00");
+    }
+
+    #[test]
+    fn ot039_ticket_termico_orden_pie_con_y_sin_descuento() {
+        fn find_line_pos(bytes: &[u8], text: &str) -> Option<usize> {
+            let needle = encode_cp850(text);
+            bytes.windows(needle.len()).position(|window| window == needle)
+        }
+
+        // Caso 1: sin descuento, con subtotal e IVA visibles
+        let mut ticket_sin_desc = valid_ticket();
+        ticket_sin_desc.total = 465.00;
+        ticket_sin_desc.descuento = 0.0;
+        ticket_sin_desc.iva_porcentaje = Some(16.0);
+        ticket_sin_desc.mostrar_subtotal_iva = Some(true);
+        let bytes_sin_desc = valid_ticket_bytes(&ticket_sin_desc, false);
+
+        assert!(
+            find_line_pos(&bytes_sin_desc, "Importe").is_none(),
+            "sin descuento no debe imprimir Importe"
+        );
+        assert!(
+            find_line_pos(&bytes_sin_desc, "Descuento").is_none(),
+            "sin descuento no debe imprimir Descuento"
+        );
+        let pos_sub = find_line_pos(
+            &bytes_sin_desc,
+            &ticket_two_columns("Subtotal (sin IVA)", "$400.86", 42),
+        );
+        let pos_iva = find_line_pos(
+            &bytes_sin_desc,
+            &ticket_two_columns("IVA 16%", "$64.14", 42),
+        );
+        let pos_total = find_line_pos(
+            &bytes_sin_desc,
+            &ticket_two_columns("TOTAL", "$465.00", 42),
+        );
+        assert!(pos_sub.is_some(), "debe incluir Subtotal (sin IVA) $400.86");
+        assert!(pos_iva.is_some(), "debe incluir IVA 16% $64.14");
+        assert!(pos_total.is_some(), "debe incluir TOTAL $465.00");
+        assert!(
+            pos_sub < pos_iva && pos_iva < pos_total,
+            "orden esperado: Subtotal (sin IVA) -> IVA 16% -> TOTAL"
+        );
+
+        // Caso 2: con descuento, con subtotal e IVA visibles y apartado
+        let mut ticket_con_desc = valid_ticket();
+        ticket_con_desc.total = 10460.00;
+        ticket_con_desc.descuento = 540.00;
+        ticket_con_desc.iva_porcentaje = Some(16.0);
+        ticket_con_desc.mostrar_subtotal_iva = Some(true);
+        ticket_con_desc.anticipo = Some(2000.00);
+        ticket_con_desc.saldo_pendiente = Some(8460.00);
+        let bytes_con_desc = valid_ticket_bytes(&ticket_con_desc, false);
+
+        let pos_imp = find_line_pos(
+            &bytes_con_desc,
+            &ticket_two_columns("Importe", "$11,000.00", 42),
+        );
+        let pos_desc = find_line_pos(
+            &bytes_con_desc,
+            &ticket_two_columns("Descuento", "-$540.00", 42),
+        );
+        let pos_sub2 = find_line_pos(
+            &bytes_con_desc,
+            &ticket_two_columns("Subtotal (sin IVA)", "$9,017.24", 42),
+        );
+        let pos_iva2 = find_line_pos(
+            &bytes_con_desc,
+            &ticket_two_columns("IVA 16%", "$1,442.76", 42),
+        );
+        let pos_total2 = find_line_pos(
+            &bytes_con_desc,
+            &ticket_two_columns("TOTAL", "$10,460.00", 42),
+        );
+        let pos_anticipo = find_line_pos(
+            &bytes_con_desc,
+            &ticket_two_columns("Pago recibido", "$2,000.00", 42),
+        );
+        let pos_saldo = find_line_pos(
+            &bytes_con_desc,
+            &ticket_two_columns("Saldo pendiente", "$8,460.00", 42),
+        );
+        assert!(pos_imp.is_some(), "con descuento debe incluir Importe $11,000.00");
+        assert!(pos_desc.is_some(), "con descuento debe incluir Descuento -$540.00");
+        assert!(pos_sub2.is_some(), "debe incluir Subtotal (sin IVA) $9,017.24");
+        assert!(pos_iva2.is_some(), "debe incluir IVA 16% $1,442.76");
+        assert!(pos_total2.is_some(), "debe incluir TOTAL $10,460.00");
+        assert!(pos_anticipo.is_some(), "debe incluir Pago recibido $2,000.00");
+        assert!(pos_saldo.is_some(), "debe incluir Saldo pendiente $8,460.00");
+        assert!(
+            pos_imp < pos_desc
+                && pos_desc < pos_sub2
+                && pos_sub2 < pos_iva2
+                && pos_iva2 < pos_total2
+                && pos_total2 < pos_anticipo
+                && pos_anticipo < pos_saldo,
+            "orden esperado: Importe -> Descuento -> Subtotal (sin IVA) -> IVA -> TOTAL -> Pago recibido -> Saldo pendiente"
+        );
+
+        // Caso 3: mostrar_subtotal_iva = false con descuento omite Subtotal e IVA pero conserva Importe, Descuento y TOTAL
+        let mut ticket_sin_desglose = valid_ticket();
+        ticket_sin_desglose.total = 465.00;
+        ticket_sin_desglose.descuento = 35.00;
+        ticket_sin_desglose.iva_porcentaje = Some(16.0);
+        ticket_sin_desglose.mostrar_subtotal_iva = Some(false);
+        let bytes_sin_desglose = valid_ticket_bytes(&ticket_sin_desglose, false);
+
+        assert!(find_line_pos(&bytes_sin_desglose, "Subtotal (sin IVA)").is_none());
+        assert!(find_line_pos(&bytes_sin_desglose, "IVA 16%").is_none());
+        let p_imp = find_line_pos(
+            &bytes_sin_desglose,
+            &ticket_two_columns("Importe", "$500.00", 42),
+        );
+        let p_desc = find_line_pos(
+            &bytes_sin_desglose,
+            &ticket_two_columns("Descuento", "-$35.00", 42),
+        );
+        let p_tot = find_line_pos(
+            &bytes_sin_desglose,
+            &ticket_two_columns("TOTAL", "$465.00", 42),
+        );
+        assert!(p_imp.is_some() && p_desc.is_some() && p_tot.is_some());
+        assert!(p_imp < p_desc && p_desc < p_tot);
     }
 }

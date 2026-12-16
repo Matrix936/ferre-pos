@@ -450,36 +450,48 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
       doc.text(`Estado: ${estadoLabel}`, rx, y, { align: 'right' });
       y += 6;
 
-      const subtotal = detailCot.subtotal || detailCot.detalles.reduce((s, d) => s + d.cantidad * (d.precioOriginal || d.precioUnitario), 0);
-      const descuento = detailCot.subtotal ? Math.max(0, detailCot.subtotal - detailCot.totalCotizacion) : 0;
       const total = detailCot.totalCotizacion || detailCot.detalles.reduce((s, d) => s + d.cantidad * d.precioUnitario, 0);
+      const importeBruto = detailCot.subtotal || detailCot.detalles.reduce((s, d) => s + d.cantidad * (d.precioOriginal || d.precioUnitario), 0);
+      const descuento = detailCot.subtotal ? Math.max(0, importeBruto - total) : 0;
       const ivaPorcentaje = await getIvaPorcentajeForSucursal(detailCot.sucursalId);
       const ivaSplit = splitIvaIncluded(total, ivaPorcentaje);
+
+      const footRow = (label: string, amount: string) => [
+        '',
+        '',
+        '',
+        '',
+        '',
+        { content: label, colSpan: 2, styles: { halign: 'right' as const } },
+        { content: amount, styles: { halign: 'right' as const } },
+      ];
 
       autoTable(doc, {
         startY: y + 6,
         head: [['#', 'Código', 'Descripción', 'Cant.', 'Unidad', 'Precio Unitario', 'Descuento', 'Importe']],
-        body: detailCot.detalles.map((d, idx) => [
-          idx + 1,
-          d.productoCodigo || '',
-          d.productoDescripcion || d.productoId,
-          fmt(d.cantidad),
-          d.productoUnidad || '—',
-          `$${fmt(d.precioOriginal)}`,
-          Math.max(0, d.precioOriginal - d.precioUnitario) * d.cantidad > 0 
-            ? `-$${fmt(Math.max(0, d.precioOriginal - d.precioUnitario) * d.cantidad)}` 
-            : '$0',
-          `$${fmt(d.cantidad * d.precioUnitario)}`,
-        ]),
+        body: detailCot.detalles.map((d, idx) => {
+          const descLinea = Math.max(0, (d.precioOriginal || d.precioUnitario) - d.precioUnitario) * d.cantidad;
+          return [
+            idx + 1,
+            d.productoCodigo || '',
+            d.productoDescripcion || d.productoId,
+            fmt(d.cantidad),
+            d.productoUnidad || '—',
+            formatMoney(d.precioOriginal || d.precioUnitario),
+            descLinea > 0 ? `-${formatMoney(descLinea)}` : formatMoney(0),
+            formatMoney(d.cantidad * d.precioUnitario),
+          ];
+        }),
         foot: [
+          ...(descuento > 0 ? [
+            footRow('Importe', formatMoney(importeBruto)),
+            footRow('Descuento', `-${formatMoney(descuento)}`),
+          ] : []),
           ...(mostrarIVA ? [
-            ['', '', '', '', '', '', ivaLabel(ivaPorcentaje), `$${fmt(ivaSplit.iva)}`],
-            ['', '', '', '', '', '', 'Subtotal', `$${fmt(subtotal)}`],
-            ...(descuento > 0 ? [['', '', '', '', '', '', 'Descuento', `-$${fmt(descuento)}`]] : []),
-          ] : [
-            ...(descuento > 0 ? [['', '', '', '', '', '', 'Descuento', `-$${fmt(descuento)}`]] : []),
-          ]),
-          ['', '', '', '', '', '', 'Total', `$${fmt(total)}`],
+            footRow('Subtotal (sin IVA)', formatMoney(ivaSplit.subtotal)),
+            footRow(ivaLabel(ivaPorcentaje), formatMoney(ivaSplit.iva)),
+          ] : []),
+          footRow('TOTAL', formatMoney(total)),
         ],
         styles: { fontSize: 8, halign: 'center' },
         headStyles: { fillColor: [66, 66, 66] },
@@ -487,13 +499,13 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
         margin: { left: m, right: m },
         columnStyles: {
           0: { cellWidth: 7 },
-          1: { cellWidth: 18 },
+          1: { cellWidth: 26 },
           2: { cellWidth: 'auto', halign: 'left' },
-          3: { cellWidth: 10 },
-          4: { cellWidth: 14 },
-          5: { cellWidth: 24 },
-          6: { cellWidth: 20 },
-          7: { cellWidth: 22 },
+          3: { cellWidth: 13 },
+          4: { cellWidth: 15 },
+          5: { cellWidth: 22, halign: 'right' },
+          6: { cellWidth: 19, halign: 'right' },
+          7: { cellWidth: 23, halign: 'right' },
         },
       });
 

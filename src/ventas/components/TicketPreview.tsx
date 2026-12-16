@@ -98,12 +98,12 @@ export function TicketPreview({
   fechaVencimiento,
 }: TicketPreviewProps) {
   const total = venta.total;
-  const { iva } = splitIvaIncluded(total, ivaPorcentaje);
+  const { subtotal: subtotalSinIva, iva } = splitIvaIncluded(total, ivaPorcentaje);
   const descuentoCalculado =
     typeof descuento === 'number'
       ? descuento
       : detalles.reduce((acc, item) => acc + ((item.descuentoAplicado ?? 0) * item.cantidad), 0);
-  const subtotal = total + descuentoCalculado;
+  const importeBruto = total + descuentoCalculado;
   const isCredito = venta.metodoPago.toUpperCase() === 'CREDITO';
   const isEfectivo = venta.metodoPago.toUpperCase() === 'EFECTIVO';
   const isApartado = venta.metodoPago.toUpperCase() === 'APARTADO';
@@ -185,15 +185,21 @@ export function TicketPreview({
 
       <DashedDivider />
 
-      {mostrarSubtotalIva && (
+      {descuentoCalculado > 0 && (
         <>
-          <TicketRow left={ivaLabel(ivaPorcentaje)} right={formatMoney(iva)} />
-          <TicketRow left="Subtotal" right={formatMoney(subtotal)} />
-          {descuentoCalculado > 0 && (
-            <TicketRow left="Descuento" right={`-${formatMoney(descuentoCalculado)}`} />
-          )}
+          <TicketRow left="Importe" right={formatMoney(importeBruto)} />
+          <TicketRow left="Descuento" right={`-${formatMoney(descuentoCalculado)}`} />
         </>
       )}
+      {mostrarSubtotalIva && (
+        <>
+          <TicketRow left="Subtotal (sin IVA)" right={formatMoney(subtotalSinIva)} />
+          <TicketRow left={ivaLabel(ivaPorcentaje)} right={formatMoney(iva)} />
+        </>
+      )}
+      <Box sx={{ mt: 1 }}>
+        <TicketRow left="TOTAL" right={formatMoney(total)} bold />
+      </Box>
       {isApartado && (
         <Box sx={{ mt: 1 }}>
           {mostrarAnticipoApartado && (
@@ -210,9 +216,6 @@ export function TicketPreview({
           )}
         </Box>
       )}
-      <Box sx={{ mt: 1 }}>
-        <TicketRow left="TOTAL" right={formatMoney(total)} bold />
-      </Box>
       {isEfectivo && (
         <Box sx={{ mt: 1 }}>
           <TicketRow left="Efectivo recibido" right={formatMoney(efectivoRecibido)} />
