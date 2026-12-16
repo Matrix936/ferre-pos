@@ -13,24 +13,30 @@ Fecha: 2026-12-16. Autora: Arquitecta. Aprobación: Dev 1.
 
 ## 2. Puerta de liberación: todo debe estar en ✓ antes de instalar
 
-### A. Decisiones de negocio (Dev 1 con la dueña y el contador)
+### A. Valores de configuración de esta ferretería (D-19, ya no bloquean el desarrollo)
 
-| # | Decisión | Bloquea | Estado |
+Desde el 2026-12-16 estas reglas son **opciones de Configuración** (ver `docs/arquitectura/04-configurabilidad.md`). Se programan todas las variantes; la dueña elige los valores de su ferretería **el día del ensayo general** y se capturan en la instalación.
+
+| # | Opción | Orden | Valor de esta ferretería |
 |---|---|---|---|
-| A1 | **D-10: ¿los costos se capturan con o sin IVA?** | OT-047 paso 2. El doble IVA en compras manuales está **vivo en producción desde el 1 de septiembre** | Pendiente |
-| A2 | **¿De qué cajón sale el efectivo para pagar a proveedores?** Si es del cajón de un cajero, se requiere OT-009b | OT-009b | Pendiente |
-| A3 | **Resolución de las pantallas de mostrador.** Si alguna es de 1366×768, OT-045 entra en 0.5.0 | OT-045 | Pendiente |
+| A1 | Captura de costos en compras: con o sin IVA; ¿la empresa acredita IVA? | OT-047 paso 2 | Por definir con la dueña y el contador |
+| A2 | De qué caja sale el pago a proveedor en efectivo | OT-009b | Por definir con la dueña |
+| A3 | Precio bajo el mínimo, política de contraseñas, días de vencimiento de apartados | OT-050 | Valores por defecto, salvo indicación de la dueña |
+| A4 | Pedido CSV de Truper con o sin IVA (se elige al importar) | OT-047 paso 2 | Dev 1 lo confirma con un pedido real y su CFDI |
 
 ### B. Órdenes que faltan dentro de 0.5.0
 
-| OT | Qué resuelve | Por qué es obligatoria | Depende de |
-|---|---|---|---|
-| OT-049 | Ensayo de actualización desde la versión en producción: migraciones locales, SQL único de Supabase y compatibilidad durante la instalación | Es el mayor riesgo del salto | — |
-| OT-043c | Devoluciones (cantidad inicial, motivo obligatorio, 14 s para abrir), apartados (pago mayor al saldo sin cambio, cliente y vencimiento), compras (el formulario conserva datos de la compra anterior), Mermas (la lista no carga), PIN incorrecto cierra el diálogo de autorización, aviso de mayoreo por cantidad | Toca dinero y operación diaria (QA-44, 50, 20, 55, 31, 30) | — |
-| OT-031 | Bloqueo de doble clic e idempotencia en caja, apartados y devoluciones (F-19) | Un doble clic en mostrador duplica movimientos de dinero | — |
-| OT-047 paso 2 | IVA en compras y cuentas por pagar | Bug vivo en producción | A1 |
-| OT-009b | Elegir de qué caja sale el pago a proveedor | Solo si A2 lo exige | A2 |
-| OT-045 | POS usable a 1366×768 | Solo si A3 lo exige | A3 |
+| OT | Qué resuelve | Estado |
+|---|---|---|
+| OT-049 | Ensayo de actualización y SQL único de Supabase | Fusionada |
+| OT-043c | Devoluciones, apartados, compras, Mermas, PIN, mayoreo | Fusionada |
+| OT-031 | Doble clic e idempotencia | Aprobada |
+| QA-R1 | QA de regresión sobre build release | Aprobado (0 Altos o Medios nuevos) |
+| OT-047 paso 2 | Costos configurables con o sin IVA y totales de compra correctos (bug vivo de doble IVA) | Siguiente |
+| OT-009b | Caja de origen del pago a proveedor configurable | Pendiente |
+| OT-050 | Precio bajo mínimo, contraseñas y días de apartado configurables | Pendiente |
+| OT-045 | POS usable desde 1366×768 (cualquier ferretería puede tener esa pantalla) | Pendiente |
+| QA-R2 | Regresión corta de lo que entre después de QA-R1 | Pendiente |
 
 ### C. Pendientes técnicos de Dev 1
 

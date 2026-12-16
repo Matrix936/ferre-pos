@@ -118,6 +118,7 @@ Nota: `npm run qa` se detiene en el primer fallo (check:rust-panics). Los pasos 
 ## Plan de la Arquitecta (2026-12-11)
 Tanda QA (0.5.0): ver `docs/qa/TRIAGE-QA-2026-12-12.md` (OT-032 a OT-045, decisión D-8: la caja nunca queda en negativo).
 **Liberación:** ninguna sucursal tiene cambios aún; se instala una sola versión 0.5.0. Puerta de liberación y ensayo general en `docs/operacion/plan-liberacion-0.5.0.md` (objetivo: dom 10 ene 2027).
+**D-19 (2026-12-16):** Ferre-POS es universal; toda regla de negocio variable es configurable por SUPERADMIN, con valor por defecto seguro; las invariantes de integridad no. Ver `docs/arquitectura/04-configurabilidad.md`.
 Implementador desde 2026-12-15: **Gemini en Antigravity** (de 2026-12-12 a 2026-12-15 fue Claude Code) (lee AGENTS.md; permisos de git en `.claude/settings.json`). Equivalencias: Hydrogen → Sonnet · medium; Neon → Opus · medium/high/xhigh.
 Deuda registrada en revisión de OT-012: `registrar_cambio` escribe con permiso de lectura de sucursal (→ OT-028); copia en línea de `stock_quantity` en `sales.rs:~693` (→ OT-026).
 Fuente: `docs/arquitectura/02-roadmap.md` y `03-plan-de-trabajo.md`; órdenes en `docs/ordenes/`.
@@ -161,5 +162,16 @@ Fuente: `docs/arquitectura/02-roadmap.md` y `03-plan-de-trabajo.md`; órdenes en
 | OT-049 | Ensayo de actualización desde la versión en producción (SQL único de Supabase, prueba de upgrade, protocolo) | Gemini · Neon high | Fusionada tras 2 revisiones: prueba desde el esquema real, 6 migraciones que no convergían corregidas | chore/OT-049-ensayo-actualizacion |
 | OT-043c | Devoluciones, apartados, compras, Mermas, PIN y mayoreo: ajustes funcionales (D-18) | Gemini · Neon medium | Fusionada: los 14 s eran del arnés; cambio de apartado en bitácora sin esquema | fix/OT-043c-ajustes-funcionales |
 | OT-031 | Doble clic sin duplicados: candado en interfaz e idempotencia por operacion_id (F-19) | Gemini · Neon high | APROBADO (2026-12-16): 12 operaciones, pago a proveedor duplicaba en parciales | fix/OT-031-doble-clic-idempotencia |
-| QA-R1 | QA de regresión 0.5.0 sobre build release (rol QA, verificación de los 65 hallazgos) | Gemini · Neon medium | Siguiente | (sin rama; solo qa-e2e/ y docs/qa/) |
-| OT-047 | IVA en compras y cuentas por pagar (paso 1: diagnóstico) | Claude · Opus high | Paso 1 entregado (2026-12-15). Paso 2 BLOQUEADO por D-10 (¿costos con o sin IVA?: dueña y contador) | fix/OT-047-iva-compras |
+| QA-R1 | QA de regresión 0.5.0 sobre build release (rol QA, verificación de los 65 hallazgos) | Gemini · Neon medium | APROBADO (2026-12-16): 49 resueltos, 3 parciales, 0 sin resolver, 0 nuevos Altos/Medios. Informe: docs/qa/INF-QA-REGRESION-0.5.0.md | (sin rama) |
+| OT-047 | IVA en compras: costos configurables con o sin IVA y acredita IVA (D-10 → D-19) | Gemini · Neon high | Paso 2 AUTORIZADO (revisión 2, 2026-12-16): ya no espera a la dueña; ella elige el valor en Configuración | fix/OT-047-iva-compras |
+| OT-009b | Caja de origen del pago a proveedor en efectivo, configurable | Gemini · Neon high | Pendiente (después de OT-047) | — |
+| OT-050 | Precio bajo mínimo, política de contraseñas y días de apartado configurables | Gemini · Neon medium | Pendiente | — |
+| OT-045 | POS usable desde 1366×768 | Gemini · Hydrogen medium | Pendiente | — |
+
+**Backlog 0.6.0 (de QA-R1, 2026-12-16):**
+- QA-R1-01 unidad duplicada PIEZA/Pieza al importar (reutilizar sin distinguir mayúsculas).
+- QA-R1-02 / QA-64 etiqueta CONSUMIDOR en la tabla de Clientes (usar etiquetas.ts).
+- QA-R1-03 barra de progreso en importación Truper (5 min 38 s la primera vez).
+- QA-40 avisar en el paso 0 de cancelación que no hay caja abierta para devolver efectivo.
+- QA-49 crédito para cajera: pista de por qué no está disponible; pago mixto (decisión de producto).
+- D-7 sin nube: en una instalación sin Supabase todas las filas quedan con sincronizado = 0 y la reimportación Truper las omite todas como "cambio local pendiente". Aplicar D-7 solo cuando el sync está configurado (relevante para vender el producto a otras ferreterías).
