@@ -9397,10 +9397,9 @@ fn migrate_venta_diversa_stock_minimo(conn: &Connection) -> Result<(), AppError>
         UPDATE inventario_sucursal
         SET
             stock = 1,
-            stock_minimo = 0,
-            sincronizado = 0,
-            updated_at = datetime('now')
-        WHERE producto_id = 'VENTA-DIVERSA';
+            stock_minimo = 0
+        WHERE producto_id = 'VENTA-DIVERSA'
+          AND (COALESCE(stock, 0) != 1 OR COALESCE(stock_minimo, 0) != 0);
         ",
     )?;
 
@@ -10566,7 +10565,10 @@ fn migrate_ferremateriales_phase4(conn: &Connection) -> Result<(), AppError> {
     }
     {
         let affected = conn.execute(
-            "UPDATE cotizacion_detalles SET sucursal_id = (SELECT sucursal_id FROM cotizaciones WHERE id = cotizacion_detalles.cotizacion_id) WHERE sucursal_id = ''",
+            "UPDATE cotizacion_detalles
+             SET sucursal_id = (SELECT sucursal_id FROM cotizaciones WHERE id = cotizacion_detalles.cotizacion_id)
+             WHERE sucursal_id = ''
+               AND COALESCE((SELECT NULLIF(TRIM(sucursal_id), '') FROM cotizaciones WHERE id = cotizacion_detalles.cotizacion_id), '') != ''",
             [],
         )?;
         if affected > 0 {
@@ -11164,12 +11166,14 @@ fn migrate_promociones_to_ids(conn: &Connection) -> Result<(), AppError> {
         UPDATE promociones SET marca = (
             SELECT id FROM marcas WHERE nombre = TRIM(promociones.marca) COLLATE NOCASE AND eliminado = 0 LIMIT 1
         ) WHERE TRIM(COALESCE(marca, '')) != ''
-          AND EXISTS (SELECT 1 FROM marcas WHERE nombre = TRIM(promociones.marca) COLLATE NOCASE AND eliminado = 0);
+          AND EXISTS (SELECT 1 FROM marcas WHERE nombre = TRIM(promociones.marca) COLLATE NOCASE AND eliminado = 0)
+          AND marca != (SELECT id FROM marcas WHERE nombre = TRIM(promociones.marca) COLLATE NOCASE AND eliminado = 0 LIMIT 1);
 
         UPDATE promociones SET categoria_id = (
             SELECT id FROM categorias WHERE nombre = TRIM(promociones.categoria_id) COLLATE NOCASE AND eliminado = 0 LIMIT 1
         ) WHERE TRIM(COALESCE(categoria_id, '')) != ''
-          AND EXISTS (SELECT 1 FROM categorias WHERE nombre = TRIM(promociones.categoria_id) COLLATE NOCASE AND eliminado = 0);
+          AND EXISTS (SELECT 1 FROM categorias WHERE nombre = TRIM(promociones.categoria_id) COLLATE NOCASE AND eliminado = 0)
+          AND categoria_id != (SELECT id FROM categorias WHERE nombre = TRIM(promociones.categoria_id) COLLATE NOCASE AND eliminado = 0 LIMIT 1);
         "
     )?;
     Ok(())
@@ -11326,16 +11330,35 @@ fn migrate_drop_producto_text_columns(conn: &Connection) -> Result<(), AppError>
 }
 
 fn migrate_clean_margen_mercado(conn: &Connection) -> Result<(), AppError> {
-    if table_has_column(conn, "productos", "margen_mercado")? {
-        conn.execute(
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            migration TEXT PRIMARY KEY,
+            applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )",
+        [],
+    )?;
+    let ya_ejecutado: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM schema_migrations WHERE migration = 'limpieza_margen_mercado_legacy'",
+        [],
+        |row| row.get(0),
+    )?;
+    if ya_ejecutado > 0 {
+        return Ok(());
+    }
+
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if table_has_column(&tx, "productos", "margen_mercado")? {
+        // Limpieza única de cadenas vacías; nunca tocar códigos alfanuméricos como 'MM00' (D-17.7 OT-042).
+        tx.execute(
             "UPDATE productos SET margen_mercado = '0' WHERE TRIM(COALESCE(margen_mercado, '')) = ''",
             [],
         )?;
-        conn.execute(
-            "UPDATE productos SET margen_mercado = '0' WHERE CAST(margen_mercado AS REAL) = 0 AND margen_mercado NOT IN ('0', '0.0', '.0')",
-            [],
-        )?;
     }
+    tx.execute(
+        "INSERT INTO schema_migrations (migration) VALUES ('limpieza_margen_mercado_legacy')",
+        [],
+    )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -11413,25 +11436,51 @@ fn migrate_normalize_legacy_packaging_units(conn: &Connection) -> Result<(), App
         UPDATE productos
            SET unidad_compra = COALESCE(
                     NULLIF(TRIM(unidad_venta), ''),
-                    (SELECT nombre FROM unidades WHERE id = productos.unidad_id),
-                    unidad_compra
-               ),
-               updated_at = datetime('now'),
-               sincronizado = 0
+                    (SELECT NULLIF(TRIM(nombre), '') FROM unidades WHERE id = productos.unidad_id)
+               )
          WHERE eliminado = 0
            AND ABS(COALESCE(factor_conversion, 1) - 1) <= 0.001
-           AND lower(TRIM(COALESCE(unidad_compra, ''))) IN ('master', 'inner');
+           AND lower(TRIM(COALESCE(unidad_compra, ''))) IN ('master', 'inner')
+           AND COALESCE(
+                    NULLIF(TRIM(unidad_venta), ''),
+                    (SELECT NULLIF(TRIM(nombre), '') FROM unidades WHERE id = productos.unidad_id)
+               ) IS NOT NULL
+           AND lower(COALESCE(
+                    NULLIF(TRIM(unidad_venta), ''),
+                    (SELECT NULLIF(TRIM(nombre), '') FROM unidades WHERE id = productos.unidad_id)
+               )) NOT IN ('master', 'inner')
+           AND COALESCE(
+                    NULLIF(TRIM(unidad_venta), ''),
+                    (SELECT NULLIF(TRIM(nombre), '') FROM unidades WHERE id = productos.unidad_id)
+               ) != COALESCE(unidad_compra, '');
 
         UPDATE productos
            SET unidad_venta = COALESCE(
-                    NULLIF(TRIM(unidad_venta), ''),
-                    (SELECT nombre FROM unidades WHERE id = productos.unidad_id),
-                    unidad_compra
-               ),
-               updated_at = datetime('now'),
-               sincronizado = 0
+                    (SELECT NULLIF(TRIM(nombre), '') FROM unidades WHERE id = productos.unidad_id),
+                    CASE
+                        WHEN lower(TRIM(COALESCE(unidad_compra, ''))) NOT IN ('master', 'inner')
+                            THEN NULLIF(TRIM(unidad_compra), '')
+                        ELSE NULL
+                    END
+               )
          WHERE eliminado = 0
-           AND TRIM(COALESCE(unidad_venta, '')) = '';
+           AND TRIM(COALESCE(unidad_venta, '')) = ''
+           AND COALESCE(
+                    (SELECT NULLIF(TRIM(nombre), '') FROM unidades WHERE id = productos.unidad_id),
+                    CASE
+                        WHEN lower(TRIM(COALESCE(unidad_compra, ''))) NOT IN ('master', 'inner')
+                            THEN NULLIF(TRIM(unidad_compra), '')
+                        ELSE NULL
+                    END
+               ) IS NOT NULL
+           AND COALESCE(
+                    (SELECT NULLIF(TRIM(nombre), '') FROM unidades WHERE id = productos.unidad_id),
+                    CASE
+                        WHEN lower(TRIM(COALESCE(unidad_compra, ''))) NOT IN ('master', 'inner')
+                            THEN NULLIF(TRIM(unidad_compra), '')
+                        ELSE NULL
+                    END
+               ) != COALESCE(unidad_venta, '');
         ",
     )
     .map_err(AppError::from)?;
@@ -12853,8 +12902,9 @@ fn migrate_compras_tax_totals(conn: &Connection) -> Result<(), AppError> {
                 WHEN COALESCE(total_con_iva, 0) > 0 THEN ROUND(total_con_iva, 2)
                 ELSE ROUND(COALESCE(total, 0) * (1.0 + (COALESCE(NULLIF(iva_porcentaje, 0), 16) / 100.0)), 2)
             END
-        WHERE COALESCE(subtotal_sin_iva, 0) = 0
-           OR COALESCE(total_con_iva, 0) = 0
+        WHERE COALESCE(total, 0) > 0
+          AND (COALESCE(subtotal_sin_iva, 0) = 0
+           OR COALESCE(total_con_iva, 0) = 0)
         ",
         [],
     )?;
@@ -41503,6 +41553,438 @@ mod ot048_dia_local_tests {
         let rent_16 = get_rentabilidad_conn(&conn, &user, Some("SUC-1".to_string()), fi_16, ff_16, None, None, None, None, None)?;
         assert!((fin_16.ventas_efectivo - 0.0).abs() < 0.01, "fin_16={}", fin_16.ventas_efectivo);
         assert!((rent_16.venta_total - 0.0).abs() < 0.01, "rent_16={}", rent_16.venta_total);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod ot049_ensayo_actualizacion_tests {
+    use super::*;
+
+    const PROD_SCHEMA_2026_10_11: &str =
+        include_str!("../../docs/operacion/esquema-produccion-matriz-2026-10-11.sql");
+
+    fn count_rows(conn: &Connection, table: &str) -> Result<i64, String> {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .map_err(|e| format!("{table}: {e}"))
+    }
+
+    fn count_pending_sync(conn: &Connection, table: &str) -> Result<i64, String> {
+        conn.query_row(
+            &format!("SELECT COUNT(*) FROM {table} WHERE COALESCE(sincronizado, 0) = 0"),
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("{table}: {e}"))
+    }
+
+    fn snapshot_all_sync_tables_updated_at(
+        conn: &Connection,
+    ) -> Result<Vec<(String, Vec<(i64, String, i64)>)>, String> {
+        let mut out = Vec::with_capacity(SYNC_TABLES.len());
+        for table in SYNC_TABLES {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT rowid, COALESCE(updated_at, ''), COALESCE(sincronizado, 0) FROM {table} ORDER BY rowid"
+                ))
+                .map_err(|e| format!("{table}: {e}"))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(|e| format!("{table}: {e}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("{table}: {e}"))?;
+            out.push(((*table).to_string(), rows));
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn ot049_actualizacion_desde_esquema_produccion_matriz_es_idempotente_y_preserva_datos() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        conn.execute_batch(PROD_SCHEMA_2026_10_11)
+            .map_err(|e| format!("Error cargando esquema de producción: {e}"))?;
+
+        conn.execute_batch(
+            "
+            INSERT INTO sucursales (id, nombre, direccion, telefono, codigo_postal, sincronizado, updated_at, eliminado)
+            VALUES ('SUC-1', 'Matriz', 'Calle 1', '555', '68000', 1, '2026-10-11 10:00:00', 0);
+
+            INSERT INTO usuarios (id, email, nombre, role, sucursal_id, password_hash, activo, eliminado, sincronizado, updated_at)
+            VALUES
+                ('U-SUPER', 'duena@test.local', 'Dueña', 'SUPERADMIN', 'SUC-1', 'h', 1, 0, 1, '2026-10-11 10:00:00'),
+                ('U-CAJ', 'cajero@test.local', 'Cajero', 'USUARIO', 'SUC-1', 'h', 1, 0, 1, '2026-10-11 10:00:00');
+
+            INSERT INTO configuracion_general (sucursal_id, mayoreo_global, stock_minimo_default, iva_porcentaje, sincronizado, updated_at)
+            VALUES ('SUC-1', 0, 5, 16, 1, '2026-10-11 10:00:00');
+
+            INSERT INTO proveedores (id, nombre, sincronizado, updated_at, eliminado)
+            VALUES ('PROV-1', 'Truper', 1, '2026-10-11 10:00:00', 0);
+            INSERT INTO marcas (id, nombre, sincronizado, updated_at, eliminado)
+            VALUES ('MAR-1', 'TRUPER', 1, '2026-10-11 10:00:00', 0);
+            INSERT INTO categorias (id, nombre, sincronizado, updated_at, eliminado)
+            VALUES ('CAT-1', 'HERRAMIENTAS', 1, '2026-10-11 10:00:00', 0);
+            INSERT INTO unidades (id, nombre, clave_sat, sincronizado, updated_at, eliminado)
+            VALUES ('UNI-1', 'PIEZA', 'H87', 1, '2026-10-11 10:00:00', 0);
+
+            INSERT INTO productos (
+                id, codigo_barras, codigo_proveedor, proveedor_id, clave_producto, descripcion,
+                marca_id, categoria_id, unidad_id, precio_costo, costo_promedio, precio_venta,
+                margen_mercado, unidad_venta, unidad_compra, factor_conversion,
+                sincronizado, updated_at, eliminado
+            ) VALUES
+                (
+                    'P-1', '7501206600001', '10001', 'PROV-1', 'PET-1', 'Martillo',
+                    'MAR-1', 'CAT-1', 'UNI-1', 80.0, 82.0, 120.0,
+                    '0', 'PIEZA', 'PIEZA', 1.0,
+                    1, '2026-10-11 10:00:00', 0
+                ),
+                (
+                    'P-MM', '7501206600002', '10002', 'PROV-1', 'PET-2', 'Desarmador Truper',
+                    'MAR-1', 'CAT-1', 'UNI-1', 40.0, 40.0, 65.0,
+                    'MM00', 'PIEZA', 'PIEZA', 1.0,
+                    1, '2026-10-11 10:00:00', 0
+                ),
+                (
+                    'P-SIN-UNI', '7501206600003', '10003', 'PROV-1', 'PET-3', 'Producto sin unidad',
+                    'MAR-1', 'CAT-1', NULL, 20.0, 20.0, 35.0,
+                    '0', '', '', 1.0,
+                    1, '2026-10-11 10:00:00', 0
+                ),
+                (
+                    'P-MASTER', '7501206600004', '10004', 'PROV-1', 'PET-4', 'Empaque master sin unidad alterna',
+                    'MAR-1', 'CAT-1', NULL, 50.0, 50.0, 80.0,
+                    '0', '', 'master', 1.0,
+                    1, '2026-10-11 10:00:00', 0
+                );
+
+            INSERT INTO inventario_sucursal (
+                producto_id, sucursal_id, stock, costo_promedio, precio_venta, sincronizado, updated_at, eliminado
+            ) VALUES ('P-1', 'SUC-1', 15.0, 82.0, 120.0, 1, '2026-10-11 10:00:00', 0);
+
+            INSERT INTO clientes (id, nombre, sincronizado, updated_at, eliminado)
+            VALUES ('CLI-1', 'Cliente Prueba', 1, '2026-10-11 10:00:00', 0);
+
+            INSERT INTO cajas_sesiones (
+                id, usuario_id, sucursal_id, fecha_apertura, monto_inicial, fecha_cierre,
+                monto_final_real, monto_esperado, estado, sincronizado, updated_at, sync_uuid
+            ) VALUES (
+                'SES-1', 'U-CAJ', 'SUC-1', '2026-09-01T14:00:00.000Z', 500.0, '2026-09-01T23:00:00.000Z',
+                500.0, 500.0, 'CERRADA', 1, '2026-09-01 23:00:00', '11111111-1111-4111-8111-111111111101'
+            );
+
+            INSERT INTO ventas (
+                id, sucursal_id, usuario_id, cliente_id, fecha, total, metodo_pago, estado,
+                fecha_cancelacion, sincronizado, updated_at, sync_uuid
+            ) VALUES
+                ('V-OK', 'SUC-1', 'U-CAJ', 'CLI-1', '2026-09-01T15:00:00.000Z', 120.0, 'EFECTIVO', 'COMPLETADA', NULL, 1, '2026-09-01 15:00:00', '11111111-1111-4111-8111-111111111102'),
+                ('V-A', 'SUC-1', 'U-CAJ', 'CLI-1', '2026-09-01T16:00:00.000Z', 100.0, 'EFECTIVO', 'CANCELADA', '2026-09-01T16:10:00.000Z', 1, '2026-09-01 16:10:00', '11111111-1111-4111-8111-111111111103'),
+                ('V-B', 'SUC-1', 'U-CAJ', 'CLI-1', '2026-09-01T17:00:00.000Z', 200.0, 'TARJETA', 'CANCELADA', '2026-09-01T17:10:00.000Z', 1, '2026-09-01 17:10:00', '11111111-1111-4111-8111-111111111104'),
+                ('V-C', 'SUC-1', 'U-CAJ', 'CLI-1', '2026-09-01T18:00:00.000Z', 50.0, 'EFECTIVO', 'CANCELADA', '2026-09-01T18:10:00.000Z', 1, '2026-09-01 18:10:00', '11111111-1111-4111-8111-111111111105');
+
+            INSERT INTO detalle_ventas (
+                id, venta_id, producto_id, cantidad, precio_venta_pactado, costo_unitario_pactado,
+                sincronizado, updated_at, sync_uuid
+            ) VALUES
+                ('DV-1', 'V-OK', 'P-1', 1.0, 120.0, 82.0, 1, '2026-09-01 15:00:00', '11111111-1111-4111-8111-111111111106');
+
+            INSERT INTO caja_movimientos (
+                id, sesion_id, tipo, monto, motivo, afecta_efectivo, sincronizado, updated_at, sync_uuid, origen
+            ) VALUES
+                ('CM-A', 'SES-1', 'EGRESO', 100.0, 'DEVOLUCIÓN EN VENTA #V-A - Cancelación', 0, 1, '2026-09-01 16:10:00', '11111111-1111-4111-8111-111111111107', 'CANCELACION_VENTA'),
+                ('CM-B', 'SES-1', 'EGRESO', 200.0, 'DEVOLUCIÓN EN VENTA #V-B - Cancelación', 0, 1, '2026-09-01 17:10:00', '11111111-1111-4111-8111-111111111108', 'CANCELACION_VENTA'),
+                ('CM-C', 'SES-1', 'INGRESO', 50.0, 'RETENCIÓN POR CANCELACIÓN SIN REEMBOLSO - VENTA #V-C', 1, 1, '2026-09-01 18:10:00', '11111111-1111-4111-8111-111111111109', 'CANCELACION_SIN_REEMBOLSO');
+            ",
+        )
+        .map_err(|e| format!("Error insertando fixture sintético: {e}"))?;
+
+        let tables_to_check = [
+            "sucursales",
+            "usuarios",
+            "configuracion_general",
+            "productos",
+            "inventario_sucursal",
+            "clientes",
+            "ventas",
+            "detalle_ventas",
+            "cajas_sesiones",
+            "caja_movimientos",
+        ];
+        let mut counts_before = Vec::new();
+        for t in tables_to_check {
+            counts_before.push((t, count_rows(&conn, t)?));
+        }
+
+        // Primer arranque con 0.5.0
+        init_db(&conn).map_err(|e| format!("init_db #1 falló: {e}"))?;
+
+        // 1. Conteos por tabla idénticos
+        for (t, expected) in &counts_before {
+            assert_eq!(count_rows(&conn, t)?, *expected, "Conteo cambió en tabla {t}");
+        }
+
+        // 2. Columnas, tablas, índices y triggers con milisegundos presentes
+        assert!(table_has_column(&conn, "configuracion_general", "precio_nivel_roles").map_err(|e| e.to_string())?);
+        let roles_default: String = conn
+            .query_row(
+                "SELECT precio_nivel_roles FROM configuracion_general WHERE sucursal_id = 'SUC-1'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(roles_default, "USUARIO,ADMIN,SUPERADMIN");
+
+        for tbl in ["sync_pull_backoff", "sync_cuarentena", "schema_migrations", "caja_movimientos_backup_ot010"] {
+            assert!(table_exists(&conn, tbl).map_err(|e| e.to_string())?, "Falta tabla {tbl}");
+        }
+        for idx in ["idx_catalogo_dun_inner", "idx_catalogo_dun_master"] {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    [idx],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            assert_eq!(exists, 1, "Falta índice {idx}");
+        }
+        for trg in ["trg_ventas_mark_dirty", "trg_productos_mark_dirty", "trg_caja_movimientos_mark_dirty"] {
+            let sql: String = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
+                    [trg],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            assert!(sql.contains("%H:%M:%f"), "Trigger {trg} no usa milisegundos: {sql}");
+        }
+
+        // 3. Migración OT-010 aplicada una sola vez con su respaldo
+        let mig_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM schema_migrations WHERE migration = 'ot010_regla_caja_d1'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(mig_count, 1);
+        assert_eq!(count_rows(&conn, "caja_movimientos_backup_ot010")?, 3);
+
+        let (af_a, mot_a): (i64, String) = conn
+            .query_row("SELECT afecta_efectivo, motivo FROM caja_movimientos WHERE id = 'CM-A'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| e.to_string())?;
+        let (af_b, mot_b): (i64, String) = conn
+            .query_row("SELECT afecta_efectivo, motivo FROM caja_movimientos WHERE id = 'CM-B'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| e.to_string())?;
+        let af_c: i64 = conn
+            .query_row("SELECT afecta_efectivo FROM caja_movimientos WHERE id = 'CM-C'", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        assert_eq!(af_a, 1);
+        assert!(mot_a.starts_with("DEVOLUCIÓN EN EFECTIVO EN VENTA #V-A"));
+        assert_eq!(af_b, 1);
+        assert!(mot_b.starts_with("DEVOLUCIÓN EN EFECTIVO EN VENTA #V-B"));
+        assert_eq!(af_c, 0);
+
+        // 3b. Limpieza de margen_mercado registrada una sola vez y 'MM00' intacto
+        let margen_mig_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM schema_migrations WHERE migration = 'limpieza_margen_mercado_legacy'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(margen_mig_count, 1);
+        let margen_mm00: String = conn
+            .query_row(
+                "SELECT margen_mercado FROM productos WHERE id = 'P-MM'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(margen_mm00, "MM00");
+
+        // 4. Medir pendientes (sincronizado = 0) en las 44 tablas de SYNC_TABLES tras el primer init_db:
+        //    solo deben quedar pendientes los 3 caja_movimientos de OT-010 y el evento MIGRACION_OT010.
+        let mut unexpected_pending: Vec<(String, i64)> = Vec::new();
+        for table in SYNC_TABLES {
+            let pending = count_pending_sync(&conn, table)?;
+            let expected = match *table {
+                "caja_movimientos" => 3,
+                "bitacora_auditoria" => 1,
+                _ => 0,
+            };
+            if pending != expected {
+                unexpected_pending.push(((*table).to_string(), pending));
+            }
+        }
+        assert!(
+            unexpected_pending.is_empty(),
+            "Tablas con pendientes inesperados tras primer init_db: {unexpected_pending:?}"
+        );
+
+        // Simular que el sync subió únicamente lo que OT-010 dejó pendiente
+        conn.execute_batch(
+            "
+            UPDATE caja_movimientos SET sincronizado = 1;
+            UPDATE bitacora_auditoria SET sincronizado = 1;
+            ",
+        )
+        .map_err(|e| e.to_string())?;
+
+        let audit_before_second: i64 = conn
+            .query_row("SELECT COUNT(*) FROM bitacora_auditoria WHERE accion = 'MIGRACION_OT010'", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        let all_before_second = snapshot_all_sync_tables_updated_at(&conn)?;
+
+        // 5. Segundo arranque: 0 pendientes en las 44 tablas y ningún updated_at modificado
+        init_db(&conn).map_err(|e| format!("init_db #2 falló: {e}"))?;
+
+        let audit_after_second: i64 = conn
+            .query_row("SELECT COUNT(*) FROM bitacora_auditoria WHERE accion = 'MIGRACION_OT010'", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        assert_eq!(audit_after_second, audit_before_second);
+        assert_eq!(count_rows(&conn, "caja_movimientos_backup_ot010")?, 3);
+
+        let mut pending_after_second: Vec<(String, i64)> = Vec::new();
+        for table in SYNC_TABLES {
+            let pending = count_pending_sync(&conn, table)?;
+            if pending != 0 {
+                pending_after_second.push(((*table).to_string(), pending));
+            }
+        }
+        assert!(
+            pending_after_second.is_empty(),
+            "Tablas con pendientes tras segundo init_db: {pending_after_second:?}"
+        );
+
+        let all_after_second = snapshot_all_sync_tables_updated_at(&conn)?;
+        assert_eq!(
+            all_after_second, all_before_second,
+            "updated_at o sincronizado cambió en alguna tabla durante el segundo init_db"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ot049_base_con_caja_movimientos_ya_corregidos_no_se_vuelve_a_modificar() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        conn.execute_batch(PROD_SCHEMA_2026_10_11)
+            .map_err(|e| format!("Error cargando esquema de producción: {e}"))?;
+
+        conn.execute_batch(
+            "
+            INSERT INTO sucursales (id, nombre, direccion, sincronizado, updated_at, eliminado)
+            VALUES ('SUC-1', 'Matriz', 'Calle 1', 1, '2026-10-11 10:00:00', 0);
+            INSERT INTO usuarios (id, email, nombre, role, sucursal_id, password_hash, activo, eliminado, sincronizado, updated_at)
+            VALUES ('U-CAJ', 'cajero@test.local', 'Cajero', 'USUARIO', 'SUC-1', 'h', 1, 0, 1, '2026-10-11 10:00:00');
+            INSERT INTO cajas_sesiones (
+                id, usuario_id, sucursal_id, fecha_apertura, monto_inicial, fecha_cierre,
+                monto_final_real, monto_esperado, estado, sincronizado, updated_at, sync_uuid
+            ) VALUES (
+                'SES-1', 'U-CAJ', 'SUC-1', '2026-09-01T14:00:00.000Z', 500.0, '2026-09-01T23:00:00.000Z',
+                500.0, 500.0, 'CERRADA', 1, '2026-09-01 23:00:00', '22222222-2222-4222-8222-222222222201'
+            );
+            INSERT INTO ventas (
+                id, sucursal_id, usuario_id, fecha, total, metodo_pago, estado,
+                fecha_cancelacion, sincronizado, updated_at, sync_uuid
+            ) VALUES
+                ('V-1', 'SUC-1', 'U-CAJ', '2026-09-01T16:00:00.000Z', 100.0, 'EFECTIVO', 'CANCELADA', '2026-09-01T16:10:00.000Z', 1, '2026-09-01 16:10:00', '22222222-2222-4222-8222-222222222202'),
+                ('V-2', 'SUC-1', 'U-CAJ', '2026-09-01T18:00:00.000Z', 50.0, 'EFECTIVO', 'CANCELADA', '2026-09-01T18:10:00.000Z', 1, '2026-09-01 18:10:00', '22222222-2222-4222-8222-222222222203');
+
+            -- Movimientos YA corregidos (como si bajaran de otra PC ya migrada a 0.5.0)
+            INSERT INTO caja_movimientos (
+                id, sesion_id, tipo, monto, motivo, afecta_efectivo, sincronizado, updated_at, sync_uuid, origen
+            ) VALUES
+                ('CM-1', 'SES-1', 'EGRESO', 100.0, 'DEVOLUCIÓN EN EFECTIVO EN VENTA #V-1 - Cancelación', 1, 1, '2026-12-15 10:00:00.000', '22222222-2222-4222-8222-222222222204', 'CANCELACION_VENTA'),
+                ('CM-2', 'SES-1', 'INGRESO', 50.0, 'RETENCIÓN POR CANCELACIÓN SIN REEMBOLSO - VENTA #V-2', 0, 1, '2026-12-15 10:00:00.000', '22222222-2222-4222-8222-222222222205', 'CANCELACION_SIN_REEMBOLSO');
+            ",
+        )
+        .map_err(|e| format!("Error insertando fixture ya migrado: {e}"))?;
+
+        init_db(&conn).map_err(|e| format!("init_db falló: {e}"))?;
+
+        assert_eq!(count_rows(&conn, "caja_movimientos_backup_ot010")?, 0);
+        let rows: Vec<(String, i64, String, i64)> = {
+            let mut stmt = conn
+                .prepare("SELECT id, afecta_efectivo, updated_at, sincronizado FROM caja_movimientos ORDER BY id")
+                .map_err(|e| e.to_string())?;
+            let mapped = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .map_err(|e| e.to_string())?;
+            mapped.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+        };
+        assert_eq!(
+            rows,
+            vec![
+                ("CM-1".to_string(), 1, "2026-12-15 10:00:00.000".to_string(), 1),
+                ("CM-2".to_string(), 0, "2026-12-15 10:00:00.000".to_string(), 1),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ot049_limpieza_margen_mercado_ya_registrada_no_toca_mm00_ni_vacio() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        conn.execute_batch(PROD_SCHEMA_2026_10_11)
+            .map_err(|e| format!("Error cargando esquema de producción: {e}"))?;
+
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                migration TEXT PRIMARY KEY,
+                applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            INSERT INTO schema_migrations (migration) VALUES ('limpieza_margen_mercado_legacy');
+
+            INSERT INTO proveedores (id, nombre, sincronizado, updated_at, eliminado)
+            VALUES ('PROV-1', 'Truper', 1, '2026-10-11 10:00:00', 0);
+            INSERT INTO marcas (id, nombre, sincronizado, updated_at, eliminado)
+            VALUES ('MAR-1', 'TRUPER', 1, '2026-10-11 10:00:00', 0);
+            INSERT INTO categorias (id, nombre, sincronizado, updated_at, eliminado)
+            VALUES ('CAT-1', 'HERRAMIENTAS', 1, '2026-10-11 10:00:00', 0);
+            INSERT INTO unidades (id, nombre, clave_sat, sincronizado, updated_at, eliminado)
+            VALUES ('UNI-1', 'PIEZA', 'H87', 1, '2026-10-11 10:00:00', 0);
+
+            INSERT INTO productos (
+                id, codigo_barras, codigo_proveedor, proveedor_id, clave_producto, descripcion,
+                marca_id, categoria_id, unidad_id, precio_costo, costo_promedio, precio_venta,
+                margen_mercado, unidad_venta, unidad_compra, factor_conversion,
+                sincronizado, updated_at, eliminado
+            ) VALUES
+                (
+                    'P-MM00', '7501206600101', '20001', 'PROV-1', 'PET-101', 'Producto MM00',
+                    'MAR-1', 'CAT-1', 'UNI-1', 10.0, 10.0, 20.0,
+                    'MM00', 'PIEZA', 'PIEZA', 1.0,
+                    1, '2026-12-15 10:00:00.000', 0
+                ),
+                (
+                    'P-VACIO', '7501206600102', '20002', 'PROV-1', 'PET-102', 'Producto margen vacio',
+                    'MAR-1', 'CAT-1', 'UNI-1', 10.0, 10.0, 20.0,
+                    '', 'PIEZA', 'PIEZA', 1.0,
+                    1, '2026-12-15 10:00:00.000', 0
+                );
+            ",
+        )
+        .map_err(|e| format!("Error insertando fixture: {e}"))?;
+
+        init_db(&conn).map_err(|e| format!("init_db #1 falló: {e}"))?;
+        init_db(&conn).map_err(|e| format!("init_db #2 falló: {e}"))?;
+
+        let rows: Vec<(String, String, String, i64)> = {
+            let mut stmt = conn
+                .prepare("SELECT id, margen_mercado, updated_at, sincronizado FROM productos ORDER BY id")
+                .map_err(|e| e.to_string())?;
+            let mapped = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .map_err(|e| e.to_string())?;
+            mapped.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+        };
+        assert_eq!(
+            rows,
+            vec![
+                ("P-MM00".to_string(), "MM00".to_string(), "2026-12-15 10:00:00.000".to_string(), 1),
+                ("P-VACIO".to_string(), "".to_string(), "2026-12-15 10:00:00.000".to_string(), 1),
+            ]
+        );
         Ok(())
     }
 }

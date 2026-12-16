@@ -31,4 +31,6 @@ Lee también: `.ai/ARCHITECTURE.md`, `.ai/MODULES_MAP.md` y `.ai/TASKS_BOARD.md`
 - Codificación UTF-8 sin BOM en todos los archivos tocados.
 
 ## Formato de reporte al terminar
-Responde con: archivos creados y modificados, resultado de cada verificación (comando y resultado), y desviaciones del plan con su motivo. No hagas commit.
+Escribe el reporte completo en un archivo dentro del repositorio: `.ai/reportes/OT-XXX-<paso>.md` (por ejemplo `.ai/reportes/OT-049-paso2.md`; usa `-revision1`, `-revision2` para correcciones). La carpeta no se versiona. No uses carpetas fuera del proyecto. En el chat responde solo con la ruta del archivo y una línea de resumen.
+
+El archivo incluye: respuestas al reporte previo si la orden lo pide, archivos creados y modificados con líneas, pruebas agregadas, resultado de cada verificación (comando y resultado, incluido `npm run qa`), plan de prueba manual y desviaciones del plan con su motivo. No hagas commit.

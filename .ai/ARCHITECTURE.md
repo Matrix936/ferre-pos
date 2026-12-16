@@ -14,6 +14,10 @@ Fecha de diagnóstico: 2026-12-09. Fuente: código y `docs/arquitectura/`. Donde
 UI (React) → `invoke()` → comando Tauri (Rust) → SQLite local (fuente de verdad) → sincronización por lotes → Supabase.
 - Desde OT-037, `ventas.usuario_autorizo_diverso_id` y `ventas.motivo_autorizacion_diverso` guardan la autorización única de la venta (artículo diverso fuera de tope y/o precio manual bajo el mínimo); el detalle por renglón se registra en `bitacora_auditoria` con la acción `AUTORIZACION_VENTA`.
 
+## Migraciones
+- Toda migración de datos de `init_db` debe converger: el segundo arranque escribe 0 filas.
+- Una limpieza de una sola vez se registra en `schema_migrations` y no vuelve a correr.
+
 ## Seguridad (estado actual)
 - Llave de SQLCipher en keyring del SO.
 - La service_role key no se expone al renderer (commit `dbf062ae`).
