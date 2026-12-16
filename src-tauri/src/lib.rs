@@ -2536,6 +2536,16 @@ pub struct IndicadorFinancieroResumen {
     #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     ventas_credito: f64,
     #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
+    ventas_apartado: f64,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
+    abonos_credito: f64,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
+    pagos_apartados: f64,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
+    pagos_proveedores: f64,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
+    devoluciones_reembolsadas: f64,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     compras: f64,
     #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     cuentas_por_cobrar: f64,
@@ -2543,6 +2553,12 @@ pub struct IndicadorFinancieroResumen {
     cuentas_por_pagar: f64,
     #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     flujo_neto_estimado: f64,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
+    venta_neta_rentabilidad: f64,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
+    ajuste_devoluciones_conciliacion: f64,
+    #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
+    total_cobrado_clientes: f64,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -25694,6 +25710,65 @@ async fn get_indicador_financiero(
     .await
 }
 
+/// Helper SQL único (OT-044 / D-15.1) para excluir de "otros egresos de caja" los
+/// movimientos generados por `registrar_pago_compra_blocking`, que hoy se guardan en
+/// `caja_movimientos` con `origen = 'MANUAL'` (o NULL) y sin llave foránea hacia `pagos_compras`.
+/// Limitación conocida: depende del prefijo textual `'Pago a proveedor %'` en `motivo`;
+/// un egreso manual escrito literalmente con ese prefijo quedaría excluido de otros egresos.
+fn sql_exclude_supplier_payment_cash_movement(table_alias: &str) -> String {
+    format!(
+        "NOT (COALESCE({table_alias}.origen, 'MANUAL') = 'MANUAL' AND COALESCE({table_alias}.motivo, '') LIKE 'Pago a proveedor %')"
+    )
+}
+
+/// Normaliza el rango de fechas de negocio `(fi, ff)` para todas las consultas del
+/// Indicador Financiero y su conciliación con Rentabilidad (OT-044, ajuste B).
+/// Acepta fechas `YYYY-MM-DD`, `YYYY-MM-DD HH:MM:SS` o ISO-8601 `YYYY-MM-DDTHH:MM:SS(.sssZ)`
+/// y garantiza que `YYYY-MM-DD` / `YYYY-MM-DD HH:MM:SS` / `YYYY-MM-DDTHH:MM:SS.000Z`
+/// caigan en el mismo día sin desfase por espacio vs `'T'` ni sufijo `.000Z`.
+fn normalize_financial_period_bounds(fi: &str, ff: &str) -> (String, String) {
+    let normalize_start = |raw: &str| -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return "0001-01-01T00:00:00".to_string();
+        }
+        if trimmed.len() == 10 {
+            return format!("{trimmed}T00:00:00");
+        }
+        let with_t = trimmed.replace(' ', "T");
+        if let Some(prefix) = with_t.strip_suffix("T00:00:00.000Z") {
+            return format!("{prefix}T00:00:00");
+        }
+        if let Some(prefix) = with_t.strip_suffix("T00:00:00Z") {
+            return format!("{prefix}T00:00:00");
+        }
+        with_t
+    };
+    let normalize_end = |raw: &str| -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return "9999-12-31T23:59:59.999Z".to_string();
+        }
+        if trimmed.len() == 10 {
+            return format!("{trimmed}T23:59:59.999Z");
+        }
+        let with_t = trimmed.replace(' ', "T");
+        if with_t.len() == 19 {
+            return format!("{with_t}.999Z");
+        }
+        with_t
+    };
+    (normalize_start(fi), normalize_end(ff))
+}
+
+/// Expresión SQL para normalizar una columna de fecha de negocio al mismo formato
+/// lexicográfico ISO-8601 (`YYYY-MM-DDTHH:MM:SS...`) que `normalize_financial_period_bounds`.
+fn sql_normalized_business_date(col: &str) -> String {
+    format!(
+        "CASE WHEN LENGTH(TRIM(COALESCE({col}, ''))) = 10 THEN TRIM({col}) || 'T00:00:00' ELSE REPLACE(TRIM(COALESCE({col}, '')), ' ', 'T') END"
+    )
+}
+
 fn get_indicador_financiero_blocking(
     pool: DbPool,
     user: Usuario,
@@ -25707,41 +25782,67 @@ fn get_indicador_financiero_blocking(
         .get()
         .map_err(AppError::from)
         .map_err(to_command_error)?;
-    let sucursal_id = scoped_sucursal_for_read(&conn, &user, sucursal_id)?;
+    get_indicador_financiero_conn(
+        &conn,
+        &user,
+        sucursal_id,
+        &fi,
+        &ff,
+        metodo_pago_filter.as_deref(),
+        usuario_id_filter.as_deref(),
+    )
+}
+
+fn get_indicador_financiero_conn(
+    conn: &Connection,
+    user: &Usuario,
+    sucursal_id: Option<String>,
+    fi: &str,
+    ff: &str,
+    metodo_pago_filter: Option<&str>,
+    usuario_id_filter: Option<&str>,
+) -> AppResult<IndicadorFinancieroResumen> {
+    let sucursal_id = scoped_sucursal_for_read(conn, user, sucursal_id)?;
+    let (fi_norm, ff_norm) = normalize_financial_period_bounds(fi, ff);
+
+    let venta_fecha_expr = sql_normalized_business_date("fecha");
     let venta_por_metodo = |metodo: &str| -> Result<f64, String> {
-        if metodo_pago_filter
-            .as_deref()
-            .is_some_and(|selected| selected != metodo)
-        {
+        if metodo_pago_filter.is_some_and(|selected| !selected.eq_ignore_ascii_case(metodo)) {
             return Ok(0.0);
         }
         let value: f64 = if let Some(sid) = sucursal_id.clone() {
-            conn.query_row(
+            let sql = format!(
                 "
                 SELECT COALESCE(SUM(total), 0)
                 FROM ventas
                 WHERE estado = 'COMPLETADA'
                   AND metodo_pago = ?1
                   AND sucursal_id = ?2
-                  AND fecha >= ?3
-                  AND fecha <= ?4
+                  AND {venta_fecha_expr} >= ?3
+                  AND {venta_fecha_expr} <= ?4
                   AND (?5 IS NULL OR usuario_id = ?5)
-                ",
-                params![metodo, sid, fi, ff, usuario_id_filter],
+                "
+            );
+            conn.query_row(
+                &sql,
+                params![metodo, sid, fi_norm, ff_norm, usuario_id_filter],
                 |row| row.get(0),
             )
         } else {
-            conn.query_row(
+            let sql = format!(
                 "
                 SELECT COALESCE(SUM(total), 0)
                 FROM ventas
                 WHERE estado = 'COMPLETADA'
                   AND metodo_pago = ?1
-                  AND fecha >= ?2
-                  AND fecha <= ?3
+                  AND {venta_fecha_expr} >= ?2
+                  AND {venta_fecha_expr} <= ?3
                   AND (?4 IS NULL OR usuario_id = ?4)
-                ",
-                params![metodo, fi, ff, usuario_id_filter],
+                "
+            );
+            conn.query_row(
+                &sql,
+                params![metodo, fi_norm, ff_norm, usuario_id_filter],
                 |row| row.get(0),
             )
         }
@@ -25750,51 +25851,340 @@ fn get_indicador_financiero_blocking(
         Ok(round_money(value))
     };
 
+    // Compras registradas en el periodo (KPI informativo; NO se resta del flujo).
+    let compra_fecha_expr = sql_normalized_business_date("fecha");
     let compras: f64 = if let Some(sid) = sucursal_id.clone() {
+        let sql = format!(
+            "
+            SELECT COALESCE(SUM(total), 0)
+            FROM compras
+            WHERE sucursal_id = ?1
+              AND COALESCE(eliminado, 0) = 0
+              AND {compra_fecha_expr} >= ?2
+              AND {compra_fecha_expr} <= ?3
+              AND estado_pago <> 'COTIZACION'
+            "
+        );
+        conn.query_row(&sql, params![sid, fi_norm, ff_norm], |row| row.get(0))
+    } else {
+        let sql = format!(
+            "
+            SELECT COALESCE(SUM(total), 0)
+            FROM compras
+            WHERE COALESCE(eliminado, 0) = 0
+              AND {compra_fecha_expr} >= ?1
+              AND {compra_fecha_expr} <= ?2
+              AND estado_pago <> 'COTIZACION'
+            "
+        );
+        conn.query_row(&sql, params![fi_norm, ff_norm], |row| row.get(0))
+    }
+    .map_err(AppError::from)
+    .map_err(to_command_error)?;
+
+    // Pagos a proveedores (desde caja, externos y compras de contado), contados una sola vez.
+    let pago_compra_fecha_expr = sql_normalized_business_date("pg.fecha");
+    let pagos_proveedores: f64 = if let Some(sid) = sucursal_id.clone() {
+        let sql = format!(
+            "
+            SELECT COALESCE(SUM(pg.monto), 0)
+            FROM pagos_compras pg
+            INNER JOIN compras c ON c.id = pg.compra_id
+            WHERE c.sucursal_id = ?1
+              AND COALESCE(pg.eliminado, 0) = 0
+              AND COALESCE(c.eliminado, 0) = 0
+              AND c.estado_pago <> 'COTIZACION'
+              AND {pago_compra_fecha_expr} >= ?2
+              AND {pago_compra_fecha_expr} <= ?3
+            "
+        );
+        conn.query_row(&sql, params![sid, fi_norm, ff_norm], |row| row.get(0))
+    } else {
+        let sql = format!(
+            "
+            SELECT COALESCE(SUM(pg.monto), 0)
+            FROM pagos_compras pg
+            INNER JOIN compras c ON c.id = pg.compra_id
+            WHERE COALESCE(pg.eliminado, 0) = 0
+              AND COALESCE(c.eliminado, 0) = 0
+              AND c.estado_pago <> 'COTIZACION'
+              AND {pago_compra_fecha_expr} >= ?1
+              AND {pago_compra_fecha_expr} <= ?2
+            "
+        );
+        conn.query_row(&sql, params![fi_norm, ff_norm], |row| row.get(0))
+    }
+    .map_err(AppError::from)
+    .map_err(to_command_error)?;
+
+    // Abonos a crédito (creditos_abonos no tiene sucursal_id ni vínculo a caja_movimientos;
+    // se usa u.sucursal_id del usuario que registró el abono, igual que el plan de sync).
+    let abono_fecha_expr = sql_normalized_business_date("ca.fecha");
+    let abonos_credito: f64 = if metodo_pago_filter
+        .is_some_and(|selected| !selected.eq_ignore_ascii_case("EFECTIVO"))
+    {
+        0.0
+    } else if let Some(sid) = sucursal_id.clone() {
+        let sql = format!(
+            "
+            SELECT COALESCE(SUM(ca.monto), 0)
+            FROM creditos_abonos ca
+            INNER JOIN usuarios u ON u.id = ca.usuario_id
+            WHERE u.sucursal_id = ?1
+              AND {abono_fecha_expr} >= ?2
+              AND {abono_fecha_expr} <= ?3
+              AND (?4 IS NULL OR ca.usuario_id = ?4)
+            "
+        );
         conn.query_row(
-            "SELECT COALESCE(SUM(total), 0) FROM compras WHERE sucursal_id = ?1 AND fecha >= ?2 AND fecha <= ?3 AND estado_pago <> 'COTIZACION'",
-            params![sid, fi, ff],
+            &sql,
+            params![sid, fi_norm, ff_norm, usuario_id_filter],
+            |row| row.get(0),
+        )
+        .map_err(AppError::from)
+        .map_err(to_command_error)?
+    } else {
+        let sql = format!(
+            "
+            SELECT COALESCE(SUM(ca.monto), 0)
+            FROM creditos_abonos ca
+            WHERE {abono_fecha_expr} >= ?1
+              AND {abono_fecha_expr} <= ?2
+              AND (?3 IS NULL OR ca.usuario_id = ?3)
+            "
+        );
+        conn.query_row(
+            &sql,
+            params![fi_norm, ff_norm, usuario_id_filter],
+            |row| row.get(0),
+        )
+        .map_err(AppError::from)
+        .map_err(to_command_error)?
+    };
+
+    // Anticipos y pagos cobrados de apartados en el periodo.
+    let pago_apartado_fecha_expr = sql_normalized_business_date("ap.fecha");
+    let metodo_filter_upper = metodo_pago_filter.map(|m| m.trim().to_ascii_uppercase());
+    let pagos_apartados: f64 = if let Some(sid) = sucursal_id.clone() {
+        let sql = format!(
+            "
+            SELECT COALESCE(SUM(ap.monto), 0)
+            FROM apartados_pagos ap
+            WHERE ap.sucursal_id = ?1
+              AND COALESCE(ap.eliminado, 0) = 0
+              AND {pago_apartado_fecha_expr} >= ?2
+              AND {pago_apartado_fecha_expr} <= ?3
+              AND (?4 IS NULL OR UPPER(TRIM(COALESCE(ap.metodo_pago, ''))) = ?4)
+              AND (?5 IS NULL OR ap.usuario_id = ?5)
+            "
+        );
+        conn.query_row(
+            &sql,
+            params![sid, fi_norm, ff_norm, metodo_filter_upper, usuario_id_filter],
             |row| row.get(0),
         )
     } else {
+        let sql = format!(
+            "
+            SELECT COALESCE(SUM(ap.monto), 0)
+            FROM apartados_pagos ap
+            WHERE COALESCE(ap.eliminado, 0) = 0
+              AND {pago_apartado_fecha_expr} >= ?1
+              AND {pago_apartado_fecha_expr} <= ?2
+              AND (?3 IS NULL OR UPPER(TRIM(COALESCE(ap.metodo_pago, ''))) = ?3)
+              AND (?4 IS NULL OR ap.usuario_id = ?4)
+            "
+        );
         conn.query_row(
-            "SELECT COALESCE(SUM(total), 0) FROM compras WHERE fecha >= ?1 AND fecha <= ?2 AND estado_pago <> 'COTIZACION'",
-            params![fi, ff],
+            &sql,
+            params![fi_norm, ff_norm, metodo_filter_upper, usuario_id_filter],
             |row| row.get(0),
         )
     }
     .map_err(AppError::from)
     .map_err(to_command_error)?;
 
-    let (ingresos_caja, egresos_caja): (f64, f64) = if let Some(sid) = sucursal_id.clone() {
-        conn.query_row(
+    // Apartados liquidados dentro del periodo (D-15.4), usando la fecha del último pago como fecha de liquidación.
+    let apartado_liq_expr = sql_normalized_business_date(
+        "COALESCE((SELECT MAX(ap.fecha) FROM apartados_pagos ap WHERE ap.apartado_id = a.id AND COALESCE(ap.eliminado, 0) = 0), a.fecha)",
+    );
+    let ventas_apartado: f64 = if let Some(sid) = sucursal_id.clone() {
+        let sql = format!(
             "
-            SELECT COALESCE(SUM(CASE WHEN cm.tipo = 'INGRESO' AND COALESCE(cm.afecta_efectivo, 1) = 1 THEN cm.monto ELSE 0 END), 0),
-                   COALESCE(SUM(CASE WHEN cm.tipo = 'EGRESO' AND COALESCE(cm.afecta_efectivo, 1) = 1 THEN cm.monto ELSE 0 END), 0)
-            FROM caja_movimientos cm
-            INNER JOIN cajas_sesiones cs ON cs.id = cm.sesion_id
-            WHERE cs.sucursal_id = ?1 AND cm.updated_at >= ?2 AND cm.updated_at <= ?3
-              AND (?4 IS NULL OR cs.usuario_id = ?4)
-            ",
-            params![sid, fi, ff, usuario_id_filter],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            SELECT COALESCE(SUM(a.total), 0)
+            FROM apartados a
+            WHERE a.estado = 'LIQUIDADO'
+              AND COALESCE(a.eliminado, 0) = 0
+              AND a.sucursal_id = ?1
+              AND {apartado_liq_expr} >= ?2
+              AND {apartado_liq_expr} <= ?3
+              AND (?4 IS NULL OR a.usuario_id = ?4)
+            "
+        );
+        conn.query_row(
+            &sql,
+            params![sid, fi_norm, ff_norm, usuario_id_filter],
+            |row| row.get(0),
         )
     } else {
-        conn.query_row(
+        let sql = format!(
             "
-            SELECT COALESCE(SUM(CASE WHEN cm.tipo = 'INGRESO' AND COALESCE(cm.afecta_efectivo, 1) = 1 THEN cm.monto ELSE 0 END), 0),
-                   COALESCE(SUM(CASE WHEN cm.tipo = 'EGRESO' AND COALESCE(cm.afecta_efectivo, 1) = 1 THEN cm.monto ELSE 0 END), 0)
-            FROM caja_movimientos cm
-            INNER JOIN cajas_sesiones cs ON cs.id = cm.sesion_id
-            WHERE cm.updated_at >= ?1 AND cm.updated_at <= ?2
-              AND (?3 IS NULL OR cs.usuario_id = ?3)
-            ",
-            params![fi, ff, usuario_id_filter],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            SELECT COALESCE(SUM(a.total), 0)
+            FROM apartados a
+            WHERE a.estado = 'LIQUIDADO'
+              AND COALESCE(a.eliminado, 0) = 0
+              AND {apartado_liq_expr} >= ?1
+              AND {apartado_liq_expr} <= ?2
+              AND (?3 IS NULL OR a.usuario_id = ?3)
+            "
+        );
+        conn.query_row(
+            &sql,
+            params![fi_norm, ff_norm, usuario_id_filter],
+            |row| row.get(0),
         )
     }
     .map_err(AppError::from)
     .map_err(to_command_error)?;
+
+    // Devoluciones con reembolso de dinero (ajuste A):
+    // 1) Devoluciones parciales de ventas de contado (EFECTIVO, TARJETA, TRANSFERENCIA; excluye CREDITO).
+    let dev_fecha_expr = sql_normalized_business_date("d.fecha");
+    let devoluciones_ventas_reembolsadas: f64 = if let Some(sid) = sucursal_id.clone() {
+        let sql = format!(
+            "
+            SELECT COALESCE(SUM(d.total_devuelto), 0)
+            FROM devoluciones d
+            INNER JOIN ventas v ON v.id = d.venta_id
+            WHERE d.sucursal_id = ?1
+              AND d.estado = 'REGISTRADA'
+              AND COALESCE(d.eliminado, 0) = 0
+              AND UPPER(TRIM(COALESCE(d.metodo_pago_original, ''))) IN ('EFECTIVO', 'TARJETA', 'TRANSFERENCIA')
+              AND {dev_fecha_expr} >= ?2
+              AND {dev_fecha_expr} <= ?3
+              AND (?4 IS NULL OR UPPER(TRIM(COALESCE(d.metodo_pago_original, ''))) = ?4)
+              AND (?5 IS NULL OR v.usuario_id = ?5)
+            "
+        );
+        conn.query_row(
+            &sql,
+            params![sid, fi_norm, ff_norm, metodo_filter_upper, usuario_id_filter],
+            |row| row.get(0),
+        )
+    } else {
+        let sql = format!(
+            "
+            SELECT COALESCE(SUM(d.total_devuelto), 0)
+            FROM devoluciones d
+            INNER JOIN ventas v ON v.id = d.venta_id
+            WHERE d.estado = 'REGISTRADA'
+              AND COALESCE(d.eliminado, 0) = 0
+              AND UPPER(TRIM(COALESCE(d.metodo_pago_original, ''))) IN ('EFECTIVO', 'TARJETA', 'TRANSFERENCIA')
+              AND {dev_fecha_expr} >= ?1
+              AND {dev_fecha_expr} <= ?2
+              AND (?3 IS NULL OR UPPER(TRIM(COALESCE(d.metodo_pago_original, ''))) = ?3)
+              AND (?4 IS NULL OR v.usuario_id = ?4)
+            "
+        );
+        conn.query_row(
+            &sql,
+            params![fi_norm, ff_norm, metodo_filter_upper, usuario_id_filter],
+            |row| row.get(0),
+        )
+    }
+    .map_err(AppError::from)
+    .map_err(to_command_error)?;
+
+    // 2) Devoluciones de anticipo por apartados cancelados (APARTADO_DEV_EFECTIVO y APARTADO_DEV_ELECTRONICO)
+    //    y otros ingresos/egresos manuales de caja filtrados por cs.fecha_apertura (nunca por cm.updated_at).
+    let sesion_fecha_expr = sql_normalized_business_date("cs.fecha_apertura");
+    let exclude_supplier_payment = sql_exclude_supplier_payment_cash_movement("cm");
+    let (ingresos_caja, egresos_caja, dev_apartado_efectivo, dev_apartado_electronico): (f64, f64, f64, f64) =
+        if let Some(sid) = sucursal_id.clone() {
+            let sql = format!(
+                "
+                SELECT
+                    COALESCE(SUM(CASE
+                        WHEN cm.tipo = 'INGRESO'
+                         AND COALESCE(cm.afecta_efectivo, 1) = 1
+                         AND COALESCE(cm.origen, 'MANUAL') = 'MANUAL'
+                        THEN cm.monto ELSE 0 END), 0),
+                    COALESCE(SUM(CASE
+                        WHEN cm.tipo = 'EGRESO'
+                         AND COALESCE(cm.afecta_efectivo, 1) = 1
+                         AND COALESCE(cm.origen, 'MANUAL') = 'MANUAL'
+                         AND {exclude_supplier_payment}
+                        THEN cm.monto ELSE 0 END), 0),
+                    COALESCE(SUM(CASE
+                        WHEN cm.tipo = 'EGRESO'
+                         AND cm.origen = 'APARTADO_DEV_EFECTIVO'
+                        THEN cm.monto ELSE 0 END), 0),
+                    COALESCE(SUM(CASE
+                        WHEN cm.tipo = 'EGRESO'
+                         AND cm.origen = 'APARTADO_DEV_ELECTRONICO'
+                        THEN cm.monto ELSE 0 END), 0)
+                FROM caja_movimientos cm
+                INNER JOIN cajas_sesiones cs ON cs.id = cm.sesion_id
+                WHERE cs.sucursal_id = ?1
+                  AND {sesion_fecha_expr} >= ?2
+                  AND {sesion_fecha_expr} <= ?3
+                  AND (?4 IS NULL OR cs.usuario_id = ?4)
+                "
+            );
+            conn.query_row(
+                &sql,
+                params![sid, fi_norm, ff_norm, usuario_id_filter],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+        } else {
+            let sql = format!(
+                "
+                SELECT
+                    COALESCE(SUM(CASE
+                        WHEN cm.tipo = 'INGRESO'
+                         AND COALESCE(cm.afecta_efectivo, 1) = 1
+                         AND COALESCE(cm.origen, 'MANUAL') = 'MANUAL'
+                        THEN cm.monto ELSE 0 END), 0),
+                    COALESCE(SUM(CASE
+                        WHEN cm.tipo = 'EGRESO'
+                         AND COALESCE(cm.afecta_efectivo, 1) = 1
+                         AND COALESCE(cm.origen, 'MANUAL') = 'MANUAL'
+                         AND {exclude_supplier_payment}
+                        THEN cm.monto ELSE 0 END), 0),
+                    COALESCE(SUM(CASE
+                        WHEN cm.tipo = 'EGRESO'
+                         AND cm.origen = 'APARTADO_DEV_EFECTIVO'
+                        THEN cm.monto ELSE 0 END), 0),
+                    COALESCE(SUM(CASE
+                        WHEN cm.tipo = 'EGRESO'
+                         AND cm.origen = 'APARTADO_DEV_ELECTRONICO'
+                        THEN cm.monto ELSE 0 END), 0)
+                FROM caja_movimientos cm
+                INNER JOIN cajas_sesiones cs ON cs.id = cm.sesion_id
+                WHERE {sesion_fecha_expr} >= ?1
+                  AND {sesion_fecha_expr} <= ?2
+                  AND (?3 IS NULL OR cs.usuario_id = ?3)
+                "
+            );
+            conn.query_row(
+                &sql,
+                params![fi_norm, ff_norm, usuario_id_filter],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+        }
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+
+    let devoluciones_apartados_reembolsadas = match metodo_filter_upper.as_deref() {
+        None => round_money(dev_apartado_efectivo + dev_apartado_electronico),
+        Some("EFECTIVO") => round_money(dev_apartado_efectivo),
+        Some("TARJETA" | "TRANSFERENCIA") => round_money(dev_apartado_electronico),
+        Some(_) => 0.0,
+    };
+    let devoluciones_reembolsadas = cents_to_money(
+        money_to_cents(devoluciones_ventas_reembolsadas)
+            + money_to_cents(devoluciones_apartados_reembolsadas),
+    );
 
     let cuentas_por_cobrar: f64 = if let Some(sid) = sucursal_id.clone() {
         conn.query_row(
@@ -25860,6 +26250,41 @@ fn get_indicador_financiero_blocking(
     let ventas_tarjeta = venta_por_metodo("TARJETA")?;
     let ventas_transferencia = venta_por_metodo("TRANSFERENCIA")?;
     let ventas_credito = venta_por_metodo("CREDITO")?;
+
+    // Venta neta de Rentabilidad calculada con la misma función y el mismo periodo (ajuste B).
+    let rentabilidad_resumen = get_rentabilidad_conn(
+        conn,
+        user,
+        sucursal_id.clone(),
+        &fi_norm,
+        &ff_norm,
+        None,
+        None,
+        None,
+        metodo_pago_filter,
+        usuario_id_filter,
+    )?;
+    let venta_neta_rentabilidad = rentabilidad_resumen.venta_total;
+
+    let total_cobrado_clientes_cents = money_to_cents(ventas_efectivo)
+        + money_to_cents(ventas_tarjeta)
+        + money_to_cents(ventas_transferencia)
+        + money_to_cents(abonos_credito)
+        + money_to_cents(pagos_apartados)
+        - money_to_cents(devoluciones_reembolsadas);
+
+    let base_conciliacion_cents = money_to_cents(venta_neta_rentabilidad)
+        - money_to_cents(ventas_credito)
+        + money_to_cents(abonos_credito)
+        + money_to_cents(pagos_apartados);
+    let ajuste_devoluciones_conciliacion_cents =
+        total_cobrado_clientes_cents - base_conciliacion_cents;
+
+    let flujo_neto_cents = total_cobrado_clientes_cents
+        + money_to_cents(ingresos_caja)
+        - money_to_cents(pagos_proveedores)
+        - money_to_cents(egresos_caja);
+
     Ok(IndicadorFinancieroResumen {
         ingresos_caja: round_money(ingresos_caja),
         egresos_caja: round_money(egresos_caja),
@@ -25867,17 +26292,18 @@ fn get_indicador_financiero_blocking(
         ventas_tarjeta,
         ventas_transferencia,
         ventas_credito,
+        ventas_apartado: round_money(ventas_apartado),
+        abonos_credito: round_money(abonos_credito),
+        pagos_apartados: round_money(pagos_apartados),
+        pagos_proveedores: round_money(pagos_proveedores),
+        devoluciones_reembolsadas,
         compras: round_money(compras),
         cuentas_por_cobrar: round_money(cuentas_por_cobrar),
         cuentas_por_pagar: round_money(cuentas_por_pagar),
-        flujo_neto_estimado: cents_to_money(
-            money_to_cents(ventas_efectivo)
-                + money_to_cents(ventas_tarjeta)
-                + money_to_cents(ventas_transferencia)
-                + money_to_cents(ingresos_caja)
-                - money_to_cents(egresos_caja)
-                - money_to_cents(compras),
-        ),
+        flujo_neto_estimado: cents_to_money(flujo_neto_cents),
+        venta_neta_rentabilidad,
+        ajuste_devoluciones_conciliacion: cents_to_money(ajuste_devoluciones_conciliacion_cents),
+        total_cobrado_clientes: cents_to_money(total_cobrado_clientes_cents),
     })
 }
 
@@ -39929,6 +40355,493 @@ mod ot040_articulo_diverso_tests {
         assert_eq!(caja_state.ventas_efectivo, 550.0);
         assert_eq!(caja_state.monto_esperado_actual, 1550.0);
 
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod ot044_indicador_financiero_tests {
+    use super::*;
+
+    fn setup_ot044_db(conn: &Connection) -> Result<Usuario, String> {
+        crate::init_db(conn).map_err(|error| error.to_string())?;
+        conn.execute_batch(
+            "
+            INSERT INTO sucursales (id, nombre, direccion, sincronizado)
+            VALUES ('SUC-1', 'Matriz', 'Calle 1', 1);
+
+            INSERT INTO usuarios (
+                id, email, nombre, role, sucursal_id, password_hash,
+                activo, eliminado, sincronizado
+            ) VALUES (
+                'USR-ADMIN', 'admin@test.local', 'Admin Matriz', 'ADMIN', 'SUC-1', 'hash',
+                1, 0, 1
+            );
+
+            INSERT INTO clientes (id, nombre, saldo_deudor, eliminado, sincronizado)
+            VALUES ('CLI-1', 'Cliente Uno', 200.0, 0, 1);
+
+            INSERT INTO proveedores (id, nombre, sincronizado)
+            VALUES ('PROV-1', 'Proveedor Uno', 1);
+            INSERT INTO marcas (id, nombre, sincronizado)
+            VALUES ('MAR-1', 'Marca Uno', 1);
+            INSERT INTO categorias (id, nombre, sincronizado)
+            VALUES ('CAT-1', 'Herramientas', 1);
+            INSERT INTO unidades (id, nombre, sincronizado)
+            VALUES ('UNI-1', 'Pieza', 1);
+
+            INSERT INTO productos (
+                id, codigo_barras, codigo_proveedor, proveedor_id, clave_producto,
+                descripcion, marca_id, categoria_id, unidad_id,
+                precio_costo, costo_promedio, precio_venta, no_en_catalogo, eliminado, sincronizado
+            ) VALUES (
+                'PROD-1', '750100000001', 'P-01', 'PROV-1', 'CLV-01',
+                'Martillo 16oz', 'MAR-1', 'CAT-1', 'UNI-1',
+                50.0, 50.0, 100.0, 0, 0, 1
+            );
+
+            INSERT INTO cajas_sesiones (
+                id, usuario_id, sucursal_id, fecha_apertura, monto_inicial,
+                monto_esperado, estado, sync_uuid, sincronizado
+            ) VALUES (
+                'CAJA-1', 'USR-ADMIN', 'SUC-1', '2026-12-15T08:00:00', 1000.0,
+                1000.0, 'ABIERTA', 'UUID-CAJA-1', 1
+            );
+            ",
+        )
+        .map_err(|error| error.to_string())?;
+
+        Ok(Usuario {
+            id: "USR-ADMIN".to_string(),
+            email: "admin@test.local".to_string(),
+            nombre: "Admin Matriz".to_string(),
+            role: "ADMIN".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            activo: true,
+            email_verificado: true,
+        })
+    }
+
+    fn assert_conciliacion_al_centavo(res: &IndicadorFinancieroResumen) {
+        let lhs = money_to_cents(res.venta_neta_rentabilidad)
+            - money_to_cents(res.ventas_credito)
+            + money_to_cents(res.abonos_credito)
+            + money_to_cents(res.pagos_apartados)
+            + money_to_cents(res.ajuste_devoluciones_conciliacion);
+        let rhs = money_to_cents(res.total_cobrado_clientes);
+        assert_eq!(
+            lhs, rhs,
+            "La conciliación Rentabilidad <-> Financiero debe cuadrar al centavo (lhs={lhs}, rhs={rhs})"
+        );
+    }
+
+    fn query_day(
+        conn: &Connection,
+        user: &Usuario,
+        fi: &str,
+        ff: &str,
+    ) -> Result<IndicadorFinancieroResumen, String> {
+        let res = get_indicador_financiero_conn(
+            conn,
+            user,
+            Some("SUC-1".to_string()),
+            fi,
+            ff,
+            None,
+            None,
+        )?;
+        assert_conciliacion_al_centavo(&res);
+        Ok(res)
+    }
+
+    #[test]
+    fn ot044_compra_credito_sin_pagar_no_reduce_flujo() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        let admin = setup_ot044_db(&conn)?;
+        conn.execute_batch(
+            "
+            INSERT INTO compras (
+                id, proveedor_id, sucursal_id, fecha, total, condicion_pago, estado_pago, sincronizado
+            ) VALUES (
+                'CMP-1', 'PROV-1', 'SUC-1', '2026-12-15T10:00:00', 1000.0, 'CREDITO', 'PENDIENTE', 1
+            );
+            ",
+        )
+        .map_err(|e| e.to_string())?;
+
+        let res = query_day(&conn, &admin, "2026-12-15T00:00:00.000Z", "2026-12-15T23:59:59.999Z")?;
+        assert_eq!(res.compras, 1000.0);
+        assert_eq!(res.cuentas_por_pagar, 1000.0);
+        assert_eq!(res.pagos_proveedores, 0.0);
+        assert_eq!(res.flujo_neto_estimado, 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn ot044_compra_pagada_desde_caja_reduce_flujo_una_vez() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        let admin = setup_ot044_db(&conn)?;
+        conn.execute_batch(
+            "
+            INSERT INTO compras (
+                id, proveedor_id, sucursal_id, fecha, total, condicion_pago, estado_pago, sincronizado
+            ) VALUES (
+                'CMP-2', 'PROV-1', 'SUC-1', '2026-12-15T10:00:00', 500.0, 'CREDITO', 'PAGADO', 1
+            );
+            INSERT INTO pagos_compras (
+                id, compra_id, monto, fecha, metodo_pago, afecta_caja, sync_uuid, sincronizado
+            ) VALUES (
+                'PG-2', 'CMP-2', 500.0, '2026-12-15T11:00:00', 'EFECTIVO', 1, 'UUID-PG-2', 1
+            );
+            INSERT INTO caja_movimientos (
+                id, sesion_id, tipo, monto, motivo, origen, afecta_efectivo, sync_uuid, sincronizado
+            ) VALUES (
+                'CM-PG-2', 'CAJA-1', 'EGRESO', 500.0, 'Pago a proveedor Proveedor Uno - CREDITO', 'MANUAL', 1, 'UUID-CM-PG-2', 1
+            );
+            ",
+        )
+        .map_err(|e| e.to_string())?;
+
+        let res = query_day(&conn, &admin, "2026-12-15T00:00:00.000Z", "2026-12-15T23:59:59.999Z")?;
+        assert_eq!(res.compras, 500.0);
+        assert_eq!(res.pagos_proveedores, 500.0);
+        assert_eq!(res.egresos_caja, 0.0);
+        assert_eq!(res.flujo_neto_estimado, -500.0);
+        Ok(())
+    }
+
+    #[test]
+    fn ot044_compra_con_pago_externo_reduce_flujo_una_vez() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        let admin = setup_ot044_db(&conn)?;
+        conn.execute_batch(
+            "
+            INSERT INTO compras (
+                id, proveedor_id, sucursal_id, fecha, total, condicion_pago, estado_pago, sincronizado
+            ) VALUES (
+                'CMP-3', 'PROV-1', 'SUC-1', '2026-12-15T10:00:00', 750.0, 'CREDITO', 'PAGADO', 1
+            );
+            INSERT INTO pagos_compras (
+                id, compra_id, monto, fecha, metodo_pago, afecta_caja, sync_uuid, sincronizado
+            ) VALUES (
+                'PG-3', 'CMP-3', 750.0, '2026-12-15T12:00:00', 'TRANSFERENCIA', 0, 'UUID-PG-3', 1
+            );
+            ",
+        )
+        .map_err(|e| e.to_string())?;
+
+        let res = query_day(&conn, &admin, "2026-12-15T00:00:00.000Z", "2026-12-15T23:59:59.999Z")?;
+        assert_eq!(res.pagos_proveedores, 750.0);
+        assert_eq!(res.egresos_caja, 0.0);
+        assert_eq!(res.flujo_neto_estimado, -750.0);
+        Ok(())
+    }
+
+    #[test]
+    fn ot044_movimiento_caja_de_otro_periodo_con_updated_at_actual_no_entra() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        let admin = setup_ot044_db(&conn)?;
+        conn.execute_batch(
+            "
+            INSERT INTO cajas_sesiones (
+                id, usuario_id, sucursal_id, fecha_apertura, monto_inicial,
+                monto_esperado, estado, sync_uuid, sincronizado
+            ) VALUES (
+                'CAJA-OLD', 'USR-ADMIN', 'SUC-1', '2026-11-01T08:00:00', 500.0,
+                700.0, 'CERRADA', 'UUID-CAJA-OLD', 1
+            );
+            INSERT INTO caja_movimientos (
+                id, sesion_id, tipo, monto, motivo, origen, afecta_efectivo, sync_uuid, sincronizado, updated_at
+            ) VALUES (
+                'CM-OLD', 'CAJA-OLD', 'INGRESO', 200.0, 'Fondo antiguo', 'MANUAL', 1, 'UUID-CM-OLD', 1, '2026-12-15 12:00:00'
+            );
+            ",
+        )
+        .map_err(|e| e.to_string())?;
+
+        let res = query_day(&conn, &admin, "2026-12-15T00:00:00.000Z", "2026-12-15T23:59:59.999Z")?;
+        assert_eq!(res.ingresos_caja, 0.0);
+        assert_eq!(res.flujo_neto_estimado, 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn ot044_apartado_liquidado_aparece_y_pagos_entran_una_vez() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        let admin = setup_ot044_db(&conn)?;
+        conn.execute_batch(
+            "
+            INSERT INTO apartados (
+                id, sucursal_id, usuario_id, fecha, total, anticipo_total, saldo_pendiente,
+                estado, sync_uuid, sincronizado
+            ) VALUES (
+                'APA-1', 'SUC-1', 'USR-ADMIN', '2026-12-10T10:00:00', 500.0, 500.0, 0.0,
+                'LIQUIDADO', 'UUID-APA-1', 1
+            );
+            INSERT INTO apartados_pagos (
+                id, apartado_id, sucursal_id, usuario_id, fecha, monto, metodo_pago,
+                sync_uuid, sincronizado, eliminado
+            ) VALUES
+                ('AP-1', 'APA-1', 'SUC-1', 'USR-ADMIN', '2026-12-10T10:00:00', 200.0, 'EFECTIVO', 'UUID-AP-1', 1, 0),
+                ('AP-2', 'APA-1', 'SUC-1', 'USR-ADMIN', '2026-12-15T14:00:00', 300.0, 'EFECTIVO', 'UUID-AP-2', 1, 0);
+            INSERT INTO caja_movimientos (
+                id, sesion_id, tipo, monto, motivo, origen, afecta_efectivo, sync_uuid, sincronizado
+            ) VALUES (
+                'CM-AP-2', 'CAJA-1', 'INGRESO', 300.0, 'PAGO DE APARTADO #APA-1', 'APARTADO_PAGO', 1, 'UUID-CM-AP-2', 1
+            );
+            ",
+        )
+        .map_err(|e| e.to_string())?;
+
+        let res = query_day(&conn, &admin, "2026-12-15T00:00:00.000Z", "2026-12-15T23:59:59.999Z")?;
+        assert_eq!(res.ventas_apartado, 500.0);
+        assert_eq!(res.pagos_apartados, 300.0);
+        assert_eq!(res.ingresos_caja, 0.0);
+        assert_eq!(res.flujo_neto_estimado, 300.0);
+        Ok(())
+    }
+
+    #[test]
+    fn ot044_venta_credito_mas_abono_conciliacion_cuadra() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        let admin = setup_ot044_db(&conn)?;
+        conn.execute_batch(
+            "
+            INSERT INTO ventas (
+                id, usuario_id, sucursal_id, fecha, total, metodo_pago, estado, cliente_id, sincronizado
+            ) VALUES (
+                'VTA-CR-1', 'USR-ADMIN', 'SUC-1', '2026-12-15T10:00:00', 300.0, 'CREDITO', 'COMPLETADA', 'CLI-1', 1
+            );
+            INSERT INTO detalle_ventas (
+                id, venta_id, producto_id, cantidad, precio_venta_pactado, costo_unitario_pactado,
+                descuento_aplicado, producto_descripcion, sincronizado
+            ) VALUES (
+                'DV-CR-1', 'VTA-CR-1', 'PROD-1', 3.0, 100.0, 50.0, 0.0, 'Martillo 16oz', 1
+            );
+            INSERT INTO creditos_abonos (
+                id, cliente_id, monto, fecha, usuario_id, sync_uuid, sincronizado
+            ) VALUES (
+                'ABN-1', 'CLI-1', 120.0, '2026-12-15T15:00:00', 'USR-ADMIN', 'UUID-ABN-1', 1
+            );
+            INSERT INTO caja_movimientos (
+                id, sesion_id, tipo, monto, motivo, origen, afecta_efectivo, sync_uuid, sincronizado
+            ) VALUES (
+                'CM-ABN-1', 'CAJA-1', 'INGRESO', 120.0, 'ABONO A CRÉDITO CLIENTE #CLI-1', 'ABONO_CREDITO', 1, 'UUID-CM-ABN-1', 1
+            );
+            ",
+        )
+        .map_err(|e| e.to_string())?;
+
+        let res = query_day(&conn, &admin, "2026-12-15T00:00:00.000Z", "2026-12-15T23:59:59.999Z")?;
+        assert_eq!(res.venta_neta_rentabilidad, 300.0);
+        assert_eq!(res.ventas_credito, 300.0);
+        assert_eq!(res.abonos_credito, 120.0);
+        assert_eq!(res.ingresos_caja, 0.0);
+        assert_eq!(res.ajuste_devoluciones_conciliacion, 0.0);
+        assert_eq!(res.total_cobrado_clientes, 120.0);
+        assert_eq!(res.flujo_neto_estimado, 120.0);
+        Ok(())
+    }
+
+    #[test]
+    fn ot044_devolucion_efectivo_reduce_flujo_una_vez() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        let admin = setup_ot044_db(&conn)?;
+        conn.execute_batch(
+            "
+            INSERT INTO ventas (
+                id, usuario_id, sucursal_id, fecha, total, metodo_pago, estado, sincronizado
+            ) VALUES (
+                'VTA-EF-1', 'USR-ADMIN', 'SUC-1', '2026-12-15T10:00:00', 200.0, 'EFECTIVO', 'COMPLETADA', 1
+            );
+            INSERT INTO detalle_ventas (
+                id, venta_id, producto_id, cantidad, precio_venta_pactado, costo_unitario_pactado,
+                descuento_aplicado, producto_descripcion, sincronizado
+            ) VALUES (
+                'DV-EF-1', 'VTA-EF-1', 'PROD-1', 2.0, 100.0, 50.0, 0.0, 'Martillo 16oz', 1
+            );
+            INSERT INTO devoluciones (
+                id, venta_id, sucursal_id, usuario_solicito_id, usuario_autorizo_id, motivo,
+                fecha, total_devuelto, metodo_pago_original, estado, sync_uuid, sincronizado
+            ) VALUES (
+                'DEV-EF-1', 'VTA-EF-1', 'SUC-1', 'USR-ADMIN', 'USR-ADMIN', 'Defecto',
+                '2026-12-15T12:00:00', 100.0, 'EFECTIVO', 'REGISTRADA', 'UUID-DEV-EF-1', 1
+            );
+            INSERT INTO detalle_devoluciones (
+                id, devolucion_id, detalle_venta_id, venta_id, producto_id, sucursal_id,
+                cantidad, precio_venta_pactado, costo_unitario_pactado, reintegrar_stock,
+                sync_uuid, sincronizado
+            ) VALUES (
+                'DD-EF-1', 'DEV-EF-1', 'DV-EF-1', 'VTA-EF-1', 'PROD-1', 'SUC-1',
+                1.0, 100.0, 50.0, 1, 'UUID-DD-EF-1', 1
+            );
+            INSERT INTO caja_movimientos (
+                id, sesion_id, tipo, monto, motivo, origen, afecta_efectivo, sync_uuid, sincronizado
+            ) VALUES (
+                'CM-DEV-EF-1', 'CAJA-1', 'EGRESO', 100.0, 'DEVOLUCIÓN PARCIAL EN VENTA #VTA-EF-1 - Defecto', 'DEVOLUCION', 1, 'UUID-CM-DEV-EF-1', 1
+            );
+            ",
+        )
+        .map_err(|e| e.to_string())?;
+
+        let res = query_day(&conn, &admin, "2026-12-15T00:00:00.000Z", "2026-12-15T23:59:59.999Z")?;
+        assert_eq!(res.ventas_efectivo, 200.0);
+        assert_eq!(res.devoluciones_reembolsadas, 100.0);
+        assert_eq!(res.egresos_caja, 0.0);
+        assert_eq!(res.venta_neta_rentabilidad, 100.0);
+        assert_eq!(res.ajuste_devoluciones_conciliacion, 0.0);
+        assert_eq!(res.flujo_neto_estimado, 100.0);
+        Ok(())
+    }
+
+    #[test]
+    fn ot044_devolucion_tarjeta_reduce_flujo_una_vez() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        let admin = setup_ot044_db(&conn)?;
+        conn.execute_batch(
+            "
+            INSERT INTO ventas (
+                id, usuario_id, sucursal_id, fecha, total, metodo_pago, estado, sincronizado
+            ) VALUES (
+                'VTA-TJ-1', 'USR-ADMIN', 'SUC-1', '2026-12-15T10:00:00', 300.0, 'TARJETA', 'COMPLETADA', 1
+            );
+            INSERT INTO detalle_ventas (
+                id, venta_id, producto_id, cantidad, precio_venta_pactado, costo_unitario_pactado,
+                descuento_aplicado, producto_descripcion, sincronizado
+            ) VALUES (
+                'DV-TJ-1', 'VTA-TJ-1', 'PROD-1', 3.0, 100.0, 50.0, 0.0, 'Martillo 16oz', 1
+            );
+            INSERT INTO devoluciones (
+                id, venta_id, sucursal_id, usuario_solicito_id, usuario_autorizo_id, motivo,
+                fecha, total_devuelto, metodo_pago_original, estado, sync_uuid, sincronizado
+            ) VALUES (
+                'DEV-TJ-1', 'VTA-TJ-1', 'SUC-1', 'USR-ADMIN', 'USR-ADMIN', 'Cambio opinión',
+                '2026-12-15T13:00:00', 100.0, 'TARJETA', 'REGISTRADA', 'UUID-DEV-TJ-1', 1
+            );
+            INSERT INTO detalle_devoluciones (
+                id, devolucion_id, detalle_venta_id, venta_id, producto_id, sucursal_id,
+                cantidad, precio_venta_pactado, costo_unitario_pactado, reintegrar_stock,
+                sync_uuid, sincronizado
+            ) VALUES (
+                'DD-TJ-1', 'DEV-TJ-1', 'DV-TJ-1', 'VTA-TJ-1', 'PROD-1', 'SUC-1',
+                1.0, 100.0, 50.0, 1, 'UUID-DD-TJ-1', 1
+            );
+            INSERT INTO caja_movimientos (
+                id, sesion_id, tipo, monto, motivo, origen, afecta_efectivo, sync_uuid, sincronizado
+            ) VALUES (
+                'CM-DEV-TJ-1', 'CAJA-1', 'EGRESO', 100.0, 'DEVOLUCIÓN PARCIAL CONTABLE EN VENTA #VTA-TJ-1 (TARJETA)', 'DEVOLUCION', 0, 'UUID-CM-DEV-TJ-1', 1
+            );
+            ",
+        )
+        .map_err(|e| e.to_string())?;
+
+        let res = query_day(&conn, &admin, "2026-12-15T00:00:00.000Z", "2026-12-15T23:59:59.999Z")?;
+        assert_eq!(res.ventas_tarjeta, 300.0);
+        assert_eq!(res.devoluciones_reembolsadas, 100.0);
+        assert_eq!(res.egresos_caja, 0.0);
+        assert_eq!(res.venta_neta_rentabilidad, 200.0);
+        assert_eq!(res.ajuste_devoluciones_conciliacion, 0.0);
+        assert_eq!(res.flujo_neto_estimado, 200.0);
+        Ok(())
+    }
+
+    #[test]
+    fn ot044_venta_cancelada_efectivo_tiene_efecto_neto_cero() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        let admin = setup_ot044_db(&conn)?;
+        conn.execute_batch(
+            "
+            INSERT INTO ventas (
+                id, usuario_id, sucursal_id, fecha, total, metodo_pago, estado, sincronizado
+            ) VALUES (
+                'VTA-CAN-1', 'USR-ADMIN', 'SUC-1', '2026-12-15T10:00:00', 150.0, 'EFECTIVO', 'CANCELADA', 1
+            );
+            INSERT INTO caja_movimientos (
+                id, sesion_id, tipo, monto, motivo, origen, afecta_efectivo, sync_uuid, sincronizado
+            ) VALUES (
+                'CM-CAN-1', 'CAJA-1', 'EGRESO', 150.0, 'DEVOLUCIÓN EN EFECTIVO EN VENTA #VTA-CAN-1 - Error', 'CANCELACION_VENTA', 1, 'UUID-CM-CAN-1', 1
+            );
+            ",
+        )
+        .map_err(|e| e.to_string())?;
+
+        let res = query_day(&conn, &admin, "2026-12-15T00:00:00.000Z", "2026-12-15T23:59:59.999Z")?;
+        assert_eq!(res.ventas_efectivo, 0.0);
+        assert_eq!(res.devoluciones_reembolsadas, 0.0);
+        assert_eq!(res.egresos_caja, 0.0);
+        assert_eq!(res.flujo_neto_estimado, 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn ot044_apartado_cancelado_con_reembolso_efectivo_da_flujo_cero() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        let admin = setup_ot044_db(&conn)?;
+        conn.execute_batch(
+            "
+            INSERT INTO apartados (
+                id, sucursal_id, usuario_id, fecha, total, anticipo_total, saldo_pendiente,
+                estado, fecha_cancelacion, sync_uuid, sincronizado
+            ) VALUES (
+                'APA-CAN', 'SUC-1', 'USR-ADMIN', '2026-12-15T09:00:00', 400.0, 150.0, 250.0,
+                'CANCELADO', '2026-12-15T15:00:00', 'UUID-APA-CAN', 1
+            );
+            INSERT INTO apartados_pagos (
+                id, apartado_id, sucursal_id, usuario_id, fecha, monto, metodo_pago,
+                sync_uuid, sincronizado, eliminado
+            ) VALUES (
+                'AP-CAN-1', 'APA-CAN', 'SUC-1', 'USR-ADMIN', '2026-12-15T09:00:00', 150.0, 'EFECTIVO',
+                'UUID-AP-CAN-1', 1, 0
+            );
+            INSERT INTO caja_movimientos (
+                id, sesion_id, tipo, monto, motivo, origen, afecta_efectivo, sync_uuid, sincronizado
+            ) VALUES
+                ('CM-AP-IN', 'CAJA-1', 'INGRESO', 150.0, 'ANTICIPO DE APARTADO #APA-CAN', 'APARTADO_PAGO', 1, 'UUID-CM-AP-IN', 1),
+                ('CM-AP-OUT', 'CAJA-1', 'EGRESO', 150.0, 'DEVOLUCIÓN EFECTIVO APARTADO #APA-CAN - Cancelado', 'APARTADO_DEV_EFECTIVO', 1, 'UUID-CM-AP-OUT', 1);
+            ",
+        )
+        .map_err(|e| e.to_string())?;
+
+        let res = query_day(&conn, &admin, "2026-12-15T00:00:00.000Z", "2026-12-15T23:59:59.999Z")?;
+        assert_eq!(res.ventas_apartado, 0.0);
+        assert_eq!(res.pagos_apartados, 150.0);
+        assert_eq!(res.devoluciones_reembolsadas, 150.0);
+        assert_eq!(res.ingresos_caja, 0.0);
+        assert_eq!(res.egresos_caja, 0.0);
+        assert_eq!(res.flujo_neto_estimado, 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn ot044_ventas_cerca_de_medianoche_caen_en_su_dia_como_rentabilidad() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        let admin = setup_ot044_db(&conn)?;
+        conn.execute_batch(
+            "
+            INSERT INTO ventas (
+                id, usuario_id, sucursal_id, fecha, total, metodo_pago, estado, sincronizado
+            ) VALUES
+                ('VTA-2330', 'USR-ADMIN', 'SUC-1', '2026-12-15T23:30:00', 100.0, 'EFECTIVO', 'COMPLETADA', 1),
+                ('VTA-0030', 'USR-ADMIN', 'SUC-1', '2026-12-16T00:30:00', 250.0, 'EFECTIVO', 'COMPLETADA', 1);
+            INSERT INTO detalle_ventas (
+                id, venta_id, producto_id, cantidad, precio_venta_pactado, costo_unitario_pactado,
+                descuento_aplicado, producto_descripcion, sincronizado
+            ) VALUES
+                ('DV-2330', 'VTA-2330', 'PROD-1', 1.0, 100.0, 50.0, 0.0, 'Martillo 16oz', 1),
+                ('DV-0030', 'VTA-0030', 'PROD-1', 2.5, 100.0, 50.0, 0.0, 'Martillo 16oz', 1);
+            ",
+        )
+        .map_err(|e| e.to_string())?;
+
+        let dia15 = query_day(&conn, &admin, "2026-12-15T00:00:00.000Z", "2026-12-15T23:59:59.999Z")?;
+        assert_eq!(dia15.ventas_efectivo, 100.0);
+        assert_eq!(dia15.venta_neta_rentabilidad, 100.0);
+        assert_eq!(dia15.flujo_neto_estimado, 100.0);
+
+        let dia16 = query_day(&conn, &admin, "2026-12-16T00:00:00.000Z", "2026-12-16T23:59:59.999Z")?;
+        assert_eq!(dia16.ventas_efectivo, 250.0);
+        assert_eq!(dia16.venta_neta_rentabilidad, 250.0);
+        assert_eq!(dia16.flujo_neto_estimado, 250.0);
         Ok(())
     }
 }
