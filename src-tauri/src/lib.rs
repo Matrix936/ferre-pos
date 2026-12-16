@@ -7469,6 +7469,214 @@ mod tests {
         Ok(())
     }
 
+    fn setup_ot046_test_db(prefix: &str) -> Result<(DbPool, std::path::PathBuf, Usuario), String> {
+        let (pool, path) = create_ot041_test_pool(prefix)?;
+        {
+            let conn = pool.get().map_err(|e| e.to_string())?;
+            conn.execute_batch(
+                "
+                INSERT INTO sucursales (id, nombre, direccion, telefono, codigo_postal, eliminado)
+                VALUES
+                  ('SUC-1', 'Centro', 'Dir 1', '111', '01000', 0),
+                  ('SUC-2', 'Norte', 'Dir 2', '222', '02000', 0);
+                INSERT INTO proveedores (id, nombre, eliminado) VALUES ('PROV-1', 'Prov', 0);
+                INSERT INTO marcas (id, nombre, eliminado) VALUES ('MAR-1', 'Truper', 0);
+                INSERT INTO categorias (id, nombre, eliminado) VALUES ('CAT-1', 'Herramienta', 0);
+                INSERT INTO unidades (id, nombre, clave_sat, eliminado) VALUES ('UNI-1', 'Pieza', 'H87', 0);
+                INSERT INTO usuarios (id, email, nombre, role, sucursal_id, password_hash, activo, eliminado)
+                VALUES ('USR-1', 'u1@x.com', 'Cajera', 'USUARIO', 'SUC-1', 'hash', 1, 0);
+                INSERT INTO productos (
+                    id, codigo_barras, codigo_proveedor, proveedor_id, clave_producto, descripcion,
+                    marca_id, categoria_id, unidad_id, precio_costo, precio_venta, precio_minimo_venta,
+                    sat_clave_prod_serv, sat_clave_unidad, a_granel, ventas_negativas, unidad_compra, unidad_venta,
+                    factor_conversion, eliminado
+                ) VALUES
+                  ('P-1', '7501', 'CP-1', 'PROV-1', 'CLV-1', 'Martillo', 'MAR-1', 'CAT-1', 'UNI-1', 50.0, 100.0, 0.0, '01010101', 'H87', 0, 0, 'Pieza', 'Pieza', 1.0, 0),
+                  ('P-2', '7502', 'CP-2', 'PROV-1', 'CLV-2', 'Pinza', 'MAR-1', 'CAT-1', 'UNI-1', 40.0, 80.0, 0.0, '01010101', 'H87', 0, 0, 'Pieza', 'Pieza', 1.0, 0),
+                  ('P-3', '7503', 'CP-3', 'PROV-1', 'CLV-3', 'Desarmador', 'MAR-1', 'CAT-1', 'UNI-1', 20.0, 50.0, 0.0, '01010101', 'H87', 0, 0, 'Pieza', 'Pieza', 1.0, 0),
+                  ('P-DEL', '7504', 'CP-4', 'PROV-1', 'CLV-4', 'Eliminado', 'MAR-1', 'CAT-1', 'UNI-1', 20.0, 50.0, 0.0, '01010101', 'H87', 0, 0, 'Pieza', 'Pieza', 1.0, 1);
+                INSERT INTO inventario_sucursal (producto_id, sucursal_id, stock, stock_minimo, costo_promedio, eliminado)
+                VALUES
+                  ('P-1', 'SUC-1', 10.0, 1.0, 50.0, 0),
+                  ('P-2', 'SUC-1', 10.0, 1.0, 40.0, 0),
+                  ('P-3', 'SUC-1', 10.0, 1.0, 20.0, 0),
+                  ('P-DEL', 'SUC-1', 10.0, 1.0, 20.0, 0);
+                ",
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let actor = Usuario {
+            id: "USR-1".to_string(),
+            email: "u1@x.com".to_string(),
+            nombre: "Cajera".to_string(),
+            role: "USUARIO".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            activo: true,
+            email_verificado: true,
+        };
+        Ok((pool, path, actor))
+    }
+
+    #[test]
+    fn ot046_get_productos_vigentes_carrito_devuelve_n_productos_en_una_llamada() -> Result<(), String> {
+        let (pool, path, actor) = setup_ot046_test_db("ferre_pos_ot046_n")?;
+        let rows = get_productos_vigentes_carrito_blocking(
+            pool,
+            actor,
+            "SUC-1".to_string(),
+            vec!["P-1".to_string(), "P-2".to_string(), "P-3".to_string(), "P-1".to_string()],
+        )?;
+        assert_eq!(rows.len(), 3, "debe devolver los 3 productos únicos en una llamada");
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[test]
+    fn ot046_get_productos_vigentes_carrito_aplica_promo_vigente_y_omite_vencida() -> Result<(), String> {
+        let (pool, path, actor) = setup_ot046_test_db("ferre_pos_ot046_promos")?;
+        {
+            let conn = pool.get().map_err(|e| e.to_string())?;
+            conn.execute_batch(
+                "
+                INSERT INTO promociones (
+                    id, nombre, tipo_descuento, valor, fecha_inicio, fecha_fin,
+                    producto_id, activo, eliminado, updated_at
+                ) VALUES
+                  ('PROMO-VIG', 'Descuento 10%', 'PORCENTAJE', 10.0, '2020-01-01', '2099-12-31', 'P-1', 1, 0, datetime('now')),
+                  ('PROMO-VEN', 'Promo vencida', 'PORCENTAJE', 20.0, '2020-01-01', '2021-01-01', 'P-2', 1, 0, datetime('now'));
+                INSERT INTO promocion_sucursales (promocion_id, sucursal_id, eliminado)
+                VALUES
+                  ('PROMO-VIG', 'SUC-1', 0),
+                  ('PROMO-VEN', 'SUC-1', 0);
+                ",
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let rows = get_productos_vigentes_carrito_blocking(
+            pool,
+            actor,
+            "SUC-1".to_string(),
+            vec!["P-1".to_string(), "P-2".to_string()],
+        )?;
+        let p1 = rows.iter().find(|p| p.id == "P-1").ok_or_else(|| "falta P-1".to_string())?;
+        let p2 = rows.iter().find(|p| p.id == "P-2").ok_or_else(|| "falta P-2".to_string())?;
+        assert_eq!(p1.precio_venta, 90.0, "P-1 debe aplicar 10% vigente");
+        assert_eq!(p1.promocion_id.as_deref(), Some("PROMO-VIG"));
+        assert_eq!(p2.precio_venta, 80.0, "P-2 no debe aplicar promoción vencida");
+        assert!(p2.promocion_id.is_none());
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[test]
+    fn ot046_get_productos_vigentes_carrito_omite_eliminados_e_inexistentes() -> Result<(), String> {
+        let (pool, path, actor) = setup_ot046_test_db("ferre_pos_ot046_del")?;
+        let rows = get_productos_vigentes_carrito_blocking(
+            pool,
+            actor,
+            "SUC-1".to_string(),
+            vec!["P-1".to_string(), "P-DEL".to_string(), "NO-EXISTE".to_string()],
+        )?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "P-1");
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[test]
+    fn ot046_get_productos_vigentes_carrito_rechaza_sucursal_no_autorizada() -> Result<(), String> {
+        let (pool, path, actor) = setup_ot046_test_db("ferre_pos_ot046_auth")?;
+        let res = get_productos_vigentes_carrito_blocking(
+            pool,
+            actor,
+            "SUC-2".to_string(),
+            vec!["P-1".to_string()],
+        );
+        assert!(res.is_err(), "USUARIO de SUC-1 no debe poder consultar precios de SUC-2");
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[test]
+    fn ot046_get_productos_vigentes_carrito_coincide_con_precio_que_cobra_register_sale() -> Result<(), String> {
+        let (pool, path, actor) = setup_ot046_test_db("ferre_pos_ot046_match")?;
+        {
+            let conn = pool.get().map_err(|e| e.to_string())?;
+            conn.execute_batch(
+                "
+                INSERT INTO promociones (
+                    id, nombre, tipo_descuento, valor, fecha_inicio, fecha_fin,
+                    producto_id, activo, eliminado, updated_at
+                ) VALUES
+                  ('PROMO-15', 'Descuento 15%', 'PORCENTAJE', 15.0, '2020-01-01', '2099-12-31', 'P-1', 1, 0, datetime('now'));
+                INSERT INTO promocion_sucursales (promocion_id, sucursal_id, eliminado)
+                VALUES ('PROMO-15', 'SUC-1', 0);
+                INSERT INTO cajas_sesiones (id, usuario_id, sucursal_id, fecha_apertura, monto_inicial, monto_esperado, estado)
+                VALUES ('CAJA-1', 'USR-1', 'SUC-1', '2026-12-15T08:00:00Z', 500, 500, 'ABIERTA');
+                ",
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let vigentes = get_productos_vigentes_carrito_blocking(
+            pool.clone(),
+            actor.clone(),
+            "SUC-1".to_string(),
+            vec!["P-1".to_string()],
+        )?;
+        let precio_vigente = vigentes.first().ok_or_else(|| "falta P-1".to_string())?.precio_venta;
+        assert_eq!(precio_vigente, 85.0);
+
+        let mut conn = pool.get().map_err(|e| e.to_string())?;
+        let sale_actor = SaleActor {
+            id: actor.id,
+            branch_id: actor.sucursal_id,
+            role: actor.role,
+        };
+        let sale = RegistrarVentaInput {
+            id: "V-OT046".to_string(),
+            usuario_id: "USR-1".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            fecha: "2026-12-15T12:00:00Z".to_string(),
+            metodo_pago: "EFECTIVO".to_string(),
+            cliente_id: None,
+            cliente_rapido_nombre: None,
+            cliente_rapido_telefono: None,
+            cliente_rapido_domicilio: None,
+            requiere_factura: false,
+            efectivo_recibido: Some(precio_vigente),
+            cambio_entregado: Some(0.0),
+            diverse_authorized_user_id: None,
+            diverse_authorization_secret: None,
+            diverse_authorization_reason: None,
+            detalles: vec![sales::SaleLineInput {
+                id: "DET-OT046".to_string(),
+                producto_id: "P-1".to_string(),
+                descripcion: None,
+                cantidad: 1.0,
+                precio_venta_pactado: precio_vigente,
+                tipo_precio_vendido: Some("MOSTRADOR+PROMO".to_string()),
+                precio_original: Some(100.0),
+                descuento_aplicado: Some(15.0),
+                origen_precio_base: Some("MOSTRADOR".to_string()),
+                unidad: None,
+            }],
+            proyecto_id: None,
+            cotizacion_id: None,
+        };
+        register_sale_transaction(&mut conn, &sale_actor, sale).map_err(|e| e.to_string())?;
+        let precio_cobrado: f64 = conn
+            .query_row(
+                "SELECT precio_venta_pactado FROM detalle_ventas WHERE id = 'DET-OT046'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(precio_cobrado, precio_vigente, "el precio devuelto por F4 debe coincidir con register_sale");
+        drop(conn);
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
     #[test]
     fn count_pull_endpoint_is_lightweight_and_parsed() -> Result<(), String> {
         let config = SupabaseConfig {
@@ -14363,6 +14571,150 @@ fn buscar_productos_por_sucursal_blocking(
         }
         apply_active_promotion(&conn, &mut product).map_err(to_command_error)?;
         productos.push(product);
+    }
+
+    Ok(productos)
+}
+
+const CART_REFRESH_BATCH_SIZE: usize = 500;
+
+#[tauri::command]
+async fn get_productos_vigentes_carrito(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    sucursal_id: String,
+    producto_ids: Vec<String>,
+) -> AppResult<Vec<ProductoConStock>> {
+    let actor = current_session_user(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de precios vigentes del carrito", move || {
+        get_productos_vigentes_carrito_blocking(pool, actor, sucursal_id, producto_ids)
+    })
+    .await
+}
+
+fn get_productos_vigentes_carrito_blocking(
+    pool: DbPool,
+    actor: Usuario,
+    sucursal_id: String,
+    producto_ids: Vec<String>,
+) -> AppResult<Vec<ProductoConStock>> {
+    let conn = pool
+        .get()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    ensure_can_read_sucursal(&conn, &actor, &sucursal_id)?;
+
+    let mut seen = HashSet::new();
+    let mut unique_ids = Vec::new();
+    for raw_id in producto_ids {
+        let trimmed = raw_id.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            unique_ids.push(trimmed.to_string());
+        }
+    }
+    if unique_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut productos = Vec::with_capacity(unique_ids.len());
+    for chunk in unique_ids.chunks(CART_REFRESH_BATCH_SIZE) {
+        let placeholders = (0..chunk.len())
+            .map(|idx| format!("?{}", idx + 2))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "
+            SELECT
+                p.id,
+                TRIM(COALESCE(p.codigo_barras, '')),
+                TRIM(COALESCE(p.codigo_proveedor, '')),
+                TRIM(COALESCE(p.proveedor_id, '')),
+                TRIM(COALESCE(p.clave_producto, '')),
+                TRIM(COALESCE(p.descripcion, '')),
+                COALESCE(m.nombre, ''),
+                COALESCE(c.nombre, ''),
+                COALESCE(u.nombre, ''),
+                COALESCE(NULLIF(i.costo_promedio, 0), NULLIF(p.costo_promedio, 0), p.precio_costo) AS precio_costo_local,
+                COALESCE(NULLIF(i.costo_promedio, 0), NULLIF(p.costo_promedio, 0), p.precio_costo) AS costo_promedio,
+                COALESCE(NULLIF(i.precio_venta, 0), p.precio_venta) AS precio_venta_local,
+                TRIM(COALESCE(p.sat_clave_prod_serv, '')),
+                TRIM(COALESCE(p.sat_clave_unidad, '')),
+                i.sucursal_id,
+                i.stock,
+                i.stock_minimo,
+                COALESCE(p.mayoreo_apartir, 0),
+                COALESCE(p.a_granel, 0),
+                COALESCE(p.no_en_catalogo, 0),
+                COALESCE(p.ventas_negativas, 0),
+                COALESCE(p.requiere_trazabilidad, 0),
+                p.caducidad,
+                TRIM(COALESCE(p.descripcion_catalogo, '')),
+                TRIM(COALESCE(p.unidad_compra, '')),
+                TRIM(COALESCE(p.unidad_venta, '')),
+                COALESCE(NULLIF(p.factor_conversion, 0), 1.0),
+                TRIM(COALESCE(p.margen_mercado, '')),
+                COALESCE(p.caja_inner, 0),
+                COALESCE(p.caja_master, 0),
+                COALESCE(p.precio_base, 0),
+                COALESCE(p.precio_minimo_venta, 0),
+                COALESCE(p.es_alta_rotacion, 0),
+                COALESCE(NULLIF(i.precio_distribuidor, 0), p.precio_distribuidor_con_iva),
+                COALESCE(NULLIF(i.precio_mayoreo, 0), p.precio_mayoreo_con_iva),
+                COALESCE(p.precio_publico_con_iva, 0),
+                COALESCE(NULLIF(i.precio_medio_mayoreo, 0), p.precio_medio_mayoreo_con_iva),
+                COALESCE(p.precio_distribuidor_sin_iva, 0),
+                COALESCE(p.precio_mayoreo_sin_iva, 0),
+                COALESCE(p.precio_publico_sin_iva, 0),
+                COALESCE(p.precio_medio_mayoreo_sin_iva, 0),
+                TRIM(COALESCE(p.familia_codigo, '')),
+                TRIM(COALESCE(p.familia_descripcion, '')),
+                COALESCE(p.peso_kg, 0),
+                COALESCE(p.volumen_cm3, 0),
+                COALESCE(p.marca_id, ''),
+                COALESCE(p.categoria_id, ''),
+                COALESCE(p.unidad_id, ''),
+                COALESCE(i.tiene_caducidad, 0),
+                i.ultima_fecha_ingreso,
+                i.fecha_caducidad,
+                COALESCE(i.precio_distribuidor, 0),
+                COALESCE(i.precio_mayoreo, 0),
+                COALESCE(i.precio_medio_mayoreo, 0)
+            FROM productos p
+            INNER JOIN inventario_sucursal i ON i.producto_id = p.id
+            LEFT JOIN marcas m ON m.id = p.marca_id
+            LEFT JOIN categorias c ON c.id = p.categoria_id
+            LEFT JOIN unidades u ON u.id = p.unidad_id
+            WHERE i.sucursal_id = ?1
+              AND p.eliminado = 0
+              AND i.eliminado = 0
+              AND p.id IN ({placeholders})
+            "
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        let mut query_params: Vec<&str> = Vec::with_capacity(chunk.len() + 1);
+        query_params.push(sucursal_id.as_str());
+        for id in chunk {
+            query_params.push(id.as_str());
+        }
+        let iter = stmt
+            .query_map(
+                rusqlite::params_from_iter(query_params.iter()),
+                map_producto_con_stock,
+            )
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        for item in iter {
+            let mut product = item.map_err(AppError::from).map_err(to_command_error)?;
+            apply_active_promotion(&conn, &mut product).map_err(to_command_error)?;
+            productos.push(product);
+        }
     }
 
     Ok(productos)
@@ -38915,6 +39267,7 @@ fn try_run() -> Result<(), String> {
             delete_sucursal,
             get_productos_por_sucursal_page,
             buscar_productos_por_sucursal,
+            get_productos_vigentes_carrito,
             buscar_catalogo_precios_pos,
             buscar_productos_para_compra,
             asegurar_producto_venta_diversa,
