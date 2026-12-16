@@ -474,7 +474,7 @@ export function DashboardView() {
       <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: '1fr', sm: 'repeat(2, 1fr)', xl: 'repeat(4, 1fr)' }, mb: 2 }}>
         <ExecutiveCard label="Ventas" value={money(stats.totalVendido)} helper={`${numberText(stats.transacciones)} tickets`} onClick={() => navigate('/indicadores/ventas')} />
         <ExecutiveCard label="Utilidad bruta" value={money(stats.utilidadNeta)} helper={`Margen ${stats.margenPorcentaje.toFixed(2)}%`} onClick={() => navigate('/indicadores/rentabilidad')} />
-        <ExecutiveCard label="Flujo neto" value={money(financiero?.flujoNetoEstimado ?? 0)} helper={`Caja: ${money((financiero?.ingresosCaja ?? 0) - (financiero?.egresosCaja ?? 0))}`} onClick={() => navigate('/indicadores/financiero')} />
+        <ExecutiveCard label="Flujo neto" value={money(financiero?.flujoNetoEstimado ?? 0)} helper="Entradas cobradas menos pagos y salidas" onClick={() => navigate('/indicadores/financiero')} />
         <ExecutiveCard label="Inventario valuado" value={money(inventario?.valorInventario ?? 0)} helper={`${numberText(inventario?.stockTotal ?? 0)} piezas`} onClick={() => navigate('/indicadores/inventario')} />
         <ExecutiveCard label="Ticket promedio" value={money(stats.ticketPromedio)} helper="Venta promedio por ticket" onClick={() => navigate('/indicadores/ventas')} />
         <ExecutiveCard label="Cuentas por cobrar" value={money(financiero?.cuentasPorCobrar ?? 0)} helper="Crédito pendiente" onClick={() => navigate('/clientes')} />
