@@ -4,6 +4,7 @@ import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 import { formatMoney } from '../../utils/money';
+import { fechaLocalInput, rangoDiaLocalIso } from '../../shared/utils/fechas';
 
 export interface IndicadorFiltro {
   fechaInicio: string;
@@ -30,9 +31,10 @@ export const numberText = (value: number) => Number(value || 0).toLocaleString('
 export const percent = (value: number) => `${Number(value || 0).toFixed(2)}%`;
 
 export function toBackendFiltro(filtro: IndicadorFiltro) {
+  const { fechaInicio, fechaFin } = rangoDiaLocalIso(filtro.fechaInicio, filtro.fechaFin);
   return {
-    fechaInicio: filtro.fechaInicio ? `${filtro.fechaInicio}T00:00:00.000Z` : undefined,
-    fechaFin: filtro.fechaFin ? `${filtro.fechaFin}T23:59:59.999Z` : undefined,
+    fechaInicio,
+    fechaFin,
     sucursalId: filtro.sucursalId || undefined,
     marca: filtro.marca || undefined,
     categoria: filtro.categoria || undefined,
@@ -77,7 +79,7 @@ export function comparisonText(current: number, previous?: number | null) {
   return `${sign}${delta.toFixed(1)}% vs periodo anterior`;
 }
 
-const todayString = () => new Date().toISOString().slice(0, 10);
+const todayString = () => fechaLocalInput(new Date());
 
 const addDays = (date: Date, days: number) => {
   const copy = new Date(date);
@@ -85,7 +87,7 @@ const addDays = (date: Date, days: number) => {
   return copy;
 };
 
-const toDateInput = (date: Date) => date.toISOString().slice(0, 10);
+const toDateInput = (date: Date) => fechaLocalInput(date);
 
 const periodosRapidos = [
   { label: 'Hoy', getRange: () => ({ start: todayString(), end: todayString() }) },

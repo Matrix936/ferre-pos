@@ -23,6 +23,7 @@ import { EmptyState } from '../../shared/components/EmptyState';
 import { TablePager } from '../../shared/components/TablePager';
 import { SearchInput } from '../../shared/components/SearchInput';
 import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
+import { rangoDiaLocalIso } from '../../shared/utils/fechas';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 
 interface BitacoraItem {
@@ -92,10 +93,11 @@ export function AuditoriaView() {
   useEffect(() => {
     let active = true;
     setLoading(true);
+    const rango = rangoDiaLocalIso(fechaInicio, fechaFin);
     invoke<BitacoraPage>('get_bitacora_auditoria', {
       filtro: {
-        fechaInicio: fechaInicio || null,
-        fechaFin: fechaFin || null,
+        fechaInicio: rango.fechaInicio ?? null,
+        fechaFin: rango.fechaFin ?? null,
         sucursalId: scopedSucursalId || null,
         usuarioId: usuarioId || null,
         entidadTipo: entidadTipo || null,

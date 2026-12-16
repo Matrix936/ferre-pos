@@ -31,6 +31,7 @@ import { TablePager } from '../../shared/components/TablePager';
 import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
 import { formatMoney } from '../../utils/money';
+import { rangoDiaLocalIso } from '../../shared/utils/fechas';
 
 interface DashboardStats {
   totalVendido: number;
@@ -182,11 +183,14 @@ export function DashboardView() {
   const isOperationalUser = user?.role === 'USUARIO';
 
   const filtro = useMemo(
-    () => ({
-      sucursalId: isSuperAdmin ? selectedSucursalId || undefined : user?.sucursalId || undefined,
-      fechaInicio: fechaInicio ? `${fechaInicio}T00:00:00.000Z` : undefined,
-      fechaFin: fechaFin ? `${fechaFin}T23:59:59.999Z` : undefined,
-    }),
+    () => {
+      const rango = rangoDiaLocalIso(fechaInicio, fechaFin);
+      return {
+        sucursalId: isSuperAdmin ? selectedSucursalId || undefined : user?.sucursalId || undefined,
+        fechaInicio: rango.fechaInicio,
+        fechaFin: rango.fechaFin,
+      };
+    },
     [selectedSucursalId, fechaInicio, fechaFin, isSuperAdmin, user?.sucursalId],
   );
 

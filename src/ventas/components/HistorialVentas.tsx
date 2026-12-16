@@ -24,6 +24,7 @@ import { Delete as DeleteIcon, Print as PrintIcon, ReceiptLongOutlined } from '@
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { etiquetaMetodoPago } from '../../shared/utils/etiquetas';
+import { rangoDiaLocalIso } from '../../shared/utils/fechas';
 import { useConfig } from '../../config/context/ConfigContext';
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
@@ -169,9 +170,10 @@ export function HistorialVentasView() {
   const detalleRequestRef = useRef(0);
 
   const fetchVentas = useCallback(async (active: () => boolean = () => true) => {
+    const rango = rangoDiaLocalIso(fechaInicio, fechaFin);
     const filtro = {
-      fechaInicio: fechaInicio ? `${fechaInicio}T00:00:00.000Z` : undefined,
-      fechaFin: fechaFin ? `${fechaFin}T23:59:59.999Z` : undefined,
+      fechaInicio: rango.fechaInicio,
+      fechaFin: rango.fechaFin,
       sucursalId: isSuperAdmin ? sucursalId || undefined : user?.sucursalId,
       usuarioId: canFilterByUsuario ? usuarioId || undefined : user?.id,
       folio: debouncedFolioSearch.trim() || undefined,
