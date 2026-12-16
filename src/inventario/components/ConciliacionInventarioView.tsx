@@ -23,6 +23,7 @@ import {
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
+import { fechaLocalInput } from '../../shared/utils/fechas';
 import { EmptyState } from '../../shared/components/EmptyState';
 import { TablePager } from '../../shared/components/TablePager';
 import { useDebouncedValue } from '../../shared/hooks/useDebouncedValue';
@@ -129,7 +130,7 @@ export function ConciliacionInventarioView() {
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/^-|-$/g, '');
-    const dateTag = new Date().toISOString().slice(0, 10);
+    const dateTag = fechaLocalInput();
     downloadCsv(
       `conciliacion-inventario-${safeBranch || 'sucursal'}-${dateTag}.csv`,
       filteredRows.map((row) => ({

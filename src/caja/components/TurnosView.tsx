@@ -20,6 +20,7 @@ import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
+import { rangoDiaLocalIso } from '../../shared/utils/fechas';
 
 interface TurnoResumen {
   id: string;
@@ -90,9 +91,10 @@ export function TurnosView() {
     const fetchTurnos = async () => {
       setLoading(true);
       try {
+        const rango = rangoDiaLocalIso(fechaInicio, fechaFin);
         const filtro = {
-          fechaInicio: fechaInicio ? `${fechaInicio}T00:00:00.000Z` : undefined,
-          fechaFin: fechaFin ? `${fechaFin}T23:59:59.999Z` : undefined,
+          fechaInicio: rango.fechaInicio,
+          fechaFin: rango.fechaFin,
           sucursalId: isSuperAdmin ? sucursalId || undefined : user?.sucursalId,
           usuarioId: usuarioId || undefined,
           estado: estado || undefined,

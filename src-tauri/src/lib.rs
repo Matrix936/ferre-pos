@@ -23057,7 +23057,7 @@ fn get_dashboard_stats_blocking(
     {
         let total: f64 = conn
             .query_row(
-                "SELECT COALESCE(SUM(total), 0) FROM ventas WHERE estado = 'COMPLETADA' AND DATE(fecha) = DATE('now', 'localtime')",
+                "SELECT COALESCE(SUM(total), 0) FROM ventas WHERE estado = 'COMPLETADA' AND DATE(fecha, 'localtime') = DATE('now', 'localtime')",
                 [],
                 |row| row.get(0),
             )
@@ -23071,7 +23071,7 @@ fn get_dashboard_stats_blocking(
                 FROM detalle_ventas dv
                 INNER JOIN ventas v ON v.id = dv.venta_id
                 LEFT JOIN productos p ON p.id = dv.producto_id AND p.eliminado = 0
-                WHERE v.estado = 'COMPLETADA' AND DATE(v.fecha) = DATE('now', 'localtime')
+                WHERE v.estado = 'COMPLETADA' AND DATE(v.fecha, 'localtime') = DATE('now', 'localtime')
                 ",
                 [],
                 |row| row.get(0),
@@ -23081,7 +23081,7 @@ fn get_dashboard_stats_blocking(
 
         let trx: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM ventas WHERE estado = 'COMPLETADA' AND DATE(fecha) = DATE('now', 'localtime')",
+                "SELECT COUNT(*) FROM ventas WHERE estado = 'COMPLETADA' AND DATE(fecha, 'localtime') = DATE('now', 'localtime')",
                 [],
                 |row| row.get(0),
             )
@@ -23092,7 +23092,7 @@ fn get_dashboard_stats_blocking(
         let sid = sucursal_id.clone().unwrap_or_default();
         let total: f64 = conn
             .query_row(
-                "SELECT COALESCE(SUM(total), 0) FROM ventas WHERE estado = 'COMPLETADA' AND sucursal_id = ?1 AND DATE(fecha) = DATE('now', 'localtime')",
+                "SELECT COALESCE(SUM(total), 0) FROM ventas WHERE estado = 'COMPLETADA' AND sucursal_id = ?1 AND DATE(fecha, 'localtime') = DATE('now', 'localtime')",
                 [&sid],
                 |row| row.get(0),
             )
@@ -23105,7 +23105,7 @@ fn get_dashboard_stats_blocking(
                 FROM detalle_ventas dv
                 INNER JOIN ventas v ON v.id = dv.venta_id
                 LEFT JOIN productos p ON p.id = dv.producto_id AND p.eliminado = 0
-                WHERE v.estado = 'COMPLETADA' AND v.sucursal_id = ?1 AND DATE(v.fecha) = DATE('now', 'localtime')
+                WHERE v.estado = 'COMPLETADA' AND v.sucursal_id = ?1 AND DATE(v.fecha, 'localtime') = DATE('now', 'localtime')
                 ",
                 [&sid],
                 |row| row.get(0),
@@ -23114,7 +23114,7 @@ fn get_dashboard_stats_blocking(
             .map_err(to_command_error)?;
         let trx: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM ventas WHERE estado = 'COMPLETADA' AND sucursal_id = ?1 AND DATE(fecha) = DATE('now', 'localtime')",
+                "SELECT COUNT(*) FROM ventas WHERE estado = 'COMPLETADA' AND sucursal_id = ?1 AND DATE(fecha, 'localtime') = DATE('now', 'localtime')",
                 [&sid],
                 |row| row.get(0),
             )
@@ -23853,11 +23853,19 @@ fn get_bitacora_auditoria_blocking(
         params_vec.push(Value::Text(actor.sucursal_id.clone()));
     }
     if let Some(value) = normalize_filter(&filtro.fecha_inicio) {
-        conditions.push("date(b.fecha) >= date(?)".to_string());
+        if value.len() == 10 {
+            conditions.push("date(b.fecha, 'localtime') >= date(?)".to_string());
+        } else {
+            conditions.push("datetime(b.fecha) >= datetime(?)".to_string());
+        }
         params_vec.push(Value::Text(value));
     }
     if let Some(value) = normalize_filter(&filtro.fecha_fin) {
-        conditions.push("date(b.fecha) <= date(?)".to_string());
+        if value.len() == 10 {
+            conditions.push("date(b.fecha, 'localtime') <= date(?)".to_string());
+        } else {
+            conditions.push("datetime(b.fecha) <= datetime(?)".to_string());
+        }
         params_vec.push(Value::Text(value));
     }
     if let Some(value) = normalize_filter(&filtro.usuario_id) {
@@ -41434,6 +41442,67 @@ mod ot042_importacion_truper_tests {
             },
         );
         assert!(res.is_err());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod ot048_dia_local_tests {
+    use super::*;
+
+    #[test]
+    fn ot048_normalizador_conserva_limites_no_medianoche_utc() {
+        let (fi, ff) = normalize_financial_period_bounds(
+            "2026-12-15T06:00:00.000Z",
+            "2026-12-16T05:59:59.999Z",
+        );
+        assert_eq!(fi, "2026-12-15T06:00:00.000Z");
+        assert_eq!(ff, "2026-12-16T05:59:59.999Z");
+    }
+
+    #[test]
+    fn ot048_venta_1830_local_entra_en_dia_15_y_no_en_16_financiero_y_rentabilidad() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        init_db(&conn).map_err(|e| e.to_string())?;
+        conn.execute_batch(
+            "
+            INSERT INTO sucursales (id, nombre, direccion, sincronizado) VALUES ('SUC-1', 'Matriz', 'Calle 1', 1);
+            INSERT INTO usuarios (id, email, nombre, role, sucursal_id, password_hash, activo, eliminado, sincronizado)
+                VALUES ('SUPER-1', 'super@test.local', 'Super', 'SUPERADMIN', 'SUC-1', 'h', 1, 0, 1);
+            INSERT INTO proveedores (id, nombre, sincronizado, eliminado) VALUES ('PROV-1', 'Prov', 1, 0);
+            INSERT INTO productos (id, codigo_proveedor, proveedor_id, clave_producto, descripcion, precio_costo, costo_promedio, precio_venta, sincronizado, eliminado)
+                VALUES ('P-1', 'C1', 'PROV-1', 'K1', 'Martillo', 150.0, 150.0, 250.0, 1, 0);
+            INSERT INTO ventas (id, sucursal_id, usuario_id, fecha, total, metodo_pago, estado, sincronizado)
+                VALUES ('V-1830', 'SUC-1', 'SUPER-1', '2026-12-16T00:30:00Z', 250.0, 'EFECTIVO', 'COMPLETADA', 1);
+            INSERT INTO detalle_ventas (id, venta_id, producto_id, cantidad, precio_venta_pactado, costo_unitario_pactado, sincronizado)
+                VALUES ('DV-1', 'V-1830', 'P-1', 1.0, 250.0, 150.0, 1);
+            ",
+        )
+        .map_err(|e| e.to_string())?;
+
+        let user = Usuario {
+            id: "SUPER-1".to_string(),
+            email: "super@test.local".to_string(),
+            nombre: "Super".to_string(),
+            role: "SUPERADMIN".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            activo: true,
+            email_verificado: true,
+        };
+
+        let fi_15 = "2026-12-15T06:00:00.000Z";
+        let ff_15 = "2026-12-16T05:59:59.999Z";
+        let fin_15 = get_indicador_financiero_conn(&conn, &user, Some("SUC-1".to_string()), fi_15, ff_15, None, None)?;
+        let rent_15 = get_rentabilidad_conn(&conn, &user, Some("SUC-1".to_string()), fi_15, ff_15, None, None, None, None, None)?;
+        assert!((fin_15.ventas_efectivo - 250.0).abs() < 0.01, "fin_15={}", fin_15.ventas_efectivo);
+        assert!((rent_15.venta_total - 250.0).abs() < 0.01, "rent_15={}", rent_15.venta_total);
+
+        let fi_16 = "2026-12-16T06:00:00.000Z";
+        let ff_16 = "2026-12-17T05:59:59.999Z";
+        let fin_16 = get_indicador_financiero_conn(&conn, &user, Some("SUC-1".to_string()), fi_16, ff_16, None, None)?;
+        let rent_16 = get_rentabilidad_conn(&conn, &user, Some("SUC-1".to_string()), fi_16, ff_16, None, None, None, None, None)?;
+        assert!((fin_16.ventas_efectivo - 0.0).abs() < 0.01, "fin_16={}", fin_16.ventas_efectivo);
+        assert!((rent_16.venta_total - 0.0).abs() < 0.01, "rent_16={}", rent_16.venta_total);
         Ok(())
     }
 }
