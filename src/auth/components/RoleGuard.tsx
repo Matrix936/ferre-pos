@@ -19,7 +19,7 @@ export function RoleGuard({ children, allowedRoles }: RoleGuardProps) {
   const normalizedRole = String(user.role).trim().toUpperCase() as Role;
 
   if (!allowedRoles.includes(normalizedRole)) {
-    return <Navigate to="/" replace />;
+    return <Navigate to="/" replace state={{ permissionDenied: true }} />;
   }
 
   return <>{children}</>;

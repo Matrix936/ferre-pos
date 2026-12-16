@@ -7,6 +7,7 @@ interface ConfirmOptions {
   title: string;
   message: string;
   confirmText?: string;
+  cancelText?: string;
   confirmColor?: ConfirmColor;
 }
 
@@ -48,6 +49,7 @@ export function ConfirmProvider({ children }: { children: React.ReactNode }) {
         title={pendingConfirm?.title ?? ''}
         message={pendingConfirm?.message ?? ''}
         confirmText={pendingConfirm?.confirmText ?? 'Confirmar'}
+        cancelText={pendingConfirm?.cancelText}
         confirmColor={pendingConfirm?.confirmColor ?? 'primary'}
         loading={loading}
         onCancel={() => closeConfirm(false)}

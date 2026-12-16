@@ -7,6 +7,7 @@ interface ConfirmActionDialogProps {
   title: string;
   message: string;
   confirmText?: string;
+  cancelText?: string;
   loading?: boolean;
   confirmColor?: 'primary' | 'error' | 'warning';
   onCancel: () => void;
@@ -18,6 +19,7 @@ export function ConfirmActionDialog({
   title,
   message,
   confirmText = 'Confirmar',
+  cancelText = 'Cancelar',
   loading = false,
   confirmColor = 'primary',
   onCancel,
@@ -56,7 +58,7 @@ export function ConfirmActionDialog({
       </DialogContent>
       <DialogActions>
         <Button onClick={onCancel} disabled={loading}>
-          Cancelar
+          {cancelText}
         </Button>
         <AsyncButton
           variant="contained"

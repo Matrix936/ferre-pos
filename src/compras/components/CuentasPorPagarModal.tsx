@@ -23,6 +23,7 @@ import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTa
 import { EmptyState } from '../../shared/components/EmptyState';
 import { TablePager } from '../../shared/components/TablePager';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
+import { etiquetaCondicionPago } from '../../shared/utils/etiquetas';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { formatMoney } from '../../utils/money';
 import { PagoCompraModal } from './PagoCompraModal';
@@ -288,7 +289,7 @@ export function CuentasPorPagarModal({ open, onClose, sucursalId }: CuentasPorPa
                       </Box>
                     </TableCell>
                     <TableCell align="center">{fmtDate(compra.fecha)}</TableCell>
-                    <TableCell align="center">{compra.condicionPago}</TableCell>
+                    <TableCell align="center">{etiquetaCondicionPago(compra.condicionPago)}</TableCell>
                     <TableCell align="center">{estadoChip(compra)}</TableCell>
                     <TableCell align="center">{fmtDate(compra.fechaVencimiento)}</TableCell>
                     <TableCell align="right">{fmtMoney(compra.total)}</TableCell>

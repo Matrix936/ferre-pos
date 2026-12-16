@@ -17,6 +17,7 @@ const PERSISTED_UI_KEYS = [
   'themeMode',
   'defaultSucursalId',
   'defaultSucursalName',
+  'sidebar-collapsed',
   'sidebar-collapsed-groups',
   'ferre-pos:last-login-user',
 ] as const;

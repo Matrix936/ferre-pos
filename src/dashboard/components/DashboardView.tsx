@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { invoke } from '@tauri-apps/api/core';
 import {
   Box,
@@ -143,6 +143,16 @@ export function DashboardView() {
   const { user } = useAuth();
   const { sucursales } = useCatalogos();
   const navigate = useNavigate();
+  const location = useLocation();
+  const [permissionDeniedNotice, setPermissionDeniedNotice] = useState(false);
+
+  useEffect(() => {
+    const state = location.state as { permissionDenied?: boolean } | null;
+    if (state?.permissionDenied) {
+      setPermissionDeniedNotice(true);
+      navigate(location.pathname, { replace: true, state: {} });
+    }
+  }, [location.pathname, location.state, navigate]);
   const [selectedSucursalId, setSelectedSucursalId] = useState('');
   const [fechaInicio, setFechaInicio] = useState('');
   const [fechaFin, setFechaFin] = useState('');
@@ -284,7 +294,12 @@ export function DashboardView() {
           <ModuleHelpButton moduleId="dashboard" />
         </Box>
 
-        {errorOperativo && <Alert severity="error" sx={{ mb: 2 }}>{errorOperativo}</Alert>}
+        {permissionDeniedNotice && (
+        <Alert severity="warning" sx={{ mb: 2 }} onClose={() => setPermissionDeniedNotice(false)}>
+          No tienes permiso para abrir esa sección.
+        </Alert>
+      )}
+      {errorOperativo && <Alert severity="error" sx={{ mb: 2 }}>{errorOperativo}</Alert>}
 
         {loadingOperativo && (
           <Paper elevation={1} sx={{ p: 1.5, borderRadius: 2, mb: 2, display: 'flex', alignItems: 'center', gap: 1.5 }}>
@@ -416,6 +431,11 @@ export function DashboardView() {
         <ModuleHelpButton moduleId="dashboard" />
       </Box>
 
+      {permissionDeniedNotice && (
+        <Alert severity="warning" sx={{ mb: 2 }} onClose={() => setPermissionDeniedNotice(false)}>
+          No tienes permiso para abrir esa sección.
+        </Alert>
+      )}
       {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
 
       <Paper elevation={1} sx={{ p: 2, borderRadius: 2, mb: 2 }}>

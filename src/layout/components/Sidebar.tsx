@@ -117,7 +117,7 @@ const navGroups: NavGroup[] = [
   },
 ];
 
-export function Sidebar({ isOpen, onClose }: SidebarProps) {
+export function Sidebar({ isOpen, onClose: _onClose }: SidebarProps) {
   const { user } = useAuth();
   const { systemName, logo, logoAnimationEnabled } = useConfig();
   const navigate = useNavigate();
@@ -241,15 +241,14 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
       if (location.pathname !== to) {
         navigate(to);
       }
-      onClose();
     },
-    [location.pathname, navigate, onClose],
+    [location.pathname, navigate],
   );
 
   const renderNavItem = (item: NavItem) => {
     const content = (
       <ListItem disablePadding key={item.to}>
-        <Tooltip title={!isOpen ? item.tooltip || item.label : ""} placement="right" arrow>
+        <Tooltip title={!isOpen ? item.label : ""} placement="right" arrow>
           <ListItemButton
             selected={isItemActive(item.to)}
             onClick={() => handleNavigate(item.to)}
@@ -450,7 +449,7 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
       </Box>
 
       <Box component="div" sx={{ mt: "auto", p: 1.5 }}>
-        <Tooltip title={!isOpen ? (isCajaAbierta ? "Caja abierta - Ir a caja" : "Caja cerrada - Abrir caja") : ""} placement="right" arrow>
+        <Tooltip title={!isOpen ? "Caja" : ""} placement="right" arrow>
           <ListItem disablePadding>
             <ListItemButton
               selected={isItemActive("/caja")}

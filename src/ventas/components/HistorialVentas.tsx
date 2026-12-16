@@ -23,6 +23,7 @@ import {
 import { Delete as DeleteIcon, Print as PrintIcon, ReceiptLongOutlined } from '@mui/icons-material';
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
+import { etiquetaMetodoPago } from '../../shared/utils/etiquetas';
 import { useConfig } from '../../config/context/ConfigContext';
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
@@ -586,7 +587,7 @@ export function HistorialVentasView() {
                   <TableCell>{new Date(venta.fecha).toLocaleString()}</TableCell>
                   {isSuperAdmin && <TableCell>{venta.sucursalNombre}</TableCell>}
                   <TableCell>{venta.usuarioNombre}</TableCell>
-                  <TableCell>{venta.metodoPago}</TableCell>
+                  <TableCell>{etiquetaMetodoPago(venta.metodoPago)}</TableCell>
                   <TableCell>{venta.estado}</TableCell>
                   <TableCell>{formatMoney(venta.total)}</TableCell>
                   <TableCell>

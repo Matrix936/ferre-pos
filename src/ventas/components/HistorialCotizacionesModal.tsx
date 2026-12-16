@@ -24,6 +24,7 @@ import {
   Today as VencerIcon,
   RequestQuoteOutlined,
 } from '@mui/icons-material';
+import { etiquetaClienteMostrador, etiquetaNivelPrecio } from '../../shared/utils/etiquetas';
 import { useAuth } from '../../auth/context/AuthContext';
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { EmptyState } from '../../shared/components/EmptyState';
@@ -256,7 +257,11 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
     const confirmed = await confirmAction({
       title: `${labels[nuevoEstado]?.charAt(0).toUpperCase() ?? ''}${labels[nuevoEstado]?.slice(1) ?? nuevoEstado} cotización`,
       message: `¿Confirmas ${labels[nuevoEstado] ?? nuevoEstado} esta cotización?`,
-      confirmText: labels[nuevoEstado]?.charAt(0).toUpperCase() + (labels[nuevoEstado]?.slice(1) ?? nuevoEstado),
+      confirmText:
+        nuevoEstado === 'CANCELADA'
+          ? 'Sí, cancelar cotización'
+          : labels[nuevoEstado]?.charAt(0).toUpperCase() + (labels[nuevoEstado]?.slice(1) ?? nuevoEstado),
+      cancelText: nuevoEstado === 'CANCELADA' ? 'Volver' : undefined,
     });
     if (!confirmed) return;
     try {
@@ -439,7 +444,7 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
       doc.setFont('helvetica', 'normal');
       doc.text(`Fecha: ${formatDateSafe(detailCot.fecha)}`, rx, y, { align: 'right' });
       y += 5;
-      doc.text(`Cliente: ${detailCot.clienteNombre}`, lx, y);
+      doc.text(`Cliente: ${etiquetaClienteMostrador(detailCot.clienteNombre)}`, lx, y);
       doc.text(`Válida hasta: ${formatDateSafe(detailCot.fechaVencimiento)}`, rx, y, { align: 'right' });
       y += 5;
       if (detailCot.nombreReferencia) {
@@ -586,7 +591,7 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
           metodoPago: 'COTIZACION',
           estado: detailCot.estado,
           cliente: detailCot.clienteId && detailCot.clienteId !== 'CLIENTE-MOSTRADOR'
-            ? detailCot.clienteNombre
+            ? etiquetaClienteMostrador(detailCot.clienteNombre)
             : (detailCot.nombreReferencia || undefined),
           productos: detailCot.detalles.map((item) => ({
             descripcion: item.productoDescripcion,
@@ -685,7 +690,7 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
                   <TableRow key={c.id} hover>
                     <RowNumberCell index={index} />
                     <TableCell sx={{ fontWeight: 600 }}>{c.folio || c.id.slice(0, 8)}</TableCell>
-                    <TableCell>{c.clienteNombre}{c.nombreReferencia ? ` — ${c.nombreReferencia}` : ''}</TableCell>
+                    <TableCell>{etiquetaClienteMostrador(c.clienteNombre)}{c.nombreReferencia ? ` — ${c.nombreReferencia}` : ''}</TableCell>
                     {isSuperAdmin && <TableCell>{c.sucursalNombre}</TableCell>}
                     <TableCell>{formatDateSafe(c.fecha)}</TableCell>
                     <TableCell>{formatMoney(c.totalCotizacion ?? 0)}</TableCell>
@@ -714,7 +719,7 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
       </Dialog>
 
       <Dialog open={openDetail} onClose={() => setOpenDetail(false)} fullWidth maxWidth="lg">
-        <DialogTitle>{detailCot ? `Cotización — ${detailCot.clienteNombre}` : 'Cargando...'}</DialogTitle>
+        <DialogTitle>{detailCot ? `Cotización — ${etiquetaClienteMostrador(detailCot.clienteNombre)}` : 'Cargando...'}</DialogTitle>
         <DialogContent>
           {loadingDetail ? (
             <Box sx={{ display: 'flex', justifyContent: 'center', py: 4 }}><CircularProgress /></Box>
@@ -780,7 +785,7 @@ export function HistorialCotizacionesModal({ open, onClose, sucursalId }: Histor
                           </Box>
                         </Box>
                       </TableCell>
-                      <TableCell>{d.tipoPrecio}</TableCell>
+                      <TableCell>{etiquetaNivelPrecio(d.tipoPrecio)}</TableCell>
                       <TableCell align="right">{fmt(d.cantidad)}</TableCell>
                       <TableCell align="right">{d.productoUnidad || '—'}</TableCell>
                       <TableCell align="right">${fmt(d.precioUnitario)}</TableCell>

@@ -3281,9 +3281,14 @@ fn ensure_unique_catalog_name(
     };
 
     if count > 0 {
-        return Err(AppError::Validation(format!(
-            "Ya existe un {label} activo con ese nombre."
-        )));
+        let message = match table {
+            "proveedores" => "Ya existe un proveedor activo con ese nombre.",
+            "marcas" => "Ya existe una marca activa con ese nombre.",
+            "categorias" => "Ya existe una categoría activa con ese nombre.",
+            "unidades" => "Ya existe una unidad activa con ese nombre.",
+            _ => return Err(AppError::Validation(format!("Ya existe un {label} activo con ese nombre."))),
+        };
+        return Err(AppError::Validation(message.to_string()));
     }
     Ok(())
 }
@@ -12605,46 +12610,56 @@ async fn get_autorizadores_venta(
             .get()
             .map_err(AppError::from)
             .map_err(to_command_error)?;
-        let filtro = normalize_filter(&filtro).unwrap_or_default();
-        let has_filter = !filtro.is_empty();
-        let like = format!("%{filtro}%");
-        let mut stmt = conn
-            .prepare(
-                "
-                SELECT id, email, nombre, role, sucursal_id, COALESCE(activo, 1), COALESCE(email_verificado, 0)
-                FROM usuarios
-                WHERE eliminado = 0
-                  AND COALESCE(activo, 1) = 1
-                  AND sucursal_id = ?1
-                  AND role IN ('ADMIN', 'SUPERADMIN')
-                  AND (?2 = '' OR nombre LIKE ?3 COLLATE NOCASE OR email LIKE ?3 COLLATE NOCASE OR id LIKE ?3 COLLATE NOCASE)
-                ORDER BY CASE role WHEN 'SUPERADMIN' THEN 0 ELSE 1 END, nombre
-                LIMIT 20
-                ",
-            )
-            .map_err(AppError::from)
-            .map_err(to_command_error)?;
-        let iter = stmt
-            .query_map(params![actor.sucursal_id, if has_filter { filtro.as_str() } else { "" }, like], |row| {
-                Ok(Usuario {
-                    id: row.get(0)?,
-                    email: row.get(1)?,
-                    nombre: row.get(2)?,
-                    role: row.get(3)?,
-                    sucursal_id: row.get(4)?,
-                    activo: row.get::<_, i64>(5)? != 0,
-                    email_verificado: row.get::<_, i64>(6)? != 0,
-                })
-            })
-            .map_err(AppError::from)
-            .map_err(to_command_error)?;
-        let mut rows = Vec::new();
-        for item in iter {
-            rows.push(item.map_err(AppError::from).map_err(to_command_error)?);
-        }
-        Ok(rows)
+        let filtro = normalize_filter(&filtro);
+        get_autorizadores_venta_conn(&conn, &actor.sucursal_id, filtro.as_deref())
     })
     .await
+}
+
+fn get_autorizadores_venta_conn(
+    conn: &Connection,
+    sucursal_id: &str,
+    filtro: Option<&str>,
+) -> AppResult<Vec<Usuario>> {
+    let filtro = filtro.map(str::trim).unwrap_or("");
+    let like = format!("%{filtro}%");
+    let mut stmt = conn
+        .prepare(
+            "
+            SELECT id, email, nombre, role, sucursal_id, COALESCE(activo, 1), COALESCE(email_verificado, 0)
+            FROM usuarios
+            WHERE eliminado = 0
+              AND COALESCE(activo, 1) = 1
+              AND (
+                UPPER(role) = 'SUPERADMIN'
+                OR (UPPER(role) = 'ADMIN' AND sucursal_id = ?1)
+              )
+              AND (?2 = '' OR nombre LIKE ?3 COLLATE NOCASE OR email LIKE ?3 COLLATE NOCASE OR id LIKE ?3 COLLATE NOCASE)
+            ORDER BY CASE UPPER(role) WHEN 'SUPERADMIN' THEN 0 ELSE 1 END, nombre
+            LIMIT 20
+            ",
+        )
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let iter = stmt
+        .query_map(params![sucursal_id, filtro, like], |row| {
+            Ok(Usuario {
+                id: row.get(0)?,
+                email: row.get(1)?,
+                nombre: row.get(2)?,
+                role: row.get(3)?,
+                sucursal_id: row.get(4)?,
+                activo: row.get::<_, i64>(5)? != 0,
+                email_verificado: row.get::<_, i64>(6)? != 0,
+            })
+        })
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let mut rows = Vec::new();
+    for item in iter {
+        rows.push(item.map_err(AppError::from).map_err(to_command_error)?);
+    }
+    Ok(rows)
 }
 
 fn get_usuarios_blocking(pool: DbPool, actor: Usuario) -> AppResult<Vec<Usuario>> {
@@ -40965,6 +40980,80 @@ mod ot043a_validaciones_sat_tests {
             .query_row("SELECT COUNT(*) FROM unidades WHERE eliminado = 0", [], |r| r.get(0))
             .map_err(|e| e.to_string())?;
         assert_eq!(count, 2);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod ot043b_textos_y_autorizadores_tests {
+    use super::*;
+
+    #[test]
+    fn ot043b_duplicado_catalogo_concuerda_en_genero() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        init_db(&conn).map_err(|e| e.to_string())?;
+        conn.execute_batch(
+            "
+            INSERT INTO categorias (id, nombre, sincronizado, eliminado) VALUES ('CAT-1', 'TORNILLOS', 1, 0);
+            INSERT INTO marcas (id, nombre, sincronizado, eliminado) VALUES ('MAR-1', 'TRUPER', 1, 0);
+            INSERT INTO unidades (id, nombre, clave_sat, sincronizado, eliminado) VALUES ('UNI-1', 'PIEZA', 'H87', 1, 0);
+            INSERT INTO proveedores (id, nombre, sincronizado, eliminado) VALUES ('PROV-1', 'FERREMAX', 1, 0);
+            ",
+        )
+        .map_err(|e| e.to_string())?;
+
+        let err_cat = ensure_unique_catalog_name(&conn, "categorias", "categoría", None, "TORNILLOS")
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err_cat.contains("Ya existe una categoría activa"), "cat={err_cat}");
+
+        let err_mar = ensure_unique_catalog_name(&conn, "marcas", "marca", None, "TRUPER")
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err_mar.contains("Ya existe una marca activa"), "mar={err_mar}");
+
+        let err_uni = ensure_unique_catalog_name(&conn, "unidades", "unidad", None, "PIEZA")
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err_uni.contains("Ya existe una unidad activa"), "uni={err_uni}");
+
+        let err_prov = ensure_unique_catalog_name(&conn, "proveedores", "proveedor", None, "FERREMAX")
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err_prov.contains("Ya existe un proveedor activo"), "prov={err_prov}");
+        Ok(())
+    }
+
+    #[test]
+    fn ot043b_autorizadores_incluye_superadmin_de_otra_sucursal_y_excluye_admin_ajeno() -> Result<(), String> {
+        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        init_db(&conn).map_err(|e| e.to_string())?;
+        conn.execute_batch(
+            "
+            INSERT INTO sucursales (id, nombre, direccion, sincronizado) VALUES
+                ('SUC-1', 'Matriz', 'Calle 1', 1),
+                ('SUC-2', 'Norte', 'Calle 2', 1);
+            INSERT INTO usuarios (
+                id, email, nombre, role, sucursal_id, password_hash, activo, eliminado, sincronizado
+            ) VALUES
+                ('SUPER-2', 'duena@test.local', 'Dueña Global', 'SUPERADMIN', 'SUC-2', 'h', 1, 0, 1),
+                ('ADMIN-1', 'admin1@test.local', 'Admin Matriz', 'ADMIN', 'SUC-1', 'h', 1, 0, 1),
+                ('ADMIN-2', 'admin2@test.local', 'Admin Norte', 'ADMIN', 'SUC-2', 'h', 1, 0, 1),
+                ('CAJ-1', 'caj@test.local', 'Cajero Matriz', 'USUARIO', 'SUC-1', 'h', 1, 0, 1);
+            ",
+        )
+        .map_err(|e| e.to_string())?;
+
+        let list = get_autorizadores_venta_conn(&conn, "SUC-1", None)?;
+        let ids: Vec<&str> = list.iter().map(|u| u.id.as_str()).collect();
+        assert!(ids.contains(&"SUPER-2"), "debe incluir SUPERADMIN de otra sucursal: {ids:?}");
+        assert!(ids.contains(&"ADMIN-1"), "debe incluir ADMIN de la sucursal actual: {ids:?}");
+        assert!(!ids.contains(&"ADMIN-2"), "no debe incluir ADMIN de otra sucursal: {ids:?}");
+        assert!(!ids.contains(&"CAJ-1"), "no debe incluir USUARIO: {ids:?}");
         Ok(())
     }
 }

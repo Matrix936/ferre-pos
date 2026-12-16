@@ -77,6 +77,7 @@ import type { Usuario as UsuarioSistema } from '../../usuarios/types';
 import { buildEscposLogoRaster } from '../utils/escposLogo';
 import { useVentaActiva } from '../context/VentaActivaContext';
 import { formatMoney, toCents, fromCents } from '../../utils/money';
+import { etiquetaNivelPrecio } from '../../shared/utils/etiquetas';
 
 export interface VentaRow {
   lineId: string;
@@ -371,18 +372,7 @@ const getCurrentTier = (row: VentaRow): CotizacionTipoPrecio => {
   if (row.tipoPrecioSeleccionado) return row.tipoPrecioSeleccionado;
   return getBaseTipoPrecio(row.tipoPrecioVendido);
 };
-const formatTipoPrecioLabel = (tipo?: string | null) => {
-  switch (normalizeTipoPrecio(tipo)) {
-    case 'MEDIO_MAYOREO':
-      return 'Medio mayoreo';
-    case 'MAYOREO':
-      return 'Mayoreo';
-    case 'DISTRIBUIDOR':
-      return 'Distribuidor';
-    default:
-      return 'Mostrador';
-  }
-};
+const formatTipoPrecioLabel = (tipo?: string | null) => etiquetaNivelPrecio(normalizeTipoPrecio(tipo));
 const getBaseTipoPrecio = (tipo?: string | null): CotizacionTipoPrecio => {
   const base = (tipo?.trim().toUpperCase() || '').split('+')[0];
   return normalizeTipoPrecio(base);
@@ -456,14 +446,18 @@ const getMotivosPrecio = (row: VentaRow) => {
       chips.push({ label: nombre, color: 'success' });
     }
   };
-  if (row.nombrePromo) {
-    pushPromoChip(row.nombrePromo);
+  const promoAplicada = Boolean(row.tipoPrecioVendido?.includes('+PROMO'));
+  const promosAdicionales = promoAplicada
+    ? (row.promocionesActivas ?? []).filter((nombre) => nombre && nombre !== row.nombrePromo)
+    : [];
+  if (promoAplicada) {
+    if (row.nombrePromo) {
+      pushPromoChip(row.nombrePromo);
+    }
+    promosAdicionales.forEach((nombre) => {
+      pushPromoChip(nombre);
+    });
   }
-  const promosAdicionales = (row.promocionesActivas ?? [])
-    .filter((nombre) => nombre && nombre !== row.nombrePromo);
-  promosAdicionales.forEach((nombre) => {
-    pushPromoChip(nombre);
-  });
   // Add chips for descarted promos not already shown via nombrePromo or promocionesActivas
   for (const desc of row.promoDescartada ?? []) {
     if (row.nombrePromo === desc.nombre || promosAdicionales.includes(desc.nombre)) continue;
@@ -1237,6 +1231,8 @@ const [ventaRapidaDescripcion, setVentaRapidaDescripcion] = useState('');
   const [unidadesVentaRapida, setUnidadesVentaRapida] = useState<UnidadMedida[]>([]);
   const [ventaRapidaUnidad, setVentaRapidaUnidad] = useState<UnidadMedida | null>(null);
   const [openAutorizacionDiverso, setOpenAutorizacionDiverso] = useState(false);
+  const [efectivoTocado, setEfectivoTocado] = useState(false);
+  const [intentoCobro, setIntentoCobro] = useState(false);
   const [autorizadoresVenta, setAutorizadoresVenta] = useState<UsuarioSistema[]>([]);
   const [cargandoAutorizadoresVenta, setCargandoAutorizadoresVenta] = useState(false);
   const [autorizadorDiversoBusqueda, setAutorizadorDiversoBusqueda] = useState('');
@@ -2219,6 +2215,8 @@ void cargar();
     } finally {
       prepararCobroLockRef.current = false;
     }
+    setEfectivoTocado(false);
+    setIntentoCobro(false);
     setOpenCobrar(true);
   };
 
@@ -3051,6 +3049,7 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
       return;
     }
     if (metodoPago === 'EFECTIVO' && cambio < 0) {
+      setIntentoCobro(true);
       showToast('El efectivo recibido es insuficiente.', 'warning');
       return;
     }
@@ -4984,7 +4983,7 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
                       {option.nombre}
                     </Typography>
                     <Typography variant="caption" color="text.secondary">
-                      {option.tipoCliente && option.tipoCliente !== 'CONSUMIDOR' ? option.tipoCliente + ' · ' : ''}
+                      {option.tipoCliente && option.tipoCliente !== 'CONSUMIDOR' ? etiquetaNivelPrecio(option.tipoCliente) + ' · ' : ''}
                       {sinCredito ? 'Sin crédito' : 'Disponible: ' + formatMoney(Math.max(disponible, 0))}
                     </Typography>
                   </Box>
@@ -5077,14 +5076,17 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
                 label="Efectivo recibido"
                 type="number"
                 value={vueltoExacto ? String(total) : efectivoRecibido}
-                onChange={(e) => setEfectivoRecibido(e.target.value)}
+                onChange={(e) => {
+                  setEfectivoTocado(true);
+                  setEfectivoRecibido(e.target.value);
+                }}
                 disabled={vueltoExacto}
                 inputRef={efectivoInputRef}
-                error={!vueltoExacto && (efectivoFormatoInvalido || cambio < 0)}
+                error={!vueltoExacto && (efectivoFormatoInvalido || ((efectivoTocado || intentoCobro) && cambio < 0))}
                 helperText={
                   !vueltoExacto && efectivoFormatoInvalido
                     ? 'Usa máximo 2 decimales.'
-                    : !vueltoExacto && cambio < 0
+                    : !vueltoExacto && (efectivoTocado || intentoCobro) && cambio < 0
                       ? 'Efectivo insuficiente.'
                       : ' '
                 }
