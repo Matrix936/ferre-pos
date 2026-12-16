@@ -45,6 +45,8 @@ pub struct OpenCashInput {
     pub fecha_apertura: String,
     #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub monto_inicial: f64,
+    #[serde(default)]
+    pub operacion_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -56,6 +58,8 @@ pub struct CashMovementInput {
     #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub monto: f64,
     pub motivo: String,
+    #[serde(default)]
+    pub operacion_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -65,6 +69,8 @@ pub struct CloseCashInput {
     pub fecha_cierre: String,
     #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     pub monto_final_real: f64,
+    #[serde(default)]
+    pub operacion_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -329,6 +335,36 @@ pub fn open_cash(
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     ensure_active_user(&tx, &actor.id)?;
 
+    let op_id = input
+        .operacion_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Some(op_id) = op_id {
+        let existing: Option<(String, String, f64)> = tx
+            .query_row(
+                "SELECT usuario_id, sucursal_id, monto_inicial FROM cajas_sesiones WHERE id = ?1",
+                [op_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        if let Some((existing_user, existing_branch, existing_monto)) = existing {
+            if existing_user == input.usuario_id
+                && existing_branch == input.sucursal_id
+                && money_to_cents(existing_monto) == money_to_cents(opening_amount)
+            {
+                let session = load_cash_session(&tx, op_id)?;
+                let summary = calculate_cash_summary(&tx, &session)?;
+                return Ok(summary);
+            }
+            return Err(AppError::Conflict(
+                "El identificador de operación ya fue utilizado para una apertura de caja con datos distintos."
+                    .to_string(),
+            ));
+        }
+    }
+    let session_id = op_id.map(str::to_string).unwrap_or_else(|| input.id.clone());
+
     let open_count: i64 = tx.query_row(
         "
         SELECT COUNT(*)
@@ -357,7 +393,7 @@ pub fn open_cash(
         )
         ",
         params![
-            input.id,
+            session_id,
             input.usuario_id,
             input.sucursal_id,
             input.fecha_apertura,
@@ -368,7 +404,7 @@ pub fn open_cash(
     .map_err(|error| map_write_error(error, "sesión de caja"))?;
 
     let session = CashSession {
-        id: input.id,
+        id: session_id,
         usuario_id: input.usuario_id,
         sucursal_id: input.sucursal_id,
         fecha_apertura: input.fecha_apertura,
@@ -401,6 +437,39 @@ pub fn register_cash_movement(
     let reason = normalize_plain_trim(&input.motivo);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     ensure_active_user(&tx, &actor.id)?;
+
+    let op_id = input
+        .operacion_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Some(op_id) = op_id {
+        let existing: Option<(String, String, f64, String)> = tx
+            .query_row(
+                "SELECT sesion_id, tipo, monto, motivo FROM caja_movimientos WHERE id = ?1",
+                [op_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        if let Some((existing_sesion, existing_tipo, existing_monto, existing_motivo)) = existing {
+            if existing_sesion == input.sesion_id
+                && existing_tipo == input.tipo
+                && money_to_cents(existing_monto) == money_to_cents(amount)
+                && normalize_plain_trim(&existing_motivo) == reason
+            {
+                let session = load_cash_session(&tx, &existing_sesion)?;
+                ensure_actor_matches(actor, &session.usuario_id, &session.sucursal_id)?;
+                let summary = calculate_cash_summary(&tx, &session)?;
+                return Ok(summary);
+            }
+            return Err(AppError::Conflict(
+                "El identificador de operación ya fue utilizado para un movimiento de caja con datos distintos."
+                    .to_string(),
+            ));
+        }
+    }
+    let movement_id = op_id.unwrap_or(&input.id);
+
     let session = load_cash_session(&tx, &input.sesion_id)?;
     ensure_open_owned_session(&session, actor)?;
 
@@ -421,7 +490,7 @@ pub fn register_cash_movement(
         VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, 0, datetime('now'))
         ",
         params![
-            input.id,
+            movement_id,
             input.sesion_id,
             input.tipo,
             amount,
@@ -469,6 +538,42 @@ pub fn close_cash(
     let final_amount = normalize_money(input.monto_final_real, "El monto final real", true)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     ensure_active_user(&tx, &actor.id)?;
+
+    let op_id = input
+        .operacion_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Some(op_id) = op_id {
+        let existing: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT entidad_id, accion, metadata_json FROM bitacora_auditoria WHERE id = ?1",
+                [op_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        if let Some((existing_sesion, existing_action, existing_meta)) = existing {
+            let parsed = serde_json::from_str::<serde_json::Value>(&existing_meta).ok();
+            let existing_final = parsed
+                .as_ref()
+                .and_then(|v| v.get("monto_final_real"))
+                .and_then(|v| v.as_f64());
+            if existing_action == "CERRAR"
+                && existing_sesion == input.sesion_id
+                && existing_final.is_some_and(|m| money_to_cents(m) == money_to_cents(final_amount))
+            {
+                let session = load_cash_session(&tx, &existing_sesion)?;
+                ensure_actor_matches(actor, &session.usuario_id, &session.sucursal_id)?;
+                let summary = calculate_cash_summary(&tx, &session)?;
+                return Ok(summary);
+            }
+            return Err(AppError::Conflict(
+                "El identificador de operación ya fue utilizado para un cierre de caja con datos distintos."
+                    .to_string(),
+            ));
+        }
+    }
+
     let session = load_cash_session(&tx, &input.sesion_id)?;
     ensure_open_owned_session(&session, actor)?;
     let summary = calculate_cash_summary(&tx, &session)?;
@@ -507,8 +612,9 @@ pub fn close_cash(
     let difference = cents_to_money(
         money_to_cents(final_amount) - money_to_cents(summary.monto_esperado_actual),
     );
-    insert_cash_audit(
+    insert_cash_audit_with_id(
         &tx,
+        op_id,
         &session.id,
         "CERRAR",
         "Se cerró una sesión de caja.",
@@ -621,6 +727,21 @@ fn insert_cash_audit(
     actor: &CashActor,
     metadata: serde_json::Value,
 ) -> Result<(), AppError> {
+    insert_cash_audit_with_id(tx, None, session_id, action, description, actor, metadata)
+}
+
+fn insert_cash_audit_with_id(
+    tx: &Transaction<'_>,
+    custom_id: Option<&str>,
+    session_id: &str,
+    action: &str,
+    description: &str,
+    actor: &CashActor,
+    metadata: serde_json::Value,
+) -> Result<(), AppError> {
+    let audit_id = custom_id
+        .map(str::to_string)
+        .unwrap_or_else(generate_uuid_like);
     tx.execute(
         "
         INSERT INTO bitacora_auditoria (
@@ -634,7 +755,7 @@ fn insert_cash_audit(
         )
         ",
         params![
-            generate_uuid_like(),
+            audit_id,
             session_id,
             action,
             description,
@@ -764,6 +885,7 @@ mod tests {
                 sucursal_id: "SUC-1".to_string(),
                 fecha_apertura: "2026-06-14T09:00:00".to_string(),
                 monto_inicial: amount,
+                operacion_id: None,
             },
         )
         .map_err(|error| error.to_string())
@@ -782,6 +904,7 @@ mod tests {
             tipo: "AJUSTE".to_string(),
             monto: 10.0,
             motivo: "Prueba".to_string(),
+            operacion_id: None,
         };
         assert!(validate_cash_movement(&movement).is_err());
     }
@@ -900,6 +1023,7 @@ mod tests {
                 tipo: "INGRESO".to_string(),
                 monto: 20.0,
                 motivo: "Fondo adicional".to_string(),
+                operacion_id: None,
             },
         )
         .map_err(|error| error.to_string())?;
@@ -914,6 +1038,7 @@ mod tests {
                 tipo: "EGRESO".to_string(),
                 monto: 5.0,
                 motivo: "Gasto operativo".to_string(),
+                operacion_id: None,
             },
         )
         .map_err(|error| error.to_string())?;
@@ -926,6 +1051,7 @@ mod tests {
                 sesion_id: "CAJA-1".to_string(),
                 fecha_cierre: "2026-06-14T18:00:00".to_string(),
                 monto_final_real: 115.0,
+                operacion_id: None,
             },
         )
         .map_err(|error| error.to_string())?;
@@ -973,6 +1099,7 @@ mod tests {
                 tipo: "EGRESO".to_string(),
                 monto: 10.01,
                 motivo: "Debe rechazarse".to_string(),
+                operacion_id: None,
             },
         );
         assert!(result.is_err());

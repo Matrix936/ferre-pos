@@ -1235,6 +1235,8 @@ pub struct RegistrarDevolucionInput {
     fecha: String,
     #[serde(default)]
     detalles: Vec<DevolucionDetalleInput>,
+    #[serde(default)]
+    operacion_id: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -1301,6 +1303,8 @@ pub struct CrearApartadoInput {
     #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     anticipo: f64,
     detalles: Vec<ApartadoDetalleInput>,
+    #[serde(default)]
+    operacion_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1319,6 +1323,8 @@ pub struct PagoApartadoInput {
     #[serde(default, deserialize_with = "crate::money::deserialize_cents", serialize_with = "crate::money::serialize_cents")]
     monto: f64,
     metodo_pago: String,
+    #[serde(default)]
+    operacion_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1331,6 +1337,8 @@ pub struct CancelarApartadoInput {
     devolver_anticipo: bool,
     authorized_user_id: String,
     authorization_secret: String,
+    #[serde(default)]
+    operacion_id: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -3600,6 +3608,7 @@ mod tests {
                 origen_precio_base: Some("MANUAL".to_string()),
                 producto_descripcion: None,
             }],
+            operacion_id: None,
         }
     }
 
@@ -6088,6 +6097,7 @@ mod tests {
                 monto: 150.0,
                 metodo_pago: "Efectivo".to_string(),
                 afecta_caja: true,
+                operacion_id: None,
             },
             &admin_b,
         )?;
@@ -6151,6 +6161,7 @@ mod tests {
                 monto: 300.0,
                 metodo_pago: "Transferencia".to_string(),
                 afecta_caja: true,
+                operacion_id: None,
             },
             &admin_b,
         )?;
@@ -6193,6 +6204,7 @@ mod tests {
                 monto: 100.0,
                 metodo_pago: "Transferencia".to_string(),
                 afecta_caja: false,
+                operacion_id: None,
             },
             &admin_b,
         );
@@ -6240,6 +6252,7 @@ mod tests {
                 monto: 100.0,
                 metodo_pago: "EFECTIVO".to_string(),
                 afecta_caja: true,
+                operacion_id: None,
             },
             &admin_b,
         ) {
@@ -7702,6 +7715,7 @@ mod tests {
             }],
             proyecto_id: None,
             cotizacion_id: None,
+            operacion_id: None,
         };
         register_sale_transaction(&mut conn, &sale_actor, sale).map_err(|e| e.to_string())?;
         let precio_cobrado: f64 = conn
@@ -20783,7 +20797,7 @@ async fn registrar_compra(
 fn registrar_compra_blocking(
     pool: DbPool,
     actor: Usuario,
-    compra: RegistrarCompraInput,
+    mut compra: RegistrarCompraInput,
 ) -> AppResult<()> {
     let mut conn = pool
         .get()
@@ -20794,6 +20808,79 @@ fn registrar_compra_blocking(
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     ensure_can_read_sucursal(&tx, &actor, &compra.sucursal_id)?;
+
+    let op_id = compra
+        .operacion_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if let Some(ref op_id) = op_id {
+        compra.id = op_id.clone();
+        let existing: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT proveedor_id, sucursal_id, condicion_pago FROM compras WHERE id = ?1",
+                [op_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        if let Some((existing_prov, existing_suc, existing_cond)) = existing {
+            let incoming_cond = compra.condicion_pago.trim().to_uppercase();
+            if existing_prov == compra.proveedor_id.trim()
+                && existing_suc == compra.sucursal_id.trim()
+                && existing_cond == incoming_cond
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT producto_id, cantidad, precio_costo_pactado FROM detalle_compras WHERE compra_id = ?1",
+                    )
+                    .map_err(AppError::from)
+                    .map_err(to_command_error)?;
+                let mut stored: Vec<(String, i64, i64)> = stmt
+                    .query_map([op_id], |row| {
+                        let pid: String = row.get(0)?;
+                        let qty: f64 = row.get(1)?;
+                        let cost: f64 = row.get(2)?;
+                        Ok((
+                            pid,
+                            (round_quantity(qty) * 1000.0).round() as i64,
+                            (round_money(cost) * 100.0).round() as i64,
+                        ))
+                    })
+                    .map_err(AppError::from)
+                    .map_err(to_command_error)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(AppError::from)
+                    .map_err(to_command_error)?;
+                drop(stmt);
+                stored.sort();
+
+                let mut incoming: Vec<(String, i64, i64)> = compra
+                    .detalles
+                    .iter()
+                    .map(|d| {
+                        (
+                            d.producto_id.clone(),
+                            (round_quantity(d.cantidad) * 1000.0).round() as i64,
+                            (round_money(d.precio_costo_pactado) * 100.0).round() as i64,
+                        )
+                    })
+                    .collect();
+                incoming.sort();
+
+                if stored == incoming {
+                    return Ok(());
+                }
+            }
+            return Err(
+                "El identificador de operación ya fue utilizado para una compra con datos distintos."
+                    .to_string(),
+            );
+        }
+    }
+
     validate_purchase_order_reception_tx(&tx, &compra)?;
     let result = post_purchase(
         &tx,
@@ -21068,6 +21155,8 @@ struct PagoCompraInput {
     monto: f64,
     metodo_pago: String,
     afecta_caja: bool,
+    #[serde(default)]
+    operacion_id: Option<String>,
 }
 
 #[tauri::command]
@@ -21199,6 +21288,40 @@ fn registrar_pago_compra_blocking(pool: DbPool, input: PagoCompraInput, actor: &
     authorization::require_active_admin_in_branch(&tx, &actor.id, &sucursal_id)
         .map_err(to_command_error)?;
 
+    let metodo = if input.metodo_pago.trim().is_empty() { "EFECTIVO".to_string() } else { input.metodo_pago.trim().to_string() };
+    let is_cash = metodo.eq_ignore_ascii_case("EFECTIVO");
+    let affects_cash_drawer = input.afecta_caja && is_cash;
+
+    let op_id = input
+        .operacion_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Some(op_id) = op_id {
+        let existing: Option<(String, f64, String, i64)> = tx
+            .query_row(
+                "SELECT compra_id, monto, metodo_pago, COALESCE(afecta_caja, 0) FROM pagos_compras WHERE id = ?1",
+                [op_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        if let Some((existing_compra, existing_monto, existing_metodo, existing_afecta)) = existing {
+            if existing_compra == input.compra_id
+                && (round_money(existing_monto) - round_money(input.monto)).abs() < 0.005
+                && existing_metodo.eq_ignore_ascii_case(&metodo)
+                && existing_afecta == (affects_cash_drawer as i64)
+            {
+                return Ok(());
+            }
+            return Err(
+                "El identificador de operación ya fue utilizado para un pago a proveedor con datos distintos."
+                    .to_string(),
+            );
+        }
+    }
+
     let total_pagado: f64 = tx.query_row(
         "SELECT COALESCE(SUM(monto), 0) FROM pagos_compras WHERE compra_id = ?1 AND eliminado = 0",
         [&input.compra_id],
@@ -21213,10 +21336,7 @@ fn registrar_pago_compra_blocking(pool: DbPool, input: PagoCompraInput, actor: &
         return Err(format!("Monto de pago inválido. Máximo permitido: {:.2}", pendiente));
     }
 
-    let pago_id = generate_uuid_like();
-    let metodo = if input.metodo_pago.trim().is_empty() { "EFECTIVO".to_string() } else { input.metodo_pago.trim().to_string() };
-    let is_cash = metodo.eq_ignore_ascii_case("EFECTIVO");
-    let affects_cash_drawer = input.afecta_caja && is_cash;
+    let pago_id = op_id.map(str::to_string).unwrap_or_else(generate_uuid_like);
 
     // Regla D-8 (OT-035): antes de escribir, el pago en efectivo desde caja no puede dejarla
     // por debajo de 0.
@@ -23749,6 +23869,7 @@ fn actualizar_estado_orden_compra_blocking(
             iva_total: None,
             total_con_iva: None,
             iva_porcentaje: None,
+            operacion_id: None,
         };
         post_purchase(
             &tx,
@@ -34602,6 +34723,7 @@ async fn cancelar_venta(
     reintegrar_stock: bool,
     devolver_dinero: bool,
     metodo_devolucion: Option<String>,
+    operacion_id: Option<String>,
 ) -> AppResult<()> {
     let actor = current_session_user(&state_sesion)?;
     let input = CancelSaleInput {
@@ -34613,6 +34735,7 @@ async fn cancelar_venta(
         reintegrar_stock,
         devolver_dinero,
         metodo_devolucion,
+        operacion_id,
     };
     let pool = state_db.0.clone();
     run_blocking_task("La cancelacion de venta", move || {
@@ -34982,15 +35105,84 @@ fn validar_devolucion(
     })
 }
 
+fn check_existing_devolucion_idempotency(
+    conn: &Connection,
+    op_id: &str,
+    devolucion: &RegistrarDevolucionInput,
+) -> AppResult<Option<bool>> {
+    let existing: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT venta_id, usuario_solicito_id, motivo FROM devoluciones WHERE id = ?1",
+            [op_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let Some((existing_venta, existing_user, existing_motivo)) = existing else {
+        return Ok(None);
+    };
+    if existing_venta != devolucion.venta_id
+        || existing_user != devolucion.usuario_solicito_id
+        || normalize_plain_trim(&existing_motivo) != normalize_plain_trim(&devolucion.motivo)
+    {
+        return Ok(Some(false));
+    }
+    let mut stmt = conn
+        .prepare("SELECT detalle_venta_id, producto_id, cantidad FROM detalle_devoluciones WHERE devolucion_id = ?1")
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let mut stored: Vec<(String, String, i64)> = stmt
+        .query_map([op_id], |row| {
+            let dv: String = row.get(0)?;
+            let pid: String = row.get(1)?;
+            let qty: f64 = row.get(2)?;
+            Ok((dv, pid, (round_quantity(qty) * 1000.0).round() as i64))
+        })
+        .map_err(AppError::from)
+        .map_err(to_command_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    stored.sort();
+
+    let mut incoming: Vec<(String, String, i64)> = devolucion
+        .detalles
+        .iter()
+        .map(|d| (d.detalle_venta_id.clone(), d.producto_id.clone(), (round_quantity(d.cantidad) * 1000.0).round() as i64))
+        .collect();
+    incoming.sort();
+
+    Ok(Some(stored == incoming))
+}
+
 fn registrar_devolucion_blocking(
     pool: DbPool,
     actor: Usuario,
-    devolucion: RegistrarDevolucionInput,
+    mut devolucion: RegistrarDevolucionInput,
 ) -> AppResult<()> {
     let mut conn = pool
         .get()
         .map_err(AppError::from)
         .map_err(to_command_error)?;
+    let op_id = devolucion
+        .operacion_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if let Some(ref op_id) = op_id {
+        devolucion.id = op_id.clone();
+        if let Some(matched) = check_existing_devolucion_idempotency(&conn, op_id, &devolucion)? {
+            if matched {
+                return Ok(());
+            }
+            return Err(
+                "El identificador de operación ya fue utilizado para una devolución con datos distintos."
+                    .to_string(),
+            );
+        }
+    }
     // OT-033: la contraseña (bcrypt, ~0.7 s) se verifica antes de abrir la transacción de escritura;
     // dentro de ella solo quedan lecturas y escrituras rápidas.
     validar_devolucion(&conn, &actor, &devolucion, true)?;
@@ -34999,6 +35191,17 @@ fn registrar_devolucion_blocking(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(AppError::from)
         .map_err(to_command_error)?;
+    if let Some(ref op_id) = op_id {
+        if let Some(matched) = check_existing_devolucion_idempotency(&tx, op_id, &devolucion)? {
+            if matched {
+                return Ok(());
+            }
+            return Err(
+                "El identificador de operación ya fue utilizado para una devolución con datos distintos."
+                    .to_string(),
+            );
+        }
+    }
     let DevolucionValidada {
         sucursal_id,
         metodo_pago,
@@ -36222,6 +36425,7 @@ mod ot010_regla_caja_tests {
                 reintegrar_stock: true,
                 motivo: String::new(),
             }],
+            operacion_id: None,
         }
     }
 
@@ -36333,6 +36537,7 @@ mod ot010_regla_caja_tests {
                 monto: 30.0,
                 metodo_pago: "EFECTIVO".to_string(),
                 afecta_caja: true,
+                operacion_id: None,
             },
             &actor(),
         )?;
@@ -36348,6 +36553,7 @@ mod ot010_regla_caja_tests {
                 fecha: "2026-06-14T12:00:00".to_string(),
                 monto: 40.0,
                 metodo_pago: "EFECTIVO".to_string(),
+                operacion_id: None,
             },
             40.0,
             "EFECTIVO".to_string(),
@@ -36365,6 +36571,7 @@ mod ot010_regla_caja_tests {
                 devolver_anticipo: true,
                 authorized_user_id: "USR-1".to_string(),
                 authorization_secret: "1234".to_string(),
+                operacion_id: None,
             },
             "Cliente desistió".to_string(),
         )?;
@@ -36445,6 +36652,7 @@ mod ot010_regla_caja_tests {
             monto,
             metodo_pago: "EFECTIVO".to_string(),
             afecta_caja,
+            operacion_id: None,
         }
     }
 
@@ -36506,6 +36714,7 @@ mod ot010_regla_caja_tests {
                 devolver_anticipo: true,
                 authorized_user_id: "USR-1".to_string(),
                 authorization_secret: "1234".to_string(),
+                operacion_id: None,
             },
             "Cliente desistió".to_string(),
         )
@@ -37182,6 +37391,74 @@ fn crear_apartado_blocking(
         .map_err(to_command_error)?;
     ensure_can_read_sucursal(&tx, &actor, &apartado.sucursal_id)?;
     ensure_active_user_tx(&tx, &actor.id)?;
+
+    let op_id = apartado
+        .operacion_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if let Some(ref op_id) = op_id {
+        apartado.id = op_id.clone();
+        let existing: Option<(String, String, Option<String>, f64, String)> = tx
+            .query_row(
+                "SELECT sucursal_id, usuario_id, cliente_id, anticipo_total, COALESCE(folio, '') FROM apartados WHERE id = ?1",
+                [op_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .optional()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        if let Some((existing_suc, existing_user, existing_cli, existing_ant, existing_folio)) = existing {
+            let incoming_cli = apartado
+                .cliente_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty());
+            let stored_cli = existing_cli
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty());
+            if existing_suc == apartado.sucursal_id
+                && existing_user == apartado.usuario_id
+                && stored_cli == incoming_cli
+                && (round_money(existing_ant) - round_money(anticipo)).abs() < 0.005
+            {
+                let mut stmt = tx
+                    .prepare("SELECT producto_id, cantidad FROM detalle_apartados WHERE apartado_id = ?1")
+                    .map_err(AppError::from)
+                    .map_err(to_command_error)?;
+                let mut stored: Vec<(String, i64)> = stmt
+                    .query_map([op_id], |row| {
+                        let pid: String = row.get(0)?;
+                        let qty: f64 = row.get(1)?;
+                        Ok((pid, (round_quantity(qty) * 1000.0).round() as i64))
+                    })
+                    .map_err(AppError::from)
+                    .map_err(to_command_error)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(AppError::from)
+                    .map_err(to_command_error)?;
+                drop(stmt);
+                stored.sort();
+
+                let mut incoming: Vec<(String, i64)> = apartado
+                    .detalles
+                    .iter()
+                    .map(|d| (d.producto_id.clone(), (round_quantity(d.cantidad) * 1000.0).round() as i64))
+                    .collect();
+                incoming.sort();
+
+                if stored == incoming {
+                    return Ok(CrearApartadoResult { folio: existing_folio });
+                }
+            }
+            return Err(
+                "El identificador de operación ya fue utilizado para un apartado con datos distintos."
+                    .to_string(),
+            );
+        }
+    }
     if let Some(cliente_id) = apartado
         .cliente_id
         .as_ref()
@@ -37604,6 +37881,78 @@ fn registrar_pago_apartado_blocking(
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     ensure_active_user_tx(&tx, &actor.id)?;
+    let op_id = pago
+        .operacion_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if let Some(ref op_id) = op_id {
+        let existing: Option<(String, String, f64, String)> = tx
+            .query_row(
+                "SELECT apartado_id, usuario_id, monto, metodo_pago FROM apartados_pagos WHERE id = ?1",
+                [op_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        if let Some((existing_ap, existing_user, existing_monto, existing_metodo)) = existing {
+            let meta_opt: Option<String> = tx
+                .query_row(
+                    "SELECT metadata_json FROM bitacora_auditoria
+                     WHERE entidad_tipo = 'APARTADO' AND entidad_id = ?1 AND accion = 'REGISTRAR_PAGO'
+                     ORDER BY rowid DESC LIMIT 1",
+                    [&existing_ap],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(AppError::from)
+                .map_err(to_command_error)?;
+            let parsed = meta_opt.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+            let stored_recibido = parsed
+                .as_ref()
+                .and_then(|v| v.get("efectivo_recibido"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(if existing_metodo == "EFECTIVO" { existing_monto } else { 0.0 });
+            let stored_cambio = parsed
+                .as_ref()
+                .and_then(|v| v.get("cambio"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let expected_incoming = if existing_metodo == "EFECTIVO" && stored_recibido > 0.0 {
+                stored_recibido
+            } else {
+                existing_monto
+            };
+            if existing_ap == pago.apartado_id
+                && existing_user == pago.usuario_id
+                && existing_metodo == metodo
+                && (round_money(expected_incoming) - round_money(monto)).abs() < 0.005
+            {
+                let (saldo_restante, estado_actual): (f64, String) = tx
+                    .query_row(
+                        "SELECT saldo_pendiente, estado FROM apartados WHERE id = ?1",
+                        [&existing_ap],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .map_err(AppError::from)
+                    .map_err(to_command_error)?;
+                return Ok(RegistrarPagoApartadoResult {
+                    monto_aplicado: round_money(existing_monto),
+                    efectivo_recibido: round_money(stored_recibido),
+                    cambio: round_money(stored_cambio),
+                    saldo_restante: round_money(saldo_restante),
+                    auto_liquidado: estado_actual == "LIQUIDADO",
+                });
+            }
+            return Err(
+                "El identificador de operación ya fue utilizado para un pago de apartado con datos distintos."
+                    .to_string(),
+            );
+        }
+    }
+    let pago_id = op_id.as_deref().unwrap_or(&pago.id);
     let (sucursal_id, saldo_actual, estado): (String, f64, String) = tx
         .query_row(
             "SELECT sucursal_id, saldo_pendiente, estado FROM apartados WHERE id = ?1 AND eliminado = 0",
@@ -37664,7 +38013,7 @@ fn registrar_pago_apartado_blocking(
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, datetime('now'), 0)
         ",
         params![
-            pago.id,
+            pago_id,
             pago.apartado_id,
             sucursal_id,
             pago.usuario_id,
@@ -37814,6 +38163,46 @@ fn cancelar_apartado_blocking(
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     ensure_active_user_tx(&tx, &actor.id)?;
+    let op_id = input
+        .operacion_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Some(op_id) = op_id {
+        let existing: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT entidad_id, accion, metadata_json FROM bitacora_auditoria WHERE id = ?1",
+                [op_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        if let Some((existing_ap, existing_accion, existing_meta)) = existing {
+            let parsed = serde_json::from_str::<serde_json::Value>(&existing_meta).ok();
+            let same_devolver = parsed
+                .as_ref()
+                .and_then(|v| v.get("devolver_anticipo"))
+                .and_then(|v| v.as_bool())
+                == Some(input.devolver_anticipo);
+            let same_motivo = parsed
+                .as_ref()
+                .and_then(|v| v.get("motivo"))
+                .and_then(|v| v.as_str())
+                == Some(motivo.as_str());
+            if existing_accion == "CANCELAR"
+                && existing_ap == input.apartado_id
+                && same_devolver
+                && same_motivo
+            {
+                return Ok(());
+            }
+            return Err(
+                "El identificador de operación ya fue utilizado para cancelar un apartado con datos distintos."
+                    .to_string(),
+            );
+        }
+    }
     let (sucursal_id, total, anticipo_total, estado): (String, f64, f64, String) = tx
         .query_row(
             "SELECT sucursal_id, total, anticipo_total, estado FROM apartados WHERE id = ?1 AND eliminado = 0",
@@ -37991,23 +38380,39 @@ fn cancelar_apartado_blocking(
     if affected != 1 {
         return Err("No se pudo cancelar el apartado indicado.".to_string());
     }
-    registrar_bitacora_tx(
-        &tx,
-        "APARTADO",
-        &input.apartado_id,
-        "CANCELAR",
-        "Se canceló un apartado y se devolvió inventario reservado.",
-        &input.usuario_id,
-        Some(&sucursal_id),
-        &format!(
-            "{{\"devolver_anticipo\":{},\"anticipo_total\":{:.2},\"anticipo_efectivo\":{:.2},\"anticipo_no_efectivo\":{:.2}}}",
-            if input.devolver_anticipo { "true" } else { "false" },
-            anticipo_total,
-            anticipo_efectivo,
-            anticipo_no_efectivo
-        ),
-    )
-    .map_err(to_command_error)?;
+    let cancel_meta = serde_json::json!({
+        "devolver_anticipo": input.devolver_anticipo,
+        "anticipo_total": round_money(anticipo_total),
+        "anticipo_efectivo": round_money(anticipo_efectivo),
+        "anticipo_no_efectivo": round_money(anticipo_no_efectivo),
+        "motivo": motivo,
+    });
+    if let Some(op_id) = op_id {
+        audit::record_with_id(
+            &tx,
+            op_id,
+            "APARTADO",
+            &input.apartado_id,
+            "CANCELAR",
+            "Se canceló un apartado y se devolvió inventario reservado.",
+            &input.usuario_id,
+            Some(&sucursal_id),
+            &cancel_meta.to_string(),
+        )
+        .map_err(to_command_error)?;
+    } else {
+        registrar_bitacora_tx(
+            &tx,
+            "APARTADO",
+            &input.apartado_id,
+            "CANCELAR",
+            "Se canceló un apartado y se devolvió inventario reservado.",
+            &input.usuario_id,
+            Some(&sucursal_id),
+            &cancel_meta.to_string(),
+        )
+        .map_err(to_command_error)?;
+    }
     if auto_autorizado {
         audit::record(
             &tx,
@@ -42215,6 +42620,7 @@ mod ot043c_ajustes_funcionales_tests {
                 origen_precio_base: Some("MOSTRADOR".to_string()),
                 producto_descripcion: Some("Martillo Truper".to_string()),
             }],
+            operacion_id: None,
         }
     }
 
@@ -42236,6 +42642,7 @@ mod ot043c_ajustes_funcionales_tests {
                 reintegrar_stock: true,
                 motivo: motivo.to_string(),
             }],
+            operacion_id: None,
         };
 
         assert!(validate_registrar_devolucion(&make_input("")).is_err());
@@ -42318,6 +42725,7 @@ mod ot043c_ajustes_funcionales_tests {
                 fecha: "2026-12-16T13:00:00.000Z".to_string(),
                 monto: 2000.0,
                 metodo_pago: "TARJETA".to_string(),
+                operacion_id: None,
             },
             2000.0,
             "TARJETA".to_string(),
@@ -42335,6 +42743,7 @@ mod ot043c_ajustes_funcionales_tests {
                 fecha: "2026-12-16T13:05:00.000Z".to_string(),
                 monto: 2000.0,
                 metodo_pago: "EFECTIVO".to_string(),
+                operacion_id: None,
             },
             2000.0,
             "EFECTIVO".to_string(),
@@ -42383,6 +42792,7 @@ mod ot043c_ajustes_funcionales_tests {
                 fecha: "2026-12-16T13:10:00.000Z".to_string(),
                 monto: 10.0,
                 metodo_pago: "EFECTIVO".to_string(),
+                operacion_id: None,
             },
             10.0,
             "EFECTIVO".to_string(),
@@ -42439,6 +42849,470 @@ mod ot043c_ajustes_funcionales_tests {
         assert!(text.contains("Reembolso"), "Falta etiqueta Reembolso: {text}");
         assert!(text.contains("EFECTIVO"), "Falta forma de reembolso: {text}");
         assert!(!text.contains("venta global del dia"), "No debe llevar leyenda fiscal: {text}");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod ot031_idempotencia_tests {
+    use super::*;
+    use crate::sales::RegisterSaleInput;
+    use r2d2_sqlite::SqliteConnectionManager;
+
+    struct TempTestDb {
+        path: std::path::PathBuf,
+        pool: DbPool,
+    }
+
+    impl Drop for TempTestDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_file(format!("{}-wal", self.path.display()));
+            let _ = std::fs::remove_file(format!("{}-shm", self.path.display()));
+        }
+    }
+
+    fn setup_pool(tag: &str, with_open_cash: bool) -> Result<(TempTestDb, Usuario), String> {
+        let path = std::env::temp_dir().join(format!("ferre_pos_ot031_{tag}_{}.db", generate_uuid_like()));
+        let manager = SqliteConnectionManager::file(&path);
+        let pool = r2d2::Pool::builder().max_size(4).build(manager).map_err(|e| e.to_string())?;
+        let pass_hash = bcrypt::hash("Clave1234", 4).map_err(|e| e.to_string())?;
+        {
+            let conn = pool.get().map_err(|e| e.to_string())?;
+            init_db(&conn).map_err(|e| e.to_string())?;
+            conn.execute_batch(
+                "
+                INSERT INTO sucursales (id, nombre, direccion, telefono, codigo_postal, sincronizado, updated_at, eliminado)
+                VALUES ('SUC-1', 'Matriz', 'Calle 1', '9511111111', '68000', 1, '2026-12-01 10:00:00', 0);
+                INSERT INTO configuracion_general (sucursal_id, mayoreo_global, stock_minimo_default, iva_porcentaje, sincronizado, updated_at)
+                VALUES ('SUC-1', 0, 5, 16, 1, '2026-12-01 10:00:00');
+                INSERT INTO proveedores (id, nombre, sincronizado, updated_at, eliminado)
+                VALUES ('PROV-1', 'Truper', 1, '2026-12-01 10:00:00', 0);
+                INSERT INTO marcas (id, nombre, sincronizado, updated_at, eliminado)
+                VALUES ('MAR-1', 'TRUPER', 1, '2026-12-01 10:00:00', 0);
+                INSERT INTO categorias (id, nombre, sincronizado, updated_at, eliminado)
+                VALUES ('CAT-1', 'HERRAMIENTAS', 1, '2026-12-01 10:00:00', 0);
+                INSERT INTO unidades (id, nombre, clave_sat, sincronizado, updated_at, eliminado)
+                VALUES ('UNI-1', 'PIEZA', 'H87', 1, '2026-12-01 10:00:00', 0);
+                INSERT INTO productos (
+                    id, codigo_barras, codigo_proveedor, proveedor_id, clave_producto, descripcion,
+                    marca_id, categoria_id, unidad_id, precio_costo, costo_promedio, precio_venta,
+                    margen_mercado, unidad_venta, unidad_compra, factor_conversion,
+                    sincronizado, updated_at, eliminado
+                ) VALUES (
+                    'P-1', '7501206600001', '10001', 'PROV-1', 'PET-1', 'Martillo Truper',
+                    'MAR-1', 'CAT-1', 'UNI-1', 50.0, 50.0, 100.0,
+                    '0', 'PIEZA', 'PIEZA', 1.0,
+                    1, '2026-12-01 10:00:00', 0
+                );
+                INSERT INTO inventario_sucursal (
+                    producto_id, sucursal_id, stock, costo_promedio, precio_venta, sincronizado, updated_at, eliminado
+                ) VALUES ('P-1', 'SUC-1', 20.0, 50.0, 100.0, 1, '2026-12-01 10:00:00', 0);
+                INSERT INTO clientes (id, nombre, telefono, limite_credito, saldo_deudor, sincronizado, updated_at, eliminado)
+                VALUES ('CLI-1', 'Juan Perez', '9511234567', 5000.0, 500.0, 1, '2026-12-01 10:00:00', 0);
+                ",
+            )
+            .map_err(|e| e.to_string())?;
+            conn.execute(
+                "INSERT INTO usuarios (id, email, nombre, role, sucursal_id, password_hash, activo, eliminado, sincronizado, updated_at)
+                 VALUES ('U-ADM', 'admin@test.local', 'Admin Matriz', 'ADMIN', 'SUC-1', ?1, 1, 0, 1, '2026-12-01 10:00:00')",
+                [&pass_hash],
+            )
+            .map_err(|e| e.to_string())?;
+            if with_open_cash {
+                conn.execute(
+                    "INSERT INTO cajas_sesiones (
+                        id, usuario_id, sucursal_id, fecha_apertura, monto_inicial, monto_esperado,
+                        estado, sincronizado, updated_at, sync_uuid
+                    ) VALUES (
+                        'SES-1', 'U-ADM', 'SUC-1', '2026-12-16T08:00:00.000Z', 1000.0, 1000.0,
+                        'ABIERTA', 1, '2026-12-16 08:00:00', '44444444-4444-4444-8444-444444444401'
+                    )",
+                    [],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        let actor = Usuario {
+            id: "U-ADM".to_string(),
+            email: "admin@test.local".to_string(),
+            nombre: "Admin Matriz".to_string(),
+            role: "ADMIN".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            activo: true,
+            email_verificado: true,
+        };
+        Ok((TempTestDb { path, pool }, actor))
+    }
+
+    fn sale_actor(actor: &Usuario) -> SaleActor {
+        SaleActor {
+            id: actor.id.clone(),
+            branch_id: actor.sucursal_id.clone(),
+            role: actor.role.clone(),
+        }
+    }
+
+    fn cash_actor(actor: &Usuario) -> cash::CashActor {
+        cash::CashActor {
+            id: actor.id.clone(),
+            branch_id: actor.sucursal_id.clone(),
+        }
+    }
+
+    #[test]
+    fn ot031_cobro_y_cancelacion_de_venta_son_idempotentes() -> Result<(), String> {
+        let (db, actor) = setup_pool("venta_cancel", true)?;
+        let make_sale = |qty: f64| RegisterSaleInput {
+            id: "TEMP-IGNORED".to_string(),
+            usuario_id: "U-ADM".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            fecha: "2026-12-16T10:00:00.000Z".to_string(),
+            metodo_pago: "EFECTIVO".to_string(),
+            cliente_id: None,
+            cliente_rapido_nombre: None,
+            cliente_rapido_telefono: None,
+            cliente_rapido_domicilio: None,
+            requiere_factura: false,
+            efectivo_recibido: Some(qty * 100.0),
+            cambio_entregado: Some(0.0),
+            diverse_authorized_user_id: None,
+            diverse_authorization_secret: None,
+            diverse_authorization_reason: None,
+            detalles: vec![sales::SaleLineInput {
+                id: generate_uuid_like(),
+                producto_id: "P-1".to_string(),
+                descripcion: Some("Martillo Truper".to_string()),
+                cantidad: qty,
+                precio_venta_pactado: 100.0,
+                tipo_precio_vendido: Some("MOSTRADOR".to_string()),
+                precio_original: Some(100.0),
+                descuento_aplicado: Some(0.0),
+                origen_precio_base: Some("MOSTRADOR".to_string()),
+                unidad: None,
+            }],
+            proyecto_id: None,
+            cotizacion_id: None,
+            operacion_id: Some("OP-VENTA-1".to_string()),
+        };
+
+        {
+            let mut conn = db.pool.get().map_err(|e| e.to_string())?;
+            register_sale_transaction(&mut conn, &sale_actor(&actor), make_sale(2.0)).map_err(|e| e.to_string())?;
+            register_sale_transaction(&mut conn, &sale_actor(&actor), make_sale(2.0)).map_err(|e| e.to_string())?;
+            assert!(register_sale_transaction(&mut conn, &sale_actor(&actor), make_sale(3.0)).is_err());
+        }
+
+        let conn = db.pool.get().map_err(|e| e.to_string())?;
+        let ventas_count: i64 = conn.query_row("SELECT COUNT(*) FROM ventas", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        let stock: f64 = conn.query_row("SELECT stock FROM inventario_sucursal WHERE producto_id = 'P-1'", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        assert_eq!(ventas_count, 1);
+        assert_eq!(stock, 18.0);
+        drop(conn);
+
+        // Cancelación de venta idempotente
+        let make_cancel = |reason: &str| CancelSaleInput {
+            sale_id: "OP-VENTA-1".to_string(),
+            authorized_user_id: "U-ADM".to_string(),
+            authorization_secret: "Clave1234".to_string(),
+            reason: reason.to_string(),
+            cancelled_at: "2026-12-16T10:10:00.000Z".to_string(),
+            reintegrar_stock: true,
+            devolver_dinero: true,
+            metodo_devolucion: Some("EFECTIVO".to_string()),
+            operacion_id: Some("OP-CANCEL-1".to_string()),
+        };
+        {
+            let mut conn = db.pool.get().map_err(|e| e.to_string())?;
+            cancel_sale_transaction(&mut conn, &sale_actor(&actor), make_cancel("Error de cobro")).map_err(|e| e.to_string())?;
+            cancel_sale_transaction(&mut conn, &sale_actor(&actor), make_cancel("Error de cobro")).map_err(|e| e.to_string())?;
+            assert!(cancel_sale_transaction(&mut conn, &sale_actor(&actor), make_cancel("Otro motivo")).is_err());
+        }
+        let conn = db.pool.get().map_err(|e| e.to_string())?;
+        let movs_cancel: i64 = conn.query_row("SELECT COUNT(*) FROM caja_movimientos WHERE origen = 'CANCELACION_VENTA'", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        let stock_after: f64 = conn.query_row("SELECT stock FROM inventario_sucursal WHERE producto_id = 'P-1'", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        assert_eq!(movs_cancel, 1);
+        assert_eq!(stock_after, 20.0);
+        Ok(())
+    }
+
+    #[test]
+    fn ot031_devolucion_es_idempotente() -> Result<(), String> {
+        let (db, actor) = setup_pool("devolucion", true)?;
+        {
+            let mut conn = db.pool.get().map_err(|e| e.to_string())?;
+            register_sale_transaction(&mut conn, &sale_actor(&actor), RegisterSaleInput {
+                id: "V-DEV-1".to_string(),
+                usuario_id: "U-ADM".to_string(),
+                sucursal_id: "SUC-1".to_string(),
+                fecha: "2026-12-16T10:00:00.000Z".to_string(),
+                metodo_pago: "EFECTIVO".to_string(),
+                cliente_id: None,
+                cliente_rapido_nombre: None,
+                cliente_rapido_telefono: None,
+                cliente_rapido_domicilio: None,
+                requiere_factura: false,
+                efectivo_recibido: Some(300.0),
+                cambio_entregado: Some(0.0),
+                diverse_authorized_user_id: None,
+                diverse_authorization_secret: None,
+                diverse_authorization_reason: None,
+                detalles: vec![sales::SaleLineInput {
+                    id: "DV-1".to_string(),
+                    producto_id: "P-1".to_string(),
+                    descripcion: Some("Martillo Truper".to_string()),
+                    cantidad: 3.0,
+                    precio_venta_pactado: 100.0,
+                    tipo_precio_vendido: Some("MOSTRADOR".to_string()),
+                    precio_original: Some(100.0),
+                    descuento_aplicado: Some(0.0),
+                    origen_precio_base: Some("MOSTRADOR".to_string()),
+                    unidad: None,
+                }],
+                proyecto_id: None,
+                cotizacion_id: None,
+                operacion_id: None,
+            }).map_err(|e| e.to_string())?;
+        }
+
+        let make_dev = |qty: f64| RegistrarDevolucionInput {
+            id: "TEMP-DEV".to_string(),
+            venta_id: "V-DEV-1".to_string(),
+            usuario_solicito_id: "U-ADM".to_string(),
+            usuario_autorizo_id: "U-ADM".to_string(),
+            usuario_autorizo_clave: "Clave1234".to_string(),
+            motivo: "Producto defectuoso".to_string(),
+            fecha: "2026-12-16T10:20:00.000Z".to_string(),
+            detalles: vec![DevolucionDetalleInput {
+                id: generate_uuid_like(),
+                detalle_venta_id: "DV-1".to_string(),
+                producto_id: "P-1".to_string(),
+                cantidad: qty,
+                reintegrar_stock: true,
+                motivo: "Producto defectuoso".to_string(),
+            }],
+            operacion_id: Some("OP-DEV-1".to_string()),
+        };
+
+        registrar_devolucion_blocking(db.pool.clone(), actor.clone(), make_dev(1.0))?;
+        registrar_devolucion_blocking(db.pool.clone(), actor.clone(), make_dev(1.0))?;
+        assert!(registrar_devolucion_blocking(db.pool.clone(), actor, make_dev(2.0)).is_err());
+
+        let conn = db.pool.get().map_err(|e| e.to_string())?;
+        let devs: i64 = conn.query_row("SELECT COUNT(*) FROM devoluciones", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        let stock: f64 = conn.query_row("SELECT stock FROM inventario_sucursal WHERE producto_id = 'P-1'", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        assert_eq!(devs, 1);
+        assert_eq!(stock, 18.0);
+        Ok(())
+    }
+
+    #[test]
+    fn ot031_apartado_crear_pagar_y_cancelar_son_idempotentes() -> Result<(), String> {
+        let (db, actor) = setup_pool("apartados", true)?;
+        let make_ap = |qty: f64, op_id: &str| CrearApartadoInput {
+            id: "TEMP-AP".to_string(),
+            cliente_id: Some("CLI-1".to_string()),
+            cliente_nombre_rapido: None,
+            sucursal_id: "SUC-1".to_string(),
+            usuario_id: "U-ADM".to_string(),
+            fecha: "2026-12-16T10:00:00.000Z".to_string(),
+            fecha_vencimiento: Some("2099-12-31".to_string()),
+            nombre_referencia: None,
+            telefono_referencia: None,
+            observaciones: None,
+            tipo_precio: Some("PUBLICO".to_string()),
+            anticipo: 0.0,
+            detalles: vec![ApartadoDetalleInput {
+                id: generate_uuid_like(),
+                producto_id: "P-1".to_string(),
+                cantidad: qty,
+                precio_venta_pactado: 100.0,
+                tipo_precio_vendido: Some("MOSTRADOR".to_string()),
+                origen_precio_base: Some("MOSTRADOR".to_string()),
+                producto_descripcion: Some("Martillo Truper".to_string()),
+            }],
+            operacion_id: Some(op_id.to_string()),
+        };
+
+        let r1 = crear_apartado_blocking(db.pool.clone(), actor.clone(), make_ap(3.0, "OP-APA-1"), 0.0)?;
+        let r2 = crear_apartado_blocking(db.pool.clone(), actor.clone(), make_ap(3.0, "OP-APA-1"), 0.0)?;
+        assert_eq!(r1.folio, r2.folio);
+        assert!(crear_apartado_blocking(db.pool.clone(), actor.clone(), make_ap(4.0, "OP-APA-1"), 0.0).is_err());
+
+        // Pago de apartado idempotente
+        let make_pago = |monto: f64| PagoApartadoInput {
+            id: "TEMP-PAG".to_string(),
+            apartado_id: "OP-APA-1".to_string(),
+            usuario_id: "U-ADM".to_string(),
+            fecha: "2026-12-16T11:00:00.000Z".to_string(),
+            monto,
+            metodo_pago: "EFECTIVO".to_string(),
+            operacion_id: Some("OP-PAG-APA-1".to_string()),
+        };
+        let p1 = registrar_pago_apartado_blocking(db.pool.clone(), actor.clone(), make_pago(100.0), 100.0, "EFECTIVO".to_string())?;
+        let p2 = registrar_pago_apartado_blocking(db.pool.clone(), actor.clone(), make_pago(100.0), 100.0, "EFECTIVO".to_string())?;
+        assert_eq!(p1.monto_aplicado, p2.monto_aplicado);
+        assert_eq!(p1.saldo_restante, p2.saldo_restante);
+        assert!(registrar_pago_apartado_blocking(db.pool.clone(), actor.clone(), make_pago(150.0), 150.0, "EFECTIVO".to_string()).is_err());
+
+        // Cancelar apartado idempotente
+        let make_cancel_ap = |motivo: &str| CancelarApartadoInput {
+            apartado_id: "OP-APA-1".to_string(),
+            usuario_id: "U-ADM".to_string(),
+            fecha: "2026-12-16T11:30:00.000Z".to_string(),
+            motivo: motivo.to_string(),
+            devolver_anticipo: true,
+            authorized_user_id: "U-ADM".to_string(),
+            authorization_secret: "Clave1234".to_string(),
+            operacion_id: Some("OP-CAN-APA-1".to_string()),
+        };
+        cancelar_apartado_blocking(db.pool.clone(), actor.clone(), make_cancel_ap("Cliente desistió"), "Cliente desistió".to_string())?;
+        cancelar_apartado_blocking(db.pool.clone(), actor.clone(), make_cancel_ap("Cliente desistió"), "Cliente desistió".to_string())?;
+        assert!(cancelar_apartado_blocking(db.pool.clone(), actor, make_cancel_ap("Otro motivo"), "Otro motivo".to_string()).is_err());
+
+        let conn = db.pool.get().map_err(|e| e.to_string())?;
+        let pagos_count: i64 = conn.query_row("SELECT COUNT(*) FROM apartados_pagos", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        let dev_movs: i64 = conn.query_row("SELECT COUNT(*) FROM caja_movimientos WHERE origen = 'APARTADO_DEV_EFECTIVO'", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        assert_eq!(pagos_count, 1);
+        assert_eq!(dev_movs, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn ot031_abono_credito_es_idempotente() -> Result<(), String> {
+        let (db, actor) = setup_pool("abono", true)?;
+        let make_abono = |monto: f64| credit::CreditPaymentInput {
+            id: "TEMP-ABONO".to_string(),
+            cliente_id: "CLI-1".to_string(),
+            monto,
+            fecha: "2026-12-16T10:00:00.000Z".to_string(),
+            usuario_id: "U-ADM".to_string(),
+            operacion_id: Some("OP-ABONO-1".to_string()),
+        };
+        credit::register_payment(db.pool.clone(), actor.id.clone(), actor.sucursal_id.clone(), make_abono(200.0)).map_err(|e| e.to_string())?;
+        credit::register_payment(db.pool.clone(), actor.id.clone(), actor.sucursal_id.clone(), make_abono(200.0)).map_err(|e| e.to_string())?;
+        assert!(credit::register_payment(db.pool.clone(), actor.id, actor.sucursal_id, make_abono(250.0)).is_err());
+
+        let conn = db.pool.get().map_err(|e| e.to_string())?;
+        let abonos: i64 = conn.query_row("SELECT COUNT(*) FROM creditos_abonos", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        let deuda: f64 = conn.query_row("SELECT saldo_deudor FROM clientes WHERE id = 'CLI-1'", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        assert_eq!(abonos, 1);
+        assert_eq!(deuda, 300.0);
+        Ok(())
+    }
+
+    #[test]
+    fn ot031_caja_abrir_movimiento_y_cerrar_son_idempotentes() -> Result<(), String> {
+        let (db, actor) = setup_pool("caja", false)?;
+        let ca = cash_actor(&actor);
+        let mut conn = db.pool.get().map_err(|e| e.to_string())?;
+
+        // Abrir caja
+        let make_open = |monto: f64| cash::OpenCashInput {
+            id: "TEMP-SES".to_string(),
+            usuario_id: "U-ADM".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            fecha_apertura: "2026-12-16T08:00:00.000Z".to_string(),
+            monto_inicial: monto,
+            operacion_id: Some("OP-ABRIR-1".to_string()),
+        };
+        let s1 = cash::open_cash(&mut conn, &ca, make_open(500.0)).map_err(|e| e.to_string())?;
+        let s2 = cash::open_cash(&mut conn, &ca, make_open(500.0)).map_err(|e| e.to_string())?;
+        assert_eq!(s1.sesion.id, s2.sesion.id);
+        assert!(cash::open_cash(&mut conn, &ca, make_open(600.0)).is_err());
+
+        // Movimiento de caja (INGRESO y EGRESO)
+        let make_mov = |monto: f64| cash::CashMovementInput {
+            id: "TEMP-MOV".to_string(),
+            sesion_id: "OP-ABRIR-1".to_string(),
+            tipo: "INGRESO".to_string(),
+            monto,
+            motivo: "Fondo extra".to_string(),
+            operacion_id: Some("OP-MOV-1".to_string()),
+        };
+        let m1 = cash::register_cash_movement(&mut conn, &ca, make_mov(150.0)).map_err(|e| e.to_string())?;
+        let m2 = cash::register_cash_movement(&mut conn, &ca, make_mov(150.0)).map_err(|e| e.to_string())?;
+        assert_eq!(m1.monto_esperado_actual, 650.0);
+        assert_eq!(m2.monto_esperado_actual, 650.0);
+        assert!(cash::register_cash_movement(&mut conn, &ca, make_mov(200.0)).is_err());
+
+        // Cierre de caja
+        let make_close = |monto: f64| cash::CloseCashInput {
+            sesion_id: "OP-ABRIR-1".to_string(),
+            fecha_cierre: "2026-12-16T20:00:00.000Z".to_string(),
+            monto_final_real: monto,
+            operacion_id: Some("OP-CERRAR-1".to_string()),
+        };
+        let c1 = cash::close_cash(&mut conn, &ca, make_close(650.0)).map_err(|e| e.to_string())?;
+        let c2 = cash::close_cash(&mut conn, &ca, make_close(650.0)).map_err(|e| e.to_string())?;
+        assert_eq!(c1.sesion.estado, "CERRADA");
+        assert_eq!(c2.sesion.estado, "CERRADA");
+        assert!(cash::close_cash(&mut conn, &ca, make_close(600.0)).is_err());
+
+        let movs: i64 = conn.query_row("SELECT COUNT(*) FROM caja_movimientos", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        assert_eq!(movs, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn ot031_compra_y_pago_proveedor_son_idempotentes() -> Result<(), String> {
+        let (db, actor) = setup_pool("compras", true)?;
+        let make_compra = |qty: f64| RegistrarCompraInput {
+            id: "TEMP-COMPRA".to_string(),
+            proveedor_id: "PROV-1".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            fecha: "2026-12-16T09:00:00.000Z".to_string(),
+            condicion_pago: "CREDITO_30".to_string(),
+            detalles: vec![stock_operations::CompraDetalleInput {
+                id: generate_uuid_like(),
+                producto_id: "P-1".to_string(),
+                cantidad: qty,
+                precio_costo_pactado: 50.0,
+                subtotal_pactado: None,
+                tiene_caducidad: false,
+                ultima_fecha_ingreso: None,
+                fecha_caducidad: None,
+            }],
+            proyecto_id: None,
+            fecha_vencimiento_personalizada: None,
+            orden_compra_id: None,
+            subtotal_sin_iva: None,
+            iva_total: None,
+            total_con_iva: None,
+            iva_porcentaje: Some(16.0),
+            operacion_id: Some("OP-COMPRA-1".to_string()),
+        };
+
+        registrar_compra_blocking(db.pool.clone(), actor.clone(), make_compra(10.0))?;
+        registrar_compra_blocking(db.pool.clone(), actor.clone(), make_compra(10.0))?;
+        assert!(registrar_compra_blocking(db.pool.clone(), actor.clone(), make_compra(12.0)).is_err());
+
+        let conn = db.pool.get().map_err(|e| e.to_string())?;
+        let compras_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM compras", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        let stock: f64 = conn.query_row("SELECT stock FROM inventario_sucursal WHERE producto_id = 'P-1'", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        assert_eq!(compras_cnt, 1);
+        assert_eq!(stock, 30.0);
+        drop(conn);
+
+        // Pago parcial a proveedor idempotente
+        let make_pago_prov = |monto: f64| PagoCompraInput {
+            compra_id: "OP-COMPRA-1".to_string(),
+            monto,
+            metodo_pago: "EFECTIVO".to_string(),
+            afecta_caja: true,
+            operacion_id: Some("OP-PAGO-PROV-1".to_string()),
+        };
+        registrar_pago_compra_blocking(db.pool.clone(), make_pago_prov(100.0), &actor)?;
+        registrar_pago_compra_blocking(db.pool.clone(), make_pago_prov(100.0), &actor)?;
+        assert!(registrar_pago_compra_blocking(db.pool.clone(), make_pago_prov(150.0), &actor).is_err());
+
+        let conn = db.pool.get().map_err(|e| e.to_string())?;
+        let pagos_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM pagos_compras", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        let movs_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM caja_movimientos", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        let esperado: f64 = conn.query_row("SELECT monto_esperado FROM cajas_sesiones WHERE id = 'SES-1'", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        assert_eq!(pagos_cnt, 1);
+        assert_eq!(movs_cnt, 1);
+        assert_eq!(esperado, 900.0);
         Ok(())
     }
 }

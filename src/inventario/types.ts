@@ -186,6 +186,7 @@ export interface RegistrarCompraPayload {
   ivaTotal?: number;
   totalConIva?: number;
   ivaPorcentaje?: number;
+  operacionId?: string;
 }
 
 export interface VentaDetallePayload {
@@ -219,6 +220,7 @@ export interface RegistrarVentaPayload {
   requiereFactura?: boolean;
   detalles: VentaDetallePayload[];
   proyectoId?: string;
+  operacionId?: string;
 }
 
 export interface Cliente {

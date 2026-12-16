@@ -238,6 +238,8 @@ export function NuevaCompra() {
   const [productoInfo, setProductoInfo] = useState<ProductoInventario | null>(null);
   const [loadingInfo, setLoadingInfo] = useState(false);
   const loading = loadingAction !== null;
+  const registrarLockRef = useRef(false);
+  const compraOperacionIdRef = useRef(crypto.randomUUID());
   const { showFeedback } = useFeedback();
   const { confirmAction } = useConfirm();
 
@@ -779,12 +781,15 @@ export function NuevaCompra() {
     setCsvTruperSubtotalSinIva(0);
     setCsvTruperTotalConIva(0);
     clearOrdenReabasto();
+    compraOperacionIdRef.current = crypto.randomUUID();
   };
 
-  const buildCompraPayload = (): RegistrarCompraPayload => ({
-    id: ordenReabastoCargada
-      ? `COMPRA-OC-${ordenReabastoCargada.id}-${crypto.randomUUID().slice(0, 8).toUpperCase()}`
-      : crypto.randomUUID(),
+  const buildCompraPayload = (): RegistrarCompraPayload => {
+    const opId = compraOperacionIdRef.current || crypto.randomUUID();
+    compraOperacionIdRef.current = opId;
+    return {
+    id: opId,
+    operacionId: opId,
     proveedorId,
     sucursalId: sucursalCompraId,
     fecha: new Date().toISOString(),
@@ -805,7 +810,8 @@ export function NuevaCompra() {
       ultimaFechaIngreso: row.caducidadChecked ? row.ultimaFechaIngreso : undefined,
       fechaCaducidad: row.caducidadChecked ? row.fechaCaducidad : undefined,
     })),
-  });
+    };
+  };
 
   const imprimirCotizacionCompra = async (payload: RegistrarCompraPayload) => {
     const [config, empresaConfig] = await Promise.all([
@@ -863,12 +869,14 @@ export function NuevaCompra() {
   };
 
   const handleRegistrar = async () => {
-    if (loading) return;
+    if (registrarLockRef.current || loading) return;
     if (!proveedorId || !sucursalCompraId || detalle.length === 0) return;
     if (!detalleValido) {
       showFeedback('Revisa cantidades y costos. Cantidad máximo 3 decimales y costo máximo 2 decimales.', 'warning');
       return;
     }
+    registrarLockRef.current = true;
+    try {
     const confirmed = await confirmAction({
       title: ordenReabastoCargada ? 'Registrar recepción' : 'Registrar compra',
       message: ordenReabastoCargada
@@ -878,7 +886,6 @@ export function NuevaCompra() {
     });
     if (!confirmed) return;
     setLoadingAction('compra');
-    try {
       const payload = buildCompraPayload();
       await invoke('registrar_compra', { compra: payload });
       clearForm();
@@ -892,6 +899,7 @@ export function NuevaCompra() {
       console.error('Error al registrar compra:', error);
       showFeedback(`Error al registrar compra: ${error}`, 'error');
     } finally {
+      registrarLockRef.current = false;
       setLoadingAction(null);
     }
   };

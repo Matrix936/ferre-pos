@@ -74,6 +74,8 @@ pub struct RegisterSaleInput {
     /// OT-034: cotización de origen. Se valida y se marca ACEPTADA en la misma transacción.
     #[serde(default)]
     pub cotizacion_id: Option<String>,
+    #[serde(default)]
+    pub operacion_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -93,6 +95,7 @@ pub struct CancelSaleInput {
     pub reintegrar_stock: bool,
     pub devolver_dinero: bool,
     pub metodo_devolucion: Option<String>,
+    pub operacion_id: Option<String>,
 }
 
 pub fn validate_register_sale(input: &RegisterSaleInput) -> Result<(), AppError> {
@@ -247,12 +250,42 @@ pub fn register_sale(
         ));
     }
 
+    let op_id = sale
+        .operacion_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if let Some(ref op_id) = op_id {
+        sale.id = op_id.clone();
+        if let Some(matched) = check_existing_sale_idempotency(conn, op_id, &sale)? {
+            if matched {
+                return Ok(());
+            }
+            return Err(AppError::Conflict(
+                "El identificador de operación ya fue utilizado para una venta con datos distintos."
+                    .to_string(),
+            ));
+        }
+    }
+
     // OT-037 / OT-033: si la venta tiene excepciones que requieren autorizador externo,
     // verificamos su contraseña con bcrypt ANTES de abrir la transacción IMMEDIATE.
     // Si la venta no tiene excepciones, cualquier autorizador enviado se ignora sin validar.
     let preverified_authorizer = pre_verify_sale_authorizer_if_needed(conn, &sale)?;
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(ref op_id) = op_id {
+        if let Some(matched) = check_existing_sale_idempotency(&tx, op_id, &sale)? {
+            if matched {
+                return Ok(());
+            }
+            return Err(AppError::Conflict(
+                "El identificador de operación ya fue utilizado para una venta con datos distintos."
+                    .to_string(),
+            ));
+        }
+    }
     let (user_role, user_home_branch_id): (String, String) = tx
         .query_row(
             "
@@ -872,11 +905,40 @@ pub fn cancel_sale(
     input.cancelled_at = input.cancelled_at.trim().to_string();
     validate_cancel_sale(&input)?;
 
+    let op_id = input
+        .operacion_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if let Some(ref op_id) = op_id {
+        if let Some(matched) = check_existing_cancel_sale_idempotency(conn, op_id, &input)? {
+            if matched {
+                return Ok(());
+            }
+            return Err(AppError::Conflict(
+                "El identificador de operación ya fue utilizado para una cancelación con datos distintos."
+                    .to_string(),
+            ));
+        }
+    }
+
     // OT-033: la contraseña (bcrypt, ~0.7 s) se verifica antes de abrir la transacción de escritura;
     // dentro de ella solo quedan lecturas y escrituras rápidas.
     check_cancel_sale(conn, actor, &input, true)?;
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(ref op_id) = op_id {
+        if let Some(matched) = check_existing_cancel_sale_idempotency(&tx, op_id, &input)? {
+            if matched {
+                return Ok(());
+            }
+            return Err(AppError::Conflict(
+                "El identificador de operación ya fue utilizado para una cancelación con datos distintos."
+                    .to_string(),
+            ));
+        }
+    }
     let CancelSaleChecked {
         branch_id,
         payment_method,
@@ -1066,7 +1128,26 @@ pub fn cancel_sale(
         refresh_open_cash_expected(&tx, session_id, "La caja cambió de estado durante la cancelación.")?;
     }
 
-    if auto_autorizado {
+    if let Some(ref op_id) = op_id {
+        let meta = serde_json::json!({
+            "motivo": input.reason,
+            "reintegrar_stock": input.reintegrar_stock,
+            "devolver_dinero": input.devolver_dinero,
+            "metodo_devolucion": input.metodo_devolucion,
+            "auto_autorizado": auto_autorizado,
+        });
+        audit::record_with_id(
+            &tx,
+            op_id,
+            "VENTA",
+            &input.sale_id,
+            if auto_autorizado { "CANCELACION_AUTO_AUTORIZADA" } else { "CANCELAR_VENTA" },
+            &format!("Cancelación de venta {} por monto ${:.2}", input.sale_id, total),
+            &actor.id,
+            Some(&branch_id),
+            &meta.to_string(),
+        )?;
+    } else if auto_autorizado {
         audit::record(
             &tx,
             "VENTA",
@@ -1081,6 +1162,91 @@ pub fn cancel_sale(
 
     tx.commit()?;
     Ok(())
+}
+
+fn check_existing_sale_idempotency(
+    conn: &Connection,
+    op_id: &str,
+    sale: &RegisterSaleInput,
+) -> Result<Option<bool>, AppError> {
+    let existing: Option<(String, String, String, Option<String>)> = conn
+        .query_row(
+            "SELECT sucursal_id, usuario_id, metodo_pago, cliente_id FROM ventas WHERE id = ?1",
+            [op_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let Some((existing_branch, existing_user, existing_method, existing_client)) = existing else {
+        return Ok(None);
+    };
+    let incoming_client = sale
+        .cliente_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let stored_client = existing_client
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    if existing_branch != sale.sucursal_id
+        || existing_user != sale.usuario_id
+        || existing_method != sale.metodo_pago.trim().to_uppercase()
+        || stored_client != incoming_client
+    {
+        return Ok(Some(false));
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT producto_id, cantidad FROM detalle_ventas WHERE venta_id = ?1 ORDER BY producto_id, cantidad",
+    )?;
+    let mut stored_lines: Vec<(String, i64)> = stmt
+        .query_map([op_id], |row| {
+            let pid: String = row.get(0)?;
+            let qty: f64 = row.get(1)?;
+            Ok((pid, (round_quantity(qty) * 1000.0).round() as i64))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    stored_lines.sort();
+
+    let mut incoming_lines: Vec<(String, i64)> = sale
+        .detalles
+        .iter()
+        .map(|d| (d.producto_id.clone(), (round_quantity(d.cantidad) * 1000.0).round() as i64))
+        .collect();
+    incoming_lines.sort();
+
+    Ok(Some(stored_lines == incoming_lines))
+}
+
+fn check_existing_cancel_sale_idempotency(
+    conn: &Connection,
+    op_id: &str,
+    input: &CancelSaleInput,
+) -> Result<Option<bool>, AppError> {
+    let existing: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT entidad_id, accion, metadata_json FROM bitacora_auditoria WHERE id = ?1",
+            [op_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((existing_sale_id, existing_action, existing_meta)) = existing else {
+        return Ok(None);
+    };
+    if !matches!(existing_action.as_str(), "CANCELAR_VENTA" | "CANCELACION_AUTO_AUTORIZADA")
+        || existing_sale_id != input.sale_id
+    {
+        return Ok(Some(false));
+    }
+    let parsed = serde_json::from_str::<serde_json::Value>(&existing_meta).ok();
+    let Some(meta) = parsed else {
+        return Ok(Some(false));
+    };
+    let same = meta.get("motivo").and_then(|v| v.as_str()) == Some(input.reason.as_str())
+        && meta.get("reintegrar_stock").and_then(|v| v.as_bool()) == Some(input.reintegrar_stock)
+        && meta.get("devolver_dinero").and_then(|v| v.as_bool()) == Some(input.devolver_dinero)
+        && meta.get("metodo_devolucion").and_then(|v| v.as_str()) == input.metodo_devolucion.as_deref();
+    Ok(Some(same))
 }
 
 fn validate_cancel_sale(input: &CancelSaleInput) -> Result<(), AppError> {
@@ -2174,6 +2340,7 @@ mod tests {
             reintegrar_stock: true,
             devolver_dinero: true,
             metodo_devolucion: Some("EFECTIVO".to_string()),
+            operacion_id: None,
         }
     }
 
@@ -2241,6 +2408,7 @@ mod tests {
                 origen_precio_base: None,
                 unidad: None,
             }],
+            operacion_id: None,
         }
     }
 
@@ -3279,6 +3447,7 @@ mod tests {
                 sesion_id: "CAJA-1".to_string(),
                 fecha_cierre: "2026-06-14T18:00:00".to_string(),
                 monto_final_real: 600.0,
+                operacion_id: None,
             },
         )
         .map_err(|error| error.to_string())?;
@@ -3295,6 +3464,7 @@ mod tests {
                 sucursal_id: "SUC-1".to_string(),
                 fecha_apertura: "2026-06-15T08:00:00".to_string(),
                 monto_inicial: 500.0,
+                operacion_id: None,
             },
         )
         .map_err(|error| error.to_string())?;
@@ -3478,6 +3648,7 @@ mod tests {
                 sesion_id: "CAJA-1".to_string(),
                 fecha_cierre: "2026-06-14T18:00:00".to_string(),
                 monto_final_real: 600.0,
+                operacion_id: None,
             },
         )
         .map_err(|error| error.to_string())?;
@@ -3524,6 +3695,7 @@ mod tests {
                 sesion_id: "CAJA-1".to_string(),
                 fecha_cierre: "2026-06-14T18:00:00".to_string(),
                 monto_final_real: 600.0,
+                operacion_id: None,
             },
         )
         .map_err(|error| error.to_string())?;
@@ -3536,6 +3708,7 @@ mod tests {
                 sucursal_id: "SUC-1".to_string(),
                 fecha_apertura: "2026-06-15T08:00:00".to_string(),
                 monto_inicial: 500.0,
+                operacion_id: None,
             },
         )
         .map_err(|error| error.to_string())?;
@@ -3622,6 +3795,7 @@ mod tests {
                 tipo: "INGRESO".to_string(),
                 monto: 25.5,
                 motivo: "Fondo adicional".to_string(),
+                operacion_id: None,
             },
         )
         .map_err(|error| error.to_string())?;
@@ -4504,6 +4678,7 @@ mod tests {
             }],
             proyecto_id: None,
             cotizacion_id: None,
+            operacion_id: None,
         }
     }
 
@@ -4726,6 +4901,7 @@ mod tests {
             }],
             proyecto_id: None,
             cotizacion_id: None,
+            operacion_id: None,
         };
         register_sale(&mut conn, &actor, sale).map_err(|e| e.to_string())?;
         let audit_count: i64 = conn
@@ -4797,6 +4973,7 @@ mod tests {
             }],
             proyecto_id: None,
             cotizacion_id: None,
+            operacion_id: None,
         };
         register_sale(&mut conn, &admin, sale).map_err(|e| e.to_string())?;
         let audit_count: i64 = conn
