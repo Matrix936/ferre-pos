@@ -44,6 +44,8 @@ create table if not exists public.empresa_config_fiscal (
   razon_social text not null default '',
   regimen_fiscal varchar(3) not null default '',
   registro_patronal text null,
+  captura_costo_base text not null default 'CON_IVA',
+  acredita_iva boolean not null default true,
   sincronizado boolean not null default true,
   updated_at timestamptz not null default now()
 );
@@ -73,6 +75,7 @@ create table if not exists public.proveedores (
   telefono text not null default '',
   email text not null default '',
   direccion text not null default '',
+  precios_csv_con_iva boolean not null default false,
   eliminado boolean not null default false,
   sincronizado boolean not null default true,
   updated_at timestamptz not null default now()

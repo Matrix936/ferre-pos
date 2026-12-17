@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Box, Divider, MenuItem, Paper, TextField, Typography } from '@mui/material';
+import { Box, Divider, FormControlLabel, MenuItem, Paper, Switch, TextField, Typography } from '@mui/material';
 import { Business as BusinessIcon, Save as SaveIcon } from '@mui/icons-material';
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { configActionButtonSx, configIconBadgeSx, configPanelSx, configSectionHeaderSx } from '../components/configSectionStyles';
+import { useAuth } from '../../auth/context/AuthContext';
 import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 
@@ -12,6 +13,8 @@ interface EmpresaConfigFiscal {
   razonSocial: string;
   regimenFiscal: string;
   registroPatronal?: string | null;
+  capturaCostoBase?: 'CON_IVA' | 'SIN_IVA';
+  acreditaIva?: boolean;
   actualizadoAt: string;
 }
 
@@ -23,14 +26,18 @@ interface SatCatalogItem {
 const RFC_SAT_PATTERN = /^[A-ZÑ&]{3,4}\d{6}[A-Z0-9]{3}$/;
 
 export function ConfiguracionFiscalView() {
+  const { user } = useAuth();
   const { confirmAction } = useConfirm();
   const { showFeedback } = useFeedback();
   const [rfc, setRfc] = useState('');
   const [razonSocial, setRazonSocial] = useState('');
   const [regimenFiscal, setRegimenFiscal] = useState('');
   const [registroPatronal, setRegistroPatronal] = useState('');
+  const [capturaCostoBase, setCapturaCostoBase] = useState<'CON_IVA' | 'SIN_IVA'>('CON_IVA');
+  const [acreditaIva, setAcreditaIva] = useState(true);
   const [regimenesFiscales, setRegimenesFiscales] = useState<SatCatalogItem[]>([]);
   const [loading, setLoading] = useState(false);
+  const isSuperadmin = user?.role === 'SUPERADMIN';
 
   useEffect(() => {
     let active = true;
@@ -46,6 +53,8 @@ export function ConfiguracionFiscalView() {
         setRazonSocial(config.razonSocial || '');
         setRegimenFiscal((config.regimenFiscal || '').trim());
         setRegistroPatronal(config.registroPatronal || '');
+        setCapturaCostoBase(config.capturaCostoBase === 'SIN_IVA' ? 'SIN_IVA' : 'CON_IVA');
+        setAcreditaIva(config.acreditaIva ?? true);
       })
       .catch((err) => {
         if (!active) return;
@@ -80,6 +89,8 @@ export function ConfiguracionFiscalView() {
           razonSocial: razonSocial.trim(),
           regimenFiscal: regimenFiscal.trim(),
           registroPatronal: registroPatronal.trim() || null,
+          capturaCostoBase,
+          acreditaIva,
           actualizadoAt: new Date().toISOString(),
         },
       });
@@ -152,6 +163,45 @@ export function ConfiguracionFiscalView() {
           onChange={(e) => setRegistroPatronal(e.target.value)}
           sx={{ gridColumn: { xs: 'auto', md: '1 / -1' } }}
         />
+        {isSuperadmin && (
+          <>
+            <Divider sx={{ gridColumn: { xs: 'auto', md: '1 / -1' }, my: 0.5 }} />
+            <Box sx={{ gridColumn: { xs: 'auto', md: '1 / -1' } }}>
+              <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
+                Costos e IVA (regla contable de la empresa)
+              </Typography>
+              <Typography variant="body2" color="text.secondary">
+                Aplica a todas las sucursales. Los costos guardados se normalizan internamente con IVA.
+              </Typography>
+            </Box>
+            <TextField
+              select
+              label="Captura de costos en compras"
+              value={capturaCostoBase}
+              onChange={(e) => setCapturaCostoBase(e.target.value === 'SIN_IVA' ? 'SIN_IVA' : 'CON_IVA')}
+              helperText="Define si el costo manual en Compras se captura con IVA incluido o sin IVA (se convierte al guardar)."
+            >
+              <MenuItem value="CON_IVA">Con IVA incluido</MenuItem>
+              <MenuItem value="SIN_IVA">Sin IVA (se agrega IVA al total)</MenuItem>
+            </TextField>
+            <Box sx={{ display: 'flex', flexDirection: 'column', justifyContent: 'center' }}>
+              <FormControlLabel
+                control={
+                  <Switch
+                    checked={acreditaIva}
+                    onChange={(e) => setAcreditaIva(e.target.checked)}
+                  />
+                }
+                label="La empresa acredita el IVA de sus compras"
+              />
+              <Typography variant="caption" color="text.secondary" sx={{ ml: 0.5 }}>
+                {acreditaIva
+                  ? 'Sí (régimen general): Rentabilidad, margen e inventario comparan venta sin IVA contra costo sin IVA.'
+                  : 'No: el IVA pagado en compras forma parte del costo efectivo al calcular utilidad, margen y bloqueo bajo costo.'}
+              </Typography>
+            </Box>
+          </>
+        )}
       </Box>
 
       <Box sx={{ display: 'flex', justifyContent: 'flex-end', mt: 3 }}>

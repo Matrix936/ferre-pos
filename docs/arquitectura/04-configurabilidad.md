@@ -36,7 +36,9 @@ Ferre-POS se vende a ferreterías distintas. Por eso:
 | Mayoreo automático por cantidad | Configurable | Sucursal y producto | 0 = desactivado | `mayoreo_global`, `mayoreo_apartir` |
 | Mostrar subtotal e IVA en el ticket | Configurable | Sucursal | Sí | Periféricos |
 | Stock negativo controlado (D-3) | Configurable por producto | Producto | No | `ventas_negativas` |
-| **Costos con o sin IVA (D-10)** | **Pasa a configurable (OT-047)** | Empresa | Ver OT-047, revisión 2 | nuevo |
+| **Captura de costos en compras (D-19 / OT-047)** | **Configurable** | Empresa | `CON_IVA` (base interna siempre con IVA) | `empresa_config_fiscal.captura_costo_base` (Configuración → Fiscal, SUPERADMIN) |
+| **Acreditamiento de IVA en compras (D-19 / OT-047)** | **Configurable** | Empresa | Sí (`acredita_iva = true`) | `empresa_config_fiscal.acredita_iva` (Configuración → Fiscal, SUPERADMIN) |
+| **Base de IVA en pedidos CSV por proveedor (D-19 / OT-047)** | **Configurable al importar** | Proveedor | `SIN_IVA` (`precios_csv_con_iva = false`; Truper) | `proveedores.precios_csv_con_iva` (recordado al importar CSV) |
 | **De qué caja sale el pago a proveedor en efectivo** | **Pasa a configurable (OT-009b)** | Sucursal | La caja abierta de quien registra (comportamiento de OT-009) | nuevo |
 | **Precio bajo el mínimo (D-12)** | **Pasa a configurable (OT-050)** | Sucursal | Pedir autorización | nuevo |
 | **Política de contraseñas (D-11)** | **Pasa a configurable (OT-050)** | Empresa | 8 con letra y número para ADMIN/SUPERADMIN, 6 para USUARIO; nunca menos de 6 | nuevo |

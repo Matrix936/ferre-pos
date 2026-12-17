@@ -143,6 +143,7 @@ export interface Proveedor {
   telefono: string;
   email: string;
   direccion: string;
+  preciosCsvConIva?: boolean;
 }
 
 export interface Marca {
@@ -186,6 +187,7 @@ export interface RegistrarCompraPayload {
   ivaTotal?: number;
   totalConIva?: number;
   ivaPorcentaje?: number;
+  costoBase?: 'CON_IVA' | 'SIN_IVA';
   operacionId?: string;
 }
 

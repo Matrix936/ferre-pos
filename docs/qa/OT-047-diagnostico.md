@@ -133,21 +133,24 @@ En release (OT-035, arnés): 62 × $16.15 dio renglón $1,001.30, "Subtotal sin 
 | I-9 | El XML no lee `Descuento` del CFDI; `Importe` es antes de descuento | `lib.rs:18348-18372` | Si Truper factura con descuento por renglón: costo y "subtotal sin IVA" sobrevaluados, e `iva_total` = Total − SubTotal subvaluado. Por confirmar con un CFDI real. |
 | I-10 | Indicador financiero (cuentas por pagar y compras del periodo) suma `compras.total` | `lib.rs:24824-24830`, `:24914-24920` | Hereda I-1, I-2 e I-6. |
 
-## 5. Consulta de solo lectura para la copia de producción
+## 5. Consulta de solo lectura para la copia de producción (actualizada en Paso 2 / Revisión 2)
+
+> **Nota (OT-047 Revisión 2, 2026-12-16):** Las compras nuevas registradas a partir de 0.5.0 ya calculan totales en centavos una sola vez y normalizan el costo a la base interna CON IVA según `empresa_config_fiscal.captura_costo_base` (manual), `proveedores.precios_csv_con_iva` (CSV) y el CFDI (XML). **No se reescriben compras ni costos pasados**; esta consulta de solo lectura permite a Dev 1 y a la dueña revisar las compras previas a 0.5.0 (acotando `hasta` a la fecha/hora de instalación de 0.5.0) para decidir ajustes manuales con el proveedor.
 
 Para Dev 1, sobre una **copia** de la base (SQLCipher abierto con la clave, en modo lectura).
-- No escribe nada. Ajusta `desde` a la fecha en que se instaló en producción la versión con `0e3a0108` (2026-09-01 o posterior).
+- No escribe nada. Ajusta `desde` a la fecha en que se instaló la versión con `0e3a0108` (2026-09-01 o posterior) y `hasta` a la fecha de instalación de 0.5.0.
 - Cuenta las compras con IVA aplicado sobre el subtotal capturado, separadas por origen.
-- `de_mas_*` supone que el costo se capturó con IVA (como dice la etiqueta).
+- `de_mas_*` supone que el costo se capturó con IVA (como decía la etiqueta).
 - Las compras por XML también cumplen el filtro (su `total_con_iva` ≈ subtotal × 1.16 y son correctas). La columna `razon_costo_vs_catalogo_con_iva` (costo capturado / "distribuidor con IVA") ayuda a separarlas:
   - ≥ 0.85: costo capturado con IVA (costo de catálogo ≈ 1.00, o precio Truper × 1.16 ≈ 0.87-1.00) → IVA doble.
   - < 0.85: costo sin IVA (XML con precio Truper ≈ 0.75-0.86, o captura sin IVA) → total correcto.
-  - **Límite:** el corte en 0.85 vale si el "Precio Unitario" de Truper es sin IVA. Si resulta con IVA (≈ 0.80), una captura manual con ese precio caería del lado "sin IVA". Los casos cercanos a 0.80-0.90 hay que revisarlos uno por uno con la consulta 2.
+  - **Límite:** los casos cercanos a 0.80–0.90 conviene revisarlos compra por compra contra la factura del proveedor usando la consulta 2.
 
 ```sql
--- OT-047 · Compras con posible IVA doble (SOLO LECTURA)
+-- OT-047 · Compras históricas previas a 0.5.0 con posible IVA doble (SOLO LECTURA)
 WITH params AS (
-    SELECT '2026-09-01' AS desde            -- ajustar a la fecha real de instalación
+    SELECT '2026-09-01' AS desde,           -- ajustar a la fecha real de instalación de 0e3a0108
+           '2026-12-31' AS hasta            -- ajustar a la fecha de instalación de 0.5.0
 ),
 pagos AS (
     SELECT compra_id, ROUND(SUM(monto), 2) AS pagado
@@ -177,6 +180,7 @@ base AS (
     WHERE COALESCE(c.eliminado, 0) = 0
       AND c.estado_pago <> 'COTIZACION'
       AND c.fecha >= params.desde
+      AND c.fecha < params.hasta
       AND c.iva_total > 0
       AND ABS(c.total_con_iva - ROUND(c.subtotal_sin_iva * (1 + c.iva_porcentaje / 100.0), 2)) <= 0.05
 )

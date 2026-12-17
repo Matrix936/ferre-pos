@@ -33,6 +33,7 @@ import {
   Inventory2Outlined,
 } from '@mui/icons-material';
 import { useAuth } from '../../auth/context/AuthContext';
+import { costoEfectivo, precioSinIva } from '../../utils/iva';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { InventarioSucursalPayload, ProductoCatalogo, ProductoCatalogoPage, ProductoInventario, ProductoInventarioPage } from '../types';
 import { AsyncButton } from '../../shared/components/AsyncButton';
@@ -105,6 +106,8 @@ export function InventarioView() {
   const [totalRows, setTotalRows] = useState(0);
   const [page, setPage] = useState(0);
   const [pageSize, setPageSizeState] = useState(10);
+  const [acreditaIvaEmpresa, setAcreditaIvaEmpresa] = useState(true);
+  const [ivaPorcentajeSucursal, setIvaPorcentajeSucursal] = useState(16);
   const { showFeedback } = useFeedback();
   const { confirmAction } = useConfirm();
 
@@ -170,6 +173,37 @@ export function InventarioView() {
   useEffect(() => {
     if (!isSuperAdmin && userSucursalId) setSelectedSucursalId(userSucursalId);
   }, [isSuperAdmin, userSucursalId]);
+
+  useEffect(() => {
+    let active = true;
+    invoke<{ acreditaIva?: boolean } | null>('get_empresa_config')
+      .then((cfg) => {
+        if (active && cfg) setAcreditaIvaEmpresa(cfg.acreditaIva ?? true);
+      })
+      .catch(() => {
+        if (active) setAcreditaIvaEmpresa(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!sucursalConsulta) return;
+    let active = true;
+    invoke<{ ivaPorcentaje?: number }>('get_configuracion_general', { sucursalId: sucursalConsulta })
+      .then((cfg) => {
+        if (!active) return;
+        const iva = Number(cfg.ivaPorcentaje ?? 16);
+        setIvaPorcentajeSucursal(Number.isFinite(iva) ? Math.min(30, Math.max(0, iva)) : 16);
+      })
+      .catch(() => {
+        if (active) setIvaPorcentajeSucursal(16);
+      });
+    return () => {
+      active = false;
+    };
+  }, [sucursalConsulta]);
 
   useEffect(() => {
     setPage(0);
@@ -657,7 +691,9 @@ export function InventarioView() {
               const esNumerico = rawMargen !== '' && Number.isFinite(margenNum);
               const ventaNum = Number(precioVenta);
               const costoNum = Number(costoPromedio);
-              const real = ventaNum > 0 ? ((ventaNum - costoNum) / ventaNum) * 100 : null;
+              const ventaSinIvaNum = precioSinIva(ventaNum, ivaPorcentajeSucursal);
+              const costoEfNum = costoEfectivo(costoNum, ivaPorcentajeSucursal, acreditaIvaEmpresa);
+              const real = ventaSinIvaNum > 0 ? ((ventaSinIvaNum - costoEfNum) / ventaSinIvaNum) * 100 : null;
               return (
                 <Box sx={{ gridColumn: { xs: 'auto', md: '1 / -1' }, display: 'flex', gap: 2, flexWrap: 'wrap' }}>
                   <Typography variant="caption" color="text.secondary">

@@ -14,12 +14,16 @@
 -- ----------------------------------------------------------------------------
 -- 1. VERIFICACION PREVIA (solo lectura)
 -- ----------------------------------------------------------------------------
--- 1.1 Estado actual de configuracion_general.precio_nivel_roles (0 filas si falta)
+-- 1.1 Estado actual de columnas nuevas de 0.5.0 (0 filas por columna si faltan)
 SELECT table_name, column_name, data_type, is_nullable, column_default
 FROM information_schema.columns
 WHERE table_schema = 'public'
-  AND table_name = 'configuracion_general'
-  AND column_name = 'precio_nivel_roles';
+  AND (
+    (table_name = 'configuracion_general' AND column_name = 'precio_nivel_roles')
+    OR (table_name = 'empresa_config_fiscal' AND column_name IN ('captura_costo_base', 'acredita_iva'))
+    OR (table_name = 'proveedores' AND column_name = 'precios_csv_con_iva')
+  )
+ORDER BY table_name, column_name;
 
 -- 1.2 Estado actual de la funcion RPC sync_watermarks
 SELECT routine_name, routine_type
@@ -53,6 +57,14 @@ ORDER BY tablename;
 -- el permiso por sucursal.
 ALTER TABLE public.configuracion_general
   ADD COLUMN IF NOT EXISTS precio_nivel_roles text NOT NULL DEFAULT 'USUARIO,ADMIN,SUPERADMIN';
+
+-- 2.2 MIGRACION ADITIVA: OT-047 (D-19) costos con/sin IVA y acreditamiento de IVA
+ALTER TABLE public.empresa_config_fiscal
+  ADD COLUMN IF NOT EXISTS captura_costo_base text NOT NULL DEFAULT 'CON_IVA';
+ALTER TABLE public.empresa_config_fiscal
+  ADD COLUMN IF NOT EXISTS acredita_iva boolean NOT NULL DEFAULT true;
+ALTER TABLE public.proveedores
+  ADD COLUMN IF NOT EXISTS precios_csv_con_iva boolean NOT NULL DEFAULT false;
 
 -- ----------------------------------------------------------------------------
 -- 3. RPC DE WATERMARKS DE SINCRONIZACION (ahorro de egress en plan Free)
@@ -181,12 +193,16 @@ NOTIFY pgrst, 'reload schema';
 -- ----------------------------------------------------------------------------
 -- 4. VERIFICACION POSTERIOR (debe devolver 1 fila en 4.1 y 44 filas en 4.2)
 -- ----------------------------------------------------------------------------
--- 4.1 Confirmar columna precio_nivel_roles con tipo text y default correcto
+-- 4.1 Confirmar columnas nuevas de 0.5.0 (4 filas esperadas)
 SELECT table_name, column_name, data_type, is_nullable, column_default
 FROM information_schema.columns
 WHERE table_schema = 'public'
-  AND table_name = 'configuracion_general'
-  AND column_name = 'precio_nivel_roles';
+  AND (
+    (table_name = 'configuracion_general' AND column_name = 'precio_nivel_roles')
+    OR (table_name = 'empresa_config_fiscal' AND column_name IN ('captura_costo_base', 'acredita_iva'))
+    OR (table_name = 'proveedores' AND column_name = 'precios_csv_con_iva')
+  )
+ORDER BY table_name, column_name;
 
 -- 4.2 Confirmar que sync_watermarks responde las 44 tablas sin error
 SELECT tabla, max_updated_at, row_count

@@ -161,10 +161,10 @@ Fuente: `docs/arquitectura/02-roadmap.md` y `03-plan-de-trabajo.md`; órdenes en
 | OT-048 | Filtros por día con hora local (no UTC): ~9 % de ventas caían en el día siguiente | Gemini · Neon medium | Fusionada: helper fechas.ts en 6 pantallas, dashboard y bitácora con localtime | fix/OT-048-dia-local |
 | OT-049 | Ensayo de actualización desde la versión en producción (SQL único de Supabase, prueba de upgrade, protocolo) | Gemini · Neon high | Fusionada tras 2 revisiones: prueba desde el esquema real, 6 migraciones que no convergían corregidas | chore/OT-049-ensayo-actualizacion |
 | OT-043c | Devoluciones, apartados, compras, Mermas, PIN y mayoreo: ajustes funcionales (D-18) | Gemini · Neon medium | Fusionada: los 14 s eran del arnés; cambio de apartado en bitácora sin esquema | fix/OT-043c-ajustes-funcionales |
-| OT-031 | Doble clic sin duplicados: candado en interfaz e idempotencia por operacion_id (F-19) | Gemini · Neon high | APROBADO (2026-12-16): 12 operaciones, pago a proveedor duplicaba en parciales | fix/OT-031-doble-clic-idempotencia |
+| OT-031 | Doble clic sin duplicados: candado en interfaz e idempotencia por operacion_id (F-19) | Gemini · Neon high | Fusionada: 12 operaciones, pago a proveedor duplicaba en parciales | fix/OT-031-doble-clic-idempotencia |
 | QA-R1 | QA de regresión 0.5.0 sobre build release (rol QA, verificación de los 65 hallazgos) | Gemini · Neon medium | APROBADO (2026-12-16): 49 resueltos, 3 parciales, 0 sin resolver, 0 nuevos Altos/Medios. Informe: docs/qa/INF-QA-REGRESION-0.5.0.md | (sin rama) |
-| OT-047 | IVA en compras: costos configurables con o sin IVA y acredita IVA (D-10 → D-19) | Gemini · Neon high | Paso 2 AUTORIZADO (revisión 2, 2026-12-16): ya no espera a la dueña; ella elige el valor en Configuración | fix/OT-047-iva-compras |
-| OT-009b | Caja de origen del pago a proveedor en efectivo, configurable | Gemini · Neon high | Pendiente (después de OT-047) | — |
+| OT-047 | IVA en compras: costos configurables con o sin IVA y acredita IVA (D-10 → D-19) | Gemini · Neon high | Paso 2 APROBADO (2026-12-16): base interna con IVA, helper único costo_efectivo, CSV con selector por proveedor | fix/OT-047-paso2-costos-iva |
+| OT-009b | Caja de origen del pago a proveedor en efectivo, configurable + origen PAGO_PROVEEDOR | Gemini · Neon high | Siguiente | fix/OT-009b-pago-proveedor-configurable |
 | OT-050 | Precio bajo mínimo, política de contraseñas y días de apartado configurables | Gemini · Neon medium | Pendiente | — |
 | OT-045 | POS usable desde 1366×768 | Gemini · Hydrogen medium | Pendiente | — |
 
@@ -175,3 +175,4 @@ Fuente: `docs/arquitectura/02-roadmap.md` y `03-plan-de-trabajo.md`; órdenes en
 - QA-40 avisar en el paso 0 de cancelación que no hay caja abierta para devolver efectivo.
 - QA-49 crédito para cajera: pista de por qué no está disponible; pago mixto (decisión de producto).
 - D-7 sin nube: en una instalación sin Supabase todas las filas quedan con sincronizado = 0 y la reimportación Truper las omite todas como "cambio local pendiente". Aplicar D-7 solo cuando el sync está configurado (relevante para vender el producto a otras ferreterías).
+- IVA por sucursal en reportes de todas las sucursales: `branch_iva_porcentaje_or_default(None)` promedia el IVA; con sucursales de 16 % y 8 % (zona fronteriza) debe usar el IVA de la sucursal de cada venta.

@@ -447,6 +447,8 @@ pub struct Proveedor {
     telefono: String,
     email: String,
     direccion: String,
+    #[serde(default)]
+    precios_csv_con_iva: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -7974,12 +7976,13 @@ mod tests {
         if !close(r.venta_total, 1919.0) {
             return Err(format!("venta_total esperada 1919, fue {}", r.venta_total));
         }
-        if !close(r.costo_total, 445.0) {
-            return Err(format!("costo_total esperado 445, fue {}", r.costo_total));
+        // OT-047 (D-19): con acredita_iva = true y IVA 16%, costo y utilidad se calculan sin IVA.
+        if !close(r.costo_total, 383.62) {
+            return Err(format!("costo_total esperado 383.62, fue {}", r.costo_total));
         }
-        if !close(r.utilidad_bruta, 1474.0) {
+        if !close(r.utilidad_bruta, 1270.69) {
             return Err(format!(
-                "utilidad_bruta esperada 1474, fue {}",
+                "utilidad_bruta esperada 1270.69, fue {}",
                 r.utilidad_bruta
             ));
         }
@@ -7998,7 +8001,7 @@ mod tests {
             || !close(diverso.unidades, 1.0)
             || !close(diverso.venta_total, 999.0)
             || !close(diverso.costo_total, 0.0)
-            || !close(diverso.utilidad, 999.0)
+            || !close(diverso.utilidad, 861.21)
             || !close(diverso.margen_porcentaje, 100.0)
         {
             return Err(format!(
@@ -8009,8 +8012,8 @@ mod tests {
         if taladro.descripcion != "TALADRO"
             || !close(taladro.unidades, 8.0)
             || !close(taladro.venta_total, 800.0)
-            || !close(taladro.costo_total, 400.0)
-            || !close(taladro.utilidad, 400.0)
+            || !close(taladro.costo_total, 344.83)
+            || !close(taladro.utilidad, 344.83)
             || !close(taladro.margen_porcentaje, 50.0)
         {
             return Err(format!("TALADRO mal calculado: {taladro:?}"));
@@ -8019,8 +8022,8 @@ mod tests {
         if clavo.descripcion != "CLAVO"
             || !close(clavo.unidades, 3.0)
             || !close(clavo.venta_total, 120.0)
-            || !close(clavo.costo_total, 45.0)
-            || !close(clavo.utilidad, 75.0)
+            || !close(clavo.costo_total, 38.79)
+            || !close(clavo.utilidad, 64.66)
             || !close(clavo.margen_porcentaje, 62.5)
         {
             return Err(format!("CLAVO (costo 0 + fallback) mal calculado: {clavo:?}"));
@@ -8067,9 +8070,9 @@ mod tests {
         );
 
         let all = rentabilidad_all(pool.clone(), None, None);
-        if !close(all.venta_total, 3100.0) || !close(all.costo_total, 1550.0) {
+        if !close(all.venta_total, 3100.0) || !close(all.costo_total, 1336.21) {
             return Err(format!(
-                "sin filtros: esperado venta 3100 / costo 1550, fue {} / {}",
+                "sin filtros: esperado venta 3100 / costo 1336.21, fue {} / {}",
                 all.venta_total, all.costo_total
             ));
         }
@@ -8081,9 +8084,9 @@ mod tests {
         }
 
         let s2 = rentabilidad_all(pool.clone(), Some("S2"), None);
-        if !close(s2.venta_total, 2100.0) || !close(s2.costo_total, 1050.0) {
+        if !close(s2.venta_total, 2100.0) || !close(s2.costo_total, 905.17) {
             return Err(format!(
-                "filtro sucursal S2: esperado venta 2100 / costo 1050, fue {} / {}",
+                "filtro sucursal S2: esperado venta 2100 / costo 905.17, fue {} / {}",
                 s2.venta_total, s2.costo_total
             ));
         }
@@ -8095,9 +8098,9 @@ mod tests {
         }
 
         let cred = rentabilidad_all(pool.clone(), None, Some("CREDITO"));
-        if !close(cred.venta_total, 2100.0) || !close(cred.costo_total, 1050.0) {
+        if !close(cred.venta_total, 2100.0) || !close(cred.costo_total, 905.17) {
             return Err(format!(
-                "filtro metodo CREDITO: esperado venta 2100 / costo 1050, fue {} / {}",
+                "filtro metodo CREDITO: esperado venta 2100 / costo 905.17, fue {} / {}",
                 cred.venta_total, cred.costo_total
             ));
         }
@@ -8123,9 +8126,9 @@ mod tests {
             None,
         )
         .expect("rango de fechas");
-if !close(rango.venta_total, 2100.0) || !close(rango.costo_total, 1050.0) {
+        if !close(rango.venta_total, 2100.0) || !close(rango.costo_total, 905.17) {
             return Err(format!(
-                "rango feb-2024: esperado venta 2100 / costo 1050, fue {} / {}",
+                "rango feb-2024: esperado venta 2100 / costo 905.17, fue {} / {}",
                 rango.venta_total, rango.costo_total
             ));
         }
@@ -8460,6 +8463,8 @@ fn init_db(conn: &Connection) -> Result<(), AppError> {
             razon_social TEXT NOT NULL DEFAULT '',
             regimen_fiscal TEXT NOT NULL DEFAULT '',
             registro_patronal TEXT NULL,
+            captura_costo_base TEXT NOT NULL DEFAULT 'CON_IVA',
+            acredita_iva INTEGER NOT NULL DEFAULT 1,
             actualizado_at TEXT NOT NULL DEFAULT '',
             sincronizado INTEGER NOT NULL DEFAULT 1,
             updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -9270,6 +9275,7 @@ fn init_db(conn: &Connection) -> Result<(), AppError> {
     migrate_caja_movimientos_origen(conn)?;
     migrate_ot010_regla_caja_d1(conn)?;
     migrate_empresa_config_fiscal_actualizado_at_default(conn)?;
+    migrate_ot047_cost_iva_columns(conn)?;
 migrate_fix_cotizaciones_fechas_invalidas(conn)?;
     migrate_fix_apartados_fechas_invalidas(conn)?;
     migrate_venta_diversa_stock_minimo(conn)?;
@@ -9432,6 +9438,28 @@ fn migrate_ventas_add_tipo_origen(conn: &Connection) -> Result<(), AppError> {
 fn migrate_empresa_config_fiscal_sync_columns(conn: &Connection) -> Result<(), AppError> {
     add_column_if_missing(conn, "empresa_config_fiscal", "sincronizado", "INTEGER NOT NULL DEFAULT 1")?;
     add_column_if_missing(conn, "empresa_config_fiscal", "updated_at", "TEXT NOT NULL DEFAULT (datetime('now'))")?;
+    Ok(())
+}
+
+fn migrate_ot047_cost_iva_columns(conn: &Connection) -> Result<(), AppError> {
+    add_column_if_missing(
+        conn,
+        "empresa_config_fiscal",
+        "captura_costo_base",
+        "TEXT NOT NULL DEFAULT 'CON_IVA'",
+    )?;
+    add_column_if_missing(
+        conn,
+        "empresa_config_fiscal",
+        "acredita_iva",
+        "INTEGER NOT NULL DEFAULT 1",
+    )?;
+    add_column_if_missing(
+        conn,
+        "proveedores",
+        "precios_csv_con_iva",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
     Ok(())
 }
 
@@ -10921,6 +10949,8 @@ fn migrate_facturacion_cfdi40(conn: &Connection) -> Result<(), AppError> {
             razon_social TEXT NOT NULL DEFAULT '',
             regimen_fiscal TEXT NOT NULL DEFAULT '',
             registro_patronal TEXT NULL,
+            captura_costo_base TEXT NOT NULL DEFAULT 'CON_IVA',
+            acredita_iva INTEGER NOT NULL DEFAULT 1,
             actualizado_at TEXT NOT NULL DEFAULT '',
             sincronizado INTEGER NOT NULL DEFAULT 1,
             updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -11744,6 +11774,8 @@ fn migrate_empresa_config_fiscal_actualizado_at_default(conn: &Connection) -> Re
             razon_social TEXT NOT NULL DEFAULT '',
             regimen_fiscal TEXT NOT NULL DEFAULT '',
             registro_patronal TEXT NULL,
+            captura_costo_base TEXT NOT NULL DEFAULT 'CON_IVA',
+            acredita_iva INTEGER NOT NULL DEFAULT 1,
             actualizado_at TEXT NOT NULL DEFAULT '',
             sincronizado INTEGER NOT NULL DEFAULT 1,
             updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -13179,7 +13211,7 @@ fn get_proveedores_blocking(pool: DbPool) -> AppResult<Vec<Proveedor>> {
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     let mut stmt = conn
-        .prepare("SELECT id, TRIM(COALESCE(nombre, '')), TRIM(COALESCE(contacto_nombre, '')), TRIM(COALESCE(telefono, '')), TRIM(COALESCE(email, '')), TRIM(COALESCE(direccion, '')) FROM proveedores WHERE eliminado = 0 ORDER BY TRIM(nombre)")
+        .prepare("SELECT id, TRIM(COALESCE(nombre, '')), TRIM(COALESCE(contacto_nombre, '')), TRIM(COALESCE(telefono, '')), TRIM(COALESCE(email, '')), TRIM(COALESCE(direccion, '')), COALESCE(precios_csv_con_iva, 0) FROM proveedores WHERE eliminado = 0 ORDER BY TRIM(nombre)")
         .map_err(AppError::from)
         .map_err(to_command_error)?;
 
@@ -13192,6 +13224,7 @@ fn get_proveedores_blocking(pool: DbPool) -> AppResult<Vec<Proveedor>> {
                 telefono: row.get(3)?,
                 email: row.get(4)?,
                 direccion: row.get(5)?,
+                precios_csv_con_iva: row.get::<_, i64>(6)? != 0,
             })
         })
         .map_err(AppError::from)
@@ -13218,6 +13251,7 @@ async fn create_proveedor(
         telefono: normalize_plain_trim(&proveedor.telefono),
         email: normalize_email_trim(&proveedor.email),
         direccion: normalize_title_trim(&proveedor.direccion),
+        precios_csv_con_iva: proveedor.precios_csv_con_iva,
     };
     validate_proveedor(&proveedor).map_err(to_command_error)?;
     let pool = state_db.0.clone();
@@ -13270,6 +13304,7 @@ async fn update_proveedor(
         telefono: normalize_plain_trim(&proveedor.telefono),
         email: normalize_email_trim(&proveedor.email),
         direccion: normalize_title_trim(&proveedor.direccion),
+        precios_csv_con_iva: proveedor.precios_csv_con_iva,
     };
     validate_proveedor(&proveedor).map_err(to_command_error)?;
     let pool = state_db.0.clone();
@@ -18606,16 +18641,46 @@ fn sniff_import_csv_delimiter(file_path: &str) -> u8 {
 }
 
 #[tauri::command]
+async fn actualizar_proveedor_precios_csv_con_iva(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    proveedor_id: String,
+    precios_csv_con_iva: bool,
+) -> AppResult<()> {
+    require_admin_or_superadmin(&state_sesion)?;
+    let proveedor_id = proveedor_id.trim().to_string();
+    if proveedor_id.is_empty() {
+        return Err("Falta el identificador del proveedor.".to_string());
+    }
+    let pool = state_db.0.clone();
+    run_blocking_task("La actualización de preferencia CSV del proveedor", move || {
+        let conn = pool
+            .get()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        conn.execute(
+            "UPDATE proveedores SET precios_csv_con_iva = ?1, sincronizado = 0, updated_at = strftime('%Y-%m-%d %H:%M:%f','now') WHERE id = ?2 AND eliminado = 0",
+            params![if precios_csv_con_iva { 1 } else { 0 }, proveedor_id],
+        )
+        .map_err(|error| map_write_error(error, "proveedor"))
+        .map_err(to_command_error)?;
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
 async fn parse_csv_compra_truper(
     state_db: tauri::State<'_, DbState>,
     state_sesion: tauri::State<'_, SesionActual>,
     path: String,
     sucursal_id: Option<String>,
+    precios_con_iva: Option<bool>,
 ) -> AppResult<Vec<CsvCompraTruperPreview>> {
     require_admin_or_superadmin(&state_sesion)?;
     let pool = state_db.0.clone();
     run_blocking_task("El análisis del pedido CSV de Truper", move || {
-        parse_csv_compra_truper_blocking(pool, path, sucursal_id)
+        parse_csv_compra_truper_blocking(pool, path, sucursal_id, precios_con_iva)
     })
     .await
 }
@@ -18623,7 +18688,8 @@ async fn parse_csv_compra_truper(
 fn parse_csv_compra_truper_blocking(
     pool: DbPool,
     path: String,
-    _sucursal_id: Option<String>,
+    sucursal_id: Option<String>,
+    precios_con_iva: Option<bool>,
 ) -> AppResult<Vec<CsvCompraTruperPreview>> {
     let file_path = path.trim().to_string();
     if file_path.is_empty() {
@@ -18671,6 +18737,22 @@ fn parse_csv_compra_truper_blocking(
         .get()
         .map_err(AppError::from)
         .map_err(to_command_error)?;
+    let iva_porcentaje: f64 = if let Some(ref sid) = sucursal_id {
+        conn.query_row(
+            "SELECT COALESCE(iva_porcentaje, ?2) FROM configuracion_general WHERE sucursal_id = ?1",
+            params![sid.trim(), DEFAULT_IVA_PORCENTAJE],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?
+        .unwrap_or(DEFAULT_IVA_PORCENTAJE)
+    } else {
+        DEFAULT_IVA_PORCENTAJE
+    };
+    let iva_rate = iva_rate_from_porcentaje(normalize_iva_porcentaje(iva_porcentaje));
+    // OT-047 (D-19): por defecto Truper CSV viene SIN IVA salvo que el usuario indique CON IVA.
+    let csv_con_iva = precios_con_iva.unwrap_or(false);
     let mut previews = Vec::new();
     let mut stmt = conn
         .prepare(
@@ -18729,22 +18811,48 @@ fn parse_csv_compra_truper_blocking(
         let cantidad = crate::money::parse_quantity_text(&csv_value("cantidad"))
             .unwrap_or(0.0)
             .max(0.0);
-        let precio_unitario_con_iva = round_money(
+        let raw_precio_unitario = round_money(
             crate::money::parse_money_text(&csv_value("preciounitario"))
                 .unwrap_or(0.0)
                 .max(0.0),
         );
-        let subtotal_con_iva = round_money(
+        let raw_subtotal = round_money(
             subtotal_index
                 .and_then(|index| record.get(index))
                 .and_then(crate::money::parse_money_text)
-                .unwrap_or(cantidad * precio_unitario_con_iva),
+                .unwrap_or(cantidad * raw_precio_unitario),
         );
-        let subtotal = subtotal_con_iva;
-        let precio_unitario = if cantidad > 0.0 {
-            round_money(subtotal / cantidad)
+        let raw_subtotal_cents = crate::money::money_to_cents(raw_subtotal);
+        let (subtotal, subtotal_con_iva, precio_unitario, precio_unitario_con_iva) = if csv_con_iva {
+            let (sub_c, _iva_c) = crate::money::split_iva_included_cents(raw_subtotal_cents, iva_rate);
+            let sub = crate::money::cents_to_money(sub_c);
+            let sub_con = raw_subtotal;
+            let pu_con = if cantidad > 0.0 {
+                round_money(sub_con / cantidad)
+            } else {
+                raw_precio_unitario
+            };
+            let pu_sin = if cantidad > 0.0 {
+                round_money(sub / cantidad)
+            } else {
+                round_money(crate::money::precio_sin_iva(raw_precio_unitario, iva_rate))
+            };
+            (sub, sub_con, pu_sin, pu_con)
         } else {
-            precio_unitario_con_iva
+            let (_iva_c, tot_c) = crate::money::add_iva_cents(raw_subtotal_cents, iva_rate);
+            let sub = raw_subtotal;
+            let sub_con = crate::money::cents_to_money(tot_c);
+            let pu_sin = if cantidad > 0.0 {
+                round_money(sub / cantidad)
+            } else {
+                raw_precio_unitario
+            };
+            let pu_con = if cantidad > 0.0 {
+                crate::money::round_cost_4((sub / cantidad) * (1.0 + iva_rate))
+            } else {
+                crate::money::round_cost_4(raw_precio_unitario * (1.0 + iva_rate))
+            };
+            (sub, sub_con, pu_sin, pu_con)
         };
 
         let match_row = stmt
@@ -23869,6 +23977,7 @@ fn actualizar_estado_orden_compra_blocking(
             iva_total: None,
             total_con_iva: None,
             iva_porcentaje: None,
+            costo_base: Some("CON_IVA".to_string()),
             operacion_id: None,
         };
         post_purchase(
@@ -25046,8 +25155,12 @@ fn get_rentabilidad_conn(
     let sucursal_id = scoped_sucursal_for_read(conn, user, sucursal_id)?;
     let exclude_diverse = sql_exclude_diverse_product("p");
     let is_diverse = sql_is_diverse_product("p");
+    let acredita_iva = crate::billing::company_acredita_iva(conn).map_err(to_command_error)?;
+    let branch_iva_porcentaje =
+        crate::billing::branch_iva_porcentaje_or_default(conn, sucursal_id.as_deref());
+    let iva_rate = iva_rate_from_porcentaje(branch_iva_porcentaje);
 
-    let (venta_total, venta_articulo_diverso, costo_total): (f64, f64, f64) =
+    let (venta_total, venta_articulo_diverso, costo_total_bruto): (f64, f64, f64) =
         if let Some(sid) = sucursal_id.clone() {
             let sql = format!(
                 "
@@ -25130,9 +25243,13 @@ fn get_rentabilidad_conn(
         .map_err(to_command_error)?;
 
     let venta_sin_diverso = round_money((venta_total - venta_articulo_diverso).max(0.0));
-    let utilidad = round_money(venta_sin_diverso - costo_total);
-    let margen = if venta_sin_diverso > 0.0 {
-        round_money((utilidad / venta_sin_diverso) * 100.0)
+    // OT-047 (D-19): Rentabilidad usa el helper único precio_sin_iva / costo_efectivo.
+    // venta_total conserva la venta neta con IVA para la conciliación con Indicador Financiero (OT-044).
+    let venta_neta_sin_iva = crate::money::precio_sin_iva(venta_sin_diverso, iva_rate);
+    let costo_total = crate::money::costo_efectivo(costo_total_bruto, iva_rate, acredita_iva);
+    let utilidad = round_money(venta_neta_sin_iva - costo_total);
+    let margen = if venta_neta_sin_iva > 0.0 {
+        round_money((utilidad / venta_neta_sin_iva) * 100.0)
     } else {
         0.0
     };
@@ -25184,7 +25301,7 @@ fn get_rentabilidad_conn(
                     metodo_pago,
                     usuario_id
                 ],
-                map_rentabilidad_producto,
+                |row| map_rentabilidad_producto(row, iva_rate, acredita_iva),
             )
             .map_err(AppError::from)
             .map_err(to_command_error)?;
@@ -25236,7 +25353,7 @@ fn get_rentabilidad_conn(
                     metodo_pago,
                     usuario_id
                 ],
-                map_rentabilidad_producto,
+                |row| map_rentabilidad_producto(row, iva_rate, acredita_iva),
             )
             .map_err(AppError::from)
             .map_err(to_command_error)?;
@@ -25255,12 +25372,18 @@ fn get_rentabilidad_conn(
     })
 }
 
-fn map_rentabilidad_producto(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProductoRentabilidad> {
-    let venta: f64 = row.get(5)?;
-    let costo: f64 = row.get(6)?;
-    let utilidad = round_money(venta - costo);
-    let margen = if venta > 0.0 {
-        round_money((utilidad / venta) * 100.0)
+fn map_rentabilidad_producto(
+    row: &rusqlite::Row<'_>,
+    iva_rate: f64,
+    acredita_iva: bool,
+) -> rusqlite::Result<ProductoRentabilidad> {
+    let venta_con_iva: f64 = row.get(5)?;
+    let costo_con_iva: f64 = row.get(6)?;
+    let venta_sin_iva = crate::money::precio_sin_iva(venta_con_iva, iva_rate);
+    let costo_ef = crate::money::costo_efectivo(costo_con_iva, iva_rate, acredita_iva);
+    let utilidad = round_money(venta_sin_iva - costo_ef);
+    let margen = if venta_sin_iva > 0.0 {
+        round_money((utilidad / venta_sin_iva) * 100.0)
     } else {
         0.0
     };
@@ -25270,8 +25393,8 @@ fn map_rentabilidad_producto(row: &rusqlite::Row<'_>) -> rusqlite::Result<Produc
         descripcion: row.get(2)?,
         marca: row.get(3)?,
         unidades: row.get(4)?,
-        venta_total: round_money(venta),
-        costo_total: round_money(costo),
+        venta_total: round_money(venta_con_iva),
+        costo_total: round_money(costo_ef),
         utilidad,
         margen_porcentaje: margen,
     })
@@ -32162,6 +32285,8 @@ fn sync_upload_plans(
             format!(
                 "
                 SELECT id AS __local_id, id, rfc, razon_social, regimen_fiscal, registro_patronal,
+                       captura_costo_base,
+                       COALESCE(acredita_iva, 1) AS acredita_iva,
                        1 AS sincronizado, updated_at
                 FROM empresa_config_fiscal
                 {pending}
@@ -32209,6 +32334,7 @@ fn sync_upload_plans(
             format!(
                 "
                 SELECT id AS __local_id, id, nombre, contacto_nombre, telefono, email, direccion,
+                       COALESCE(precios_csv_con_iva, 0) AS precios_csv_con_iva,
                        eliminado, 1 AS sincronizado, updated_at
                 FROM proveedores
                 {pending}
@@ -40048,6 +40174,7 @@ fn try_run() -> Result<(), String> {
             get_regimenes_fiscales_sat,
             get_claves_unidad_sat,
             get_proveedores,
+            actualizar_proveedor_precios_csv_con_iva,
             create_proveedor,
             update_proveedor,
             delete_provider,
@@ -40558,8 +40685,9 @@ mod ot040_articulo_diverso_tests {
 
         assert_eq!(resumen.venta_total, 550.0);
         assert_eq!(resumen.venta_articulo_diverso, 350.0);
-        assert_eq!(resumen.costo_total, 120.0);
-        assert_eq!(resumen.utilidad_bruta, 80.0);
+        // OT-047 (D-19): con acredita_iva = true y IVA 16%, costo = 120/1.16 = 103.45, utilidad = (200 - 120)/1.16 = 68.97.
+        assert_eq!(resumen.costo_total, 103.45);
+        assert_eq!(resumen.utilidad_bruta, 68.97);
         assert_eq!(resumen.margen_porcentaje, 40.0);
         assert_eq!(resumen.productos.len(), 1);
         assert_eq!(resumen.productos[0].producto_id, "PROD-1");
@@ -43280,6 +43408,7 @@ mod ot031_idempotencia_tests {
             iva_total: None,
             total_con_iva: None,
             iva_porcentaje: Some(16.0),
+            costo_base: None,
             operacion_id: Some("OP-COMPRA-1".to_string()),
         };
 
@@ -43313,6 +43442,539 @@ mod ot031_idempotencia_tests {
         assert_eq!(pagos_cnt, 1);
         assert_eq!(movs_cnt, 1);
         assert_eq!(esperado, 900.0);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod ot047_costos_iva_tests {
+    use super::*;
+    use crate::sales::RegisterSaleInput;
+    use r2d2::Pool;
+    use r2d2_sqlite::SqliteConnectionManager;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static OT047_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDb {
+        path: PathBuf,
+        pool: DbPool,
+    }
+
+    impl TempDb {
+        fn new(label: &str) -> Result<Self, String> {
+            let n = OT047_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "ferre_pos_ot047_{}_{}_{}.db",
+                label,
+                std::process::id(),
+                n
+            ));
+            let _ = std::fs::remove_file(&path);
+            let manager = SqliteConnectionManager::file(&path);
+            let pool = Pool::builder().max_size(4).build(manager).map_err(|e| e.to_string())?;
+            {
+                let conn = pool.get().map_err(|e| e.to_string())?;
+                crate::init_db(&conn).map_err(|e| e.to_string())?;
+            }
+            Ok(Self { path, pool })
+        }
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_file(format!("{}-wal", self.path.display()));
+            let _ = std::fs::remove_file(format!("{}-shm", self.path.display()));
+        }
+    }
+
+    fn seed_ot047(pool: &DbPool) -> Result<Usuario, String> {
+        let conn = pool.get().map_err(|e| e.to_string())?;
+        let hash = bcrypt::hash("Admin1234", 4).map_err(|e| e.to_string())?;
+        conn.execute_batch(&format!(
+            "
+            INSERT OR IGNORE INTO sucursales (id, nombre, direccion, telefono, codigo_postal, eliminado, sincronizado, updated_at)
+            VALUES ('SUC-1', 'Matriz', 'Av 1', '951000', '68000', 0, 1, datetime('now'));
+            INSERT OR IGNORE INTO configuracion_general (sucursal_id, iva_porcentaje, permitir_precio_manual_todos, permitir_venta_bajo_costo_general, sincronizado, updated_at)
+            VALUES ('SUC-1', 16.0, 1, 0, 1, datetime('now'));
+            INSERT OR IGNORE INTO empresa_config_fiscal (id, rfc, razon_social, regimen_fiscal, captura_costo_base, acredita_iva, actualizado_at, sincronizado, updated_at)
+            VALUES (1, 'FQA010101AB1', 'Ferreteria QA', '601', 'CON_IVA', 1, datetime('now'), 1, datetime('now'));
+            INSERT OR IGNORE INTO usuarios (id, email, nombre, role, sucursal_id, password_hash, activo, eliminado, sincronizado, updated_at)
+            VALUES ('USR-1', 'admin@ot047.local', 'Admin OT047', 'SUPERADMIN', 'SUC-1', '{hash}', 1, 0, 1, datetime('now'));
+            INSERT OR IGNORE INTO proveedores (id, nombre, eliminado, sincronizado, updated_at)
+            VALUES ('PROV-1', 'TRUPER', 0, 1, datetime('now'));
+            INSERT OR IGNORE INTO marcas (id, nombre, eliminado, sincronizado, updated_at)
+            VALUES ('M-1', 'TRUPER', 0, 1, datetime('now'));
+            INSERT OR IGNORE INTO categorias (id, nombre, eliminado, sincronizado, updated_at)
+            VALUES ('C-1', 'Herramientas', 0, 1, datetime('now'));
+            INSERT OR IGNORE INTO unidades (id, nombre, clave_sat, eliminado, sincronizado, updated_at)
+            VALUES ('U-1', 'PIEZA', 'H87', 0, 1, datetime('now'));
+            INSERT OR IGNORE INTO productos (
+                id, clave_producto, codigo_barras, codigo_proveedor, descripcion,
+                marca_id, categoria_id, proveedor_id, unidad_id,
+                precio_costo, costo_promedio, precio_venta, precio_minimo_venta,
+                eliminado, sincronizado, updated_at
+            ) VALUES (
+                'P-1', 'MAT-1', '7501000000001', '10018', 'Martillo OT047',
+                'M-1', 'C-1', 'PROV-1', 'U-1',
+                18.0, 18.0, 24.0, 0.0,
+                0, 1, datetime('now')
+            );
+            INSERT OR IGNORE INTO inventario_sucursal (
+                producto_id, sucursal_id, stock, stock_minimo, costo_promedio, precio_venta,
+                eliminado, sincronizado, updated_at
+            ) VALUES ('P-1', 'SUC-1', 10.0, 2.0, 18.0, 24.0, 0, 1, datetime('now'));
+            INSERT OR IGNORE INTO cajas_sesiones (
+                id, sucursal_id, usuario_id, fecha_apertura, monto_inicial, monto_esperado,
+                estado, sincronizado, updated_at
+            ) VALUES ('SES-1', 'SUC-1', 'USR-1', datetime('now'), 1000.0, 1000.0, 'ABIERTA', 1, datetime('now'));
+            "
+        ))
+        .map_err(|e| e.to_string())?;
+        Ok(Usuario {
+            id: "USR-1".to_string(),
+            email: "admin@ot047.local".to_string(),
+            nombre: "Admin OT047".to_string(),
+            role: "SUPERADMIN".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            activo: true,
+            email_verificado: true,
+        })
+    }
+
+    fn close(a: f64, b: f64, tol: f64) -> bool {
+        (a - b).abs() <= tol
+    }
+
+    #[test]
+    fn ot047_manual_con_iva_y_sin_iva_totales_y_costos() -> Result<(), String> {
+        let db = TempDb::new("manual")?;
+        let actor = seed_ot047(&db.pool)?;
+
+        // 1) Manual CON_IVA: 10 x $18.00 -> sub 155.17, iva 24.83, total 180.00; costo guardado 18.00
+        let c1 = RegistrarCompraInput {
+            id: "CMP-CON".to_string(),
+            proveedor_id: "PROV-1".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            fecha: "2026-12-16T10:00:00Z".to_string(),
+            condicion_pago: "CREDITO_30".to_string(),
+            detalles: vec![CompraDetalleInput {
+                id: "D-CON".to_string(),
+                producto_id: "P-1".to_string(),
+                cantidad: 10.0,
+                precio_costo_pactado: 18.0,
+                subtotal_pactado: None,
+                tiene_caducidad: false,
+                ultima_fecha_ingreso: None,
+                fecha_caducidad: None,
+            }],
+            proyecto_id: None,
+            fecha_vencimiento_personalizada: None,
+            orden_compra_id: None,
+            subtotal_sin_iva: None,
+            iva_total: None,
+            total_con_iva: None,
+            iva_porcentaje: Some(16.0),
+            costo_base: Some("CON_IVA".to_string()),
+            operacion_id: None,
+        };
+        registrar_compra_blocking(db.pool.clone(), actor.clone(), c1)?;
+
+        // 2) Manual SIN_IVA: 10 x $15.52 -> sub 155.20, iva 24.83, total 180.03; costo guardado 18.0032
+        let c2 = RegistrarCompraInput {
+            id: "CMP-SIN".to_string(),
+            proveedor_id: "PROV-1".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            fecha: "2026-12-16T10:05:00Z".to_string(),
+            condicion_pago: "CREDITO_30".to_string(),
+            detalles: vec![CompraDetalleInput {
+                id: "D-SIN".to_string(),
+                producto_id: "P-1".to_string(),
+                cantidad: 10.0,
+                precio_costo_pactado: 15.52,
+                subtotal_pactado: None,
+                tiene_caducidad: false,
+                ultima_fecha_ingreso: None,
+                fecha_caducidad: None,
+            }],
+            proyecto_id: None,
+            fecha_vencimiento_personalizada: None,
+            orden_compra_id: None,
+            subtotal_sin_iva: None,
+            iva_total: None,
+            total_con_iva: None,
+            iva_porcentaje: Some(16.0),
+            costo_base: Some("SIN_IVA".to_string()),
+            operacion_id: None,
+        };
+        registrar_compra_blocking(db.pool.clone(), actor.clone(), c2)?;
+
+        let conn = db.pool.get().map_err(|e| e.to_string())?;
+        let (sub1, iva1, tot1): (f64, f64, f64) = conn
+            .query_row(
+                "SELECT subtotal_sin_iva, iva_total, total FROM compras WHERE id = 'CMP-CON'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        let cost1: f64 = conn
+            .query_row(
+                "SELECT precio_costo_pactado FROM detalle_compras WHERE compra_id = 'CMP-CON'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        assert!(close(sub1, 155.17, 0.001), "sub1={sub1}");
+        assert!(close(iva1, 24.83, 0.001), "iva1={iva1}");
+        assert!(close(tot1, 180.00, 0.001), "tot1={tot1}");
+        assert!(close(cost1, 18.00, 0.0001), "cost1={cost1}");
+
+        let (sub2, iva2, tot2): (f64, f64, f64) = conn
+            .query_row(
+                "SELECT subtotal_sin_iva, iva_total, total FROM compras WHERE id = 'CMP-SIN'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        let cost2: f64 = conn
+            .query_row(
+                "SELECT precio_costo_pactado FROM detalle_compras WHERE compra_id = 'CMP-SIN'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        assert!(close(sub2, 155.20, 0.001), "sub2={sub2}");
+        assert!(close(iva2, 24.83, 0.001), "iva2={iva2}");
+        assert!(close(tot2, 180.03, 0.001), "tot2={tot2}");
+        assert!(close(cost2, 18.0032, 0.00005), "cost2={cost2}");
+        drop(conn);
+
+        // Cuentas por pagar hereda totales correctos
+        let pendientes = listar_compras_pendientes_blocking(db.pool.clone(), actor, "SUC-1".to_string())?;
+        let p_con = pendientes.iter().find(|c| c.id == "CMP-CON").ok_or("falta CMP-CON")?;
+        let p_sin = pendientes.iter().find(|c| c.id == "CMP-SIN").ok_or("falta CMP-SIN")?;
+        assert!(close(p_con.total, 180.00, 0.001));
+        assert!(close(p_sin.total, 180.03, 0.001));
+        Ok(())
+    }
+
+    #[test]
+    fn ot047_csv_sin_iva_y_con_iva_y_xml_sin_mezcla_de_bases() -> Result<(), String> {
+        let db = TempDb::new("csv_xml")?;
+        let actor = seed_ot047(&db.pool)?;
+
+        // Crear CSV temporal con 24 piezas y Subtotal 327.29
+        let csv_path = std::env::temp_dir().join(format!("ot047_pedido_{}.csv", std::process::id()));
+        std::fs::write(
+            &csv_path,
+            "No. Pedido,Fecha,No. Orden,Material,Descripción,Cantidad,Precio Unitario,Subtotal\nP-1,2026-12-16,O-1,10018,Martillo OT047,24,13.64,327.29\n",
+        )
+        .map_err(|e| e.to_string())?;
+
+        // 1) CSV SIN_IVA
+        let prev_sin = parse_csv_compra_truper_blocking(
+            db.pool.clone(),
+            csv_path.to_string_lossy().to_string(),
+            Some("SUC-1".to_string()),
+            Some(false),
+        )?;
+        assert_eq!(prev_sin.len(), 1);
+        assert!(close(prev_sin[0].subtotal, 327.29, 0.001));
+        assert!(close(prev_sin[0].subtotal_con_iva.unwrap_or(0.0), 379.66, 0.001));
+
+        let c_csv_sin = RegistrarCompraInput {
+            id: "CMP-CSV-SIN".to_string(),
+            proveedor_id: "PROV-1".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            fecha: "2026-12-16T11:00:00Z".to_string(),
+            condicion_pago: "CREDITO_30".to_string(),
+            detalles: vec![CompraDetalleInput {
+                id: "D-CSV-SIN".to_string(),
+                producto_id: "P-1".to_string(),
+                cantidad: 24.0,
+                precio_costo_pactado: prev_sin[0].precio_unitario,
+                subtotal_pactado: Some(prev_sin[0].subtotal),
+                tiene_caducidad: false,
+                ultima_fecha_ingreso: None,
+                fecha_caducidad: None,
+            }],
+            proyecto_id: None,
+            fecha_vencimiento_personalizada: None,
+            orden_compra_id: None,
+            subtotal_sin_iva: None,
+            iva_total: None,
+            total_con_iva: None,
+            iva_porcentaje: Some(16.0),
+            costo_base: Some("SIN_IVA".to_string()),
+            operacion_id: None,
+        };
+        registrar_compra_blocking(db.pool.clone(), actor.clone(), c_csv_sin)?;
+
+        // 2) CSV CON_IVA: total 327.29, IVA desglosado
+        let prev_con = parse_csv_compra_truper_blocking(
+            db.pool.clone(),
+            csv_path.to_string_lossy().to_string(),
+            Some("SUC-1".to_string()),
+            Some(true),
+        )?;
+        let _ = std::fs::remove_file(&csv_path);
+        assert!(close(prev_con[0].subtotal_con_iva.unwrap_or(0.0), 327.29, 0.001));
+        assert!(close(prev_con[0].subtotal, 282.15, 0.001));
+
+        let c_csv_con = RegistrarCompraInput {
+            id: "CMP-CSV-CON".to_string(),
+            proveedor_id: "PROV-1".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            fecha: "2026-12-16T11:05:00Z".to_string(),
+            condicion_pago: "CREDITO_30".to_string(),
+            detalles: vec![CompraDetalleInput {
+                id: "D-CSV-CON".to_string(),
+                producto_id: "P-1".to_string(),
+                cantidad: 24.0,
+                precio_costo_pactado: prev_con[0].precio_unitario_con_iva.unwrap_or(0.0),
+                subtotal_pactado: prev_con[0].subtotal_con_iva,
+                tiene_caducidad: false,
+                ultima_fecha_ingreso: None,
+                fecha_caducidad: None,
+            }],
+            proyecto_id: None,
+            fecha_vencimiento_personalizada: None,
+            orden_compra_id: None,
+            subtotal_sin_iva: None,
+            iva_total: None,
+            total_con_iva: None,
+            iva_porcentaje: Some(16.0),
+            costo_base: Some("CON_IVA".to_string()),
+            operacion_id: None,
+        };
+        registrar_compra_blocking(db.pool.clone(), actor.clone(), c_csv_con)?;
+
+        let conn = db.pool.get().map_err(|e| e.to_string())?;
+        let (sub_s, iva_s, tot_s): (f64, f64, f64) = conn
+            .query_row(
+                "SELECT subtotal_sin_iva, iva_total, total FROM compras WHERE id = 'CMP-CSV-SIN'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        let cost_s: f64 = conn
+            .query_row(
+                "SELECT precio_costo_pactado FROM detalle_compras WHERE compra_id = 'CMP-CSV-SIN'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        assert!(close(sub_s, 327.29, 0.001), "sub_s={sub_s}");
+        assert!(close(iva_s, 52.37, 0.001), "iva_s={iva_s}");
+        assert!(close(tot_s, 379.66, 0.001), "tot_s={tot_s}");
+        assert!(close(cost_s, 15.8190, 0.0001), "cost_s={cost_s}");
+
+        let (sub_c, iva_c, tot_c): (f64, f64, f64) = conn
+            .query_row(
+                "SELECT subtotal_sin_iva, iva_total, total FROM compras WHERE id = 'CMP-CSV-CON'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        assert!(close(tot_c, 327.29, 0.001));
+        assert!(close(sub_c, 282.15, 0.001));
+        assert!(close(iva_c, 45.14, 0.001));
+        drop(conn);
+
+        // 3) XML sobre stock inicial de catálogo (10 pzas a $18 con IVA) en BD limpia:
+        let db_xml = TempDb::new("xml_avg")?;
+        let actor_xml = seed_ot047(&db_xml.pool)?;
+        let xml_path = std::env::temp_dir().join(format!("ot047_cfdi_{}.xml", std::process::id()));
+        std::fs::write(
+            &xml_path,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<cfdi:Comprobante SubTotal="327.36" Total="379.74">
+  <cfdi:Conceptos>
+    <cfdi:Concepto NoIdentificacion="10018" Cantidad="24" ValorUnitario="13.64" Importe="327.36" Descripcion="Martillo OT047"/>
+  </cfdi:Conceptos>
+</cfdi:Comprobante>"#,
+        )
+        .map_err(|e| e.to_string())?;
+        let xml_res = parse_xml_compra_truper_blocking(
+            db_xml.pool.clone(),
+            xml_path.to_string_lossy().to_string(),
+        )?;
+        let _ = std::fs::remove_file(&xml_path);
+        assert!(close(xml_res.subtotal_sin_iva, 327.36, 0.001));
+        assert!(close(xml_res.total_con_iva, 379.74, 0.001));
+
+        let c_xml = RegistrarCompraInput {
+            id: "CMP-XML".to_string(),
+            proveedor_id: "PROV-1".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            fecha: "2026-12-16T12:00:00Z".to_string(),
+            condicion_pago: "CREDITO_30".to_string(),
+            detalles: vec![CompraDetalleInput {
+                id: "D-XML".to_string(),
+                producto_id: "P-1".to_string(),
+                cantidad: xml_res.items[0].cantidad,
+                precio_costo_pactado: xml_res.items[0].precio_unitario,
+                subtotal_pactado: Some(xml_res.items[0].subtotal),
+                tiene_caducidad: false,
+                ultima_fecha_ingreso: None,
+                fecha_caducidad: None,
+            }],
+            proyecto_id: None,
+            fecha_vencimiento_personalizada: None,
+            orden_compra_id: None,
+            subtotal_sin_iva: Some(xml_res.subtotal_sin_iva),
+            iva_total: Some(round_money(xml_res.total_con_iva - xml_res.subtotal_sin_iva)),
+            total_con_iva: Some(xml_res.total_con_iva),
+            iva_porcentaje: Some(16.0),
+            costo_base: Some("SIN_IVA".to_string()),
+            operacion_id: None,
+        };
+        registrar_compra_blocking(db_xml.pool.clone(), actor_xml.clone(), c_xml)?;
+
+        let conn_x = db_xml.pool.get().map_err(|e| e.to_string())?;
+        let (sub_x, iva_x, tot_x): (f64, f64, f64) = conn_x
+            .query_row(
+                "SELECT subtotal_sin_iva, iva_total, total FROM compras WHERE id = 'CMP-XML'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        let (cost_x, avg_x): (f64, f64) = conn_x
+            .query_row(
+                "SELECT precio_costo_pactado, costo_promedio_resultante FROM detalle_compras WHERE compra_id = 'CMP-XML'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        assert!(close(sub_x, 327.36, 0.001));
+        assert!(close(iva_x, 52.38, 0.001));
+        assert!(close(tot_x, 379.74, 0.001));
+        // ValorUnitario 13.64 * 1.16 = 15.8224
+        assert!(close(cost_x, 15.8224, 0.0001), "cost_x={cost_x}");
+        // Promedio ponderado en misma base CON IVA: (10 * 18.0 + 24 * 15.8224) / 34 = 16.46
+        assert!(close(avg_x, 16.46, 0.01), "avg_x={avg_x}");
+        drop(conn_x);
+
+        let pend_xml = listar_compras_pendientes_blocking(db_xml.pool.clone(), actor_xml, "SUC-1".to_string())?;
+        assert_eq!(pend_xml.len(), 1);
+        assert!(close(pend_xml[0].total, 379.74, 0.001));
+        Ok(())
+    }
+
+    #[test]
+    fn ot047_bajo_costo_y_rentabilidad_con_acredita_iva_si_y_no() -> Result<(), String> {
+        let db = TempDb::new("acredita")?;
+        let actor = seed_ot047(&db.pool)?;
+        {
+            let conn = db.pool.get().map_err(|e| e.to_string())?;
+            conn.execute(
+                "UPDATE inventario_sucursal SET costo_promedio = 100.0, precio_venta = 150.0 WHERE producto_id = 'P-1'",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.execute(
+                "UPDATE productos SET precio_costo = 100.0, costo_promedio = 100.0, precio_venta = 150.0 WHERE id = 'P-1'",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        let sale_actor = SaleActor {
+            id: actor.id.clone(),
+            branch_id: actor.sucursal_id.clone(),
+            role: actor.role.clone(),
+        };
+        let try_sale = |sale_id: &str, price: f64| -> Result<(), String> {
+            let mut conn = db.pool.get().map_err(|e| e.to_string())?;
+            register_sale_transaction(
+                &mut conn,
+                &sale_actor,
+                RegisterSaleInput {
+                    id: sale_id.to_string(),
+                    sucursal_id: "SUC-1".to_string(),
+                    usuario_id: "USR-1".to_string(),
+                    cliente_id: None,
+                    cliente_rapido_nombre: None,
+                    cliente_rapido_telefono: None,
+                    cliente_rapido_domicilio: None,
+                    requiere_factura: false,
+                    fecha: "2026-12-16T13:00:00Z".to_string(),
+                    metodo_pago: "EFECTIVO".to_string(),
+                    efectivo_recibido: Some(price),
+                    cambio_entregado: Some(0.0),
+                    detalles: vec![sales::SaleLineInput {
+                        id: format!("DET-{sale_id}"),
+                        producto_id: "P-1".to_string(),
+                        descripcion: Some("Martillo OT047".to_string()),
+                        cantidad: 1.0,
+                        precio_venta_pactado: price,
+                        tipo_precio_vendido: Some("MANUAL".to_string()),
+                        precio_original: Some(150.0),
+                        descuento_aplicado: Some((150.0 - price).max(0.0)),
+                        origen_precio_base: Some("MANUAL".to_string()),
+                        unidad: None,
+                    }],
+                    proyecto_id: None,
+                    diverse_authorized_user_id: None,
+                    diverse_authorization_secret: None,
+                    diverse_authorization_reason: None,
+                    cotizacion_id: None,
+                    operacion_id: None,
+                },
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+        };
+
+        // acredita_iva = true (default): precio 110 (>= costo 100) pasa; precio 95 (< 100) se rechaza
+        assert!(try_sale("V-SI-LOW", 95.0).is_err());
+        try_sale("V-SI-OK", 110.0)?;
+
+        // Rentabilidad con acredita_iva = true: venta = 110, costo = 100 -> utilidad = 110/1.16 - 100/1.16 = 8.62
+        {
+            let conn = db.pool.get().map_err(|e| e.to_string())?;
+            let r_si = get_rentabilidad_conn(
+                &conn,
+                &actor,
+                Some("SUC-1".to_string()),
+                "2026-12-16T00:00:00Z",
+                "2026-12-16T23:59:59Z",
+                None,
+                None,
+                None,
+                None,
+                None,
+            )?;
+            assert!(close(r_si.utilidad_bruta, 8.62, 0.02), "utilidad si={}", r_si.utilidad_bruta);
+
+            // Cambiar a acredita_iva = false
+            conn.execute(
+                "UPDATE empresa_config_fiscal SET acredita_iva = 0 WHERE id = 1",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+
+            // Rentabilidad con acredita_iva = false: utilidad = 110/1.16 - 100 = 94.83 - 100 = -5.17
+            let r_no = get_rentabilidad_conn(
+                &conn,
+                &actor,
+                Some("SUC-1".to_string()),
+                "2026-12-16T00:00:00Z",
+                "2026-12-16T23:59:59Z",
+                None,
+                None,
+                None,
+                None,
+                None,
+            )?;
+            assert!(close(r_no.utilidad_bruta, -5.17, 0.02), "utilidad no={}", r_no.utilidad_bruta);
+        }
+
+        // Bajo costo con acredita_iva = false: precio 110 (110/1.16 = 94.83 < 100) ahora SE RECHAZA; precio 116 (116/1.16 = 100) pasa
+        assert!(try_sale("V-NO-REJ", 110.0).is_err());
+        try_sale("V-NO-OK", 116.0)?;
         Ok(())
     }
 }
