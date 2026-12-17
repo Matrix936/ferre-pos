@@ -34,9 +34,10 @@ Desde el 2026-12-16 estas reglas son **opciones de Configuración** (ver `docs/a
 | QA-R1 | QA de regresión sobre build release | Aprobado (0 Altos o Medios nuevos) |
 | OT-047 paso 2 | Costos configurables con o sin IVA y totales de compra correctos | Fusionada |
 | OT-009b | Caja de origen del pago a proveedor configurable | Fusionada |
-| OT-050 | Precio bajo mínimo, contraseñas y días de apartado configurables | Aprobada |
-| OT-045 | POS desde 1366×768 | Aprobada |
-| QA-R2 | Regresión corta de OT-047, OT-009b, OT-050 y OT-045 | Siguiente |
+| OT-050 | Precio bajo mínimo, contraseñas y días de apartado configurables | Fusionada |
+| OT-045 | POS desde 1366×768 | Fusionada |
+| QA-R2 | Regresión corta de OT-047, OT-009b, OT-050 y OT-045 | Aprobado |
+| OT-051 | Rama de liberación: versión 0.5.0, CHANGELOG, Auditoría legible | Siguiente |
 
 ### C. Pendientes técnicos de Dev 1
 
