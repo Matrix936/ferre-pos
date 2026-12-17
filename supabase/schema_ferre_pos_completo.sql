@@ -46,6 +46,9 @@ create table if not exists public.empresa_config_fiscal (
   registro_patronal text null,
   captura_costo_base text not null default 'CON_IVA',
   acredita_iva boolean not null default true,
+  password_min_admin integer not null default 8,
+  password_requiere_letra_numero_admin boolean not null default true,
+  password_min_usuario integer not null default 6,
   sincronizado boolean not null default true,
   updated_at timestamptz not null default now()
 );
@@ -136,6 +139,8 @@ create table if not exists public.configuracion_general (
   monto_max_cancelacion_usuario numeric(12,2) not null default 0,
   precio_nivel_roles text not null default 'USUARIO,ADMIN,SUPERADMIN',
   pago_proveedor_caja_modo text not null default 'CAJA_PROPIA',
+  precio_bajo_minimo_modo text not null default 'AUTORIZACION',
+  apartado_dias_vencimiento integer not null default 30,
   smtp_host text not null default '',
   smtp_port text not null default '587',
   smtp_usuario text not null default '',

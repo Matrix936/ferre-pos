@@ -15,6 +15,9 @@ interface EmpresaConfigFiscal {
   registroPatronal?: string | null;
   capturaCostoBase?: 'CON_IVA' | 'SIN_IVA';
   acreditaIva?: boolean;
+  passwordMinAdmin?: number;
+  passwordRequiereLetraNumeroAdmin?: boolean;
+  passwordMinUsuario?: number;
   actualizadoAt: string;
 }
 
@@ -35,6 +38,9 @@ export function ConfiguracionFiscalView() {
   const [registroPatronal, setRegistroPatronal] = useState('');
   const [capturaCostoBase, setCapturaCostoBase] = useState<'CON_IVA' | 'SIN_IVA'>('CON_IVA');
   const [acreditaIva, setAcreditaIva] = useState(true);
+  const [passwordMinAdmin, setPasswordMinAdmin] = useState(8);
+  const [passwordRequiereLetraNumeroAdmin, setPasswordRequiereLetraNumeroAdmin] = useState(true);
+  const [passwordMinUsuario, setPasswordMinUsuario] = useState(6);
   const [regimenesFiscales, setRegimenesFiscales] = useState<SatCatalogItem[]>([]);
   const [loading, setLoading] = useState(false);
   const isSuperadmin = user?.role === 'SUPERADMIN';
@@ -55,6 +61,9 @@ export function ConfiguracionFiscalView() {
         setRegistroPatronal(config.registroPatronal || '');
         setCapturaCostoBase(config.capturaCostoBase === 'SIN_IVA' ? 'SIN_IVA' : 'CON_IVA');
         setAcreditaIva(config.acreditaIva ?? true);
+        setPasswordMinAdmin(Number(config.passwordMinAdmin ?? 8));
+        setPasswordRequiereLetraNumeroAdmin(config.passwordRequiereLetraNumeroAdmin ?? true);
+        setPasswordMinUsuario(Number(config.passwordMinUsuario ?? 6));
       })
       .catch((err) => {
         if (!active) return;
@@ -71,6 +80,10 @@ export function ConfiguracionFiscalView() {
   const rfcInvalido = rfcLimpio.length > 0 && !rfcValido;
   const regimenValido = regimenesFiscales.some((item) => item.codigo === regimenFiscal);
   const regimenInvalido = regimenFiscal.trim().length > 0 && regimenesFiscales.length > 0 && !regimenValido;
+  const minAdminPiso = passwordRequiereLetraNumeroAdmin ? 8 : 6;
+  const passwordMinAdminInvalido = !Number.isInteger(passwordMinAdmin) || passwordMinAdmin < minAdminPiso;
+  const passwordMinUsuarioInvalido = !Number.isInteger(passwordMinUsuario) || passwordMinUsuario < 6;
+  const passwordPolicyInvalida = isSuperadmin && (passwordMinAdminInvalido || passwordMinUsuarioInvalido);
 
   const handleSave = async () => {
     const confirmed = await confirmAction({
@@ -91,6 +104,9 @@ export function ConfiguracionFiscalView() {
           registroPatronal: registroPatronal.trim() || null,
           capturaCostoBase,
           acreditaIva,
+          passwordMinAdmin,
+          passwordRequiereLetraNumeroAdmin,
+          passwordMinUsuario,
           actualizadoAt: new Date().toISOString(),
         },
       });
@@ -200,6 +216,59 @@ export function ConfiguracionFiscalView() {
                   : 'No: el IVA pagado en compras forma parte del costo efectivo al calcular utilidad, margen y bloqueo bajo costo.'}
               </Typography>
             </Box>
+
+            <Divider sx={{ gridColumn: { xs: 'auto', md: '1 / -1' }, my: 0.5 }} />
+            <Box sx={{ gridColumn: { xs: 'auto', md: '1 / -1' } }}>
+              <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
+                Política de contraseñas (regla de la empresa)
+              </Typography>
+              <Typography variant="body2" color="text.secondary">
+                Aplica al crear usuarios, cambiar contraseña en Mi perfil y recuperación por token. Pisos de seguridad: mínimo 6 caracteres para cualquier rol y mínimo 8 para ADMIN/SUPERADMIN cuando se exige letra y número.
+              </Typography>
+            </Box>
+            <TextField
+              label="Mínimo de caracteres para ADMIN / SUPERADMIN"
+              type="number"
+              value={passwordMinAdmin}
+              onChange={(e) => setPasswordMinAdmin(Number(e.target.value || 0))}
+              error={passwordMinAdminInvalido}
+              helperText={
+                passwordMinAdminInvalido
+                  ? `Debe ser un entero mayor o igual a ${minAdminPiso}.`
+                  : `Piso mínimo: ${minAdminPiso} caracteres.`
+              }
+              slotProps={{ htmlInput: { min: minAdminPiso, max: 64, step: '1' } }}
+            />
+            <TextField
+              label="Mínimo de caracteres para USUARIO"
+              type="number"
+              value={passwordMinUsuario}
+              onChange={(e) => setPasswordMinUsuario(Number(e.target.value || 0))}
+              error={passwordMinUsuarioInvalido}
+              helperText={
+                passwordMinUsuarioInvalido
+                  ? 'Debe ser un entero mayor o igual a 6.'
+                  : 'Piso mínimo: 6 caracteres.'
+              }
+              slotProps={{ htmlInput: { min: 6, max: 64, step: '1' } }}
+            />
+            <Box sx={{ gridColumn: { xs: 'auto', md: '1 / -1' } }}>
+              <FormControlLabel
+                control={
+                  <Switch
+                    checked={passwordRequiereLetraNumeroAdmin}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setPasswordRequiereLetraNumeroAdmin(next);
+                      if (next && passwordMinAdmin < 8) {
+                        setPasswordMinAdmin(8);
+                      }
+                    }}
+                  />
+                }
+                label="Exigir letras y números en contraseñas de ADMIN / SUPERADMIN"
+              />
+            </Box>
           </>
         )}
       </Box>
@@ -209,7 +278,7 @@ export function ConfiguracionFiscalView() {
           variant="contained"
           startIcon={<SaveIcon />}
           onClick={handleSave}
-          disabled={!rfcValido || !razonSocial.trim() || !regimenValido}
+          disabled={!rfcValido || !razonSocial.trim() || !regimenValido || passwordPolicyInvalida}
           loading={loading}
           loadingText="Guardando..."
           disableElevation

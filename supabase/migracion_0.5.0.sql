@@ -19,8 +19,8 @@ SELECT table_name, column_name, data_type, is_nullable, column_default
 FROM information_schema.columns
 WHERE table_schema = 'public'
   AND (
-    (table_name = 'configuracion_general' AND column_name IN ('precio_nivel_roles', 'pago_proveedor_caja_modo'))
-    OR (table_name = 'empresa_config_fiscal' AND column_name IN ('captura_costo_base', 'acredita_iva'))
+    (table_name = 'configuracion_general' AND column_name IN ('precio_nivel_roles', 'pago_proveedor_caja_modo', 'precio_bajo_minimo_modo', 'apartado_dias_vencimiento'))
+    OR (table_name = 'empresa_config_fiscal' AND column_name IN ('captura_costo_base', 'acredita_iva', 'password_min_admin', 'password_requiere_letra_numero_admin', 'password_min_usuario'))
     OR (table_name = 'proveedores' AND column_name = 'precios_csv_con_iva')
   )
 ORDER BY table_name, column_name;
@@ -69,6 +69,18 @@ ALTER TABLE public.proveedores
 -- 2.3 MIGRACION ADITIVA: OT-009b (D-19) caja de origen para pago a proveedor en efectivo
 ALTER TABLE public.configuracion_general
   ADD COLUMN IF NOT EXISTS pago_proveedor_caja_modo text NOT NULL DEFAULT 'CAJA_PROPIA';
+
+-- 2.4 MIGRACION ADITIVA: OT-050 (D-19) precio bajo minimo, politica de contrasenas y dias de apartado
+ALTER TABLE public.configuracion_general
+  ADD COLUMN IF NOT EXISTS precio_bajo_minimo_modo text NOT NULL DEFAULT 'AUTORIZACION';
+ALTER TABLE public.configuracion_general
+  ADD COLUMN IF NOT EXISTS apartado_dias_vencimiento integer NOT NULL DEFAULT 30;
+ALTER TABLE public.empresa_config_fiscal
+  ADD COLUMN IF NOT EXISTS password_min_admin integer NOT NULL DEFAULT 8;
+ALTER TABLE public.empresa_config_fiscal
+  ADD COLUMN IF NOT EXISTS password_requiere_letra_numero_admin boolean NOT NULL DEFAULT true;
+ALTER TABLE public.empresa_config_fiscal
+  ADD COLUMN IF NOT EXISTS password_min_usuario integer NOT NULL DEFAULT 6;
 
 -- ----------------------------------------------------------------------------
 -- 3. RPC DE WATERMARKS DE SINCRONIZACION (ahorro de egress en plan Free)
@@ -195,15 +207,15 @@ GRANT  EXECUTE ON FUNCTION public.sync_watermarks(text[]) TO service_role;
 NOTIFY pgrst, 'reload schema';
 
 -- ----------------------------------------------------------------------------
--- 4. VERIFICACION POSTERIOR (debe devolver 5 filas en 4.1 y 44 filas en 4.2)
+-- 4. VERIFICACION POSTERIOR (debe devolver 10 filas en 4.1 y 44 filas en 4.2)
 -- ----------------------------------------------------------------------------
--- 4.1 Confirmar columnas nuevas de 0.5.0 (5 filas esperadas)
+-- 4.1 Confirmar columnas nuevas de 0.5.0 (10 filas esperadas)
 SELECT table_name, column_name, data_type, is_nullable, column_default
 FROM information_schema.columns
 WHERE table_schema = 'public'
   AND (
-    (table_name = 'configuracion_general' AND column_name IN ('precio_nivel_roles', 'pago_proveedor_caja_modo'))
-    OR (table_name = 'empresa_config_fiscal' AND column_name IN ('captura_costo_base', 'acredita_iva'))
+    (table_name = 'configuracion_general' AND column_name IN ('precio_nivel_roles', 'pago_proveedor_caja_modo', 'precio_bajo_minimo_modo', 'apartado_dias_vencimiento'))
+    OR (table_name = 'empresa_config_fiscal' AND column_name IN ('captura_costo_base', 'acredita_iva', 'password_min_admin', 'password_requiere_letra_numero_admin', 'password_min_usuario'))
     OR (table_name = 'proveedores' AND column_name = 'precios_csv_con_iva')
   )
 ORDER BY table_name, column_name;

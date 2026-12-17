@@ -16,7 +16,8 @@ import { AsyncButton } from '../../shared/components/AsyncButton';
 import { OtpInput } from '../../shared/components/OtpInput';
 import { PasswordField } from '../../shared/components/PasswordField';
 import {
-  PASSWORD_POLICY_RECOVERY_HINT,
+  getPasswordPolicyHint,
+  usePasswordPolicy,
   validatePasswordPolicy,
 } from '../../shared/utils/passwordPolicy';
 
@@ -84,13 +85,16 @@ export function RecuperarPasswordDialog({ open, onClose }: RecuperarPasswordDial
     }
   };
 
-  const passwordError = nuevaPassword.length > 0 ? validatePasswordPolicy('USUARIO', nuevaPassword) : null;
+  const passwordPolicy = usePasswordPolicy(open);
+  const passwordError = nuevaPassword.length > 0 ? validatePasswordPolicy('USUARIO', nuevaPassword, passwordPolicy) : null;
   const confirmarMismatch = confirmarPassword.length > 0 && nuevaPassword !== confirmarPassword;
   const cambiarPasswordDisabled =
-    Boolean(validatePasswordPolicy('USUARIO', nuevaPassword)) || nuevaPassword !== confirmarPassword;
+    !nuevaPassword.trim() ||
+    Boolean(validatePasswordPolicy('USUARIO', nuevaPassword, passwordPolicy)) ||
+    nuevaPassword !== confirmarPassword;
 
   const handleCambiarPassword = async () => {
-    const policyError = validatePasswordPolicy('USUARIO', nuevaPassword);
+    const policyError = validatePasswordPolicy('USUARIO', nuevaPassword, passwordPolicy);
     if (policyError) {
       setError(policyError);
       return;
@@ -172,7 +176,7 @@ export function RecuperarPasswordDialog({ open, onClose }: RecuperarPasswordDial
               value={nuevaPassword}
               onChange={(e) => setNuevaPassword(e.target.value)}
               error={Boolean(passwordError)}
-              helperText={passwordError ?? PASSWORD_POLICY_RECOVERY_HINT}
+              helperText={passwordError ?? getPasswordPolicyHint(null, passwordPolicy)}
               autoFocus
               fullWidth
             />

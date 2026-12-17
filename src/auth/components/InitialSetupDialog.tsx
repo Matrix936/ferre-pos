@@ -27,6 +27,7 @@ import { validateLogoFile } from "../../shared/utils/logoValidation";
 import {
   getPasswordPolicyHint,
   isValidEmailFormat,
+  usePasswordPolicy,
   validatePasswordPolicy,
 } from "../../shared/utils/passwordPolicy";
 
@@ -74,8 +75,9 @@ export function InitialSetupDialog({ open, onClose, onComplete }: InitialSetupDi
   const [saving, setSaving] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  const passwordPolicy = usePasswordPolicy(open);
   const emailInvalido = email.trim().length > 0 && !isValidEmailFormat(email);
-  const passwordError = password.length > 0 ? validatePasswordPolicy(role, password) : null;
+  const passwordError = password.length > 0 ? validatePasswordPolicy(role, password, passwordPolicy) : null;
   const cpLimpio = codigoPostal.trim();
   const cpInvalido = cpLimpio.length > 0 && !/^\d{5}$/.test(cpLimpio);
   const canContinueIdentity = Boolean(empresaNombre.trim());
@@ -86,7 +88,7 @@ export function InitialSetupDialog({ open, onClose, onComplete }: InitialSetupDi
       email.trim() &&
       isValidEmailFormat(email) &&
       password.trim() &&
-      !validatePasswordPolicy(role, password),
+      !validatePasswordPolicy(role, password, passwordPolicy),
   );
 
   const sucursalPreview = useMemo<Sucursal>(() => ({
@@ -385,7 +387,7 @@ export function InitialSetupDialog({ open, onClose, onComplete }: InitialSetupDi
               value={password}
               onChange={(event) => setPassword(event.target.value)}
               error={Boolean(passwordError)}
-              helperText={passwordError ?? getPasswordPolicyHint(role)}
+              helperText={passwordError ?? getPasswordPolicyHint(role, passwordPolicy)}
               required
               fullWidth
             />

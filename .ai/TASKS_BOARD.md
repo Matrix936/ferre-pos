@@ -164,9 +164,9 @@ Fuente: `docs/arquitectura/02-roadmap.md` y `03-plan-de-trabajo.md`; órdenes en
 | OT-031 | Doble clic sin duplicados: candado en interfaz e idempotencia por operacion_id (F-19) | Gemini · Neon high | Fusionada: 12 operaciones, pago a proveedor duplicaba en parciales | fix/OT-031-doble-clic-idempotencia |
 | QA-R1 | QA de regresión 0.5.0 sobre build release (rol QA, verificación de los 65 hallazgos) | Gemini · Neon medium | APROBADO (2026-12-16): 49 resueltos, 3 parciales, 0 sin resolver, 0 nuevos Altos/Medios. Informe: docs/qa/INF-QA-REGRESION-0.5.0.md | (sin rama) |
 | OT-047 | IVA en compras: costos configurables con o sin IVA y acredita IVA (D-10 → D-19) | Gemini · Neon high | Fusionada (paso 2): base interna con IVA, helper único costo_efectivo, CSV con selector por proveedor | fix/OT-047-paso2-costos-iva |
-| OT-009b | Caja de origen del pago a proveedor en efectivo, configurable + origen PAGO_PROVEEDOR | Gemini · Neon high | APROBADO (2026-12-16): 3 modos, D-8 en la caja de origen, esperado y corte idénticos | fix/OT-009b-pago-proveedor-configurable |
-| OT-050 | Precio bajo mínimo, política de contraseñas y días de apartado configurables | Gemini · Neon medium | Siguiente | feat/OT-050-reglas-configurables |
-| OT-045 | POS usable desde 1366×768 | Gemini · Hydrogen medium | Pendiente | — |
+| OT-009b | Caja de origen del pago a proveedor en efectivo, configurable + origen PAGO_PROVEEDOR | Gemini · Neon high | Fusionada: 3 modos, D-8 en la caja de origen, esperado y corte idénticos | fix/OT-009b-pago-proveedor-configurable |
+| OT-050 | Precio bajo mínimo, política de contraseñas y días de apartado configurables | Gemini · Neon medium | APROBADO (2026-12-16): valores por defecto = comportamiento previo; pisos de contraseña en backend | feat/OT-050-reglas-configurables |
+| OT-045 | POS usable desde 1366×768 (sin paginación del carrito) | Gemini · Neon medium | Siguiente | fix/OT-045-pos-1366 |
 
 **Backlog 0.6.0 (de QA-R1, 2026-12-16):**
 - QA-R1-01 unidad duplicada PIEZA/Pieza al importar (reutilizar sin distinguir mayúsculas).
