@@ -23,7 +23,8 @@ import { EmptyState } from '../../shared/components/EmptyState';
 import { TablePager } from '../../shared/components/TablePager';
 import { SearchInput } from '../../shared/components/SearchInput';
 import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
-import { rangoDiaLocalIso } from '../../shared/utils/fechas';
+import { formatearFechaHoraLocal, rangoDiaLocalIso } from '../../shared/utils/fechas';
+import { etiquetaAccionAuditoria, etiquetaEntidadAuditoria } from '../../shared/utils/etiquetas';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 
 interface BitacoraItem {
@@ -45,15 +46,16 @@ interface BitacoraPage {
   total: number;
 }
 
-const entidadOptions = ['VENTA', 'DEVOLUCION', 'GARANTIA', 'ORDEN_COMPRA', 'TRAZABILIDAD', 'APARTADO'];
-const accionOptions = ['CREAR', 'REGISTRAR', 'ACTUALIZAR_ESTADO', 'CAMBIAR_ESTADO'];
-
-function formatDate(value: string) {
-  if (!value) return '-';
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return value;
-  return date.toLocaleString('es-MX', { dateStyle: 'short', timeStyle: 'short' });
-}
+const entidadOptions = ['VENTA', 'DEVOLUCION', 'GARANTIA', 'ORDEN_COMPRA', 'PAGO_COMPRA', 'CAJA', 'TRAZABILIDAD', 'APARTADO'];
+const accionOptions = [
+  'CREAR',
+  'REGISTRAR',
+  'ACTUALIZAR_ESTADO',
+  'CAMBIAR_ESTADO',
+  'AUTORIZACION_VENTA',
+  'PRECIO_BAJO_MINIMO_PERMITIDO',
+  'REGISTRAR_PAGO_PROVEEDOR',
+];
 
 function normalizeMetadata(value: string) {
   if (!value || value === '{}') return '';
@@ -177,14 +179,14 @@ export function AuditoriaView() {
             <InputLabel>Módulo</InputLabel>
             <Select label="Módulo" value={entidadTipo} onChange={(event) => { setEntidadTipo(event.target.value); resetPage(); }}>
               <MenuItem value="">Todos</MenuItem>
-              {entidadOptions.map((option) => <MenuItem key={option} value={option}>{option}</MenuItem>)}
+              {entidadOptions.map((option) => <MenuItem key={option} value={option}>{etiquetaEntidadAuditoria(option)}</MenuItem>)}
             </Select>
           </FormControl>
           <FormControl size="small">
             <InputLabel>Acción</InputLabel>
             <Select label="Acción" value={accion} onChange={(event) => { setAccion(event.target.value); resetPage(); }}>
               <MenuItem value="">Todas</MenuItem>
-              {accionOptions.map((option) => <MenuItem key={option} value={option}>{option}</MenuItem>)}
+              {accionOptions.map((option) => <MenuItem key={option} value={option}>{etiquetaAccionAuditoria(option)}</MenuItem>)}
             </Select>
           </FormControl>
           <TextField type="date" label="Desde" slotProps={{ inputLabel: { shrink: true } }} value={fechaInicio} onChange={(event) => { setFechaInicio(event.target.value); resetPage(); }} />
@@ -224,9 +226,9 @@ export function AuditoriaView() {
                 rows.map((row, index) => (
                   <TableRow key={row.id} hover>
                     <RowNumberCell index={index} />
-                    <TableCell>{formatDate(row.fecha)}</TableCell>
-                    <TableCell><Chip size="small" label={row.entidadTipo} variant="outlined" /></TableCell>
-                    <TableCell>{row.accion}</TableCell>
+                    <TableCell>{formatearFechaHoraLocal(row.fecha)}</TableCell>
+                    <TableCell><Chip size="small" label={etiquetaEntidadAuditoria(row.entidadTipo)} variant="outlined" /></TableCell>
+                    <TableCell>{etiquetaAccionAuditoria(row.accion)}</TableCell>
                     <TableCell>{row.descripcion}</TableCell>
                     <TableCell>{row.usuarioNombre}</TableCell>
                     <TableCell>{row.sucursalNombre ?? '-'}</TableCell>

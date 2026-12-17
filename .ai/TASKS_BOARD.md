@@ -166,8 +166,12 @@ Fuente: `docs/arquitectura/02-roadmap.md` y `03-plan-de-trabajo.md`; órdenes en
 | OT-047 | IVA en compras: costos configurables con o sin IVA y acredita IVA (D-10 → D-19) | Gemini · Neon high | Fusionada (paso 2): base interna con IVA, helper único costo_efectivo, CSV con selector por proveedor | fix/OT-047-paso2-costos-iva |
 | OT-009b | Caja de origen del pago a proveedor en efectivo, configurable + origen PAGO_PROVEEDOR | Gemini · Neon high | Fusionada: 3 modos, D-8 en la caja de origen, esperado y corte idénticos | fix/OT-009b-pago-proveedor-configurable |
 | OT-050 | Precio bajo mínimo, política de contraseñas y días de apartado configurables | Gemini · Neon medium | Fusionada: valores por defecto = comportamiento previo; pisos de contraseña en backend | feat/OT-050-reglas-configurables |
-| OT-045 | POS usable desde 1366×768 (sin paginación del carrito) | Gemini · Neon medium | APROBADO (2026-12-16): 6 renglones visibles, cobro sin barras; 50 renglones: 5.8 / 45 / 257 ms aceptados (sin virtualizar) | fix/OT-045-pos-1366 |
-| QA-R2 | Regresión corta de OT-047, OT-009b, OT-050 y OT-045 sobre build release | Gemini · Neon medium | Siguiente | (sin rama; solo qa-e2e/ y docs/qa/) |
+| OT-045 | POS usable desde 1366×768 (sin paginación del carrito) | Gemini · Neon medium | Fusionada: 6 renglones visibles, cobro sin barras; 50 renglones: 5.8 / 45 / 257 ms aceptados (sin virtualizar) | fix/OT-045-pos-1366 |
+| QA-R2 | Regresión corta de OT-047, OT-009b, OT-050 y OT-045 sobre build release | Gemini · Neon medium | APROBADO (2026-12-16): 0 Altos/Medios, 2 Bajos (se corrigen en OT-051); 5.2 / 41 / 228 ms | (sin rama) |
+| OT-051 | Rama de liberación 0.5.0: versión, CHANGELOG, Auditoría legible y en hora local | Gemini · Hydrogen medium | APROBADO (2026-12-17): instaladores NSIS 9.0 MB y MSI 15.1 MB; etiqueta v0.5.0 solo después del ensayo general | release/0.5.0 |
+| OT-052 | Tema visual nuevo (estilo Smart Gym) y color de acento por empresa | Gemini · Neon medium | Siguiente | feat/OT-052-tema-visual |
+| OT-053 | Ajuste a mano de pantallas clave al tema nuevo (POS, Inicio, barra superior, cobro, tablas) | Gemini · Neon medium | Pendiente (después de OT-052) | — |
+| QA-R3 | Regresión visual y funcional corta después de OT-052/OT-053 | Gemini · Neon medium | Pendiente | — |
 
 **Backlog 0.6.0 (de QA-R1, 2026-12-16):**
 - QA-R1-01 unidad duplicada PIEZA/Pieza al importar (reutilizar sin distinguir mayúsculas).
