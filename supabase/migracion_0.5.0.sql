@@ -19,7 +19,7 @@ SELECT table_name, column_name, data_type, is_nullable, column_default
 FROM information_schema.columns
 WHERE table_schema = 'public'
   AND (
-    (table_name = 'configuracion_general' AND column_name = 'precio_nivel_roles')
+    (table_name = 'configuracion_general' AND column_name IN ('precio_nivel_roles', 'pago_proveedor_caja_modo'))
     OR (table_name = 'empresa_config_fiscal' AND column_name IN ('captura_costo_base', 'acredita_iva'))
     OR (table_name = 'proveedores' AND column_name = 'precios_csv_con_iva')
   )
@@ -65,6 +65,10 @@ ALTER TABLE public.empresa_config_fiscal
   ADD COLUMN IF NOT EXISTS acredita_iva boolean NOT NULL DEFAULT true;
 ALTER TABLE public.proveedores
   ADD COLUMN IF NOT EXISTS precios_csv_con_iva boolean NOT NULL DEFAULT false;
+
+-- 2.3 MIGRACION ADITIVA: OT-009b (D-19) caja de origen para pago a proveedor en efectivo
+ALTER TABLE public.configuracion_general
+  ADD COLUMN IF NOT EXISTS pago_proveedor_caja_modo text NOT NULL DEFAULT 'CAJA_PROPIA';
 
 -- ----------------------------------------------------------------------------
 -- 3. RPC DE WATERMARKS DE SINCRONIZACION (ahorro de egress en plan Free)
@@ -191,14 +195,14 @@ GRANT  EXECUTE ON FUNCTION public.sync_watermarks(text[]) TO service_role;
 NOTIFY pgrst, 'reload schema';
 
 -- ----------------------------------------------------------------------------
--- 4. VERIFICACION POSTERIOR (debe devolver 1 fila en 4.1 y 44 filas en 4.2)
+-- 4. VERIFICACION POSTERIOR (debe devolver 5 filas en 4.1 y 44 filas en 4.2)
 -- ----------------------------------------------------------------------------
--- 4.1 Confirmar columnas nuevas de 0.5.0 (4 filas esperadas)
+-- 4.1 Confirmar columnas nuevas de 0.5.0 (5 filas esperadas)
 SELECT table_name, column_name, data_type, is_nullable, column_default
 FROM information_schema.columns
 WHERE table_schema = 'public'
   AND (
-    (table_name = 'configuracion_general' AND column_name = 'precio_nivel_roles')
+    (table_name = 'configuracion_general' AND column_name IN ('precio_nivel_roles', 'pago_proveedor_caja_modo'))
     OR (table_name = 'empresa_config_fiscal' AND column_name IN ('captura_costo_base', 'acredita_iva'))
     OR (table_name = 'proveedores' AND column_name = 'precios_csv_con_iva')
   )

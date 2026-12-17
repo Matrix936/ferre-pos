@@ -359,6 +359,7 @@ export function CuentasPorPagarModal({ open, onClose, sucursalId }: CuentasPorPa
           onClose={() => setPagoModal(null)}
           onPagoRegistrado={handlePagoRegistrado}
           compraId={pagoModal.id}
+          sucursalId={sucursalId}
           proveedorNombre={pagoModal.proveedorNombre}
           total={pagoModal.total}
           totalPagado={pagoModal.totalPagado}

@@ -42,6 +42,7 @@ interface ConfigGeneral {
   permitirCancelacionUsuario: boolean;
   montoMaxCancelacionUsuario: number;
   precioNivelRoles: string;
+  pagoProveedorCajaModo: 'CAJA_PROPIA' | 'CAJA_ELEGIDA' | 'EXTERNO';
   smtpHost: string;
   smtpPort: string;
   smtpUsuario: string;
@@ -74,6 +75,8 @@ export function GeneralConfigView() {
   // OT-015: roles que pueden vender a precio de mayoreo/distribuidor (SUPERADMIN siempre puede).
   const [precioNivelUsuario, setPrecioNivelUsuario] = useState(true);
   const [precioNivelAdmin, setPrecioNivelAdmin] = useState(true);
+  // OT-009b: caja de origen para pagos a proveedor en efectivo.
+  const [pagoProveedorCajaModo, setPagoProveedorCajaModo] = useState<'CAJA_PROPIA' | 'CAJA_ELEGIDA' | 'EXTERNO'>('CAJA_PROPIA');
   const [smtpHost, setSmtpHost] = useState('smtp.gmail.com');
   const [smtpPort, setSmtpPort] = useState('587');
   const [smtpUsuario, setSmtpUsuario] = useState('');
@@ -101,7 +104,7 @@ export function GeneralConfigView() {
     permitirDevolucionUsuario, montoMaxDevolucionUsuario,
     permitirCancelacionUsuario, montoMaxCancelacionUsuario,
     articuloDiversoTopeLinea, articuloDiversoTopeVenta,
-    precioNivelUsuario, precioNivelAdmin,
+    precioNivelUsuario, precioNivelAdmin, pagoProveedorCajaModo,
   });
   const buildCorreoSnapshot = () => JSON.stringify({
     smtpHost, smtpPort, smtpUsuario, smtpPassword, emailOrigen, emailNombreRemitente,
@@ -144,7 +147,7 @@ export function GeneralConfigView() {
     montoMaxDevolucionUsuario: Math.max(0, Number(montoMaxDevolucionUsuario || 0)),
     articuloDiversoTopeLinea: Math.max(0, Number(articuloDiversoTopeLinea || 0)),
     articuloDiversoTopeVenta: Math.max(0, Number(articuloDiversoTopeVenta || 0)),
-    ...(esSuperadmin ? { precioNivelRoles: buildPrecioNivelRoles() } : {}),
+    ...(esSuperadmin ? { precioNivelRoles: buildPrecioNivelRoles(), pagoProveedorCajaModo } : {}),
   });
 
   function buildPrecioNivelRoles() {
@@ -190,6 +193,11 @@ export function GeneralConfigView() {
           .map((role) => role.trim().toUpperCase());
         const precioNivelUsuarioCargado = precioNivelRolesCargado.includes('USUARIO');
         const precioNivelAdminCargado = precioNivelRolesCargado.includes('ADMIN');
+        const pagoProveedorCajaModoRaw = String(config.pagoProveedorCajaModo ?? 'CAJA_PROPIA').toUpperCase();
+        const pagoProveedorCajaModoCargado: 'CAJA_PROPIA' | 'CAJA_ELEGIDA' | 'EXTERNO' =
+          pagoProveedorCajaModoRaw === 'CAJA_ELEGIDA' || pagoProveedorCajaModoRaw === 'EXTERNO'
+            ? pagoProveedorCajaModoRaw
+            : 'CAJA_PROPIA';
         const smtpHostCargado = config.smtpHost || 'smtp.gmail.com';
         const smtpPortCargado = config.smtpPort || '587';
         const smtpUsuarioCargado = config.smtpUsuario || '';
@@ -211,6 +219,7 @@ export function GeneralConfigView() {
         setMontoMaxCancelacionUsuario(montoMaxCancelacionUsuarioCargado);
         setPrecioNivelUsuario(precioNivelUsuarioCargado);
         setPrecioNivelAdmin(precioNivelAdminCargado);
+        setPagoProveedorCajaModo(pagoProveedorCajaModoCargado);
         setSmtpHost(smtpHostCargado);
         setSmtpPort(smtpPortCargado);
         setSmtpUsuario(smtpUsuarioCargado);
@@ -236,6 +245,7 @@ export function GeneralConfigView() {
           articuloDiversoTopeVenta: articuloDiversoTopeVentaCargado,
           precioNivelUsuario: precioNivelUsuarioCargado,
           precioNivelAdmin: precioNivelAdminCargado,
+          pagoProveedorCajaModo: pagoProveedorCajaModoCargado,
         });
         correoBaselineRef.current = JSON.stringify({
           smtpHost: smtpHostCargado,
@@ -620,6 +630,29 @@ export function GeneralConfigView() {
                 control={<Checkbox checked={precioNivelAdmin} onChange={(e) => setPrecioNivelAdmin(e.target.checked)} />}
                 label="ADMIN"
               />
+            </Box>
+          )}
+
+          {esSuperadmin && (
+            <Box sx={{ p: 2, border: '1px solid', borderColor: 'divider', borderRadius: 2 }}>
+              <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 0.5 }}>
+                Pago a proveedor en efectivo
+              </Typography>
+              <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
+                Define de qué caja se descuenta un pago en efectivo a proveedores. Los pagos por transferencia o tarjeta nunca afectan caja, y ninguna caja puede quedar con saldo negativo.
+              </Typography>
+              <TextField
+                select
+                fullWidth
+                label="Pago a proveedor en efectivo sale de"
+                value={pagoProveedorCajaModo}
+                onChange={(e) => setPagoProveedorCajaModo(e.target.value as 'CAJA_PROPIA' | 'CAJA_ELEGIDA' | 'EXTERNO')}
+                helperText="CAJA PROPIA usa el turno abierto de quien registra; CAJA ELEGIDA permite a ADMIN/SUPERADMIN elegir una caja abierta de la sucursal; EXTERNO nunca descuenta de caja."
+              >
+                <MenuItem value="CAJA_PROPIA">La caja abierta de quien registra (por defecto)</MenuItem>
+                <MenuItem value="CAJA_ELEGIDA">Una caja abierta elegida por el administrador</MenuItem>
+                <MenuItem value="EXTERNO">Pago externo (nunca se descuenta de caja)</MenuItem>
+              </TextField>
             </Box>
           )}
 
