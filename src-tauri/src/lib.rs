@@ -121,8 +121,8 @@ use validation::{
     normalize_business_datetime_input, normalize_plain_trim, normalize_title_trim, normalize_upper_trim,
     round_quantity,
     validate_clave_unidad_sat, validate_codigo_postal_sat, validate_digits_exact, validate_exact_len,
-    validate_password_policy, validate_regimen_fiscal_sat, validate_rfc_sat, validate_uuid_sat_like,
-    SatCatalogItem, SAT_CLAVES_UNIDAD, SAT_REGIMENES_FISCALES,
+    validate_password_policy_with_config, validate_regimen_fiscal_sat, validate_rfc_sat, validate_uuid_sat_like,
+    PasswordPolicyConfig, SatCatalogItem, SAT_CLAVES_UNIDAD, SAT_REGIMENES_FISCALES,
 };
 use money::{
     cents_to_money, money_to_cents, normalize_money, round_money,
@@ -1545,6 +1545,8 @@ pub struct ConfiguracionGeneral {
     monto_max_cancelacion_usuario: f64,
     precio_nivel_roles: String,
     pago_proveedor_caja_modo: String,
+    precio_bajo_minimo_modo: String,
+    apartado_dias_vencimiento: i64,
     smtp_host: String,
     smtp_port: String,
     smtp_usuario: String,
@@ -1572,6 +1574,8 @@ pub struct ConfiguracionGeneralInput {
     monto_max_cancelacion_usuario: Option<f64>,
     precio_nivel_roles: Option<String>,
     pago_proveedor_caja_modo: Option<String>,
+    precio_bajo_minimo_modo: Option<String>,
+    apartado_dias_vencimiento: Option<i64>,
     smtp_host: Option<String>,
     smtp_port: Option<String>,
     smtp_usuario: Option<String>,
@@ -8471,6 +8475,9 @@ fn init_db(conn: &Connection) -> Result<(), AppError> {
             registro_patronal TEXT NULL,
             captura_costo_base TEXT NOT NULL DEFAULT 'CON_IVA',
             acredita_iva INTEGER NOT NULL DEFAULT 1,
+            password_min_admin INTEGER NOT NULL DEFAULT 8,
+            password_requiere_letra_numero_admin INTEGER NOT NULL DEFAULT 1,
+            password_min_usuario INTEGER NOT NULL DEFAULT 6,
             actualizado_at TEXT NOT NULL DEFAULT '',
             sincronizado INTEGER NOT NULL DEFAULT 1,
             updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -9444,6 +9451,14 @@ fn migrate_ventas_add_tipo_origen(conn: &Connection) -> Result<(), AppError> {
 fn migrate_empresa_config_fiscal_sync_columns(conn: &Connection) -> Result<(), AppError> {
     add_column_if_missing(conn, "empresa_config_fiscal", "sincronizado", "INTEGER NOT NULL DEFAULT 1")?;
     add_column_if_missing(conn, "empresa_config_fiscal", "updated_at", "TEXT NOT NULL DEFAULT (datetime('now'))")?;
+    add_column_if_missing(conn, "empresa_config_fiscal", "password_min_admin", "INTEGER NOT NULL DEFAULT 8")?;
+    add_column_if_missing(
+        conn,
+        "empresa_config_fiscal",
+        "password_requiere_letra_numero_admin",
+        "INTEGER NOT NULL DEFAULT 1",
+    )?;
+    add_column_if_missing(conn, "empresa_config_fiscal", "password_min_usuario", "INTEGER NOT NULL DEFAULT 6")?;
     Ok(())
 }
 
@@ -10957,6 +10972,9 @@ fn migrate_facturacion_cfdi40(conn: &Connection) -> Result<(), AppError> {
             registro_patronal TEXT NULL,
             captura_costo_base TEXT NOT NULL DEFAULT 'CON_IVA',
             acredita_iva INTEGER NOT NULL DEFAULT 1,
+            password_min_admin INTEGER NOT NULL DEFAULT 8,
+            password_requiere_letra_numero_admin INTEGER NOT NULL DEFAULT 1,
+            password_min_usuario INTEGER NOT NULL DEFAULT 6,
             actualizado_at TEXT NOT NULL DEFAULT '',
             sincronizado INTEGER NOT NULL DEFAULT 1,
             updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -11371,6 +11389,18 @@ fn migrate_configuracion_general(conn: &Connection) -> Result<(), AppError> {
         "configuracion_general",
         "pago_proveedor_caja_modo",
         "TEXT NOT NULL DEFAULT 'CAJA_PROPIA'",
+    )?;
+    add_column_if_missing(
+        conn,
+        "configuracion_general",
+        "precio_bajo_minimo_modo",
+        "TEXT NOT NULL DEFAULT 'AUTORIZACION'",
+    )?;
+    add_column_if_missing(
+        conn,
+        "configuracion_general",
+        "apartado_dias_vencimiento",
+        "INTEGER NOT NULL DEFAULT 30",
     )?;
     Ok(())
 }
@@ -11788,6 +11818,9 @@ fn migrate_empresa_config_fiscal_actualizado_at_default(conn: &Connection) -> Re
             registro_patronal TEXT NULL,
             captura_costo_base TEXT NOT NULL DEFAULT 'CON_IVA',
             acredita_iva INTEGER NOT NULL DEFAULT 1,
+            password_min_admin INTEGER NOT NULL DEFAULT 8,
+            password_requiere_letra_numero_admin INTEGER NOT NULL DEFAULT 1,
+            password_min_usuario INTEGER NOT NULL DEFAULT 6,
             actualizado_at TEXT NOT NULL DEFAULT '',
             sincronizado INTEGER NOT NULL DEFAULT 1,
             updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -12305,7 +12338,9 @@ fn update_mi_perfil_blocking(
         .filter(|value| !value.is_empty());
 
     if let Some(nueva_password) = nueva_password_limpia {
-        validate_password_policy(&stored_role, nueva_password).map_err(to_command_error)?;
+        let policy = billing::company_password_policy(&conn).map_err(to_command_error)?;
+        validate_password_policy_with_config(&stored_role, nueva_password, &policy)
+            .map_err(to_command_error)?;
         let password_hash = hash(nueva_password, DEFAULT_COST)
             .map_err(AppError::from)
             .map_err(to_command_error)?;
@@ -12430,7 +12465,9 @@ fn crear_configuracion_inicial_blocking(
         return Err("El sistema ya tiene usuarios registrados.".to_string());
     }
 
-    validate_password_policy("SUPERADMIN", &password).map_err(to_command_error)?;
+    let policy = billing::company_password_policy(&conn).map_err(to_command_error)?;
+    validate_password_policy_with_config("SUPERADMIN", &password, &policy)
+        .map_err(to_command_error)?;
 
     let password_hash = hash(password, DEFAULT_COST)
         .map_err(AppError::from)
@@ -12828,7 +12865,9 @@ fn create_usuario_blocking(
         .map_err(AppError::from)
         .map_err(to_command_error)?;
     ensure_can_manage_usuario(&conn, &actor, None, Some(&usuario))?;
-    validate_password_policy(&usuario.role, &password).map_err(to_command_error)?;
+    let policy = billing::company_password_policy(&conn).map_err(to_command_error)?;
+    validate_password_policy_with_config(&usuario.role, &password, &policy)
+        .map_err(to_command_error)?;
 
     let password_hash = hash(password, DEFAULT_COST)
         .map_err(AppError::from)
@@ -22575,7 +22614,9 @@ async fn get_configuracion_general(
                          COALESCE(monto_max_cancelacion_usuario, 0),
                          COALESCE(smtp_host, 'smtp.gmail.com'), COALESCE(smtp_port, ''), COALESCE(smtp_usuario, ''), COALESCE(smtp_password, ''), COALESCE(email_origen, ''), COALESCE(email_nombre_remitente, ''), updated_at,
                          COALESCE(precio_nivel_roles, 'USUARIO,ADMIN,SUPERADMIN'),
-                         COALESCE(pago_proveedor_caja_modo, 'CAJA_PROPIA')
+                         COALESCE(pago_proveedor_caja_modo, 'CAJA_PROPIA'),
+                         COALESCE(precio_bajo_minimo_modo, 'AUTORIZACION'),
+                         COALESCE(apartado_dias_vencimiento, 30)
                  FROM configuracion_general
                  WHERE sucursal_id = ?1
                 ",
@@ -22607,6 +22648,11 @@ async fn get_configuracion_general(
                             &row.get::<_, String>(21)?,
                         )
                         .to_string(),
+                        precio_bajo_minimo_modo: normalize_precio_bajo_minimo_modo_or_default(
+                            &row.get::<_, String>(22)?,
+                        )
+                        .to_string(),
+                        apartado_dias_vencimiento: clamp_apartado_dias_vencimiento(row.get(23)?),
                     })
                 },
             )
@@ -22629,6 +22675,8 @@ async fn get_configuracion_general(
             monto_max_cancelacion_usuario: 0.0,
             precio_nivel_roles: sales::DEFAULT_PRECIO_NIVEL_ROLES.to_string(),
             pago_proveedor_caja_modo: DEFAULT_PAGO_PROVEEDOR_CAJA_MODO.to_string(),
+            precio_bajo_minimo_modo: DEFAULT_PRECIO_BAJO_MINIMO_MODO.to_string(),
+            apartado_dias_vencimiento: DEFAULT_APARTADO_DIAS_VENCIMIENTO,
             smtp_host: String::new(),
             smtp_port: String::new(),
             smtp_usuario: String::new(),
@@ -22642,6 +22690,40 @@ async fn get_configuracion_general(
 }
 
 const DEFAULT_PAGO_PROVEEDOR_CAJA_MODO: &str = "CAJA_PROPIA";
+const DEFAULT_PRECIO_BAJO_MINIMO_MODO: &str = "AUTORIZACION";
+const DEFAULT_APARTADO_DIAS_VENCIMIENTO: i64 = 30;
+
+fn normalize_precio_bajo_minimo_modo(value: &str) -> Result<&'static str, String> {
+    match value.trim().to_ascii_uppercase().as_str() {
+        "" | "AUTORIZACION" => Ok("AUTORIZACION"),
+        "BLOQUEAR" => Ok("BLOQUEAR"),
+        "PERMITIR" => Ok("PERMITIR"),
+        other => Err(format!(
+            "Modo de precio bajo el mínimo inválido: '{other}'. Usa AUTORIZACION, BLOQUEAR o PERMITIR."
+        )),
+    }
+}
+
+fn normalize_precio_bajo_minimo_modo_or_default(value: &str) -> &'static str {
+    normalize_precio_bajo_minimo_modo(value).unwrap_or(DEFAULT_PRECIO_BAJO_MINIMO_MODO)
+}
+
+fn validate_apartado_dias_vencimiento(days: i64) -> Result<i64, String> {
+    if !(1..=365).contains(&days) {
+        return Err(
+            "Los días de vencimiento de un apartado deben estar entre 1 y 365.".to_string(),
+        );
+    }
+    Ok(days)
+}
+
+fn clamp_apartado_dias_vencimiento(days: i64) -> i64 {
+    if (1..=365).contains(&days) {
+        days
+    } else {
+        DEFAULT_APARTADO_DIAS_VENCIMIENTO
+    }
+}
 
 fn normalize_pago_proveedor_caja_modo(value: &str) -> Result<&'static str, String> {
     match value.trim().to_ascii_uppercase().as_str() {
@@ -22706,6 +22788,16 @@ async fn guardar_configuracion_general(
             "Solo SUPERADMIN puede modificar de qué caja sale el pago a proveedor en efectivo.".to_string(),
         );
     }
+    if config.precio_bajo_minimo_modo.is_some() && !is_superadmin(&actor) {
+        return Err(
+            "Solo SUPERADMIN puede modificar la política de precio manual bajo el mínimo.".to_string(),
+        );
+    }
+    if config.apartado_dias_vencimiento.is_some() && !is_superadmin(&actor) {
+        return Err(
+            "Solo SUPERADMIN puede modificar los días de vencimiento de apartados.".to_string(),
+        );
+    }
     if config.permitir_cancelacion_usuario.is_some() && !is_superadmin(&actor) {
         return Err(
             "Solo SUPERADMIN puede modificar la configuración de auto-autorización de cancelaciones.".to_string(),
@@ -22766,6 +22858,17 @@ async fn guardar_configuracion_general(
             "pago_proveedor_caja_modo",
             Value::Text(normalized.to_string())
         );
+    }
+    if let Some(v) = config.precio_bajo_minimo_modo.as_deref() {
+        let normalized = normalize_precio_bajo_minimo_modo(v)?;
+        push_config_column!(
+            "precio_bajo_minimo_modo",
+            Value::Text(normalized.to_string())
+        );
+    }
+    if let Some(v) = config.apartado_dias_vencimiento {
+        let valid_days = validate_apartado_dias_vencimiento(v)?;
+        push_config_column!("apartado_dias_vencimiento", Value::Integer(valid_days));
     }
     if let Some(v) = config.smtp_host {
         push_config_column!("smtp_host", Value::Text(v));
@@ -22835,7 +22938,7 @@ async fn guardar_configuracion_general(
             .map_err(to_command_error)?;
         let updated = conn
             .query_row(
-            "SELECT sucursal_id, mayoreo_global, COALESCE(stock_minimo_default, 5), COALESCE(iva_porcentaje, 16), COALESCE(articulo_diverso_tope_linea, 0), COALESCE(articulo_diverso_tope_venta, 0), COALESCE(promociones_acumulables, 0), COALESCE(permitir_precio_manual_todos, 1), COALESCE(permitir_venta_bajo_costo_general, 0), COALESCE(permitir_devolucion_usuario, 0), COALESCE(monto_max_devolucion_usuario, 0), COALESCE(permitir_cancelacion_usuario, 0), COALESCE(monto_max_cancelacion_usuario, 0), COALESCE(smtp_host, 'smtp.gmail.com'), COALESCE(smtp_port, ''), COALESCE(smtp_usuario, ''), COALESCE(smtp_password, ''), COALESCE(email_origen, ''), COALESCE(email_nombre_remitente, ''), updated_at, COALESCE(precio_nivel_roles, 'USUARIO,ADMIN,SUPERADMIN'), COALESCE(pago_proveedor_caja_modo, 'CAJA_PROPIA') FROM configuracion_general WHERE sucursal_id = ?1",
+            "SELECT sucursal_id, mayoreo_global, COALESCE(stock_minimo_default, 5), COALESCE(iva_porcentaje, 16), COALESCE(articulo_diverso_tope_linea, 0), COALESCE(articulo_diverso_tope_venta, 0), COALESCE(promociones_acumulables, 0), COALESCE(permitir_precio_manual_todos, 1), COALESCE(permitir_venta_bajo_costo_general, 0), COALESCE(permitir_devolucion_usuario, 0), COALESCE(monto_max_devolucion_usuario, 0), COALESCE(permitir_cancelacion_usuario, 0), COALESCE(monto_max_cancelacion_usuario, 0), COALESCE(smtp_host, 'smtp.gmail.com'), COALESCE(smtp_port, ''), COALESCE(smtp_usuario, ''), COALESCE(smtp_password, ''), COALESCE(email_origen, ''), COALESCE(email_nombre_remitente, ''), updated_at, COALESCE(precio_nivel_roles, 'USUARIO,ADMIN,SUPERADMIN'), COALESCE(pago_proveedor_caja_modo, 'CAJA_PROPIA'), COALESCE(precio_bajo_minimo_modo, 'AUTORIZACION'), COALESCE(apartado_dias_vencimiento, 30) FROM configuracion_general WHERE sucursal_id = ?1",
             [&config.sucursal_id],
             |row| {
                 Ok(ConfiguracionGeneral {
@@ -22864,6 +22967,11 @@ async fn guardar_configuracion_general(
                         &row.get::<_, String>(21)?,
                     )
                     .to_string(),
+                    precio_bajo_minimo_modo: normalize_precio_bajo_minimo_modo_or_default(
+                        &row.get::<_, String>(22)?,
+                    )
+                    .to_string(),
+                    apartado_dias_vencimiento: clamp_apartado_dias_vencimiento(row.get(23)?),
                 })
             },
             )
@@ -23214,7 +23322,9 @@ fn cambiar_password_con_token_blocking(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(|_| to_command_error(AppError::Auth("Token inválido o expirado.".to_string())))?;
-    validate_password_policy(&role, &nueva_password).map_err(to_command_error)?;
+    let policy = billing::company_password_policy(&conn).map_err(to_command_error)?;
+    validate_password_policy_with_config(&role, &nueva_password, &policy)
+        .map_err(to_command_error)?;
     let password_hash = hash(nueva_password.trim(), DEFAULT_COST)
         .map_err(|e| format!("Error al generar hash: {e}"))?;
     conn.execute(
@@ -29514,6 +29624,24 @@ async fn get_claves_unidad_sat(
     Ok(SAT_CLAVES_UNIDAD.to_vec())
 }
 
+/// OT-050: lectura pública (sin sesión) de la política de contraseñas.
+/// Devuelve únicamente parámetros numéricos/booleanos sin ningún dato sensible
+/// para que también funcione en la recuperación por token antes de iniciar sesión.
+#[tauri::command]
+async fn get_password_policy(
+    state_db: tauri::State<'_, DbState>,
+) -> AppResult<PasswordPolicyConfig> {
+    let pool = state_db.0.clone();
+    run_blocking_task("La consulta de política de contraseñas", move || {
+        let conn = pool
+            .get()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        billing::company_password_policy(&conn).map_err(to_command_error)
+    })
+    .await
+}
+
 #[tauri::command]
 async fn get_empresa_config(
     state_db: tauri::State<'_, DbState>,
@@ -32495,6 +32623,9 @@ fn sync_upload_plans(
                 SELECT id AS __local_id, id, rfc, razon_social, regimen_fiscal, registro_patronal,
                        captura_costo_base,
                        COALESCE(acredita_iva, 1) AS acredita_iva,
+                       COALESCE(password_min_admin, 8) AS password_min_admin,
+                       COALESCE(password_requiere_letra_numero_admin, 1) AS password_requiere_letra_numero_admin,
+                       COALESCE(password_min_usuario, 6) AS password_min_usuario,
                        1 AS sincronizado, updated_at
                 FROM empresa_config_fiscal
                 {pending}
@@ -32523,6 +32654,8 @@ fn sync_upload_plans(
                        COALESCE(monto_max_cancelacion_usuario, 0) AS monto_max_cancelacion_usuario,
                        precio_nivel_roles,
                        pago_proveedor_caja_modo,
+                       precio_bajo_minimo_modo,
+                       COALESCE(apartado_dias_vencimiento, 30) AS apartado_dias_vencimiento,
                        COALESCE(smtp_host, '') AS smtp_host,
                        COALESCE(smtp_port, '587') AS smtp_port,
                        COALESCE(smtp_usuario, '') AS smtp_usuario,
@@ -40501,6 +40634,7 @@ fn try_run() -> Result<(), String> {
             get_detalle_venta,
             get_empresa_config,
             guardar_empresa_config,
+            get_password_policy,
             get_supabase_config,
             test_and_save_supabase_connect,
             disconnect_supabase,
@@ -44600,6 +44734,290 @@ mod ot009b_pago_proveedor_configurable_tests {
                 _ => {}
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod ot050_reglas_configurables_tests {
+    use super::*;
+    use crate::billing::{company_password_policy, normalize_company_config, save_company_config, CompanyFiscalConfig};
+    use crate::sales::{register_sale, RegisterSaleInput, SaleActor, SaleLineInput};
+    use r2d2::Pool;
+    use r2d2_sqlite::SqliteConnectionManager;
+    use std::path::PathBuf;
+
+    struct TempDb {
+        pool: DbPool,
+        path: PathBuf,
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_file(format!("{}-wal", self.path.display()));
+            let _ = std::fs::remove_file(format!("{}-shm", self.path.display()));
+        }
+    }
+
+    fn setup_db(label: &str) -> Result<TempDb, String> {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "ferre_pos_ot050_{label}_{}_{}.db",
+            std::process::id(),
+            generate_uuid_like()
+        ));
+        let manager = SqliteConnectionManager::file(&path);
+        let pool = Pool::builder().max_size(4).build(manager).map_err(|e| e.to_string())?;
+        {
+            let conn = pool.get().map_err(|e| e.to_string())?;
+            crate::init_db(&conn).map_err(|e| e.to_string())?;
+            let hash = bcrypt::hash("Admin1234", 4).map_err(|e| e.to_string())?;
+            conn.execute_batch(&format!(
+                "
+                INSERT INTO sucursales (id, nombre, direccion, telefono, codigo_postal, eliminado, sincronizado, updated_at)
+                VALUES ('SUC-1', 'Matriz', 'Av 1', '951000', '68000', 0, 1, '2026-12-16 08:00:00');
+                INSERT INTO configuracion_general (
+                    sucursal_id, permitir_precio_manual_todos, permitir_venta_bajo_costo_general,
+                    precio_bajo_minimo_modo, apartado_dias_vencimiento, sincronizado, updated_at
+                ) VALUES ('SUC-1', 1, 0, 'AUTORIZACION', 30, 1, '2026-12-16 08:00:00');
+                INSERT INTO empresa_config_fiscal (
+                    id, rfc, razon_social, regimen_fiscal, captura_costo_base, acredita_iva,
+                    password_min_admin, password_requiere_letra_numero_admin, password_min_usuario,
+                    actualizado_at, sincronizado, updated_at
+                ) VALUES (1, 'FQA010101AB1', 'Ferreteria QA', '601', 'CON_IVA', 1, 8, 1, 6, '2026-12-16 08:00:00', 1, '2026-12-16 08:00:00');
+                INSERT INTO usuarios (id, nombre, email, password_hash, role, sucursal_id, activo, eliminado, sincronizado, updated_at)
+                VALUES
+                  ('USR-CAJERO', 'Cajero', 'cajero@ot050.local', '{hash}', 'USUARIO', 'SUC-1', 1, 0, 1, '2026-12-16 08:00:00'),
+                  ('USR-SUPER', 'Super', 'super@ot050.local', '{hash}', 'SUPERADMIN', 'SUC-1', 1, 0, 1, '2026-12-16 08:00:00');
+                INSERT INTO proveedores (id, nombre, eliminado, sincronizado, updated_at)
+                VALUES ('PROV-1', 'Truper', 0, 1, '2026-12-16 08:00:00');
+                INSERT INTO marcas (id, nombre, eliminado, sincronizado, updated_at)
+                VALUES ('M-1', 'Truper', 0, 1, '2026-12-16 08:00:00');
+                INSERT INTO categorias (id, nombre, eliminado, sincronizado, updated_at)
+                VALUES ('C-1', 'Herramientas', 0, 1, '2026-12-16 08:00:00');
+                INSERT INTO unidades (id, nombre, clave_sat, eliminado, sincronizado, updated_at)
+                VALUES ('U-1', 'PIEZA', 'H87', 0, 1, '2026-12-16 08:00:00');
+                INSERT INTO productos (
+                    id, clave_producto, codigo_barras, codigo_proveedor, descripcion,
+                    marca_id, categoria_id, proveedor_id, unidad_id,
+                    precio_costo, costo_promedio, precio_venta, precio_minimo_venta,
+                    eliminado, sincronizado, updated_at
+                ) VALUES (
+                    'P-1', 'MAT-1', '7509990000001', '10001', 'Martillo OT050',
+                    'M-1', 'C-1', 'PROV-1', 'U-1',
+                    100.0, 100.0, 150.0, 130.0,
+                    0, 1, '2026-12-16 08:00:00'
+                );
+                INSERT INTO inventario_sucursal (
+                    producto_id, sucursal_id, stock, stock_minimo, costo_promedio, precio_venta,
+                    eliminado, sincronizado, updated_at
+                ) VALUES ('P-1', 'SUC-1', 50.0, 5.0, 100.0, 150.0, 0, 1, '2026-12-16 08:00:00');
+                INSERT INTO cajas_sesiones (
+                    id, usuario_id, sucursal_id, fecha_apertura, monto_inicial, monto_esperado,
+                    estado, sync_uuid, sincronizado, updated_at
+                ) VALUES
+                  ('CAJA-CAJERO', 'USR-CAJERO', 'SUC-1', '2026-12-16T08:00:00', 500.0, 500.0, 'ABIERTA', 'S-C1', 1, '2026-12-16 08:00:00'),
+                  ('CAJA-SUPER', 'USR-SUPER', 'SUC-1', '2026-12-16T08:00:00', 500.0, 500.0, 'ABIERTA', 'S-C2', 1, '2026-12-16 08:00:00');
+                "
+            ))
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(TempDb { pool, path })
+    }
+
+    fn manual_sale(id: &str, user_id: &str, price: f64, with_auth: bool) -> RegisterSaleInput {
+        RegisterSaleInput {
+            id: id.to_string(),
+            usuario_id: user_id.to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            cliente_id: None,
+            fecha: "2026-12-16T10:00:00".to_string(),
+            metodo_pago: "EFECTIVO".to_string(),
+            efectivo_recibido: Some(price),
+            cambio_entregado: Some(0.0),
+            cliente_rapido_nombre: None,
+            cliente_rapido_telefono: None,
+            cliente_rapido_domicilio: None,
+            requiere_factura: false,
+            proyecto_id: None,
+            cotizacion_id: None,
+            diverse_authorized_user_id: if with_auth { Some("USR-SUPER".to_string()) } else { None },
+            diverse_authorization_secret: if with_auth { Some("Admin1234".to_string()) } else { None },
+            diverse_authorization_reason: if with_auth { Some("Descuento autorizado".to_string()) } else { None },
+            operacion_id: None,
+            detalles: vec![SaleLineInput {
+                id: format!("D-{id}"),
+                producto_id: "P-1".to_string(),
+                descripcion: Some("Martillo OT050".to_string()),
+                cantidad: 1.0,
+                precio_venta_pactado: price,
+                tipo_precio_vendido: Some("MANUAL".to_string()),
+                origen_precio_base: Some("MANUAL".to_string()),
+                precio_original: Some(price),
+                descuento_aplicado: Some(0.0),
+                unidad: Some("PIEZA".to_string()),
+            }],
+        }
+    }
+
+    fn sale_actor(id: &str) -> SaleActor {
+        SaleActor {
+            id: id.to_string(),
+            role: if id == "USR-SUPER" { "SUPERADMIN".to_string() } else { "USUARIO".to_string() },
+            branch_id: "SUC-1".to_string(),
+        }
+    }
+
+    #[test]
+    fn ot050_precio_bajo_minimo_bloquear_rechaza_incluso_superadmin_y_con_autorizador() -> Result<(), String> {
+        let db = setup_db("bloquear")?;
+        let mut conn = db.pool.get().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE configuracion_general SET precio_bajo_minimo_modo = 'BLOQUEAR' WHERE sucursal_id = 'SUC-1'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Precio 120 (< mínimo 130, >= costo 100): rechazado aun con autorizador válido y aun si vende SUPERADMIN.
+        let sale_cajero = manual_sale("V-BLQ-1", "USR-CAJERO", 120.0, true);
+        assert!(register_sale(&mut conn, &sale_actor("USR-CAJERO"), sale_cajero).is_err());
+
+        let sale_super = manual_sale("V-BLQ-2", "USR-SUPER", 120.0, true);
+        assert!(register_sale(&mut conn, &sale_actor("USR-SUPER"), sale_super).is_err());
+
+        // Precio 135 (>= mínimo 130): pasa normalmente.
+        let sale_ok = manual_sale("V-BLQ-3", "USR-CAJERO", 135.0, false);
+        register_sale(&mut conn, &sale_actor("USR-CAJERO"), sale_ok).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn ot050_precio_bajo_minimo_permitir_registra_sin_autorizador_y_deja_bitacora() -> Result<(), String> {
+        let db = setup_db("permitir")?;
+        let mut conn = db.pool.get().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE configuracion_general SET precio_bajo_minimo_modo = 'PERMITIR' WHERE sucursal_id = 'SUC-1'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Precio 120 (< mínimo 130, >= costo 100) sin autorizador ni motivo: pasa y deja evento en bitácora.
+        let sale = manual_sale("V-PERM-1", "USR-CAJERO", 120.0, false);
+        register_sale(&mut conn, &sale_actor("USR-CAJERO"), sale).map_err(|e| e.to_string())?;
+
+        let (audit_cnt, audit_user): (i64, String) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(MAX(usuario_id), '') FROM bitacora_auditoria WHERE entidad_id = 'V-PERM-1' AND accion = 'PRECIO_BAJO_MINIMO_PERMITIDO'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(audit_cnt, 1);
+        assert_eq!(audit_user, "USR-CAJERO");
+
+        // En modo PERMITIR, bajo costo (90 < costo 100) sigue bloqueado por permitir_venta_bajo_costo_general = 0.
+        let sale_bajo_costo = manual_sale("V-PERM-BC", "USR-CAJERO", 90.0, false);
+        assert!(register_sale(&mut conn, &sale_actor("USR-CAJERO"), sale_bajo_costo).is_err());
+
+        // Si permitir_venta_bajo_costo_general = 1, el precio bajo costo sí pasa.
+        conn.execute(
+            "UPDATE configuracion_general SET permitir_venta_bajo_costo_general = 1 WHERE sucursal_id = 'SUC-1'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        let sale_bajo_costo_ok = manual_sale("V-PERM-BC-OK", "USR-CAJERO", 90.0, false);
+        register_sale(&mut conn, &sale_actor("USR-CAJERO"), sale_bajo_costo_ok).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn ot050_politica_contrasenas_configurable_y_pisos_inviolables() -> Result<(), String> {
+        let db = setup_db("passwords")?;
+        let conn = db.pool.get().map_err(|e| e.to_string())?;
+
+        let mk_cfg = |min_admin: i64, req_ln: bool, min_usr: i64| CompanyFiscalConfig {
+            rfc: "FQA010101AB1".to_string(),
+            razon_social: "Ferreteria QA".to_string(),
+            regimen_fiscal: "601".to_string(),
+            registro_patronal: None,
+            captura_costo_base: "CON_IVA".to_string(),
+            acredita_iva: true,
+            password_min_admin: min_admin,
+            password_requiere_letra_numero_admin: req_ln,
+            password_min_usuario: min_usr,
+            actualizado_at: String::new(),
+        };
+
+        // Pisos rechazados: min_usuario = 4; min_admin = 6 con letra y número.
+        assert!(normalize_company_config(mk_cfg(8, true, 4)).is_err());
+        assert!(normalize_company_config(mk_cfg(6, true, 6)).is_err());
+        // Válido: min_usuario = 8, min_admin = 10 con letra y número.
+        let saved = normalize_company_config(mk_cfg(10, true, 8)).map_err(|e| e.to_string())?;
+        save_company_config(&conn, &saved).map_err(|e| e.to_string())?;
+
+        let policy = company_password_policy(&conn).map_err(|e| e.to_string())?;
+        assert_eq!(policy.min_usuario, 8);
+        assert_eq!(policy.min_admin, 10);
+        assert!(policy.requiere_letra_numero_admin);
+        drop(conn);
+
+        // Con password_min_usuario = 8, "123456" es rechazada para USUARIO y "12345678" aceptada.
+        let super_actor = Usuario {
+            id: "USR-SUPER".to_string(),
+            nombre: "Super".to_string(),
+            email: "super@ot050.local".to_string(),
+            role: "SUPERADMIN".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            activo: true,
+            email_verificado: true,
+        };
+        let nuevo_usuario = Usuario {
+            id: "USR-NEW-1".to_string(),
+            nombre: "Nuevo Cajero".to_string(),
+            email: "nuevo@ot050.local".to_string(),
+            role: "USUARIO".to_string(),
+            sucursal_id: "SUC-1".to_string(),
+            activo: true,
+            email_verificado: false,
+        };
+        assert!(create_usuario_blocking(db.pool.clone(), super_actor.clone(), nuevo_usuario.clone(), "123456".to_string()).is_err());
+        create_usuario_blocking(db.pool.clone(), super_actor, nuevo_usuario, "12345678".to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn ot050_apartado_dias_vencimiento_rango_y_fecha_propuesta() -> Result<(), String> {
+        assert!(validate_apartado_dias_vencimiento(0).is_err());
+        assert!(validate_apartado_dias_vencimiento(-5).is_err());
+        assert!(validate_apartado_dias_vencimiento(366).is_err());
+        assert_eq!(validate_apartado_dias_vencimiento(1)?, 1);
+        assert_eq!(validate_apartado_dias_vencimiento(15)?, 15);
+        assert_eq!(validate_apartado_dias_vencimiento(365)?, 365);
+
+        let db = setup_db("apartados_dias")?;
+        let conn = db.pool.get().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE configuracion_general SET apartado_dias_vencimiento = 15 WHERE sucursal_id = 'SUC-1'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        let dias: i64 = conn
+            .query_row(
+                "SELECT COALESCE(apartado_dias_vencimiento, 30) FROM configuracion_general WHERE sucursal_id = 'SUC-1'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(dias, 15);
+        let propuesta: String = conn
+            .query_row(
+                "SELECT date('2026-12-16', '+' || ?1 || ' days')",
+                [dias],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(propuesta, "2026-12-31");
         Ok(())
     }
 }

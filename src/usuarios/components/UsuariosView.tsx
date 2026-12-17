@@ -54,6 +54,7 @@ import { PasswordField } from '../../shared/components/PasswordField';
 import {
   getPasswordPolicyHint,
   isValidEmailFormat,
+  usePasswordPolicy,
   validatePasswordPolicy,
 } from '../../shared/utils/passwordPolicy';
 
@@ -376,9 +377,10 @@ export function UsuariosView() {
   });
   const usuariosPager = useLocalPagination(filteredUsuarios);
 
+  const passwordPolicy = usePasswordPolicy(open);
   const effectiveRole: Role = isAdmin ? 'USUARIO' : role;
   const emailInvalido = email.trim().length > 0 && !isValidEmailFormat(email);
-  const passwordError = !editMode && password.length > 0 ? validatePasswordPolicy(effectiveRole, password) : null;
+  const passwordError = !editMode && password.length > 0 ? validatePasswordPolicy(effectiveRole, password, passwordPolicy) : null;
   const hasChanges = useDirty({ nombres, apellidoPaterno, apellidoMaterno, email, role, sucursalId, activo }, initialSnapshot);
   const saveDisabled =
     saving ||
@@ -386,7 +388,7 @@ export function UsuariosView() {
     !apellidoPaterno.trim() ||
     !email.trim() ||
     emailInvalido ||
-    (!editMode && (!password.trim() || Boolean(validatePasswordPolicy(effectiveRole, password)))) ||
+    (!editMode && (!password.trim() || Boolean(validatePasswordPolicy(effectiveRole, password, passwordPolicy)))) ||
     !(isAdmin ? usuarioSesion?.sucursalId : sucursalId) ||
     (editMode && !hasChanges);
 
@@ -676,7 +678,7 @@ export function UsuariosView() {
                 value={password}
                 onChange={(event) => setPassword(event.target.value)}
                 error={Boolean(passwordError)}
-                helperText={passwordError ?? getPasswordPolicyHint(effectiveRole)}
+                helperText={passwordError ?? getPasswordPolicyHint(effectiveRole, passwordPolicy)}
                 fullWidth
                 required
               />

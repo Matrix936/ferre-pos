@@ -154,6 +154,8 @@ interface VentaConfigGeneral {
   promocionesAcumulables: boolean;
   permitirPrecioManualTodos: boolean;
   permitirVentaBajoCostoGeneral: boolean;
+  precioBajoMinimoModo: 'AUTORIZACION' | 'BLOQUEAR' | 'PERMITIR';
+  apartadoDiasVencimiento: number;
 }
 
 interface PerifericosConfig {
@@ -808,6 +810,7 @@ interface CarritoRowPOSProps {
   isSmallScreen: boolean;
   precioEditable: boolean;
   permitirVentaBajoCostoGeneral: boolean;
+  precioBajoMinimoModo: 'AUTORIZACION' | 'BLOQUEAR' | 'PERMITIR';
   stockSolicitadoProducto: number;
   acciones: CarritoRowAcciones;
 }
@@ -823,6 +826,7 @@ const CarritoRowPOS = memo(function CarritoRowPOS({
   isSmallScreen,
   precioEditable,
   permitirVentaBajoCostoGeneral,
+  precioBajoMinimoModo,
   stockSolicitadoProducto,
   acciones,
 }: CarritoRowPOSProps) {
@@ -830,6 +834,7 @@ const CarritoRowPOS = memo(function CarritoRowPOS({
   const motivosPrecio = getMotivosPrecio(row);
   const bajoCostoBloqueado = isRowUnderCostBlocked(row, permitirVentaBajoCostoGeneral);
   const manualBajoMinimo = !bajoCostoBloqueado && isRowManualBelowMin(row);
+  const manualBajoMinimoBloqueado = manualBajoMinimo && precioBajoMinimoModo === 'BLOQUEAR';
   const stockExcedido =
     row.productoId !== 'VENTA-DIVERSA' &&
     !row.ventasNegativas &&
@@ -1042,7 +1047,7 @@ const CarritoRowPOS = memo(function CarritoRowPOS({
               <MenuItem value="MAYOREO">May</MenuItem>
               <MenuItem value="DISTRIBUIDOR">Dis</MenuItem>
             </Select>
-            {(bajoCostoBloqueado || (Number(row.precioVenta || 0) > 0
+            {(bajoCostoBloqueado || manualBajoMinimoBloqueado || (Number(row.precioVenta || 0) > 0
               && Number(row.precioMinimoVenta || 0) > 0
               && Number(row.precioVenta || 0) + 0.0001 < Number(row.precioMinimoVenta || 0)
               && !(row.promocionId && row.permitePerdida)
@@ -1065,11 +1070,29 @@ const CarritoRowPOS = memo(function CarritoRowPOS({
               />
             </Tooltip>
           </Box>
+        ) : manualBajoMinimoBloqueado ? (
+          <Box sx={{ display: 'flex', justifyContent: 'center', mt: 0.5 }}>
+            <Tooltip title={`Precio menor al mínimo configurado (${formatMoney(Number(row.precioMinimoVenta || 0))}). La sucursal bloquea ventas bajo el mínimo.`}>
+              <Chip
+                label="Bajo el mínimo"
+                size="small"
+                color="error"
+                variant="outlined"
+                sx={{ height: 22, borderRadius: '6px', fontWeight: 700 }}
+              />
+            </Tooltip>
+          </Box>
         ) : manualBajoMinimo ? (
           <Box sx={{ display: 'flex', justifyContent: 'center', mt: 0.5 }}>
-            <Tooltip title={`Precio menor al mínimo configurado (${formatMoney(Number(row.precioMinimoVenta || 0))}).`}>
+            <Tooltip
+              title={
+                precioBajoMinimoModo === 'PERMITIR'
+                  ? `Precio menor al mínimo configurado (${formatMoney(Number(row.precioMinimoVenta || 0))}). Permitido por configuración; se registrará en bitácora.`
+                  : `Precio menor al mínimo configurado (${formatMoney(Number(row.precioMinimoVenta || 0))}).`
+              }
+            >
               <Chip
-                label="Requiere autorización"
+                label={precioBajoMinimoModo === 'PERMITIR' ? 'Bajo el mínimo' : 'Requiere autorización'}
                 size="small"
                 color="warning"
                 variant="outlined"
@@ -1263,6 +1286,8 @@ const [ventaRapidaDescripcion, setVentaRapidaDescripcion] = useState('');
     promocionesAcumulables: false,
     permitirPrecioManualTodos: true,
     permitirVentaBajoCostoGeneral: false,
+    precioBajoMinimoModo: 'AUTORIZACION',
+    apartadoDiasVencimiento: 30,
   });
   const [openStockAgotado, setOpenStockAgotado] = useState(false);
   const [productoAgotado, setProductoAgotado] = useState<ProductoInventario | null>(null);
@@ -1511,6 +1536,14 @@ void cargar();
     invoke<VentaConfigGeneral>('get_configuracion_general', { sucursalId })
       .then((config) => {
         setMayoreoGlobal(config.mayoreoGlobal || 0);
+        const modoMinimoRaw = String(config.precioBajoMinimoModo ?? 'AUTORIZACION').toUpperCase();
+        const precioBajoMinimoModo: 'AUTORIZACION' | 'BLOQUEAR' | 'PERMITIR' =
+          modoMinimoRaw === 'BLOQUEAR' || modoMinimoRaw === 'PERMITIR' ? modoMinimoRaw : 'AUTORIZACION';
+        const diasApartadoNum = Math.trunc(Number(config.apartadoDiasVencimiento ?? 30));
+        const apartadoDiasVencimiento =
+          Number.isFinite(diasApartadoNum) && diasApartadoNum >= 1 && diasApartadoNum <= 365
+            ? diasApartadoNum
+            : 30;
         setVentaConfig({
           mayoreoGlobal: Number(config.mayoreoGlobal || 0),
           ivaPorcentaje: Math.min(30, Math.max(0, Number((config as VentaConfigGeneral).ivaPorcentaje ?? 16))),
@@ -1519,6 +1552,8 @@ void cargar();
           promocionesAcumulables: Boolean(config.promocionesAcumulables),
           permitirPrecioManualTodos: config.permitirPrecioManualTodos !== false,
           permitirVentaBajoCostoGeneral: Boolean(config.permitirVentaBajoCostoGeneral),
+          precioBajoMinimoModo,
+          apartadoDiasVencimiento,
         });
       })
       .catch(() => {});
@@ -1706,13 +1741,17 @@ void cargar();
       resumenArticulosDiversos.total > ventaConfig.articuloDiversoTopeVenta;
     return excedeLinea || excedeVenta;
   }, [resumenArticulosDiversos, normalizedUserRole, ventaConfig.articuloDiversoTopeLinea, ventaConfig.articuloDiversoTopeVenta]);
-  const requiereAutorizacionVenta = requiereAutorizacionDiverso || renglonesBajoMinimo.length > 0;
+  const tieneManualBajoMinimoBloqueado =
+    ventaConfig.precioBajoMinimoModo === 'BLOQUEAR' && renglonesBajoMinimo.length > 0;
+  const requiereAutorizacionMinimo =
+    ventaConfig.precioBajoMinimoModo === 'AUTORIZACION' && renglonesBajoMinimo.length > 0;
+  const requiereAutorizacionVenta = requiereAutorizacionDiverso || requiereAutorizacionMinimo;
   const vendedorPuedeAutoautorizarMinimo =
     normalizedUserRole === 'SUPERADMIN' ||
     (normalizedUserRole === 'ADMIN' && Boolean(user?.sucursalId) && user?.sucursalId === sucursalId);
   const requiereAutorizadorExterno =
     requiereAutorizacionDiverso ||
-    (renglonesBajoMinimo.length > 0 && !vendedorPuedeAutoautorizarMinimo);
+    (requiereAutorizacionMinimo && !vendedorPuedeAutoautorizarMinimo);
   const autorizacionDiversoCompleta = requiereAutorizadorExterno
     ? Boolean(
         autorizadorDiversoSeleccionado?.id?.trim() &&
@@ -1901,6 +1940,7 @@ void cargar();
     !cajaAbierta ||
     carritoInvalido ||
     tienePrecioBajoCostoBloqueado ||
+    tieneManualBajoMinimoBloqueado ||
     tieneAdvertenciaMinimo ||
     efectivoFormatoInvalido ||
     (metodoPago === 'EFECTIVO' && cambio < 0) ||
@@ -2209,7 +2249,7 @@ void cargar();
       showToast('Hay productos con precio por debajo del costo. Corrige o elimina esas líneas para cobrar.', 'warning');
       return;
     }
-    if (tieneAdvertenciaMinimo) {
+    if (tieneManualBajoMinimoBloqueado || tieneAdvertenciaMinimo) {
       showToast('Hay productos con precio por debajo del mínimo permitido. Corrige o elimina esas líneas para cobrar.', 'warning');
       return;
     }
@@ -2999,7 +3039,7 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
     setApartarClienteBusqueda(clienteValido?.nombre || '');
     setApartarClienteSeleccionado(clienteValido);
     setApartarAnticipo('0');
-    setApartarVencimiento(fechaLocalOffsetDias(30));
+    setApartarVencimiento(fechaLocalOffsetDias(ventaConfig.apartadoDiasVencimiento));
     apartarOperacionIdRef.current = crypto.randomUUID();
     setOpenApartar(true);
   };
@@ -3556,6 +3596,7 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
                     isSmallScreen={isSmallScreen}
                     precioEditable={precioEditable}
                     permitirVentaBajoCostoGeneral={ventaConfig.permitirVentaBajoCostoGeneral}
+                    precioBajoMinimoModo={ventaConfig.precioBajoMinimoModo}
                     stockSolicitadoProducto={stockSolicitadoPorProducto.get(row.productoId) ?? 0}
                     acciones={carritoRowAcciones}
                   />
@@ -3798,7 +3839,7 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
               </Tooltip>
             </Box>
             <Box sx={{ display: 'flex', justifyContent: { xs: 'stretch', md: 'flex-end' } }}>
-              <Tooltip title={tienePrecioBajoCostoBloqueado ? 'Hay productos con precio por debajo del costo. Corrige o elimina esas líneas para cobrar.' : tieneAdvertenciaMinimo ? 'Hay productos con precio por debajo del mínimo. Corrige o elimina esas líneas para cobrar.' : 'Cobrar venta (F4)'} disableHoverListener={!compactFooterActions}>
+              <Tooltip title={tienePrecioBajoCostoBloqueado ? 'Hay productos con precio por debajo del costo. Corrige o elimina esas líneas para cobrar.' : (tieneManualBajoMinimoBloqueado || tieneAdvertenciaMinimo) ? 'Hay productos con precio por debajo del mínimo. Corrige o elimina esas líneas para cobrar.' : 'Cobrar venta (F4)'} disableHoverListener={!compactFooterActions}>
                 <span style={{ width: isSmallScreen ? '100%' : undefined }}>
                   <Button
                     variant="contained"
@@ -3806,7 +3847,7 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
                     fullWidth={isSmallScreen}
                     startIcon={compactFooterActions ? undefined : <PaymentsIcon />}
                     onClick={() => void prepararCobro()}
-                    disabled={loading || checkingCaja || carrito.length === 0 || !cajaAbierta || carritoInvalido || tienePrecioBajoCostoBloqueado || tieneAdvertenciaMinimo}
+                    disabled={loading || checkingCaja || carrito.length === 0 || !cajaAbierta || carritoInvalido || tienePrecioBajoCostoBloqueado || tieneManualBajoMinimoBloqueado || tieneAdvertenciaMinimo}
                     sx={{
                       minHeight: 64,
                       minWidth: compactFooterActions ? 76 : 240,

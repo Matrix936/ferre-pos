@@ -29,6 +29,7 @@ import { useDialogHotkeys } from '../../shared/hooks/useDialogHotkeys';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import {
   getPasswordPolicyHint,
+  usePasswordPolicy,
   validatePasswordPolicy,
 } from '../../shared/utils/passwordPolicy';
 
@@ -85,8 +86,9 @@ export function MiPerfilView() {
   const emailActualNormalizado = user?.email.trim().toLowerCase() ?? '';
   const emailCapturadoNormalizado = email.trim().toLowerCase();
   const emailPendienteDeGuardar = Boolean(user) && emailCapturadoNormalizado !== emailActualNormalizado;
+  const passwordPolicy = usePasswordPolicy();
   const nuevaPasswordError =
-    nuevaPassword.length > 0 ? validatePasswordPolicy(user?.role, nuevaPassword) : null;
+    nuevaPassword.length > 0 ? validatePasswordPolicy(user?.role, nuevaPassword, passwordPolicy) : null;
   const confirmarPasswordMismatch =
     confirmarPassword.length > 0 && nuevaPassword !== confirmarPassword;
   const passwordInvalida =
@@ -306,7 +308,7 @@ export function MiPerfilView() {
             value={nuevaPassword}
             onChange={(event) => setNuevaPassword(event.target.value)}
             error={Boolean(nuevaPasswordError)}
-            helperText={nuevaPasswordError ?? getPasswordPolicyHint(user?.role)}
+            helperText={nuevaPasswordError ?? getPasswordPolicyHint(user?.role, passwordPolicy)}
             fullWidth
           />
           <PasswordField

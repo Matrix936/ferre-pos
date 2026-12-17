@@ -40,9 +40,9 @@ Ferre-POS se vende a ferreterías distintas. Por eso:
 | **Acreditamiento de IVA en compras (D-19 / OT-047)** | **Configurable** | Empresa | Sí (`acredita_iva = true`) | `empresa_config_fiscal.acredita_iva` (Configuración → Fiscal, SUPERADMIN) |
 | **Base de IVA en pedidos CSV por proveedor (D-19 / OT-047)** | **Configurable al importar** | Proveedor | `SIN_IVA` (`precios_csv_con_iva = false`; Truper) | `proveedores.precios_csv_con_iva` (recordado al importar CSV) |
 | **De qué caja sale el pago a proveedor en efectivo (D-19 / OT-009b)** | **Configurable** | Sucursal | `CAJA_PROPIA` (la caja abierta de quien registra) | `configuracion_general.pago_proveedor_caja_modo` (Configuración → General, SUPERADMIN) |
-| **Precio bajo el mínimo (D-12)** | **Pasa a configurable (OT-050)** | Sucursal | Pedir autorización | nuevo |
-| **Política de contraseñas (D-11)** | **Pasa a configurable (OT-050)** | Empresa | 8 con letra y número para ADMIN/SUPERADMIN, 6 para USUARIO; nunca menos de 6 | nuevo |
-| **Días de vencimiento de un apartado (D-18)** | **Pasa a configurable (OT-050)** | Sucursal | 30 | nuevo |
+| **Precio bajo el mínimo (D-12 / OT-050)** | **Configurable** | Sucursal | `AUTORIZACION` (pedir autorización con motivo) | `configuracion_general.precio_bajo_minimo_modo` (Configuración → General, SUPERADMIN) |
+| **Política de contraseñas (D-11 / OT-050)** | **Configurable** | Empresa | `8` con letra y número para ADMIN/SUPERADMIN, `6` para USUARIO; pisos inviolables: 6 general, 8 con letra y número | `empresa_config_fiscal.password_min_admin`, `password_requiere_letra_numero_admin`, `password_min_usuario` (Configuración → Fiscal, SUPERADMIN) |
+| **Días de vencimiento de un apartado (D-18 / OT-050)** | **Configurable** | Sucursal | `30` (rango 1–365) | `configuracion_general.apartado_dias_vencimiento` (Configuración → General, SUPERADMIN) |
 | Apartado exige cliente identificado (D-18) | Invariante | — | — | Sin cliente no se puede cobrar el saldo ni avisar |
 | Caja nunca negativa (D-8) | Invariante | — | — | — |
 | Una sola autorización por ticket (D-12) | Invariante | — | — | — |

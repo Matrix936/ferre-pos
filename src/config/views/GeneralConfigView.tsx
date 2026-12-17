@@ -43,6 +43,8 @@ interface ConfigGeneral {
   montoMaxCancelacionUsuario: number;
   precioNivelRoles: string;
   pagoProveedorCajaModo: 'CAJA_PROPIA' | 'CAJA_ELEGIDA' | 'EXTERNO';
+  precioBajoMinimoModo: 'AUTORIZACION' | 'BLOQUEAR' | 'PERMITIR';
+  apartadoDiasVencimiento: number;
   smtpHost: string;
   smtpPort: string;
   smtpUsuario: string;
@@ -77,6 +79,9 @@ export function GeneralConfigView() {
   const [precioNivelAdmin, setPrecioNivelAdmin] = useState(true);
   // OT-009b: caja de origen para pagos a proveedor en efectivo.
   const [pagoProveedorCajaModo, setPagoProveedorCajaModo] = useState<'CAJA_PROPIA' | 'CAJA_ELEGIDA' | 'EXTERNO'>('CAJA_PROPIA');
+  // OT-050: política de precio manual bajo mínimo y días propuestos de vencimiento de apartados.
+  const [precioBajoMinimoModo, setPrecioBajoMinimoModo] = useState<'AUTORIZACION' | 'BLOQUEAR' | 'PERMITIR'>('AUTORIZACION');
+  const [apartadoDiasVencimiento, setApartadoDiasVencimiento] = useState(30);
   const [smtpHost, setSmtpHost] = useState('smtp.gmail.com');
   const [smtpPort, setSmtpPort] = useState('587');
   const [smtpUsuario, setSmtpUsuario] = useState('');
@@ -105,6 +110,7 @@ export function GeneralConfigView() {
     permitirCancelacionUsuario, montoMaxCancelacionUsuario,
     articuloDiversoTopeLinea, articuloDiversoTopeVenta,
     precioNivelUsuario, precioNivelAdmin, pagoProveedorCajaModo,
+    precioBajoMinimoModo, apartadoDiasVencimiento,
   });
   const buildCorreoSnapshot = () => JSON.stringify({
     smtpHost, smtpPort, smtpUsuario, smtpPassword, emailOrigen, emailNombreRemitente,
@@ -147,7 +153,14 @@ export function GeneralConfigView() {
     montoMaxDevolucionUsuario: Math.max(0, Number(montoMaxDevolucionUsuario || 0)),
     articuloDiversoTopeLinea: Math.max(0, Number(articuloDiversoTopeLinea || 0)),
     articuloDiversoTopeVenta: Math.max(0, Number(articuloDiversoTopeVenta || 0)),
-    ...(esSuperadmin ? { precioNivelRoles: buildPrecioNivelRoles(), pagoProveedorCajaModo } : {}),
+    ...(esSuperadmin
+      ? {
+          precioNivelRoles: buildPrecioNivelRoles(),
+          pagoProveedorCajaModo,
+          precioBajoMinimoModo,
+          apartadoDiasVencimiento: Math.trunc(Number(apartadoDiasVencimiento || 0)),
+        }
+      : {}),
   });
 
   function buildPrecioNivelRoles() {
@@ -198,6 +211,17 @@ export function GeneralConfigView() {
           pagoProveedorCajaModoRaw === 'CAJA_ELEGIDA' || pagoProveedorCajaModoRaw === 'EXTERNO'
             ? pagoProveedorCajaModoRaw
             : 'CAJA_PROPIA';
+        const precioBajoMinimoModoRaw = String(config.precioBajoMinimoModo ?? 'AUTORIZACION').toUpperCase();
+        const precioBajoMinimoModoCargado: 'AUTORIZACION' | 'BLOQUEAR' | 'PERMITIR' =
+          precioBajoMinimoModoRaw === 'BLOQUEAR' || precioBajoMinimoModoRaw === 'PERMITIR'
+            ? precioBajoMinimoModoRaw
+            : 'AUTORIZACION';
+        const apartadoDiasVencimientoCargado =
+          Number.isFinite(Number(config.apartadoDiasVencimiento)) &&
+          Number(config.apartadoDiasVencimiento) >= 1 &&
+          Number(config.apartadoDiasVencimiento) <= 365
+            ? Math.trunc(Number(config.apartadoDiasVencimiento))
+            : 30;
         const smtpHostCargado = config.smtpHost || 'smtp.gmail.com';
         const smtpPortCargado = config.smtpPort || '587';
         const smtpUsuarioCargado = config.smtpUsuario || '';
@@ -220,6 +244,8 @@ export function GeneralConfigView() {
         setPrecioNivelUsuario(precioNivelUsuarioCargado);
         setPrecioNivelAdmin(precioNivelAdminCargado);
         setPagoProveedorCajaModo(pagoProveedorCajaModoCargado);
+        setPrecioBajoMinimoModo(precioBajoMinimoModoCargado);
+        setApartadoDiasVencimiento(apartadoDiasVencimientoCargado);
         setSmtpHost(smtpHostCargado);
         setSmtpPort(smtpPortCargado);
         setSmtpUsuario(smtpUsuarioCargado);
@@ -246,6 +272,8 @@ export function GeneralConfigView() {
           precioNivelUsuario: precioNivelUsuarioCargado,
           precioNivelAdmin: precioNivelAdminCargado,
           pagoProveedorCajaModo: pagoProveedorCajaModoCargado,
+          precioBajoMinimoModo: precioBajoMinimoModoCargado,
+          apartadoDiasVencimiento: apartadoDiasVencimientoCargado,
         });
         correoBaselineRef.current = JSON.stringify({
           smtpHost: smtpHostCargado,
@@ -653,6 +681,51 @@ export function GeneralConfigView() {
                 <MenuItem value="CAJA_ELEGIDA">Una caja abierta elegida por el administrador</MenuItem>
                 <MenuItem value="EXTERNO">Pago externo (nunca se descuenta de caja)</MenuItem>
               </TextField>
+            </Box>
+          )}
+
+          {esSuperadmin && (
+            <Box sx={{ p: 2, border: '1px solid', borderColor: 'divider', borderRadius: 2 }}>
+              <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 0.5 }}>
+                Precio manual bajo el mínimo y vencimiento de apartados
+              </Typography>
+              <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
+                Define qué ocurre cuando un precio manual queda debajo del precio mínimo configurado (sin cambiar la regla de bajo costo ni el tope de artículo diverso), y los días propuestos al crear un apartado.
+              </Typography>
+              <Box
+                sx={{
+                  display: 'grid',
+                  gridTemplateColumns: { xs: '1fr', md: '1fr 1fr' },
+                  gap: 2,
+                }}
+              >
+                <TextField
+                  select
+                  fullWidth
+                  label="Precio manual bajo el mínimo"
+                  value={precioBajoMinimoModo}
+                  onChange={(e) => setPrecioBajoMinimoModo(e.target.value as 'AUTORIZACION' | 'BLOQUEAR' | 'PERMITIR')}
+                  helperText="AUTORIZACIÓN pide aprobación con motivo; BLOQUEAR impide cobrar a cualquier rol; PERMITIR avisa en el renglón y registra evento en bitácora."
+                >
+                  <MenuItem value="AUTORIZACION">Pedir autorización con motivo (por defecto)</MenuItem>
+                  <MenuItem value="BLOQUEAR">Bloquear venta (nadie puede vender bajo el mínimo)</MenuItem>
+                  <MenuItem value="PERMITIR">Permitir con aviso y registro en bitácora</MenuItem>
+                </TextField>
+                <TextField
+                  label="Días de vencimiento de apartados"
+                  type="number"
+                  value={apartadoDiasVencimiento}
+                  onChange={(e) => setApartadoDiasVencimiento(Number(e.target.value || 0))}
+                  error={apartadoDiasVencimiento < 1 || apartadoDiasVencimiento > 365 || !Number.isInteger(apartadoDiasVencimiento)}
+                  helperText={
+                    apartadoDiasVencimiento < 1 || apartadoDiasVencimiento > 365 || !Number.isInteger(apartadoDiasVencimiento)
+                      ? 'Debe ser un entero entre 1 y 365 días.'
+                      : 'Fecha propuesta automáticamente al crear un apartado (por defecto 30 días).'
+                  }
+                  slotProps={{ htmlInput: { min: 1, max: 365, step: '1' } }}
+                  fullWidth
+                />
+              </Box>
             </Box>
           )}
 

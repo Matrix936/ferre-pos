@@ -288,29 +288,87 @@ pub(crate) fn normalize_filter(value: &Option<String>) -> Option<String> {
 }
 
 
-pub(crate) fn validate_password_policy(role: &str, password: &str) -> Result<(), AppError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasswordPolicyConfig {
+    pub min_admin: i64,
+    pub requiere_letra_numero_admin: bool,
+    pub min_usuario: i64,
+}
+
+impl Default for PasswordPolicyConfig {
+    fn default() -> Self {
+        Self {
+            min_admin: 8,
+            requiere_letra_numero_admin: true,
+            min_usuario: 6,
+        }
+    }
+}
+
+pub(crate) fn validate_password_policy_config(
+    policy: &PasswordPolicyConfig,
+) -> Result<(), AppError> {
+    if policy.min_usuario < 6 {
+        return Err(AppError::Validation(
+            "El mínimo de contraseña para USUARIO no puede ser menor a 6 caracteres.".to_string(),
+        ));
+    }
+    if policy.min_admin < 6 {
+        return Err(AppError::Validation(
+            "El mínimo de contraseña para administradores no puede ser menor a 6 caracteres."
+                .to_string(),
+        ));
+    }
+    if policy.requiere_letra_numero_admin && policy.min_admin < 8 {
+        return Err(AppError::Validation(
+            "Cuando se exige letra y número para administradores, el mínimo no puede ser menor a 8 caracteres."
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_password_policy_with_config(
+    role: &str,
+    password: &str,
+    policy: &PasswordPolicyConfig,
+) -> Result<(), AppError> {
     let trimmed = password.trim();
     let role_upper = role.trim().to_uppercase();
+    let len = trimmed.chars().count();
     if matches!(role_upper.as_str(), "ADMIN" | "SUPERADMIN") {
-        let len = trimmed.chars().count();
-        let has_letter = trimmed.chars().any(|ch| ch.is_alphabetic());
-        let has_digit = trimmed.chars().any(|ch| ch.is_ascii_digit());
-        if len < 8 || !has_letter || !has_digit {
-            return Err(AppError::Validation(
-                "La contraseña de un administrador debe tener al menos 8 caracteres, con letras y números."
-                    .to_string(),
-            ));
+        let floor = if policy.requiere_letra_numero_admin { 8 } else { 6 };
+        let min_len = policy.min_admin.max(floor) as usize;
+        if policy.requiere_letra_numero_admin {
+            let has_letter = trimmed.chars().any(|ch| ch.is_alphabetic());
+            let has_digit = trimmed.chars().any(|ch| ch.is_ascii_digit());
+            if len < min_len || !has_letter || !has_digit {
+                return Err(AppError::Validation(format!(
+                    "La contraseña de un administrador debe tener al menos {min_len} caracteres, con letras y números."
+                )));
+            }
+        } else if len < min_len {
+            return Err(AppError::Validation(format!(
+                "La contraseña de un administrador debe tener al menos {min_len} caracteres."
+            )));
         }
         return Ok(());
     }
 
-    if trimmed.chars().count() < 6 {
-        return Err(AppError::Validation(
-            "La contraseña debe tener al menos 6 caracteres.".to_string(),
-        ));
+    let min_user = policy.min_usuario.max(6) as usize;
+    if len < min_user {
+        return Err(AppError::Validation(format!(
+            "La contraseña debe tener al menos {min_user} caracteres."
+        )));
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn validate_password_policy(role: &str, password: &str) -> Result<(), AppError> {
+    validate_password_policy_with_config(role, password, &PasswordPolicyConfig::default())
 }
 
 #[cfg(test)]

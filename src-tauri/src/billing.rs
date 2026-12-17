@@ -116,6 +116,18 @@ fn default_acredita_iva() -> bool {
     true
 }
 
+fn default_password_min_admin() -> i64 {
+    8
+}
+
+fn default_password_requiere_letra_numero_admin() -> bool {
+    true
+}
+
+fn default_password_min_usuario() -> i64 {
+    6
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct CompanyFiscalConfig {
@@ -127,6 +139,12 @@ pub struct CompanyFiscalConfig {
     pub captura_costo_base: String,
     #[serde(default = "default_acredita_iva")]
     pub acredita_iva: bool,
+    #[serde(default = "default_password_min_admin")]
+    pub password_min_admin: i64,
+    #[serde(default = "default_password_requiere_letra_numero_admin")]
+    pub password_requiere_letra_numero_admin: bool,
+    #[serde(default = "default_password_min_usuario")]
+    pub password_min_usuario: i64,
     pub actualizado_at: String,
 }
 
@@ -151,6 +169,9 @@ pub fn normalize_company_config(
             .map(ToString::to_string),
         captura_costo_base,
         acredita_iva: input.acredita_iva,
+        password_min_admin: input.password_min_admin,
+        password_requiere_letra_numero_admin: input.password_requiere_letra_numero_admin,
+        password_min_usuario: input.password_min_usuario,
         actualizado_at: String::new(),
     };
     validate_company_config(&normalized)?;
@@ -170,6 +191,11 @@ pub fn validate_company_config(input: &CompanyFiscalConfig) -> Result<(), AppErr
             "La base de captura de costos en compras debe ser CON_IVA o SIN_IVA.".to_string(),
         ));
     }
+    crate::validation::validate_password_policy_config(&crate::validation::PasswordPolicyConfig {
+        min_admin: input.password_min_admin,
+        requiere_letra_numero_admin: input.password_requiere_letra_numero_admin,
+        min_usuario: input.password_min_usuario,
+    })?;
     Ok(())
 }
 
@@ -226,6 +252,9 @@ pub fn get_company_config(conn: &Connection) -> Result<Option<CompanyFiscalConfi
             registro_patronal,
             COALESCE(NULLIF(TRIM(captura_costo_base), ''), 'CON_IVA'),
             COALESCE(acredita_iva, 1),
+            COALESCE(password_min_admin, 8),
+            COALESCE(password_requiere_letra_numero_admin, 1),
+            COALESCE(password_min_usuario, 6),
             actualizado_at
         FROM empresa_config_fiscal
         WHERE id = 1
@@ -235,6 +264,38 @@ pub fn get_company_config(conn: &Connection) -> Result<Option<CompanyFiscalConfi
     )
     .optional()
     .map_err(AppError::from)
+}
+
+pub fn company_password_policy(
+    conn: &Connection,
+) -> Result<crate::validation::PasswordPolicyConfig, AppError> {
+    match conn
+        .query_row(
+            "SELECT COALESCE(password_min_admin, 8), COALESCE(password_requiere_letra_numero_admin, 1), COALESCE(password_min_usuario, 6) FROM empresa_config_fiscal WHERE id = 1",
+            [],
+            |row| {
+                let min_admin: i64 = row.get(0)?;
+                let requiere: bool = row.get::<_, i64>(1)? != 0;
+                let min_usuario: i64 = row.get(2)?;
+                Ok(crate::validation::PasswordPolicyConfig {
+                    min_admin: min_admin.max(if requiere { 8 } else { 6 }),
+                    requiere_letra_numero_admin: requiere,
+                    min_usuario: min_usuario.max(6),
+                })
+            },
+        )
+        .optional()
+    {
+        Ok(val) => Ok(val.unwrap_or_default()),
+        Err(err) => {
+            let msg = err.to_string();
+            if msg.contains("no such table") || msg.contains("no such column") {
+                Ok(crate::validation::PasswordPolicyConfig::default())
+            } else {
+                Err(AppError::from(err))
+            }
+        }
+    }
 }
 
 pub fn company_acredita_iva(conn: &Connection) -> Result<bool, AppError> {
@@ -308,8 +369,10 @@ pub fn save_company_config(
         "
         INSERT INTO empresa_config_fiscal (
             id, rfc, razon_social, regimen_fiscal, registro_patronal,
-            captura_costo_base, acredita_iva, actualizado_at
-        ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, datetime('now'))
+            captura_costo_base, acredita_iva,
+            password_min_admin, password_requiere_letra_numero_admin, password_min_usuario,
+            actualizado_at
+        ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, datetime('now'))
         ON CONFLICT(id) DO UPDATE SET
             rfc = excluded.rfc,
             razon_social = excluded.razon_social,
@@ -317,6 +380,9 @@ pub fn save_company_config(
             registro_patronal = excluded.registro_patronal,
             captura_costo_base = excluded.captura_costo_base,
             acredita_iva = excluded.acredita_iva,
+            password_min_admin = excluded.password_min_admin,
+            password_requiere_letra_numero_admin = excluded.password_requiere_letra_numero_admin,
+            password_min_usuario = excluded.password_min_usuario,
             actualizado_at = datetime('now')
         ",
         params![
@@ -326,6 +392,9 @@ pub fn save_company_config(
             config.registro_patronal,
             config.captura_costo_base,
             if config.acredita_iva { 1 } else { 0 },
+            config.password_min_admin,
+            if config.password_requiere_letra_numero_admin { 1 } else { 0 },
+            config.password_min_usuario,
         ],
     )
     .map_err(|error| map_write_error(error, "configuración fiscal de empresa"))?;
@@ -755,7 +824,10 @@ fn map_company_config(row: &Row<'_>) -> rusqlite::Result<CompanyFiscalConfig> {
         registro_patronal: row.get(3)?,
         captura_costo_base: row.get(4)?,
         acredita_iva: row.get::<_, i64>(5)? != 0,
-        actualizado_at: row.get(6)?,
+        password_min_admin: row.get(6)?,
+        password_requiere_letra_numero_admin: row.get::<_, i64>(7)? != 0,
+        password_min_usuario: row.get(8)?,
+        actualizado_at: row.get(9)?,
     })
 }
 
@@ -800,6 +872,9 @@ mod tests {
             registro_patronal: Some("   ".to_string()),
             captura_costo_base: "CON_IVA".to_string(),
             acredita_iva: true,
+            password_min_admin: 8,
+            password_requiere_letra_numero_admin: true,
+            password_min_usuario: 6,
             actualizado_at: "fecha manipulada".to_string(),
         })?;
 

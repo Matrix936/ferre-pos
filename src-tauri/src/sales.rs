@@ -371,6 +371,7 @@ pub fn register_sale(
     let iva_rate = crate::iva_rate_from_porcentaje(iva_porcentaje);
     let acredita_iva = crate::billing::company_acredita_iva(&tx)?;
     let price_level_roles = load_price_level_roles(&tx, &sale.sucursal_id)?;
+    let precio_bajo_minimo_modo = load_precio_bajo_minimo_modo(&tx, &sale.sucursal_id)?;
 
     let mut articulo_diverso_max_linea = 0.0_f64;
     let mut articulo_diverso_total = 0.0_f64;
@@ -554,12 +555,21 @@ pub fn register_sale(
     }
 
     let total = cents_to_money(total_cents);
+    if precio_bajo_minimo_modo == "BLOQUEAR" {
+        if let Some(first) = manual_below_min_lines.first() {
+            return Err(AppError::Validation(format!(
+                "No se permite vender por debajo del precio mínimo configurado ({}: ${:.2}, mínimo ${:.2}).",
+                first.descripcion, first.precio_pactado, first.precio_minimo
+            )));
+        }
+    }
     let diverso_excede_tope = (articulo_diverso_tope_linea > 0.0
         && articulo_diverso_max_linea > articulo_diverso_tope_linea)
         || (articulo_diverso_tope_venta > 0.0
             && articulo_diverso_total > articulo_diverso_tope_venta);
     let requiere_autorizacion_diverso = !is_admin_role(&user_role) && diverso_excede_tope;
-    let requiere_autorizacion_minimo = !manual_below_min_lines.is_empty();
+    let requiere_autorizacion_minimo =
+        precio_bajo_minimo_modo == "AUTORIZACION" && !manual_below_min_lines.is_empty();
     let requiere_autorizacion = requiere_autorizacion_diverso || requiere_autorizacion_minimo;
 
     let seller_can_self_authorize_min = user_role.eq_ignore_ascii_case("SUPERADMIN")
@@ -632,6 +642,31 @@ pub fn register_sale(
             "AUTORIZACION_VENTA",
             &audit_desc,
             authorizer_id,
+            Some(&sale.sucursal_id),
+            &metadata_json,
+        )?;
+    } else if precio_bajo_minimo_modo == "PERMITIR" && !manual_below_min_lines.is_empty() {
+        let metadata_json = build_sale_authorization_audit_metadata(
+            &sale.usuario_id,
+            &sale.usuario_id,
+            "Permitido por configuración de sucursal (PERMITIR)",
+            false,
+            0.0,
+            0.0,
+            &manual_below_min_lines,
+        );
+        let audit_desc = format!(
+            "Venta {} registrada con {} renglón(es) bajo precio mínimo (modo PERMITIR).",
+            sale_folio(&sale.id),
+            manual_below_min_lines.len(),
+        );
+        audit::record(
+            &tx,
+            "VENTA",
+            &sale.id,
+            "PRECIO_BAJO_MINIMO_PERMITIDO",
+            &audit_desc,
+            &sale.usuario_id,
             Some(&sale.sucursal_id),
             &metadata_json,
         )?;
@@ -1558,11 +1593,14 @@ fn pre_verify_sale_authorizer_if_needed(
         }
     }
 
+    let precio_bajo_minimo_modo = load_precio_bajo_minimo_modo(conn, &sale.sucursal_id)?;
     let needs_diverse_auth = !is_admin_role(&seller_role)
         && ((tope_linea > 0.0 && diverse_max > tope_linea)
             || (tope_venta > 0.0 && diverse_total > tope_venta));
-    let needs_external_authorizer =
-        needs_diverse_auth || (has_manual_below_min && !seller_can_self_authorize_min);
+    let needs_external_authorizer = needs_diverse_auth
+        || (precio_bajo_minimo_modo == "AUTORIZACION"
+            && has_manual_below_min
+            && !seller_can_self_authorize_min);
 
     if !needs_external_authorizer {
         return Ok(None);
@@ -1666,6 +1704,31 @@ fn revalidate_preverified_authorizer(
         ));
     }
     Ok(())
+}
+
+fn load_precio_bajo_minimo_modo(conn: &Connection, sucursal_id: &str) -> Result<String, AppError> {
+    match conn
+        .query_row(
+            "SELECT COALESCE(NULLIF(TRIM(precio_bajo_minimo_modo), ''), 'AUTORIZACION') FROM configuracion_general WHERE sucursal_id = ?1",
+            [sucursal_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+    {
+        Ok(val) => Ok(match val.as_deref().map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("BLOQUEAR") => "BLOQUEAR".to_string(),
+            Some(v) if v.eq_ignore_ascii_case("PERMITIR") => "PERMITIR".to_string(),
+            _ => "AUTORIZACION".to_string(),
+        }),
+        Err(err) => {
+            let msg = err.to_string();
+            if msg.contains("no such table") || msg.contains("no such column") {
+                Ok("AUTORIZACION".to_string())
+            } else {
+                Err(AppError::from(err))
+            }
+        }
+    }
 }
 
 fn build_sale_authorization_audit_metadata(
