@@ -46,3 +46,22 @@ export function rangoDiaLocalIso(
 
   return { fechaInicio: isoInicio, fechaFin: isoFin };
 }
+
+/**
+ * Formatea una fecha/hora guardada en UTC (formato SQLite "YYYY-MM-DD HH:MM:SS"
+ * o ISO-8601) en la zona horaria local de la terminal.
+ */
+export function formatearFechaHoraLocal(value?: string | null): string {
+  const raw = value?.trim() ?? '';
+  if (!raw) return '-';
+  const sqliteUtc = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)?$/;
+  const isoSinZona = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?$/;
+  const normalized = sqliteUtc.test(raw)
+    ? `${raw.replace(' ', 'T')}Z`
+    : isoSinZona.test(raw)
+      ? `${raw}Z`
+      : raw;
+  const date = new Date(normalized);
+  if (Number.isNaN(date.getTime())) return raw;
+  return date.toLocaleString('es-MX', { dateStyle: 'short', timeStyle: 'short' });
+}

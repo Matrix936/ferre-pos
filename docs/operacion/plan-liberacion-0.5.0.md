@@ -37,7 +37,7 @@ Desde el 2026-12-16 estas reglas son **opciones de Configuración** (ver `docs/a
 | OT-050 | Precio bajo mínimo, contraseñas y días de apartado configurables | Fusionada |
 | OT-045 | POS desde 1366×768 | Fusionada |
 | QA-R2 | Regresión corta de OT-047, OT-009b, OT-050 y OT-045 | Aprobado |
-| OT-051 | Rama de liberación: versión 0.5.0, CHANGELOG, Auditoría legible | Siguiente |
+| OT-051 | Rama de liberación: versión 0.5.0, CHANGELOG, Auditoría legible | Aprobada; la etiqueta v0.5.0 se pone sobre el commit que pase el ensayo general |
 
 ### C. Pendientes técnicos de Dev 1
 
