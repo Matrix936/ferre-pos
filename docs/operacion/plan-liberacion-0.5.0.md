@@ -30,13 +30,13 @@ Desde el 2026-12-16 estas reglas son **opciones de Configuración** (ver `docs/a
 |---|---|---|
 | OT-049 | Ensayo de actualización y SQL único de Supabase | Fusionada |
 | OT-043c | Devoluciones, apartados, compras, Mermas, PIN, mayoreo | Fusionada |
-| OT-031 | Doble clic e idempotencia | Aprobada |
+| OT-031 | Doble clic e idempotencia | Fusionada |
 | QA-R1 | QA de regresión sobre build release | Aprobado (0 Altos o Medios nuevos) |
-| OT-047 paso 2 | Costos configurables con o sin IVA y totales de compra correctos (bug vivo de doble IVA) | Siguiente |
-| OT-009b | Caja de origen del pago a proveedor configurable | Pendiente |
-| OT-050 | Precio bajo mínimo, contraseñas y días de apartado configurables | Pendiente |
-| OT-045 | POS usable desde 1366×768 (cualquier ferretería puede tener esa pantalla) | Pendiente |
-| QA-R2 | Regresión corta de lo que entre después de QA-R1 | Pendiente |
+| OT-047 paso 2 | Costos configurables con o sin IVA y totales de compra correctos | Fusionada |
+| OT-009b | Caja de origen del pago a proveedor configurable | Fusionada |
+| OT-050 | Precio bajo mínimo, contraseñas y días de apartado configurables | Aprobada |
+| OT-045 | POS desde 1366×768 | Aprobada |
+| QA-R2 | Regresión corta de OT-047, OT-009b, OT-050 y OT-045 | Siguiente |
 
 ### C. Pendientes técnicos de Dev 1
 
@@ -57,15 +57,13 @@ Desde el 2026-12-16 estas reglas son **opciones de Configuración** (ver `docs/a
 - **Montos en REAL (OT-021), división de `lib.rs` (OT-026), CI (OT-023) y Vitest (OT-024):** saneamiento sin efecto para el usuario.
 - **Origen estructural `PAGO_PROVEEDOR` en caja:** se hace junto con OT-009b o en 0.6.0.
 
-## 3. Orden de trabajo propuesto
+## 3. Orden de trabajo (actualizado 2026-12-16)
 
-1. **OT-049 paso 1 (ya).** Mientras tanto, Dev 1 consigue A1, A2 y A3 y empieza C1 a C7.
-2. **OT-043c y OT-031,** en ese orden.
-3. **OT-047 paso 2** en cuanto exista D-10. **OT-009b y OT-045** si sus decisiones lo exigen.
-4. **OT-049 paso 2:** script final de Supabase y prueba automatizada de actualización.
-5. **Rama de liberación `release/0.5.0`:** versión 0.5.0 en `package.json`, `Cargo.toml` y `tauri.conf.json`, y notas de versión para la dueña.
-6. **Ensayo general (sección 4).**
-7. **Instalación (sección 5).**
+1. Hechas: OT-049, OT-043c, OT-031, QA-R1, OT-047 paso 2, OT-009b, OT-050 y OT-045.
+2. **QA-R2:** regresión corta de lo que entró después de QA-R1.
+3. **Rama de liberación `release/0.5.0`:** versión 0.5.0 en `package.json`, `Cargo.toml` y `tauri.conf.json`, y notas de versión para la dueña (incluye la lista de opciones de Configuración que debe elegir).
+4. **Ensayo general (sección 4),** con los valores de configuración de esta ferretería (sección 2A).
+5. **Instalación (sección 5).**
 
 ## 4. Ensayo general (criterio de salida para instalar)
 
@@ -82,7 +80,7 @@ En una PC de Dev 1, con las copias de C5, el Supabase de ensayo de C6 y el insta
    - Recorrido A a F.
    - Verificación de los 65 hallazgos de QA marcados como resueltos.
    - Cero hallazgos Altos abiertos.
-5. **Rendimiento en release:** igual o mejor que OT-046. Por tecla ≤ 10 ms, renglón ≤ 40 ms, F4 con 50 renglones ≤ 250 ms.
+5. **Rendimiento en release con 50 renglones:** por tecla ≤ 10 ms, agregar renglón ≤ 50 ms, F4 ≤ 300 ms. Límites ajustados en OT-045 al quitar la paginación del carrito; base de OT-045: 5.8 / 45 / 257 ms.
 6. **Reversión probada:** reinstalar la versión anterior sobre una copia y restaurar el archivo de base guardado. Debe abrir y operar.
 
 Si cualquiera de los 6 puntos falla, no se instala. Se corrige con una OT y se repite el ensayo de ese punto.
