@@ -1544,6 +1544,7 @@ pub struct ConfiguracionGeneral {
     permitir_cancelacion_usuario: bool,
     monto_max_cancelacion_usuario: f64,
     precio_nivel_roles: String,
+    pago_proveedor_caja_modo: String,
     smtp_host: String,
     smtp_port: String,
     smtp_usuario: String,
@@ -1570,6 +1571,7 @@ pub struct ConfiguracionGeneralInput {
     permitir_cancelacion_usuario: Option<bool>,
     monto_max_cancelacion_usuario: Option<f64>,
     precio_nivel_roles: Option<String>,
+    pago_proveedor_caja_modo: Option<String>,
     smtp_host: Option<String>,
     smtp_port: Option<String>,
     smtp_usuario: Option<String>,
@@ -6099,6 +6101,7 @@ mod tests {
                 monto: 150.0,
                 metodo_pago: "Efectivo".to_string(),
                 afecta_caja: true,
+                sesion_caja_id: None,
                 operacion_id: None,
             },
             &admin_b,
@@ -6163,6 +6166,7 @@ mod tests {
                 monto: 300.0,
                 metodo_pago: "Transferencia".to_string(),
                 afecta_caja: true,
+                sesion_caja_id: None,
                 operacion_id: None,
             },
             &admin_b,
@@ -6206,6 +6210,7 @@ mod tests {
                 monto: 100.0,
                 metodo_pago: "Transferencia".to_string(),
                 afecta_caja: false,
+                sesion_caja_id: None,
                 operacion_id: None,
             },
             &admin_b,
@@ -6254,6 +6259,7 @@ mod tests {
                 monto: 100.0,
                 metodo_pago: "EFECTIVO".to_string(),
                 afecta_caja: true,
+                sesion_caja_id: None,
                 operacion_id: None,
             },
             &admin_b,
@@ -11359,6 +11365,12 @@ fn migrate_configuracion_general(conn: &Connection) -> Result<(), AppError> {
         "configuracion_general",
         "precio_nivel_roles",
         "TEXT NOT NULL DEFAULT 'USUARIO,ADMIN,SUPERADMIN'",
+    )?;
+    add_column_if_missing(
+        conn,
+        "configuracion_general",
+        "pago_proveedor_caja_modo",
+        "TEXT NOT NULL DEFAULT 'CAJA_PROPIA'",
     )?;
     Ok(())
 }
@@ -21264,7 +21276,76 @@ struct PagoCompraInput {
     metodo_pago: String,
     afecta_caja: bool,
     #[serde(default)]
+    sesion_caja_id: Option<String>,
+    #[serde(default)]
     operacion_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CajaAbiertaSucursalOption {
+    id: String,
+    usuario_id: String,
+    usuario_nombre: String,
+    fecha_apertura: String,
+    monto_esperado: f64,
+}
+
+#[tauri::command]
+async fn listar_cajas_abiertas_sucursal(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    sucursal_id: String,
+) -> AppResult<Vec<CajaAbiertaSucursalOption>> {
+    let actor = current_session_user(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("El listado de cajas abiertas de la sucursal", move || {
+        listar_cajas_abiertas_sucursal_blocking(pool, &actor, &sucursal_id)
+    })
+    .await
+}
+
+fn listar_cajas_abiertas_sucursal_blocking(
+    pool: DbPool,
+    actor: &Usuario,
+    sucursal_id: &str,
+) -> AppResult<Vec<CajaAbiertaSucursalOption>> {
+    let conn = pool.get().map_err(AppError::from).map_err(to_command_error)?;
+    ensure_can_read_sucursal(&conn, actor, sucursal_id)?;
+    let only_own = !is_admin_or_superadmin_role(&actor.role);
+    let mut stmt = conn
+        .prepare(
+            "SELECT cs.id,
+                    cs.usuario_id,
+                    COALESCE(NULLIF(TRIM(u.nombre), ''), NULLIF(TRIM(u.email), ''), cs.usuario_id) AS usuario_nombre,
+                    cs.fecha_apertura,
+                    COALESCE(cs.monto_esperado, 0)
+             FROM cajas_sesiones cs
+             LEFT JOIN usuarios u ON u.id = cs.usuario_id
+             WHERE cs.sucursal_id = ?1
+               AND cs.estado = 'ABIERTA'
+               AND (?2 = 0 OR cs.usuario_id = ?3)
+             ORDER BY cs.fecha_apertura DESC",
+        )
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let iter = stmt
+        .query_map(params![sucursal_id, if only_own { 1 } else { 0 }, &actor.id], |row| {
+            Ok(CajaAbiertaSucursalOption {
+                id: row.get(0)?,
+                usuario_id: row.get(1)?,
+                usuario_nombre: row.get(2)?,
+                fecha_apertura: row.get(3)?,
+                monto_esperado: row.get(4)?,
+            })
+        })
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let mut out = Vec::new();
+    for item in iter {
+        out.push(item.map_err(AppError::from).map_err(to_command_error)?);
+    }
+    Ok(out)
 }
 
 #[tauri::command]
@@ -21396,9 +21477,22 @@ fn registrar_pago_compra_blocking(pool: DbPool, input: PagoCompraInput, actor: &
     authorization::require_active_admin_in_branch(&tx, &actor.id, &sucursal_id)
         .map_err(to_command_error)?;
 
+    let modo_caja_raw: Option<String> = tx
+        .query_row(
+            "SELECT COALESCE(pago_proveedor_caja_modo, 'CAJA_PROPIA') FROM configuracion_general WHERE sucursal_id = ?1",
+            [&sucursal_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(AppError::from)
+        .map_err(to_command_error)?;
+    let modo_caja = normalize_pago_proveedor_caja_modo_or_default(
+        modo_caja_raw.as_deref().unwrap_or(DEFAULT_PAGO_PROVEEDOR_CAJA_MODO),
+    );
+
     let metodo = if input.metodo_pago.trim().is_empty() { "EFECTIVO".to_string() } else { input.metodo_pago.trim().to_string() };
     let is_cash = metodo.eq_ignore_ascii_case("EFECTIVO");
-    let affects_cash_drawer = input.afecta_caja && is_cash;
+    let affects_cash_drawer = modo_caja != "EXTERNO" && input.afecta_caja && is_cash;
 
     let op_id = input
         .operacion_id
@@ -21446,17 +21540,65 @@ fn registrar_pago_compra_blocking(pool: DbPool, input: PagoCompraInput, actor: &
 
     let pago_id = op_id.map(str::to_string).unwrap_or_else(generate_uuid_like);
 
-    // Regla D-8 (OT-035): antes de escribir, el pago en efectivo desde caja no puede dejarla
-    // por debajo de 0.
+    // Regla D-8 (OT-035) + modo configurable de caja (OT-009b): antes de escribir, resolver
+    // la caja de origen y validar que el egreso en efectivo no la deje negativa.
     let sesion_caja = if affects_cash_drawer {
-        let sesion_id = caja_abierta_id_for_user(&tx, &actor.id, &sucursal_id)
-            .map_err(|_| "Abre tu caja o registra el pago como externo.".to_string())?;
-        cash::ensure_cash_outflow_fits_in_session(
-            &tx,
-            &sesion_id,
-            input.monto,
-            cash::supplier_payment_insufficient_message,
-        )
+        let sesion_id = match modo_caja {
+            "CAJA_ELEGIDA" => {
+                let requested = input
+                    .sesion_caja_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                if let Some(req_id) = requested {
+                    let row: Option<(String, String, String)> = tx
+                        .query_row(
+                            "SELECT usuario_id, sucursal_id, estado FROM cajas_sesiones WHERE id = ?1",
+                            [req_id],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .optional()
+                        .map_err(AppError::from)
+                        .map_err(to_command_error)?;
+                    let (ses_usuario_id, ses_sucursal_id, ses_estado) = row.ok_or_else(|| {
+                        "La caja seleccionada no existe. Elige una caja abierta de la sucursal o registra el pago como externo."
+                            .to_string()
+                    })?;
+                    if ses_sucursal_id != sucursal_id {
+                        return Err("La caja seleccionada pertenece a otra sucursal.".to_string());
+                    }
+                    if !ses_estado.eq_ignore_ascii_case("ABIERTA") {
+                        return Err(
+                            "La caja seleccionada no está abierta. Elige otra caja abierta o registra el pago como externo."
+                                .to_string(),
+                        );
+                    }
+                    if !is_admin_or_superadmin_role(&actor.role) && ses_usuario_id != actor.id {
+                        return Err(
+                            "Solo un administrador puede elegir la caja de otro usuario.".to_string(),
+                        );
+                    }
+                    req_id.to_string()
+                } else {
+                    caja_abierta_id_for_user(&tx, &actor.id, &sucursal_id).map_err(|_| {
+                        "Selecciona una caja abierta de la sucursal o registra el pago como externo."
+                            .to_string()
+                    })?
+                }
+            }
+            _ => caja_abierta_id_for_user(&tx, &actor.id, &sucursal_id)
+                .map_err(|_| "Abre tu caja o registra el pago como externo.".to_string())?,
+        };
+        cash::ensure_cash_outflow_fits_in_session(&tx, &sesion_id, input.monto, |expected| {
+            if modo_caja == "CAJA_ELEGIDA" {
+                format!(
+                    "La caja seleccionada solo tiene {} en efectivo. Elige otra caja abierta o registra el pago como 'Pago externo'.",
+                    cash::format_cash_amount(expected)
+                )
+            } else {
+                cash::supplier_payment_insufficient_message(expected)
+            }
+        })
         .map_err(to_command_error)?;
         Some(sesion_id)
     } else {
@@ -21468,17 +21610,44 @@ fn registrar_pago_compra_blocking(pool: DbPool, input: PagoCompraInput, actor: &
         params![pago_id, input.compra_id, input.monto, fecha, metodo, affects_cash_drawer as i64, generate_uuid_like()],
     ).map_err(AppError::from).map_err(to_command_error)?;
 
-    if let Some(sesion_id) = sesion_caja {
+    if let Some(ref sesion_id) = sesion_caja {
         let movimiento_id = generate_uuid_like();
         let motivo = format!("Pago a proveedor {} - {}", proveedor_nombre, condicion_pago);
         tx.execute(
-            "INSERT INTO caja_movimientos (id, sesion_id, tipo, monto, motivo, afecta_efectivo, sync_uuid, sincronizado, updated_at)
-             VALUES (?1, ?2, 'EGRESO', ?3, ?4, 1, ?5, 0, datetime('now'))",
+            "INSERT INTO caja_movimientos (id, sesion_id, tipo, monto, motivo, afecta_efectivo, origen, sync_uuid, sincronizado, updated_at)
+             VALUES (?1, ?2, 'EGRESO', ?3, ?4, 1, 'PAGO_PROVEEDOR', ?5, 0, datetime('now'))",
             params![movimiento_id, sesion_id, input.monto, motivo, generate_uuid_like()],
         ).map_err(AppError::from).map_err(to_command_error)?;
 
-        cash::refresh_open_session_expected(&tx, &sesion_id).map_err(to_command_error)?;
+        cash::refresh_open_session_expected(&tx, sesion_id).map_err(to_command_error)?;
     }
+
+    let audit_metadata = serde_json::json!({
+        "compra_id": input.compra_id,
+        "pago_id": pago_id,
+        "modo": modo_caja,
+        "sesion_caja_id": sesion_caja,
+        "elegido_por_usuario_id": actor.id,
+        "afecta_caja": affects_cash_drawer,
+        "metodo_pago": metodo,
+        "monto": round_money(input.monto),
+    });
+    audit::record(
+        &tx,
+        "PAGO_COMPRA",
+        &pago_id,
+        "REGISTRAR_PAGO_PROVEEDOR",
+        &format!(
+            "Pago a proveedor ({}) por {:.2} en modo {}",
+            metodo,
+            round_money(input.monto),
+            modo_caja
+        ),
+        &actor.id,
+        Some(&sucursal_id),
+        &audit_metadata.to_string(),
+    )
+    .map_err(to_command_error)?;
 
     let saldo_restante = pendiente - input.monto;
     if saldo_restante <= 0.001 {
@@ -22405,7 +22574,8 @@ async fn get_configuracion_general(
                          COALESCE(permitir_cancelacion_usuario, 0),
                          COALESCE(monto_max_cancelacion_usuario, 0),
                          COALESCE(smtp_host, 'smtp.gmail.com'), COALESCE(smtp_port, ''), COALESCE(smtp_usuario, ''), COALESCE(smtp_password, ''), COALESCE(email_origen, ''), COALESCE(email_nombre_remitente, ''), updated_at,
-                         COALESCE(precio_nivel_roles, 'USUARIO,ADMIN,SUPERADMIN')
+                         COALESCE(precio_nivel_roles, 'USUARIO,ADMIN,SUPERADMIN'),
+                         COALESCE(pago_proveedor_caja_modo, 'CAJA_PROPIA')
                  FROM configuracion_general
                  WHERE sucursal_id = ?1
                 ",
@@ -22433,6 +22603,10 @@ async fn get_configuracion_general(
                         email_nombre_remitente: row.get(18)?,
                         updated_at: row.get(19)?,
                         precio_nivel_roles: row.get(20)?,
+                        pago_proveedor_caja_modo: normalize_pago_proveedor_caja_modo_or_default(
+                            &row.get::<_, String>(21)?,
+                        )
+                        .to_string(),
                     })
                 },
             )
@@ -22454,6 +22628,7 @@ async fn get_configuracion_general(
             permitir_cancelacion_usuario: false,
             monto_max_cancelacion_usuario: 0.0,
             precio_nivel_roles: sales::DEFAULT_PRECIO_NIVEL_ROLES.to_string(),
+            pago_proveedor_caja_modo: DEFAULT_PAGO_PROVEEDOR_CAJA_MODO.to_string(),
             smtp_host: String::new(),
             smtp_port: String::new(),
             smtp_usuario: String::new(),
@@ -22464,6 +22639,23 @@ async fn get_configuracion_general(
         }))
     })
     .await
+}
+
+const DEFAULT_PAGO_PROVEEDOR_CAJA_MODO: &str = "CAJA_PROPIA";
+
+fn normalize_pago_proveedor_caja_modo(value: &str) -> Result<&'static str, String> {
+    match value.trim().to_ascii_uppercase().as_str() {
+        "" | "CAJA_PROPIA" => Ok("CAJA_PROPIA"),
+        "CAJA_ELEGIDA" => Ok("CAJA_ELEGIDA"),
+        "EXTERNO" => Ok("EXTERNO"),
+        other => Err(format!(
+            "Modo de caja para pago a proveedor inválido: '{other}'. Usa CAJA_PROPIA, CAJA_ELEGIDA o EXTERNO."
+        )),
+    }
+}
+
+fn normalize_pago_proveedor_caja_modo_or_default(value: &str) -> &'static str {
+    normalize_pago_proveedor_caja_modo(value).unwrap_or(DEFAULT_PAGO_PROVEEDOR_CAJA_MODO)
 }
 
 /// OT-015: deja solo roles válidos, sin duplicados, en orden fijo; SUPERADMIN siempre se incluye.
@@ -22507,6 +22699,11 @@ async fn guardar_configuracion_general(
     if config.precio_nivel_roles.is_some() && !is_superadmin(&actor) {
         return Err(
             "Solo SUPERADMIN puede modificar qué roles venden a precio de mayoreo o distribuidor.".to_string(),
+        );
+    }
+    if config.pago_proveedor_caja_modo.is_some() && !is_superadmin(&actor) {
+        return Err(
+            "Solo SUPERADMIN puede modificar de qué caja sale el pago a proveedor en efectivo.".to_string(),
         );
     }
     if config.permitir_cancelacion_usuario.is_some() && !is_superadmin(&actor) {
@@ -22562,6 +22759,13 @@ async fn guardar_configuracion_general(
     }
     if let Some(v) = config.precio_nivel_roles.as_deref() {
         push_config_column!("precio_nivel_roles", Value::Text(normalize_precio_nivel_roles(v)));
+    }
+    if let Some(v) = config.pago_proveedor_caja_modo.as_deref() {
+        let normalized = normalize_pago_proveedor_caja_modo(v)?;
+        push_config_column!(
+            "pago_proveedor_caja_modo",
+            Value::Text(normalized.to_string())
+        );
     }
     if let Some(v) = config.smtp_host {
         push_config_column!("smtp_host", Value::Text(v));
@@ -22631,7 +22835,7 @@ async fn guardar_configuracion_general(
             .map_err(to_command_error)?;
         let updated = conn
             .query_row(
-            "SELECT sucursal_id, mayoreo_global, COALESCE(stock_minimo_default, 5), COALESCE(iva_porcentaje, 16), COALESCE(articulo_diverso_tope_linea, 0), COALESCE(articulo_diverso_tope_venta, 0), COALESCE(promociones_acumulables, 0), COALESCE(permitir_precio_manual_todos, 1), COALESCE(permitir_venta_bajo_costo_general, 0), COALESCE(permitir_devolucion_usuario, 0), COALESCE(monto_max_devolucion_usuario, 0), COALESCE(permitir_cancelacion_usuario, 0), COALESCE(monto_max_cancelacion_usuario, 0), COALESCE(smtp_host, 'smtp.gmail.com'), COALESCE(smtp_port, ''), COALESCE(smtp_usuario, ''), COALESCE(smtp_password, ''), COALESCE(email_origen, ''), COALESCE(email_nombre_remitente, ''), updated_at, COALESCE(precio_nivel_roles, 'USUARIO,ADMIN,SUPERADMIN') FROM configuracion_general WHERE sucursal_id = ?1",
+            "SELECT sucursal_id, mayoreo_global, COALESCE(stock_minimo_default, 5), COALESCE(iva_porcentaje, 16), COALESCE(articulo_diverso_tope_linea, 0), COALESCE(articulo_diverso_tope_venta, 0), COALESCE(promociones_acumulables, 0), COALESCE(permitir_precio_manual_todos, 1), COALESCE(permitir_venta_bajo_costo_general, 0), COALESCE(permitir_devolucion_usuario, 0), COALESCE(monto_max_devolucion_usuario, 0), COALESCE(permitir_cancelacion_usuario, 0), COALESCE(monto_max_cancelacion_usuario, 0), COALESCE(smtp_host, 'smtp.gmail.com'), COALESCE(smtp_port, ''), COALESCE(smtp_usuario, ''), COALESCE(smtp_password, ''), COALESCE(email_origen, ''), COALESCE(email_nombre_remitente, ''), updated_at, COALESCE(precio_nivel_roles, 'USUARIO,ADMIN,SUPERADMIN'), COALESCE(pago_proveedor_caja_modo, 'CAJA_PROPIA') FROM configuracion_general WHERE sucursal_id = ?1",
             [&config.sucursal_id],
             |row| {
                 Ok(ConfiguracionGeneral {
@@ -22656,6 +22860,10 @@ async fn guardar_configuracion_general(
                     email_nombre_remitente: row.get(18)?,
                     updated_at: row.get(19)?,
                     precio_nivel_roles: row.get(20)?,
+                    pago_proveedor_caja_modo: normalize_pago_proveedor_caja_modo_or_default(
+                        &row.get::<_, String>(21)?,
+                    )
+                    .to_string(),
                 })
             },
             )
@@ -25676,14 +25884,14 @@ async fn get_indicador_financiero(
     .await
 }
 
-/// Helper SQL único (OT-044 / D-15.1) para excluir de "otros egresos de caja" los
-/// movimientos generados por `registrar_pago_compra_blocking`, que hoy se guardan en
-/// `caja_movimientos` con `origen = 'MANUAL'` (o NULL) y sin llave foránea hacia `pagos_compras`.
-/// Limitación conocida: depende del prefijo textual `'Pago a proveedor %'` en `motivo`;
-/// un egreso manual escrito literalmente con ese prefijo quedaría excluido de otros egresos.
+/// Helper SQL único (OT-044 / D-15.1 + OT-009b) para excluir de "otros egresos de caja" los
+/// movimientos generados por `registrar_pago_compra_blocking`.
+/// Desde OT-009b los movimientos nuevos se guardan con `origen = 'PAGO_PROVEEDOR'`; para
+/// movimientos históricos previos se conserva la heurística sobre `origen = 'MANUAL'` (o NULL)
+/// con prefijo `'Pago a proveedor %'` en `motivo` sin reescribir filas pasadas.
 fn sql_exclude_supplier_payment_cash_movement(table_alias: &str) -> String {
     format!(
-        "NOT (COALESCE({table_alias}.origen, 'MANUAL') = 'MANUAL' AND COALESCE({table_alias}.motivo, '') LIKE 'Pago a proveedor %')"
+        "NOT (COALESCE({table_alias}.origen, 'MANUAL') = 'PAGO_PROVEEDOR' OR (COALESCE({table_alias}.origen, 'MANUAL') = 'MANUAL' AND COALESCE({table_alias}.motivo, '') LIKE 'Pago a proveedor %'))"
     )
 }
 
@@ -32314,6 +32522,7 @@ fn sync_upload_plans(
                        COALESCE(permitir_cancelacion_usuario, 0) AS permitir_cancelacion_usuario,
                        COALESCE(monto_max_cancelacion_usuario, 0) AS monto_max_cancelacion_usuario,
                        precio_nivel_roles,
+                       pago_proveedor_caja_modo,
                        COALESCE(smtp_host, '') AS smtp_host,
                        COALESCE(smtp_port, '587') AS smtp_port,
                        COALESCE(smtp_usuario, '') AS smtp_usuario,
@@ -36663,6 +36872,7 @@ mod ot010_regla_caja_tests {
                 monto: 30.0,
                 metodo_pago: "EFECTIVO".to_string(),
                 afecta_caja: true,
+                sesion_caja_id: None,
                 operacion_id: None,
             },
             &actor(),
@@ -36778,6 +36988,7 @@ mod ot010_regla_caja_tests {
             monto,
             metodo_pago: "EFECTIVO".to_string(),
             afecta_caja,
+            sesion_caja_id: None,
             operacion_id: None,
         }
     }
@@ -40236,6 +40447,7 @@ fn try_run() -> Result<(), String> {
             listar_compras_pendientes,
             get_detalle_compra,
             registrar_pago_compra,
+            listar_cajas_abiertas_sucursal,
             sugerir_alternativos,
             get_caja_actual,
             get_turnos_page,
@@ -43429,6 +43641,7 @@ mod ot031_idempotencia_tests {
             monto,
             metodo_pago: "EFECTIVO".to_string(),
             afecta_caja: true,
+            sesion_caja_id: None,
             operacion_id: Some("OP-PAGO-PROV-1".to_string()),
         };
         registrar_pago_compra_blocking(db.pool.clone(), make_pago_prov(100.0), &actor)?;
@@ -43975,6 +44188,418 @@ mod ot047_costos_iva_tests {
         // Bajo costo con acredita_iva = false: precio 110 (110/1.16 = 94.83 < 100) ahora SE RECHAZA; precio 116 (116/1.16 = 100) pasa
         assert!(try_sale("V-NO-REJ", 110.0).is_err());
         try_sale("V-NO-OK", 116.0)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod ot009b_pago_proveedor_configurable_tests {
+    use super::*;
+    use r2d2::Pool;
+    use r2d2_sqlite::SqliteConnectionManager;
+    use std::path::PathBuf;
+
+    struct TempDb {
+        pool: DbPool,
+        path: PathBuf,
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_file(format!("{}-wal", self.path.display()));
+            let _ = std::fs::remove_file(format!("{}-shm", self.path.display()));
+        }
+    }
+
+    fn setup_db(label: &str, modo: &str) -> Result<TempDb, String> {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "ferre_pos_ot009b_{label}_{}_{}.db",
+            std::process::id(),
+            generate_uuid_like()
+        ));
+        let manager = SqliteConnectionManager::file(&path);
+        let pool = Pool::builder().max_size(4).build(manager).map_err(|e| e.to_string())?;
+        {
+            let conn = pool.get().map_err(|e| e.to_string())?;
+            crate::init_db(&conn).map_err(|e| e.to_string())?;
+            conn.execute_batch(&format!(
+                "
+                INSERT INTO sucursales (id, nombre, direccion, telefono, codigo_postal, eliminado, sincronizado, updated_at)
+                VALUES
+                  ('SUC-1', 'Matriz', 'Av 1', '951000', '68000', 0, 1, '2026-12-16 08:00:00'),
+                  ('SUC-2', 'Norte', 'Av 2', '951001', '68001', 0, 1, '2026-12-16 08:00:00');
+                INSERT INTO configuracion_general (
+                    sucursal_id, pago_proveedor_caja_modo, sincronizado, updated_at
+                ) VALUES ('SUC-1', '{modo}', 1, '2026-12-16 08:00:00');
+                INSERT INTO usuarios (
+                    id, nombre, email, password_hash, role, sucursal_id, activo, eliminado,
+                    sincronizado, updated_at
+                ) VALUES
+                  ('USR-CAJERO', 'Cajero Uno', 'cajero1@test.local', 'h', 'USUARIO', 'SUC-1', 1, 0, 1, '2026-12-16 08:00:00'),
+                  ('USR-ADMIN', 'Admin Suc', 'admin1@test.local', 'h', 'ADMIN', 'SUC-1', 1, 0, 1, '2026-12-16 08:00:00'),
+                  ('USR-ADMIN2', 'Admin Norte', 'admin2@test.local', 'h', 'ADMIN', 'SUC-2', 1, 0, 1, '2026-12-16 08:00:00'),
+                  ('USR-SUPER', 'Super', 'super@test.local', 'h', 'SUPERADMIN', 'SUC-1', 1, 0, 1, '2026-12-16 08:00:00');
+                INSERT INTO proveedores (id, nombre, eliminado, sincronizado, updated_at)
+                VALUES ('PROV-1', 'Truper', 0, 1, '2026-12-16 08:00:00');
+                INSERT INTO compras (
+                    id, proveedor_id, sucursal_id, fecha, total, condicion_pago, estado_pago,
+                    sync_uuid, sincronizado, updated_at
+                ) VALUES (
+                    'CMP-1', 'PROV-1', 'SUC-1', '2026-12-16T09:00:00', 1000.0, 'CREDITO', 'PENDIENTE',
+                    'S-CMP-1', 1, '2026-12-16 09:00:00'
+                );
+                INSERT INTO cajas_sesiones (
+                    id, usuario_id, sucursal_id, fecha_apertura, monto_inicial, monto_esperado,
+                    estado, sync_uuid, sincronizado, updated_at
+                ) VALUES
+                  ('CAJA-CAJERO', 'USR-CAJERO', 'SUC-1', '2026-12-16T08:00:00', 600.0, 600.0, 'ABIERTA', 'S-C1', 1, '2026-12-16 08:00:00'),
+                  ('CAJA-ADMIN', 'USR-ADMIN', 'SUC-1', '2026-12-16T08:00:00', 400.0, 400.0, 'ABIERTA', 'S-C2', 1, '2026-12-16 08:00:00'),
+                  ('CAJA-CERRADA', 'USR-SUPER', 'SUC-1', '2026-12-16T07:00:00', 900.0, 900.0, 'CERRADA', 'S-C3', 1, '2026-12-16 07:30:00'),
+                  ('CAJA-OTRA-SUC', 'USR-ADMIN2', 'SUC-2', '2026-12-16T08:00:00', 900.0, 900.0, 'ABIERTA', 'S-C4', 1, '2026-12-16 08:00:00');
+                "
+            ))
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(TempDb { pool, path })
+    }
+
+    fn mk_user(id: &str, role: &str, sucursal_id: &str) -> Usuario {
+        Usuario {
+            id: id.to_string(),
+            nombre: id.to_string(),
+            email: format!("{id}@test.local"),
+            role: role.to_string(),
+            sucursal_id: sucursal_id.to_string(),
+            activo: true,
+            email_verificado: true,
+        }
+    }
+
+    #[test]
+    fn ot009b_caja_propia_por_defecto_y_sin_caja_abierta() -> Result<(), String> {
+        let db = setup_db("caja_propia", "CAJA_PROPIA")?;
+        let admin = mk_user("USR-ADMIN", "ADMIN", "SUC-1");
+        let superadmin = mk_user("USR-SUPER", "SUPERADMIN", "SUC-1");
+
+        // Admin usa su propia caja abierta (CAJA-ADMIN: 400 -> 250), no toca CAJA-CAJERO (600).
+        registrar_pago_compra_blocking(
+            db.pool.clone(),
+            PagoCompraInput {
+                compra_id: "CMP-1".to_string(),
+                monto: 150.0,
+                metodo_pago: "Efectivo".to_string(),
+                afecta_caja: true,
+                sesion_caja_id: Some("CAJA-CAJERO".to_string()), // ignorado en modo CAJA_PROPIA
+                operacion_id: None,
+            },
+            &admin,
+        )?;
+        {
+            let conn = db.pool.get().map_err(|e| e.to_string())?;
+            let esp_admin: f64 = conn
+                .query_row("SELECT monto_esperado FROM cajas_sesiones WHERE id = 'CAJA-ADMIN'", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            let esp_cajero: f64 = conn
+                .query_row("SELECT monto_esperado FROM cajas_sesiones WHERE id = 'CAJA-CAJERO'", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            assert_eq!(esp_admin, 250.0);
+            assert_eq!(esp_cajero, 600.0);
+        }
+
+        // Superadmin no tiene caja ABIERTA (la suya está CERRADA) -> error sugiriendo externo.
+        let err = match registrar_pago_compra_blocking(
+            db.pool.clone(),
+            PagoCompraInput {
+                compra_id: "CMP-1".to_string(),
+                monto: 50.0,
+                metodo_pago: "Efectivo".to_string(),
+                afecta_caja: true,
+                sesion_caja_id: None,
+                operacion_id: None,
+            },
+            &superadmin,
+        ) {
+            Ok(()) => return Err("Se esperaba error cuando el actor no tiene caja abierta".to_string()),
+            Err(msg) => msg,
+        };
+        assert_eq!(err, "Abre tu caja o registra el pago como externo.");
+        Ok(())
+    }
+
+    #[test]
+    fn ot009b_caja_elegida_admin_cajero_cerrada_y_otra_sucursal() -> Result<(), String> {
+        let db = setup_db("caja_elegida", "CAJA_ELEGIDA")?;
+        let admin = mk_user("USR-ADMIN", "ADMIN", "SUC-1");
+        let cajero = mk_user("USR-CAJERO", "USUARIO", "SUC-1");
+
+        // Listar cajas abiertas: ADMIN ve 2 abiertas de SUC-1; USUARIO solo ve la suya.
+        let cajas_admin = listar_cajas_abiertas_sucursal_blocking(db.pool.clone(), &admin, "SUC-1")?;
+        assert_eq!(cajas_admin.len(), 2);
+        let cajas_cajero = listar_cajas_abiertas_sucursal_blocking(db.pool.clone(), &cajero, "SUC-1")?;
+        assert_eq!(cajas_cajero.len(), 1);
+        assert_eq!(cajas_cajero[0].id, "CAJA-CAJERO");
+
+        // ADMIN elige la caja abierta del cajero -> solo CAJA-CAJERO baja (600 -> 400).
+        registrar_pago_compra_blocking(
+            db.pool.clone(),
+            PagoCompraInput {
+                compra_id: "CMP-1".to_string(),
+                monto: 200.0,
+                metodo_pago: "Efectivo".to_string(),
+                afecta_caja: true,
+                sesion_caja_id: Some("CAJA-CAJERO".to_string()),
+                operacion_id: None,
+            },
+            &admin,
+        )?;
+        {
+            let conn = db.pool.get().map_err(|e| e.to_string())?;
+            let esp_cajero: f64 = conn
+                .query_row("SELECT monto_esperado FROM cajas_sesiones WHERE id = 'CAJA-CAJERO'", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            let esp_admin: f64 = conn
+                .query_row("SELECT monto_esperado FROM cajas_sesiones WHERE id = 'CAJA-ADMIN'", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            assert_eq!(esp_cajero, 400.0);
+            assert_eq!(esp_admin, 400.0);
+        }
+
+        // USUARIO que intenta elegir otra caja es rechazado.
+        assert!(registrar_pago_compra_blocking(
+            db.pool.clone(),
+            PagoCompraInput {
+                compra_id: "CMP-1".to_string(),
+                monto: 50.0,
+                metodo_pago: "Efectivo".to_string(),
+                afecta_caja: true,
+                sesion_caja_id: Some("CAJA-ADMIN".to_string()),
+                operacion_id: None,
+            },
+            &cajero,
+        )
+        .is_err());
+
+        // Caja cerrada es rechazada.
+        let err_cerrada = match registrar_pago_compra_blocking(
+            db.pool.clone(),
+            PagoCompraInput {
+                compra_id: "CMP-1".to_string(),
+                monto: 50.0,
+                metodo_pago: "Efectivo".to_string(),
+                afecta_caja: true,
+                sesion_caja_id: Some("CAJA-CERRADA".to_string()),
+                operacion_id: None,
+            },
+            &admin,
+        ) {
+            Ok(()) => return Err("Caja cerrada debió rechazarse".to_string()),
+            Err(m) => m,
+        };
+        assert!(err_cerrada.contains("no está abierta"), "err={err_cerrada}");
+
+        // Caja de otra sucursal es rechazada.
+        let err_otra = match registrar_pago_compra_blocking(
+            db.pool.clone(),
+            PagoCompraInput {
+                compra_id: "CMP-1".to_string(),
+                monto: 50.0,
+                metodo_pago: "Efectivo".to_string(),
+                afecta_caja: true,
+                sesion_caja_id: Some("CAJA-OTRA-SUC".to_string()),
+                operacion_id: None,
+            },
+            &admin,
+        ) {
+            Ok(()) => return Err("Caja de otra sucursal debió rechazarse".to_string()),
+            Err(m) => m,
+        };
+        assert!(err_otra.contains("otra sucursal"), "err={err_otra}");
+        Ok(())
+    }
+
+    #[test]
+    fn ot009b_modo_externo_no_crea_movimiento_de_caja() -> Result<(), String> {
+        let db = setup_db("externo", "EXTERNO")?;
+        let admin = mk_user("USR-ADMIN", "ADMIN", "SUC-1");
+
+        // Incluso si el cliente mandara afecta_caja=true, en modo EXTERNO no toca ninguna caja.
+        registrar_pago_compra_blocking(
+            db.pool.clone(),
+            PagoCompraInput {
+                compra_id: "CMP-1".to_string(),
+                monto: 300.0,
+                metodo_pago: "Efectivo".to_string(),
+                afecta_caja: true,
+                sesion_caja_id: Some("CAJA-ADMIN".to_string()),
+                operacion_id: None,
+            },
+            &admin,
+        )?;
+        let conn = db.pool.get().map_err(|e| e.to_string())?;
+        let movs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM caja_movimientos WHERE afecta_efectivo = 1", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        let (pagos_cnt, afecta_caja): (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(MAX(afecta_caja), 0) FROM pagos_compras WHERE compra_id = 'CMP-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(movs, 0);
+        assert_eq!(pagos_cnt, 1);
+        assert_eq!(afecta_caja, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn ot009b_d8_rechaza_egreso_mayor_a_esperado_en_propia_y_elegida() -> Result<(), String> {
+        let db_propia = setup_db("d8_propia", "CAJA_PROPIA")?;
+        let admin = mk_user("USR-ADMIN", "ADMIN", "SUC-1");
+        // CAJA-ADMIN tiene 400 -> 450 debe rechazarse sin escribir nada.
+        assert!(registrar_pago_compra_blocking(
+            db_propia.pool.clone(),
+            PagoCompraInput {
+                compra_id: "CMP-1".to_string(),
+                monto: 450.0,
+                metodo_pago: "Efectivo".to_string(),
+                afecta_caja: true,
+                sesion_caja_id: None,
+                operacion_id: None,
+            },
+            &admin,
+        )
+        .is_err());
+        {
+            let conn = db_propia.pool.get().map_err(|e| e.to_string())?;
+            let cnt: i64 = conn.query_row("SELECT COUNT(*) FROM pagos_compras", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+            assert_eq!(cnt, 0);
+        }
+
+        let db_elegida = setup_db("d8_elegida", "CAJA_ELEGIDA")?;
+        // CAJA-CAJERO tiene 600 -> 700 debe rechazarse sugiriendo otra caja o pago externo.
+        let err = match registrar_pago_compra_blocking(
+            db_elegida.pool.clone(),
+            PagoCompraInput {
+                compra_id: "CMP-1".to_string(),
+                monto: 700.0,
+                metodo_pago: "Efectivo".to_string(),
+                afecta_caja: true,
+                sesion_caja_id: Some("CAJA-CAJERO".to_string()),
+                operacion_id: None,
+            },
+            &admin,
+        ) {
+            Ok(()) => return Err("D-8 debió rechazar pago de 700 en caja con 600".to_string()),
+            Err(m) => m,
+        };
+        assert!(err.contains("otra caja") && err.contains("Pago externo"), "err={err}");
+        let conn = db_elegida.pool.get().map_err(|e| e.to_string())?;
+        let cnt: i64 = conn.query_row("SELECT COUNT(*) FROM pagos_compras", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        assert_eq!(cnt, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn ot009b_origen_pago_proveedor_conciliacion_y_corte_identico() -> Result<(), String> {
+        let db = setup_db("origen_conciliacion", "CAJA_ELEGIDA")?;
+        let admin = mk_user("USR-ADMIN", "ADMIN", "SUC-1");
+
+        registrar_pago_compra_blocking(
+            db.pool.clone(),
+            PagoCompraInput {
+                compra_id: "CMP-1".to_string(),
+                monto: 250.0,
+                metodo_pago: "Efectivo".to_string(),
+                afecta_caja: true,
+                sesion_caja_id: Some("CAJA-CAJERO".to_string()),
+                operacion_id: None,
+            },
+            &admin,
+        )?;
+
+        let conn = db.pool.get().map_err(|e| e.to_string())?;
+        let origen: String = conn
+            .query_row("SELECT origen FROM caja_movimientos WHERE sesion_id = 'CAJA-CAJERO'", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        assert_eq!(origen, "PAGO_PROVEEDOR");
+
+        // Efectivo esperado en corte coincide exactamente con 600 - 250 = 350.
+        let esp: f64 = conn
+            .query_row("SELECT monto_esperado FROM cajas_sesiones WHERE id = 'CAJA-CAJERO'", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        assert_eq!(esp, 350.0);
+
+        // Indicador financiero (OT-044): cuenta el pago una sola vez en pagos_proveedores y 0 en egresos_caja.
+        let res = get_indicador_financiero_conn(
+            &conn,
+            &admin,
+            Some("SUC-1".to_string()),
+            "2020-01-01",
+            "2099-12-31",
+            None,
+            None,
+        )?;
+        assert!((res.pagos_proveedores - 250.0).abs() < 0.01, "pagos_proveedores={}", res.pagos_proveedores);
+        assert!(res.egresos_caja.abs() < 0.01, "egresos_caja={}", res.egresos_caja);
+        assert!((res.flujo_neto_estimado + 250.0).abs() < 0.01, "flujo_neto_estimado={}", res.flujo_neto_estimado);
+        Ok(())
+    }
+
+    #[test]
+    fn ot009b_idempotencia_operacion_id_y_auditoria_en_tres_modos() -> Result<(), String> {
+        let admin = mk_user("USR-ADMIN", "ADMIN", "SUC-1");
+
+        for (modo, sesion_opt, expected_movs) in [
+            ("CAJA_PROPIA", None, 1_i64),
+            ("CAJA_ELEGIDA", Some("CAJA-CAJERO".to_string()), 1_i64),
+            ("EXTERNO", Some("CAJA-ADMIN".to_string()), 0_i64),
+        ] {
+            let db = setup_db(&format!("idem_{modo}"), modo)?;
+            let make_in = |monto: f64| PagoCompraInput {
+                compra_id: "CMP-1".to_string(),
+                monto,
+                metodo_pago: "Efectivo".to_string(),
+                afecta_caja: true,
+                sesion_caja_id: sesion_opt.clone(),
+                operacion_id: Some(format!("OP-{modo}")),
+            };
+            registrar_pago_compra_blocking(db.pool.clone(), make_in(120.0), &admin)?;
+            // Segunda llamada con mismo operacion_id y mismos datos -> idempotente
+            registrar_pago_compra_blocking(db.pool.clone(), make_in(120.0), &admin)?;
+            // Llamada con mismo operacion_id y monto distinto -> error
+            assert!(registrar_pago_compra_blocking(db.pool.clone(), make_in(130.0), &admin).is_err());
+
+            let conn = db.pool.get().map_err(|e| e.to_string())?;
+            let pagos_cnt: i64 = conn
+                .query_row("SELECT COUNT(*) FROM pagos_compras", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            let movs_cnt: i64 = conn
+                .query_row("SELECT COUNT(*) FROM caja_movimientos", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            let (audit_cnt, metadata_raw): (i64, String) = conn
+                .query_row(
+                    "SELECT COUNT(*), COALESCE(MAX(metadata_json), '') FROM bitacora_auditoria WHERE accion = 'REGISTRAR_PAGO_PROVEEDOR'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(|e| e.to_string())?;
+            assert_eq!(pagos_cnt, 1, "modo={modo}");
+            assert_eq!(movs_cnt, expected_movs, "modo={modo}");
+            assert_eq!(audit_cnt, 1, "modo={modo}");
+
+            let meta: serde_json::Value = serde_json::from_str(&metadata_raw).map_err(|e| e.to_string())?;
+            assert_eq!(meta["modo"], modo);
+            assert_eq!(meta["elegido_por_usuario_id"], "USR-ADMIN");
+            match modo {
+                "CAJA_PROPIA" => assert_eq!(meta["sesion_caja_id"], "CAJA-ADMIN"),
+                "CAJA_ELEGIDA" => assert_eq!(meta["sesion_caja_id"], "CAJA-CAJERO"),
+                "EXTERNO" => assert!(meta["sesion_caja_id"].is_null()),
+                _ => {}
+            }
+        }
         Ok(())
     }
 }
