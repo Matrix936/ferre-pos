@@ -4,12 +4,17 @@ import { ThemeProvider } from "@mui/material/styles";
 import CssBaseline from "@mui/material/CssBaseline";
 import type { PaletteMode } from "@mui/material";
 
-import "@fontsource/roboto/300.css";
-import "@fontsource/roboto/400.css";
-import "@fontsource/roboto/500.css";
-import "@fontsource/roboto/700.css";
+import "@fontsource/hanken-grotesk/400.css";
+import "@fontsource/hanken-grotesk/500.css";
+import "@fontsource/hanken-grotesk/600.css";
+import "@fontsource/hanken-grotesk/700.css";
 
-import { ColorModeContext, createAppTheme } from "./theme";
+import {
+  ColorModeContext,
+  createAppTheme,
+  DEFAULT_ACCENT_COLOR,
+  normalizeAccentHex,
+} from "./theme";
 import App from "./App";
 import './App.css';
 
@@ -17,6 +22,11 @@ function AppThemeProvider({ children }: { children: React.ReactNode }) {
   const [mode, setMode] = React.useState<PaletteMode>(() => {
     const stored = localStorage.getItem('themeMode');
     return stored === 'dark' ? 'dark' : 'light';
+  });
+
+  const [accentColor, setAccentColorState] = React.useState<string>(() => {
+    const stored = normalizeAccentHex(localStorage.getItem('accentColor'));
+    return stored ?? DEFAULT_ACCENT_COLOR;
   });
 
   React.useEffect(() => {
@@ -27,8 +37,19 @@ function AppThemeProvider({ children }: { children: React.ReactNode }) {
     localStorage.setItem('themeMode', mode);
   }, [mode]);
 
+  React.useEffect(() => {
+    localStorage.setItem('accentColor', accentColor);
+  }, [accentColor]);
+
   const updateMode = React.useCallback((nextMode: PaletteMode) => {
     setMode(nextMode);
+  }, []);
+
+  const updateAccentColor = React.useCallback((hex: string) => {
+    const norm = normalizeAccentHex(hex);
+    if (norm) {
+      setAccentColorState(norm);
+    }
   }, []);
 
   const colorMode = React.useMemo(
@@ -38,11 +59,13 @@ function AppThemeProvider({ children }: { children: React.ReactNode }) {
       toggleColorMode: () => {
         setMode((prevMode) => (prevMode === 'light' ? 'dark' : 'light'));
       },
+      accentColor,
+      setAccentColor: updateAccentColor,
     }),
-    [mode, updateMode],
+    [mode, updateMode, accentColor, updateAccentColor],
   );
 
-  const theme = React.useMemo(() => createAppTheme(mode), [mode]);
+  const theme = React.useMemo(() => createAppTheme(mode, accentColor), [mode, accentColor]);
 
   return (
     <ColorModeContext.Provider value={colorMode}>

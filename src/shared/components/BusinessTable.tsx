@@ -189,9 +189,11 @@ export function BusinessTable({
         component={Paper}
         elevation={0}
         sx={{
-          borderRadius: 2,
+          borderRadius: '20px',
           border: '1px solid',
           borderColor: 'divider',
+          boxShadow: (theme) =>
+            theme.palette.mode === 'dark' ? 'none' : '0 4px 18px rgba(16,24,40,0.05)',
           width: '100%',
           overflowX: 'auto',
           overflowY: stickyHeader ? 'auto' : 'hidden',

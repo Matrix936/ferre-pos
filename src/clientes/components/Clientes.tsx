@@ -3,7 +3,6 @@ import { invoke } from '@tauri-apps/api/core';
 import {
   Box,
   Button,
-  Chip,
   CircularProgress,
   Dialog,
   DialogActions,
@@ -33,6 +32,7 @@ import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
+import { StatusChip } from '../../shared/components/StatusChip';
 import { formatMoney, parseMoneyInput } from '../../utils/money';
 
 
@@ -429,11 +429,11 @@ export function ClientesView() {
   };
 
   const estadoChip = (estado: string) => {
-    if (estado === 'VENCIDO') return <Chip size="small" color="error" variant="outlined" label="Vencido" />;
-    if (estado === 'POR_VENCER') return <Chip size="small" color="warning" variant="outlined" label="Por vencer" />;
-    if (estado === 'AL_DIA') return <Chip size="small" color="success" variant="outlined" label="Al día" />;
-    if (estado === 'SIN_CREDITO') return <Chip size="small" variant="outlined" label="Sin crédito" />;
-    return <Chip size="small" variant="outlined" label="Sin saldo" />;
+    if (estado === 'VENCIDO') return <StatusChip color="error" label="Vencido" />;
+    if (estado === 'POR_VENCER') return <StatusChip color="warning" label="Por vencer" />;
+    if (estado === 'AL_DIA') return <StatusChip color="success" label="Al día" />;
+    if (estado === 'SIN_CREDITO') return <StatusChip color="default" label="Sin crédito" />;
+    return <StatusChip color="default" label="Sin saldo" />;
   };
 
   const clienteHasChanges = useDirty({ nombres, apellidoPaterno, apellidoMaterno, telefono, direccion, limiteCredito, diasCredito, tipoCliente }, initialSnapshotCliente);

@@ -59,6 +59,7 @@ import {
 } from '../../shared/utils/passwordPolicy';
 
 import { useAuth } from '../../auth/context/AuthContext';
+import { StatusChip } from '../../shared/components/StatusChip';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 
 function splitNombreCompleto(nombreCompleto: string) {
@@ -507,12 +508,9 @@ export function UsuariosView() {
                   </TableCell>
                   <TableCell>{getSucursalName(usuario.sucursalId)}</TableCell>
                   <TableCell>
-                    <Chip
+                    <StatusChip
                       label={(usuario.activo ?? true) ? 'Activo' : 'Bloqueado'}
                       color={(usuario.activo ?? true) ? 'success' : 'default'}
-                      size="small"
-                      variant={(usuario.activo ?? true) ? 'outlined' : 'filled'}
-                      sx={{ borderRadius: '6px', fontWeight: 600 }}
                     />
                   </TableCell>
                   <TableCell align="center">

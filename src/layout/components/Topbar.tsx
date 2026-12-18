@@ -12,6 +12,7 @@ import {
   Chip,
   Badge,
   Button,
+  alpha,
   useTheme
 } from '@mui/material';
 import { EmptyState } from '../../shared/components/EmptyState';
@@ -299,15 +300,9 @@ export function Topbar({ onToggleSidebar }: TopbarProps) {
   };
 
   return (
-    <AppBar 
-      position="sticky" 
-      elevation={0} 
-      sx={{ 
-        bgcolor: 'background.paper', 
-        borderBottom: '1px solid',
-        borderColor: 'divider',
-        color: 'text.primary'
-      }}
+    <AppBar
+      position="sticky"
+      elevation={0}
     >
       <Toolbar sx={{ justifyContent: 'space-between' }}>
         
@@ -327,7 +322,7 @@ export function Topbar({ onToggleSidebar }: TopbarProps) {
                 px: 1.25,
                 border: '1px solid',
                 borderColor: 'divider',
-                borderRadius: '10px',
+                borderRadius: 999,
                 bgcolor: 'background.paper',
                 color: 'text.primary',
                 overflow: 'hidden',
@@ -337,7 +332,7 @@ export function Topbar({ onToggleSidebar }: TopbarProps) {
                 }),
                 '&:hover': {
                   borderColor: 'primary.main',
-                  bgcolor: theme.palette.mode === 'dark' ? 'rgba(25, 118, 210, 0.12)' : 'rgba(25, 118, 210, 0.06)',
+                  bgcolor: alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.14 : 0.08),
                 },
               }}
             >
@@ -347,9 +342,7 @@ export function Topbar({ onToggleSidebar }: TopbarProps) {
                   height: 8,
                   borderRadius: '50%',
                   bgcolor: 'primary.main',
-                  boxShadow: theme.palette.mode === 'dark'
-                    ? '0 0 0 3px rgba(25, 118, 210, 0.18)'
-                    : '0 0 0 3px rgba(25, 118, 210, 0.12)',
+                  boxShadow: `0 0 0 3px ${alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.22 : 0.14)}`,
                   flex: '0 0 auto',
                 }}
               />
@@ -362,8 +355,8 @@ export function Topbar({ onToggleSidebar }: TopbarProps) {
                   sx={{
                     px: 0.75,
                     py: 0.25,
-                    borderRadius: '6px',
-                    bgcolor: theme.palette.mode === 'dark' ? 'rgba(25, 118, 210, 0.18)' : 'rgba(25, 118, 210, 0.1)',
+                    borderRadius: 999,
+                    bgcolor: alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.2 : 0.12),
                     color: 'primary.main',
                     fontSize: '0.65rem',
                     fontWeight: 800,
@@ -389,7 +382,7 @@ export function Topbar({ onToggleSidebar }: TopbarProps) {
                 px: 1.25,
                 border: '1px solid',
                 borderColor: 'divider',
-                borderRadius: '10px',
+                borderRadius: 999,
                 bgcolor: 'background.paper',
                 color: 'text.primary',
                 overflow: 'hidden',
@@ -430,7 +423,7 @@ export function Topbar({ onToggleSidebar }: TopbarProps) {
                   sx={{
                     px: 0.75,
                     py: 0.25,
-                    borderRadius: '6px',
+                    borderRadius: 999,
                     bgcolor: syncTone === 'success'
                       ? theme.palette.mode === 'dark' ? 'rgba(46, 125, 50, 0.18)' : 'rgba(46, 125, 50, 0.1)'
                       : syncTone === 'warning'

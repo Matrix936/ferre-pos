@@ -128,6 +128,10 @@ fn default_password_min_usuario() -> i64 {
     6
 }
 
+fn default_color_acento() -> String {
+    crate::validation::DEFAULT_ACCENT_COLOR.to_string()
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct CompanyFiscalConfig {
@@ -145,6 +149,8 @@ pub struct CompanyFiscalConfig {
     pub password_requiere_letra_numero_admin: bool,
     #[serde(default = "default_password_min_usuario")]
     pub password_min_usuario: i64,
+    #[serde(default = "default_color_acento")]
+    pub color_acento: String,
     pub actualizado_at: String,
 }
 
@@ -157,6 +163,7 @@ pub fn normalize_company_config(
     } else {
         captura_raw
     };
+    let color_acento = crate::validation::validate_accent_color(&input.color_acento)?;
     let normalized = CompanyFiscalConfig {
         rfc: normalize_upper_trim(&input.rfc),
         razon_social: input.razon_social.trim().to_string(),
@@ -172,6 +179,7 @@ pub fn normalize_company_config(
         password_min_admin: input.password_min_admin,
         password_requiere_letra_numero_admin: input.password_requiere_letra_numero_admin,
         password_min_usuario: input.password_min_usuario,
+        color_acento,
         actualizado_at: String::new(),
     };
     validate_company_config(&normalized)?;
@@ -196,6 +204,7 @@ pub fn validate_company_config(input: &CompanyFiscalConfig) -> Result<(), AppErr
         requiere_letra_numero_admin: input.password_requiere_letra_numero_admin,
         min_usuario: input.password_min_usuario,
     })?;
+    crate::validation::validate_accent_color(&input.color_acento)?;
     Ok(())
 }
 
@@ -255,6 +264,7 @@ pub fn get_company_config(conn: &Connection) -> Result<Option<CompanyFiscalConfi
             COALESCE(password_min_admin, 8),
             COALESCE(password_requiere_letra_numero_admin, 1),
             COALESCE(password_min_usuario, 6),
+            COALESCE(NULLIF(TRIM(color_acento), ''), '#0097B2'),
             actualizado_at
         FROM empresa_config_fiscal
         WHERE id = 1
@@ -371,8 +381,8 @@ pub fn save_company_config(
             id, rfc, razon_social, regimen_fiscal, registro_patronal,
             captura_costo_base, acredita_iva,
             password_min_admin, password_requiere_letra_numero_admin, password_min_usuario,
-            actualizado_at
-        ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, datetime('now'))
+            color_acento, actualizado_at
+        ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, datetime('now'))
         ON CONFLICT(id) DO UPDATE SET
             rfc = excluded.rfc,
             razon_social = excluded.razon_social,
@@ -383,6 +393,7 @@ pub fn save_company_config(
             password_min_admin = excluded.password_min_admin,
             password_requiere_letra_numero_admin = excluded.password_requiere_letra_numero_admin,
             password_min_usuario = excluded.password_min_usuario,
+            color_acento = excluded.color_acento,
             actualizado_at = datetime('now')
         ",
         params![
@@ -395,12 +406,30 @@ pub fn save_company_config(
             config.password_min_admin,
             if config.password_requiere_letra_numero_admin { 1 } else { 0 },
             config.password_min_usuario,
+            config.color_acento,
         ],
     )
     .map_err(|error| map_write_error(error, "configuración fiscal de empresa"))?;
     get_company_config(conn)?.ok_or_else(|| {
         AppError::Db("No se pudo volver a leer la configuración fiscal guardada.".to_string())
     })
+}
+
+pub fn save_company_accent_color(conn: &Connection, raw_color: &str) -> Result<String, AppError> {
+    let normalized = crate::validation::validate_accent_color(raw_color)?;
+    conn.execute(
+        "
+        INSERT INTO empresa_config_fiscal (
+            id, rfc, razon_social, regimen_fiscal, color_acento, actualizado_at
+        ) VALUES (1, '', '', '', ?1, datetime('now'))
+        ON CONFLICT(id) DO UPDATE SET
+            color_acento = excluded.color_acento,
+            actualizado_at = datetime('now')
+        ",
+        params![normalized],
+    )
+    .map_err(|error| map_write_error(error, "color de acento de empresa"))?;
+    Ok(normalized)
 }
 
 pub fn build_invoice_payload(
@@ -827,7 +856,8 @@ fn map_company_config(row: &Row<'_>) -> rusqlite::Result<CompanyFiscalConfig> {
         password_min_admin: row.get(6)?,
         password_requiere_letra_numero_admin: row.get::<_, i64>(7)? != 0,
         password_min_usuario: row.get(8)?,
-        actualizado_at: row.get(9)?,
+        color_acento: row.get(9)?,
+        actualizado_at: row.get(10)?,
     })
 }
 
@@ -875,6 +905,7 @@ mod tests {
             password_min_admin: 8,
             password_requiere_letra_numero_admin: true,
             password_min_usuario: 6,
+            color_acento: " #0097b2 ".to_string(),
             actualizado_at: "fecha manipulada".to_string(),
         })?;
 
@@ -882,6 +913,7 @@ mod tests {
         assert_eq!(normalized.razon_social, "Ferretería Demo");
         assert_eq!(normalized.regimen_fiscal, "601");
         assert_eq!(normalized.registro_patronal, None);
+        assert_eq!(normalized.color_acento, "#0097B2");
         assert!(normalized.actualizado_at.is_empty());
         Ok(())
     }

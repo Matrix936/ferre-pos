@@ -49,6 +49,7 @@ create table if not exists public.empresa_config_fiscal (
   password_min_admin integer not null default 8,
   password_requiere_letra_numero_admin boolean not null default true,
   password_min_usuario integer not null default 6,
+  color_acento text not null default '#0097B2',
   sincronizado boolean not null default true,
   updated_at timestamptz not null default now()
 );

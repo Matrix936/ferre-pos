@@ -371,6 +371,52 @@ pub(crate) fn validate_password_policy(role: &str, password: &str) -> Result<(),
     validate_password_policy_with_config(role, password, &PasswordPolicyConfig::default())
 }
 
+pub(crate) const DEFAULT_ACCENT_COLOR: &str = "#0097B2";
+
+fn srgb_channel_to_linear(channel: u8) -> f64 {
+    let c = f64::from(channel) / 255.0;
+    if c <= 0.03928 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+pub(crate) fn contrast_ratio_against_white(r: u8, g: u8, b: u8) -> f64 {
+    let lum = 0.2126 * srgb_channel_to_linear(r)
+        + 0.7152 * srgb_channel_to_linear(g)
+        + 0.0722 * srgb_channel_to_linear(b);
+    (1.0 + 0.05) / (lum + 0.05)
+}
+
+pub(crate) fn validate_accent_color(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_ACCENT_COLOR.to_string());
+    }
+    let upper = trimmed.to_uppercase();
+    let bytes = upper.as_bytes();
+    if bytes.len() != 7 || bytes[0] != b'#' || !bytes[1..].iter().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AppError::Validation(
+            "El color de acento debe ser un código hexadecimal de 6 dígitos (ejemplo: #0097B2)."
+                .to_string(),
+        ));
+    }
+    let r = u8::from_str_radix(&upper[1..3], 16)
+        .map_err(|_| AppError::Validation("Código hexadecimal inválido.".to_string()))?;
+    let g = u8::from_str_radix(&upper[3..5], 16)
+        .map_err(|_| AppError::Validation("Código hexadecimal inválido.".to_string()))?;
+    let b = u8::from_str_radix(&upper[5..7], 16)
+        .map_err(|_| AppError::Validation("Código hexadecimal inválido.".to_string()))?;
+    let ratio = contrast_ratio_against_white(r, g, b);
+    if ratio < 3.0 {
+        return Err(AppError::Validation(format!(
+            "El color {upper} tiene muy poco contraste sobre texto blanco ({ratio:.2}:1; mínimo 3.0:1). Elige un tono más oscuro."
+        )));
+    }
+    Ok(upper)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

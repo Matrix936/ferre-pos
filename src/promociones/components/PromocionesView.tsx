@@ -33,6 +33,7 @@ import {
   Search as SearchIcon,
 } from '@mui/icons-material';
 import { useAuth } from '../../auth/context/AuthContext';
+import { StatusChip } from '../../shared/components/StatusChip';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { AsyncButton } from '../../shared/components/AsyncButton';
 import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
@@ -757,7 +758,7 @@ if (tipoAlcance === 'PRODUCTO' && productoSeleccionado) {
                     </Stack>
                   </TableCell>
                   <TableCell>
-                    <Chip label={estado.label} size="small" color={estado.color} sx={{ borderRadius: '6px', fontWeight: 700 }} />
+                    <StatusChip label={estado.label} color={estado.color} />
                   </TableCell>
                   <TableCell>
                     <Box sx={{ display: 'flex', gap: 0.5, flexWrap: 'wrap' }}>

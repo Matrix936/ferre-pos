@@ -52,7 +52,8 @@ use backup::{
 };
 use billing::{
     build_invoice_payload, get_company_config, list_invoices, list_invoices_by_sales,
-    list_invoices_page, mark_invoice_stamped, normalize_company_config, save_company_config,
+    list_invoices_page, mark_invoice_stamped, normalize_company_config,
+    save_company_accent_color, save_company_config,
     CompanyFiscalConfig as EmpresaConfigFiscal, Invoice as FacturaEmitida,
     InvoicePage as FacturasEmitidasPage, InvoicePayload as FacturaPayload,
     UpdateInvoiceStatusInput as ActualizarEstadoFacturaInput,
@@ -8478,6 +8479,7 @@ fn init_db(conn: &Connection) -> Result<(), AppError> {
             password_min_admin INTEGER NOT NULL DEFAULT 8,
             password_requiere_letra_numero_admin INTEGER NOT NULL DEFAULT 1,
             password_min_usuario INTEGER NOT NULL DEFAULT 6,
+            color_acento TEXT NOT NULL DEFAULT '#0097B2',
             actualizado_at TEXT NOT NULL DEFAULT '',
             sincronizado INTEGER NOT NULL DEFAULT 1,
             updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -9459,6 +9461,7 @@ fn migrate_empresa_config_fiscal_sync_columns(conn: &Connection) -> Result<(), A
         "INTEGER NOT NULL DEFAULT 1",
     )?;
     add_column_if_missing(conn, "empresa_config_fiscal", "password_min_usuario", "INTEGER NOT NULL DEFAULT 6")?;
+    add_column_if_missing(conn, "empresa_config_fiscal", "color_acento", "TEXT NOT NULL DEFAULT '#0097B2'")?;
     Ok(())
 }
 
@@ -10975,6 +10978,7 @@ fn migrate_facturacion_cfdi40(conn: &Connection) -> Result<(), AppError> {
             password_min_admin INTEGER NOT NULL DEFAULT 8,
             password_requiere_letra_numero_admin INTEGER NOT NULL DEFAULT 1,
             password_min_usuario INTEGER NOT NULL DEFAULT 6,
+            color_acento TEXT NOT NULL DEFAULT '#0097B2',
             actualizado_at TEXT NOT NULL DEFAULT '',
             sincronizado INTEGER NOT NULL DEFAULT 1,
             updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -11821,6 +11825,7 @@ fn migrate_empresa_config_fiscal_actualizado_at_default(conn: &Connection) -> Re
             password_min_admin INTEGER NOT NULL DEFAULT 8,
             password_requiere_letra_numero_admin INTEGER NOT NULL DEFAULT 1,
             password_min_usuario INTEGER NOT NULL DEFAULT 6,
+            color_acento TEXT NOT NULL DEFAULT '#0097B2',
             actualizado_at TEXT NOT NULL DEFAULT '',
             sincronizado INTEGER NOT NULL DEFAULT 1,
             updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -29686,6 +29691,24 @@ fn guardar_empresa_config_blocking(
 }
 
 #[tauri::command]
+async fn guardar_color_acento_empresa(
+    state_db: tauri::State<'_, DbState>,
+    state_sesion: tauri::State<'_, SesionActual>,
+    color_acento: String,
+) -> AppResult<String> {
+    require_superadmin(&state_sesion)?;
+    let pool = state_db.0.clone();
+    run_blocking_task("El guardado del color de acento de la empresa", move || {
+        let conn = pool
+            .get()
+            .map_err(AppError::from)
+            .map_err(to_command_error)?;
+        save_company_accent_color(&conn, &color_acento).map_err(to_command_error)
+    })
+    .await
+}
+
+#[tauri::command]
 async fn get_payload_factura(
     state_db: tauri::State<'_, DbState>,
     state_sesion: tauri::State<'_, SesionActual>,
@@ -32626,6 +32649,7 @@ fn sync_upload_plans(
                        COALESCE(password_min_admin, 8) AS password_min_admin,
                        COALESCE(password_requiere_letra_numero_admin, 1) AS password_requiere_letra_numero_admin,
                        COALESCE(password_min_usuario, 6) AS password_min_usuario,
+                       color_acento,
                        1 AS sincronizado, updated_at
                 FROM empresa_config_fiscal
                 {pending}
@@ -40634,6 +40658,7 @@ fn try_run() -> Result<(), String> {
             get_detalle_venta,
             get_empresa_config,
             guardar_empresa_config,
+            guardar_color_acento_empresa,
             get_password_policy,
             get_supabase_config,
             test_and_save_supabase_connect,
@@ -44946,6 +44971,7 @@ mod ot050_reglas_configurables_tests {
             password_min_admin: min_admin,
             password_requiere_letra_numero_admin: req_ln,
             password_min_usuario: min_usr,
+            color_acento: "#0097B2".to_string(),
             actualizado_at: String::new(),
         };
 
@@ -45018,6 +45044,84 @@ mod ot050_reglas_configurables_tests {
             )
             .map_err(|e| e.to_string())?;
         assert_eq!(propuesta, "2026-12-31");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod ot052_color_acento_tests {
+    use super::*;
+    use crate::billing::{get_company_config, save_company_accent_color};
+    use r2d2::Pool;
+    use r2d2_sqlite::SqliteConnectionManager;
+    use std::path::PathBuf;
+
+    struct TempDb {
+        pool: DbPool,
+        path: PathBuf,
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_file(format!("{}-wal", self.path.display()));
+            let _ = std::fs::remove_file(format!("{}-shm", self.path.display()));
+        }
+    }
+
+    fn setup_db(tag: &str) -> Result<TempDb, String> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "ferre_pos_ot052_{}_{}_{}.db",
+            tag,
+            std::process::id(),
+            nanos
+        ));
+        let _ = std::fs::remove_file(&path);
+        let manager = SqliteConnectionManager::file(&path);
+        let pool = Pool::builder()
+            .max_size(2)
+            .build(manager)
+            .map_err(|e| format!("pool: {e}"))?;
+        let conn = pool.get().map_err(|e| format!("conn: {e}"))?;
+        crate::init_db(&conn).map_err(|e| format!("init_db: {e}"))?;
+        drop(conn);
+        Ok(TempDb { pool, path })
+    }
+
+    #[test]
+    fn ot052_color_acento_valido_se_guarda_y_se_lee() -> Result<(), String> {
+        let db = setup_db("valido")?;
+        let conn = db.pool.get().map_err(|e| e.to_string())?;
+        let saved = save_company_accent_color(&conn, "#0097b2").map_err(|e| e.to_string())?;
+        assert_eq!(saved, "#0097B2");
+        let cfg = get_company_config(&conn)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Se esperaba empresa_config_fiscal".to_string())?;
+        assert_eq!(cfg.color_acento, "#0097B2");
+
+        let saved_orange = save_company_accent_color(&conn, "#C2410C").map_err(|e| e.to_string())?;
+        assert_eq!(saved_orange, "#C2410C");
+        let cfg2 = get_company_config(&conn)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Se esperaba empresa_config_fiscal".to_string())?;
+        assert_eq!(cfg2.color_acento, "#C2410C");
+        Ok(())
+    }
+
+    #[test]
+    fn ot052_color_acento_invalido_o_bajo_contraste_se_rechaza() -> Result<(), String> {
+        let db = setup_db("invalido")?;
+        let conn = db.pool.get().map_err(|e| e.to_string())?;
+        let err_yellow = save_company_accent_color(&conn, "#FFFF00");
+        assert!(err_yellow.is_err(), "#FFFF00 debe rechazarse por bajo contraste contra blanco");
+        let err_word = save_company_accent_color(&conn, "rojo");
+        assert!(err_word.is_err(), "'rojo' debe rechazarse por no ser hex de 6 dígitos");
+        let err_short = save_company_accent_color(&conn, "#09B");
+        assert!(err_short.is_err(), "#09B debe rechazarse por no tener 6 dígitos");
         Ok(())
     }
 }
