@@ -171,7 +171,8 @@ Fuente: `docs/arquitectura/02-roadmap.md` y `03-plan-de-trabajo.md`; órdenes en
 | OT-051 | Rama de liberación 0.5.0: versión, CHANGELOG, Auditoría legible y en hora local | Gemini · Hydrogen medium | APROBADO (2026-12-17): instaladores NSIS 9.0 MB y MSI 15.1 MB; etiqueta v0.5.0 solo después del ensayo general | release/0.5.0 |
 | OT-052 | Tema visual nuevo (estilo Smart Gym) y color de acento por empresa | Gemini · Neon medium | Fusionada (PR #50): tema Smart Gym, StatusChip, color de acento validado por contraste | feat/OT-052-tema-visual |
 | OT-053 | Ajuste a mano de pantallas clave al tema nuevo (POS, Inicio, barra superior, cobro, tablas) | Gemini · Neon medium | APROBADO (2026-12-18, revisión 1): F4@50 95 ms, tecla 5.7 ms, agregar 46 ms; comparación completa de renglones en F4 (ventaRowSinCambios) | feat/OT-053-pantallas-clave |
-| QA-R3 | Regresión visual y funcional corta después de OT-052/OT-053 | Gemini · Neon medium | Siguiente | (sin rama) |
+| QA-R3 | Regresión visual y funcional corta después de OT-052/OT-053 | Gemini · Neon medium | APROBADO con 1 Medio (2026-12-18): funcional y visual OK; rendimiento 10.1 / 70 / 164 ms → OT-054. Informe: docs/qa/INF-QA-REGRESION-0.5.0-R3.md | (sin rama) |
+| OT-054 | Rendimiento del POS tras el rediseño (QA-R3-01, A/B de 3 builds) + QA-R3-02/03 | Gemini · Neon medium | Siguiente | fix/OT-054-rendimiento-pos |
 
 **Backlog 0.6.0 (de QA-R1, 2026-12-16):**
 - QA-R1-01 unidad duplicada PIEZA/Pieza al importar (reutilizar sin distinguir mayúsculas).
