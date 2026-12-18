@@ -734,8 +734,8 @@ if (tipoAlcance === 'PRODUCTO' && productoSeleccionado) {
                   <TableCell sx={{ minWidth: 220 }}>
                     <Typography variant="body2" sx={{ fontWeight: 800 }}>{promo.nombre}</Typography>
                   </TableCell>
-                  <TableCell sx={{ maxWidth: 320 }}>
-                    <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                  <TableCell sx={{ maxWidth: 320, pr: 3 }}>
+                    <Typography variant="body2" noWrap title={getAlcanceLabel(promo)} sx={{ fontWeight: 600 }}>
                       {getAlcanceLabel(promo)}
                     </Typography>
                     <Typography variant="caption" color="text.secondary">

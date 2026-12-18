@@ -1070,8 +1070,8 @@ export function NuevaCompra() {
             display: 'grid',
             gap: 2,
             gridTemplateColumns: ordenReabastoCargada
-              ? { xs: '1fr', lg: 'minmax(0, 1fr) 220px 220px' }
-              : { xs: '1fr', lg: 'minmax(0, 1fr) 220px' },
+              ? { xs: '1fr', lg: 'minmax(0, 1fr) 240px 220px' }
+              : { xs: '1fr', lg: 'minmax(0, 1fr) 240px' },
             mb: 2,
             alignItems: 'start',
           }}
@@ -1139,6 +1139,8 @@ export function NuevaCompra() {
               alignSelf: 'center',
               borderRadius: 2,
               fontWeight: 600,
+              px: 2,
+              whiteSpace: 'nowrap',
             }}
           >
             Importar pedido Truper
