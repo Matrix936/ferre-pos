@@ -173,6 +173,7 @@ Fuente: `docs/arquitectura/02-roadmap.md` y `03-plan-de-trabajo.md`; órdenes en
 | OT-053 | Ajuste a mano de pantallas clave al tema nuevo (POS, Inicio, barra superior, cobro, tablas) | Gemini · Neon medium | APROBADO (2026-12-18, revisión 1): F4@50 95 ms, tecla 5.7 ms, agregar 46 ms; comparación completa de renglones en F4 (ventaRowSinCambios) | feat/OT-053-pantallas-clave |
 | QA-R3 | Regresión visual y funcional corta después de OT-052/OT-053 | Gemini · Neon medium | APROBADO con 1 Medio (2026-12-18): funcional y visual OK; rendimiento 10.1 / 70 / 164 ms → OT-054. Informe: docs/qa/INF-QA-REGRESION-0.5.0-R3.md | (sin rama) |
 | OT-054 | Rendimiento del POS tras el rediseño (QA-R3-01, A/B de 3 builds) + QA-R3-02/03 | Claude Code · Opus 5.5 medium | APROBADO (2026-12-18): sin regresión de código (A/B de 3 builds iguales, 38–41 ms con corriente); QA-R3 se midió en batería. Compras y Promociones corregidos | fix/OT-054-rendimiento-pos |
+| OT-055 | Pulido del POS: encabezado sin sucursal/caja, ahorro junto al importe, columnas fijas, avisos flotantes | Claude Code · Opus 5.5 medium | Siguiente | feat/OT-055-pulido-pos |
 
 **Backlog 0.6.0 (de QA-R1, 2026-12-16):**
 - QA-R1-01 unidad duplicada PIEZA/Pieza al importar (reutilizar sin distinguir mayúsculas).
