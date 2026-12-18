@@ -36,9 +36,10 @@ export function SimpleBarChart({ title, subtitle, data, formatValue = defaultFor
   const [mounted, setMounted] = useState(false);
   useEffect(() => { setMounted(true); }, []);
   const cleanData = data.filter((item) => Number(item.value || 0) > 0).slice(0, 8);
+  const accentTones = [1, 0.82, 0.66, 0.52, 0.4, 0.3];
   const chartData = cleanData.map((item, index) => ({
     ...item,
-    color: item.color ?? chartColors[index % chartColors.length],
+    color: item.color ?? alpha(theme.palette.primary.main, accentTones[index % accentTones.length]),
     shortLabel: shortenLabel(item.label),
   }));
 
@@ -183,9 +184,28 @@ export function SimpleDonutChart({ title, subtitle, data, formatValue = defaultF
 
 function ChartCard({ title, subtitle, children }: { title: string; subtitle?: string; children: ReactNode }) {
   return (
-    <Paper elevation={0} sx={{ p: 2, borderRadius: 2, border: '1px solid', borderColor: 'divider', height: '100%' }}>
+    <Paper
+      elevation={0}
+      sx={(theme) => ({
+        p: 2.25,
+        borderRadius: '20px',
+        border: '1px solid',
+        borderColor: 'divider',
+        boxShadow: theme.palette.mode === 'dark' ? 'none' : '0 4px 18px rgba(16,24,40,0.05)',
+        height: '100%',
+      })}
+    >
       <Box sx={{ mb: 1.5 }}>
-        <Typography variant="subtitle1" sx={{ fontWeight: 900 }}>
+        <Typography
+          variant="caption"
+          color="text.secondary"
+          sx={{
+            display: 'block',
+            fontWeight: 700,
+            letterSpacing: '0.08em',
+            textTransform: 'uppercase',
+          }}
+        >
           {title}
         </Typography>
         {subtitle && (

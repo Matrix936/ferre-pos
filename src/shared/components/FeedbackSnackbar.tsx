@@ -26,7 +26,8 @@ export function FeedbackSnackbar({
       open={Boolean(message)}
       autoHideDuration={duration}
       onClose={onClose}
-      anchorOrigin={{ vertical: 'bottom', horizontal: 'center' }}
+      anchorOrigin={{ vertical: 'top', horizontal: 'right' }}
+      sx={{ top: { xs: 68, sm: 72 }, right: { xs: 16, sm: 20 } }}
       slotProps={{
         clickAwayListener: {
           onClickAway: (event) => {
@@ -40,8 +41,8 @@ export function FeedbackSnackbar({
         severity={severity}
         sx={{
           width: '100%',
-          minWidth: { xs: 'calc(100vw - 32px)', sm: 380 },
-          maxWidth: 560,
+          minWidth: { xs: 'calc(100vw - 32px)', sm: 260 },
+          maxWidth: { xs: 'calc(100vw - 32px)', sm: 390 },
           color: 'text.primary',
           bgcolor: isDark
             ? alpha(theme.palette.background.paper, 0.94)

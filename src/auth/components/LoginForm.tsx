@@ -390,22 +390,34 @@ export function LoginForm() {
             bgcolor: 'background.paper'
           }}
         >
-          <Box 
-            component="img" 
-            src={displayLogo} 
-            alt={systemName || "Ferre-POS"} 
-            sx={{ 
-              width: 'auto',
-              maxWidth: '100%',
-              maxHeight: 128,
-              height: 'auto',
-              objectFit: 'contain', 
+          <Box
+            sx={(theme) => ({
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              borderRadius: '18px',
+              px: theme.palette.mode === 'dark' ? 2.5 : 0,
+              py: theme.palette.mode === 'dark' ? 1.25 : 0,
               mb: 2,
-              animation: logoAnimationEnabled ? `${spin} 15s linear infinite` : 'none',
-            transformStyle: 'preserve-3d',
-            backfaceVisibility: 'visible'
-            }} 
-          />
+              bgcolor: theme.palette.mode === 'dark' ? 'rgba(255, 255, 255, 0.94)' : 'transparent',
+            })}
+          >
+            <Box
+              component="img"
+              src={displayLogo}
+              alt={systemName || "Ferre-POS"}
+              sx={{
+                width: 'auto',
+                maxWidth: '100%',
+                maxHeight: 112,
+                height: 'auto',
+                objectFit: 'contain',
+                animation: logoAnimationEnabled ? `${spin} 15s linear infinite` : 'none',
+                transformStyle: 'preserve-3d',
+                backfaceVisibility: 'visible',
+              }}
+            />
+          </Box>
           <Typography component="h2" variant="body1" sx={{ color: 'text.secondary', mb: terminalSucursalId && !checkingSetup && !setupRequired ? 0.5 : 4 }}>
             Gestión de Inventario y Ventas
           </Typography>

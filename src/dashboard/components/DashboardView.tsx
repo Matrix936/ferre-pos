@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { invoke } from '@tauri-apps/api/core';
 import {
+  alpha,
   Box,
   Button,
   CircularProgress,
@@ -32,7 +33,24 @@ import { TablePager } from '../../shared/components/TablePager';
 import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
 import { formatMoney } from '../../utils/money';
-import { rangoDiaLocalIso } from '../../shared/utils/fechas';
+import { fechaLocalInput, rangoDiaLocalIso } from '../../shared/utils/fechas';
+import { StatusChip } from '../../shared/components/StatusChip';
+
+type PeriodoDashboard = 'hoy' | 'semana' | 'mes' | 'personalizado';
+
+function fechasPorPeriodo(periodo: PeriodoDashboard): { inicio: string; fin: string } {
+  const hoy = new Date();
+  const fin = fechaLocalInput(hoy);
+  if (periodo === 'hoy') {
+    return { inicio: fin, fin };
+  }
+  if (periodo === 'semana') {
+    const inicioSemana = new Date(hoy.getFullYear(), hoy.getMonth(), hoy.getDate() - 6);
+    return { inicio: fechaLocalInput(inicioSemana), fin };
+  }
+  const inicioMes = new Date(hoy.getFullYear(), hoy.getMonth(), 1);
+  return { inicio: fechaLocalInput(inicioMes), fin };
+}
 
 interface DashboardStats {
   totalVendido: number;
@@ -157,8 +175,18 @@ export function DashboardView() {
     }
   }, [location.pathname, location.state, navigate]);
   const [selectedSucursalId, setSelectedSucursalId] = useState('');
-  const [fechaInicio, setFechaInicio] = useState('');
-  const [fechaFin, setFechaFin] = useState('');
+  const [periodo, setPeriodo] = useState<PeriodoDashboard>('mes');
+  const [fechaInicio, setFechaInicio] = useState(() => fechasPorPeriodo('mes').inicio);
+  const [fechaFin, setFechaFin] = useState(() => fechasPorPeriodo('mes').fin);
+
+  const handleSelectPeriodo = (next: PeriodoDashboard) => {
+    setPeriodo(next);
+    if (next !== 'personalizado') {
+      const range = fechasPorPeriodo(next);
+      setFechaInicio(range.inicio);
+      setFechaFin(range.fin);
+    }
+  };
   const [stats, setStats] = useState<DashboardStats>({
     totalVendido: 0,
     utilidadNeta: 0,
@@ -387,12 +415,9 @@ export function DashboardView() {
                     <TableCell align="center">{venta.metodoPago}</TableCell>
                     <TableCell align="center">{money(venta.total)}</TableCell>
                     <TableCell align="center">
-                      <Chip
-                        size="small"
+                      <StatusChip
                         label={venta.estado}
                         color={venta.estado === 'COMPLETADA' ? 'success' : venta.estado === 'CANCELADA' ? 'error' : 'default'}
-                        variant="outlined"
-                        sx={{ borderRadius: '8px', fontWeight: 700 }}
                       />
                     </TableCell>
                   </TableRow>
@@ -429,11 +454,16 @@ export function DashboardView() {
   }
 
   return (
-    <Box sx={{ width: '100%', mt: 2 }}>
-      <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 2, mb: 3 }}>
-        <Typography variant="h5" sx={{ fontWeight: 700 }}>
-          Dashboard Analítico
-        </Typography>
+    <Box sx={{ width: '100%', mt: 1 }}>
+      <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 2, mb: 2.5 }}>
+        <Box>
+          <Typography variant="h5" sx={{ fontWeight: 700 }}>
+            Inicio
+          </Typography>
+          <Typography variant="body2" color="text.secondary">
+            Resumen operativo y financiero por sucursal.
+          </Typography>
+        </Box>
         <ModuleHelpButton moduleId="dashboard" />
       </Box>
 
@@ -444,49 +474,95 @@ export function DashboardView() {
       )}
       {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
 
-      <Paper elevation={1} sx={{ p: 2, borderRadius: 2, mb: 2 }}>
-        <Box sx={{ display: 'flex', gap: 2, flexWrap: 'wrap' }}>
-          {isSuperAdmin ? (
-            <TextField
-              select
-              size="small"
-              label="Sucursal"
-              value={selectedSucursalId}
-              onChange={(event) => setSelectedSucursalId(event.target.value)}
-              sx={{ minWidth: 220 }}
-            >
-              <MenuItem value="">Todas</MenuItem>
-              {sucursales.map((sucursal) => (
-                <MenuItem key={sucursal.id} value={sucursal.id}>
-                  {sucursal.nombre}
-                </MenuItem>
-              ))}
-            </TextField>
-          ) : (
-            <TextField
-              size="small"
-              label="Sucursal"
-              value={sucursales.find((sucursal) => sucursal.id === user?.sucursalId)?.nombre ?? 'Mi sucursal'}
-              sx={{ minWidth: 220 }}
-              disabled
-            />
-          )}
-          <TextField
-            size="small"
-            label="Fecha inicio"
-            type="date"
-            value={fechaInicio}
-            onChange={(event) => setFechaInicio(event.target.value)}
-            slotProps={{ inputLabel: { shrink: true } }}
-          />
-          <TextField
-            size="small"
-            label="Fecha fin"
-            type="date"
-            value={fechaFin}
-            onChange={(event) => setFechaFin(event.target.value)}
-            slotProps={{ inputLabel: { shrink: true } }}
-          />
+      <Paper
+        elevation={0}
+        sx={{
+          p: 2,
+          borderRadius: '20px',
+          border: '1px solid',
+          borderColor: 'divider',
+          boxShadow: theme.palette.mode === 'dark' ? 'none' : '0 4px 18px rgba(16,24,40,0.05)',
+          mb: 2.5,
+        }}
+      >
+        <Box sx={{ display: 'flex', gap: 1.5, flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between' }}>
+          <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap', alignItems: 'center' }}>
+            {(
+              [
+                { id: 'hoy', label: 'Hoy' },
+                { id: 'semana', label: 'Esta semana' },
+                { id: 'mes', label: 'Este mes' },
+                { id: 'personalizado', label: 'Personalizado' },
+              ] as const
+            ).map((opt) => {
+              const active = periodo === opt.id;
+              return (
+                <Button
+                  key={opt.id}
+                  size="small"
+                  variant={active ? 'contained' : 'outlined'}
+                  onClick={() => handleSelectPeriodo(opt.id)}
+                  sx={{
+                    borderRadius: 999,
+                    px: 2,
+                    minHeight: 34,
+                    fontWeight: 600,
+                    borderColor: active ? 'primary.main' : 'divider',
+                    color: active ? 'primary.contrastText' : 'text.primary',
+                  }}
+                >
+                  {opt.label}
+                </Button>
+              );
+            })}
+          </Box>
+          <Box sx={{ display: 'flex', gap: 1.5, flexWrap: 'wrap', alignItems: 'center' }}>
+            {isSuperAdmin ? (
+              <TextField
+                select
+                size="small"
+                label="Sucursal"
+                value={selectedSucursalId}
+                onChange={(event) => setSelectedSucursalId(event.target.value)}
+                sx={{ minWidth: 210 }}
+              >
+                <MenuItem value="">Todas</MenuItem>
+                {sucursales.map((sucursal) => (
+                  <MenuItem key={sucursal.id} value={sucursal.id}>
+                    {sucursal.nombre}
+                  </MenuItem>
+                ))}
+              </TextField>
+            ) : (
+              <TextField
+                size="small"
+                label="Sucursal"
+                value={sucursales.find((sucursal) => sucursal.id === user?.sucursalId)?.nombre ?? 'Mi sucursal'}
+                sx={{ minWidth: 210 }}
+                disabled
+              />
+            )}
+            {periodo === 'personalizado' && (
+              <>
+                <TextField
+                  size="small"
+                  label="Fecha inicio"
+                  type="date"
+                  value={fechaInicio}
+                  onChange={(event) => setFechaInicio(event.target.value)}
+                  slotProps={{ inputLabel: { shrink: true } }}
+                />
+                <TextField
+                  size="small"
+                  label="Fecha fin"
+                  type="date"
+                  value={fechaFin}
+                  onChange={(event) => setFechaFin(event.target.value)}
+                  slotProps={{ inputLabel: { shrink: true } }}
+                />
+              </>
+            )}
+          </Box>
         </Box>
       </Paper>
 
@@ -523,18 +599,32 @@ export function DashboardView() {
           title="Ingresos por forma de pago"
           subtitle="Composición del periodo"
           data={[
-            { label: 'Efectivo', value: financiero?.ventasEfectivo ?? 0, color: '#2E7D32' },
-            { label: 'Tarjeta', value: financiero?.ventasTarjeta ?? 0, color: theme.palette.primary.main },
-            { label: 'Transferencia', value: financiero?.ventasTransferencia ?? 0, color: '#00897B' },
-            { label: 'Crédito', value: financiero?.ventasCredito ?? 0, color: '#ED6C02' },
-            { label: 'Apartado', value: financiero?.ventasApartado ?? 0, color: '#7B1FA2' },
+            { label: 'Efectivo', value: financiero?.ventasEfectivo ?? 0, color: theme.palette.primary.main },
+            { label: 'Tarjeta', value: financiero?.ventasTarjeta ?? 0, color: alpha(theme.palette.primary.main, 0.78) },
+            { label: 'Transferencia', value: financiero?.ventasTransferencia ?? 0, color: alpha(theme.palette.primary.main, 0.58) },
+            { label: 'Crédito', value: financiero?.ventasCredito ?? 0, color: alpha(theme.palette.primary.main, 0.42) },
+            { label: 'Apartado', value: financiero?.ventasApartado ?? 0, color: alpha(theme.palette.primary.main, 0.28) },
           ]}
           formatValue={money}
         />
       </Box>
 
-      <Paper elevation={1} sx={{ p: 2, borderRadius: 2, mb: 2 }}>
-        <Typography variant="subtitle1" sx={{ fontWeight: 800, mb: 1 }}>
+      <Paper
+        elevation={0}
+        sx={{
+          p: 2.25,
+          borderRadius: '20px',
+          border: '1px solid',
+          borderColor: 'divider',
+          boxShadow: theme.palette.mode === 'dark' ? 'none' : '0 4px 18px rgba(16,24,40,0.05)',
+          mb: 2,
+        }}
+      >
+        <Typography
+          variant="caption"
+          color="text.secondary"
+          sx={{ display: 'block', fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase', mb: 1.25 }}
+        >
           Alertas gerenciales
         </Typography>
         <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1 }}>
@@ -730,23 +820,43 @@ function ExecutiveCard({
   return (
     <Paper
       onClick={onClick}
-      elevation={1}
-      sx={{
-        borderRadius: 2,
+      elevation={0}
+      sx={(theme) => ({
+        borderRadius: '20px',
+        border: '1px solid',
+        borderColor: 'divider',
+        boxShadow: theme.palette.mode === 'dark' ? 'none' : '0 4px 18px rgba(16,24,40,0.05)',
         cursor: 'pointer',
-        transition: 'box-shadow 160ms ease, background-color 160ms ease',
+        transition: 'border-color 160ms ease, background-color 160ms ease',
         '&:hover': {
-          elevation: 3,
-          boxShadow: (t) => t.shadows[3],
-          bgcolor: 'action.hover',
+          borderColor: 'primary.main',
+          bgcolor: alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.08 : 0.03),
         },
-      }}
+      })}
     >
-      <Box sx={{ p: 2 }}>
-        <Typography color="text.secondary" variant="subtitle2" sx={{ fontWeight: 800 }}>
+      <Box sx={{ p: 2.25 }}>
+        <Typography
+          color="text.secondary"
+          variant="caption"
+          sx={{
+            display: 'block',
+            fontWeight: 700,
+            letterSpacing: '0.08em',
+            textTransform: 'uppercase',
+          }}
+        >
           {label}
         </Typography>
-        <Typography variant="h4" sx={{ fontWeight: 900, mt: 1 }}>
+        <Typography
+          sx={{
+            fontSize: '1.875rem',
+            lineHeight: 1.2,
+            fontWeight: 700,
+            fontVariantNumeric: 'tabular-nums',
+            mt: 0.75,
+            mb: 0.5,
+          }}
+        >
           {value}
         </Typography>
         <Typography variant="caption" color="text.secondary">

@@ -32,6 +32,7 @@ interface BusinessTableProps {
   showRowNumber?: boolean;
   rowNumberPage?: number;
   rowNumberPageSize?: number;
+  noShadow?: boolean;
 }
 
 interface RowNumberCtxValue {
@@ -64,6 +65,7 @@ export function BusinessTable({
   showRowNumber,
   rowNumberPage = 0,
   rowNumberPageSize = 25,
+  noShadow = false,
 }: BusinessTableProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [showLeftHint, setShowLeftHint] = useState(false);
@@ -193,7 +195,7 @@ export function BusinessTable({
           border: '1px solid',
           borderColor: 'divider',
           boxShadow: (theme) =>
-            theme.palette.mode === 'dark' ? 'none' : '0 4px 18px rgba(16,24,40,0.05)',
+            noShadow || theme.palette.mode === 'dark' ? 'none' : '0 4px 18px rgba(16,24,40,0.05)',
           width: '100%',
           overflowX: 'auto',
           overflowY: stickyHeader ? 'auto' : 'hidden',

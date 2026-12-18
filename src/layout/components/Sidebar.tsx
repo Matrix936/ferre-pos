@@ -330,26 +330,39 @@ export function Sidebar({ isOpen, onClose: _onClose }: SidebarProps) {
           }}
         >
           <Box
-            component="img"
-            src={displayLogo}
-            alt={systemName || "Ferre-POS"}
-            sx={{
-              width: "auto",
-              height: "auto",
-              maxWidth: isOpen ? 180 : 44,
-              maxHeight: 44,
-              objectFit: "contain",
-              opacity: isOpen ? 1 : 0.85,
-              animation: logoAnimationEnabled ? `${spin} 15s linear infinite` : "none",
-              transformStyle: "preserve-3d",
-              backfaceVisibility: "visible",
-              transition: (theme) => theme.transitions.create(["opacity", "transform"], {
-                duration: 260,
-                easing: theme.transitions.easing.easeInOut,
-              }),
-              cursor: "pointer",
-            }}
-          />
+            sx={(theme) => ({
+              display: "inline-flex",
+              alignItems: "center",
+              justifyContent: "center",
+              borderRadius: "12px",
+              px: theme.palette.mode === "dark" ? (isOpen ? 1.25 : 0.5) : 0,
+              py: theme.palette.mode === "dark" ? 0.45 : 0,
+              bgcolor: theme.palette.mode === "dark" ? "rgba(255, 255, 255, 0.94)" : "transparent",
+              transition: theme.transitions.create(["background-color", "padding"], { duration: 200 }),
+            })}
+          >
+            <Box
+              component="img"
+              src={displayLogo}
+              alt={systemName || "Ferre-POS"}
+              sx={{
+                width: "auto",
+                height: "auto",
+                maxWidth: isOpen ? 168 : 40,
+                maxHeight: 40,
+                objectFit: "contain",
+                opacity: isOpen ? 1 : 0.9,
+                animation: logoAnimationEnabled ? `${spin} 15s linear infinite` : "none",
+                transformStyle: "preserve-3d",
+                backfaceVisibility: "visible",
+                transition: (theme) => theme.transitions.create(["opacity", "transform"], {
+                  duration: 260,
+                  easing: theme.transitions.easing.easeInOut,
+                }),
+                cursor: "pointer",
+              }}
+            />
+          </Box>
         </Box>
       </Box>
 
