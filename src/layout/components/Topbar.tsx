@@ -92,6 +92,7 @@ const formatCurrentDateTime = (date: Date) => {
     weekday: 'long',
     day: 'numeric',
     month: 'long',
+    year: 'numeric',
   }).format(date);
 
   const formattedTime = new Intl.DateTimeFormat('es-MX', {

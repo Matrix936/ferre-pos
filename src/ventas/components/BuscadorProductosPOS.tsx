@@ -1,7 +1,7 @@
 import { memo, useEffect, useImperativeHandle, useRef, useState, type Ref, type RefObject } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Autocomplete, Box, Chip, TextField, Typography } from '@mui/material';
-import { SearchOff as SearchOffIcon } from '@mui/icons-material';
+import { Autocomplete, Box, Chip, InputAdornment, TextField, Typography } from '@mui/material';
+import { Search as SearchIcon, SearchOff as SearchOffIcon } from '@mui/icons-material';
 import { ProductoInventario } from '../../inventario/types';
 import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
 import { useDebouncedValue } from '../../shared/hooks/useDebouncedValue';
@@ -306,8 +306,28 @@ function BuscadorProductosPOSBase({
               ? catalogoVacioSucursal
                 ? 'No hay productos registrados en esta sucursal.'
                 : `Sin resultados para "${textoBuscado}". Verifica el código o usa "Artículo diverso".`
-              : 'F2 enfoca este campo. Enter agrega solo productos válidos.'
+              : undefined
           }
+          slotProps={{
+            ...params.slotProps,
+            input: {
+              ...params.slotProps?.input,
+              startAdornment: (
+                <>
+                  <InputAdornment position="start" sx={{ pl: 0.75, color: 'text.secondary' }}>
+                    <SearchIcon fontSize="small" />
+                  </InputAdornment>
+                  {params.slotProps?.input?.startAdornment}
+                </>
+              ),
+            },
+          }}
+          sx={{
+            '& .MuiOutlinedInput-root': {
+              minHeight: 50,
+              px: 1.5,
+            },
+          }}
         />
       )}
     />

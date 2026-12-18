@@ -50,7 +50,6 @@ import {
   SearchOff as SearchOffIcon,
   ShoppingCartOutlined as ShoppingCartOutlinedIcon,
   Undo as UndoIcon,
-  WarningAmber as WarningAmberIcon,
 } from '@mui/icons-material';
 import { useAuth } from '../../auth/context/AuthContext';
 import { useCatalogos } from '../../catalogos/context/CatalogosContext';
@@ -60,6 +59,7 @@ import { AsyncButton } from '../../shared/components/AsyncButton';
 import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
 import { BusinessTable, RowNumberCell } from '../../shared/components/BusinessTable';
 import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
+import { StatusChip } from '../../shared/components/StatusChip';
 import { PasswordField } from '../../shared/components/PasswordField';
 import { PresentacionSelector, calcularCantidadBase, type Presentacion } from '../../shared/components/PresentacionSelector';
 import { RegistrarProductoRapidoDialog } from './RegistrarProductoRapidoDialog';
@@ -73,8 +73,10 @@ import { useFeedback } from '../../shared/hooks/useFeedback';
 import type { Usuario as UsuarioSistema } from '../../usuarios/types';
 
 import { buildEscposLogoRaster } from '../utils/escposLogo';
+import { ventaRowSinCambios } from '../utils/ventaRow';
 import { useVentaActiva } from '../context/VentaActivaContext';
 import { formatMoney, toCents, fromCents } from '../../utils/money';
+import { splitIvaIncluded } from '../../utils/iva';
 import { etiquetaNivelPrecio } from '../../shared/utils/etiquetas';
 
 export interface VentaRow {
@@ -822,7 +824,7 @@ const CarritoRowPOS = memo(function CarritoRowPOS({
   pageIndex,
   selected,
   recienAgregada,
-  isSmallScreen,
+  isSmallScreen: _isSmallScreen,
   isCompactDesktop,
   precioEditable,
   permitirVentaBajoCostoGeneral,
@@ -832,6 +834,7 @@ const CarritoRowPOS = memo(function CarritoRowPOS({
 }: CarritoRowPOSProps) {
   const theme = useTheme();
   const motivosPrecio = getMotivosPrecio(row);
+  const descuentoUnitario = getDescuentoUnitario(row);
   const bajoCostoBloqueado = isRowUnderCostBlocked(row, permitirVentaBajoCostoGeneral);
   const manualBajoMinimo = !bajoCostoBloqueado && isRowManualBelowMin(row);
   const manualBajoMinimoBloqueado = manualBajoMinimo && precioBajoMinimoModo === 'BLOQUEAR';
@@ -840,77 +843,142 @@ const CarritoRowPOS = memo(function CarritoRowPOS({
     !row.ventasNegativas &&
     typeof row.stockDisponible === 'number' &&
     stockSolicitadoProducto > row.stockDisponible + 0.0001;
+  const subtituloProducto = [row.codigoProveedor, row.marca].filter(Boolean).join(' · ');
   return (
     <TableRow
       hover
       selected={selected}
       onClick={() => acciones.seleccionar(index)}
       sx={{
+        contain: 'layout style',
         '& > td': { verticalAlign: 'middle' },
-        transition: 'background-color 400ms ease-out',
-        bgcolor: recienAgregada ? 'success.light' : 'transparent',
+        ...(recienAgregada
+          ? { transition: 'background-color 300ms ease-out', bgcolor: alpha(theme.palette.success.main, 0.14) }
+          : { bgcolor: 'transparent' }),
       }}
     >
       <RowNumberCell index={pageIndex} />
-      <TableCell sx={{ p: isCompactDesktop ? 0.5 : 1 }}>
-        <AvatarProductoTruper 
-          codigo={row.codigoProveedor || row.productoId} 
-          descripcion={row.descripcion} 
-          sx={isCompactDesktop ? { width: 32, height: 32 } : undefined}
+      <TableCell sx={{ p: isCompactDesktop ? 0.5 : 0.75, width: 46 }}>
+        <AvatarProductoTruper
+          codigo={row.codigoProveedor || row.productoId}
+          descripcion={row.descripcion}
+          sx={{ width: 32, height: 32 }}
           hoverZoom
         />
       </TableCell>
-      <TableCell>
-        <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: isCompactDesktop ? 'flex-start' : 'center', gap: 0.25 }}>
+      <TableCell align="left" sx={{ textAlign: 'left !important' }}>
+        <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 0.35, minWidth: 0 }}>
           <Typography
             variant="body2"
             title={row.descripcion}
             sx={{
               fontWeight: 700,
-              fontSize: isCompactDesktop ? '0.8rem' : undefined,
-              maxWidth: isCompactDesktop ? 260 : 340,
+              fontSize: isCompactDesktop ? '0.82rem' : '0.88rem',
+              maxWidth: isCompactDesktop ? 320 : 440,
               whiteSpace: 'normal',
               wordBreak: 'break-word',
-              lineHeight: 1.2,
+              lineHeight: 1.22,
               display: '-webkit-box',
               WebkitLineClamp: 2,
               WebkitBoxOrient: 'vertical',
               overflow: 'hidden',
               textOverflow: 'ellipsis',
-              textAlign: isCompactDesktop ? 'left' : 'center',
+              textAlign: 'left',
             }}
           >
             {row.descripcion}
           </Typography>
-          {!isSmallScreen && !isCompactDesktop && row.codigoProveedor ? (
-            <Typography variant="caption" color="text.secondary">
-              {row.codigoProveedor}
+          {subtituloProducto ? (
+            <Typography
+              variant="caption"
+              color="text.secondary"
+              sx={{ fontSize: '0.72rem', lineHeight: 1.15, textAlign: 'left' }}
+            >
+              {subtituloProducto}
             </Typography>
+          ) : null}
+          {(bajoCostoBloqueado || manualBajoMinimoBloqueado || manualBajoMinimo || stockExcedido || descuentoUnitario > 0 || motivosPrecio.length > 0) ? (
+            <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 0.5, mt: 0.15 }}>
+              {bajoCostoBloqueado ? (
+                <Tooltip title={`El precio (${formatMoney(Number(row.precioVenta || 0))}) es menor al costo (${formatMoney(Number(row.costoPromedio || 0))}).`}>
+                  <span>
+                    <StatusChip label="Bajo el costo" color="error" sx={{ height: 21, fontSize: '0.7rem' }} />
+                  </span>
+                </Tooltip>
+              ) : manualBajoMinimoBloqueado ? (
+                <Tooltip title={`Precio menor al mínimo configurado (${formatMoney(Number(row.precioMinimoVenta || 0))}). La sucursal bloquea ventas bajo el mínimo.`}>
+                  <span>
+                    <StatusChip label="Bajo el mínimo" color="error" sx={{ height: 21, fontSize: '0.7rem' }} />
+                  </span>
+                </Tooltip>
+              ) : manualBajoMinimo ? (
+                <Tooltip
+                  title={
+                    precioBajoMinimoModo === 'PERMITIR'
+                      ? `Precio menor al mínimo configurado (${formatMoney(Number(row.precioMinimoVenta || 0))}). Permitido por configuración; se registrará en bitácora.`
+                      : `Precio menor al mínimo configurado (${formatMoney(Number(row.precioMinimoVenta || 0))}).`
+                  }
+                >
+                  <span>
+                    <StatusChip
+                      label={precioBajoMinimoModo === 'PERMITIR' ? 'Bajo el mínimo' : 'Requiere autorización'}
+                      color="warning"
+                      sx={{ height: 21, fontSize: '0.7rem' }}
+                    />
+                  </span>
+                </Tooltip>
+              ) : null}
+              {stockExcedido && typeof row.stockDisponible === 'number' ? (
+                <Tooltip
+                  title={`Solicitado en ticket: ${formatCantidadCompacta(stockSolicitadoProducto)} ${cleanUnitLabel(row.unidadCompra, row.unidad || 'unidad')} · Disponible: ${formatCantidadCompacta(row.stockDisponible)}`}
+                >
+                  <span>
+                    <StatusChip
+                      label={`Disponible: ${formatCantidadCompacta(row.stockDisponible)}`}
+                      color="error"
+                      sx={{ height: 21, fontSize: '0.7rem' }}
+                    />
+                  </span>
+                </Tooltip>
+              ) : null}
+              {descuentoUnitario > 0 ? (
+                <StatusChip
+                  label={`-${formatMoney(descuentoUnitario)} c/u`}
+                  color="success"
+                  sx={{ height: 21, fontSize: '0.7rem' }}
+                />
+              ) : null}
+              {motivosPrecio.map((motivo) => {
+                const chipEl = (
+                  <StatusChip
+                    key={`${row.lineId}-${motivo.label}`}
+                    label={motivo.label}
+                    color={motivo.color}
+                    sx={{
+                      height: 21,
+                      fontSize: '0.7rem',
+                      maxWidth: 168,
+                      textDecoration: motivo.tachado ? 'line-through' : undefined,
+                      '& .MuiChip-label': {
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      },
+                    }}
+                  />
+                );
+                return motivo.tooltip ? (
+                  <Tooltip key={`${row.lineId}-${motivo.label}`} title={motivo.tooltip}>
+                    <span>{chipEl}</span>
+                  </Tooltip>
+                ) : chipEl;
+              })}
+            </Box>
           ) : null}
         </Box>
       </TableCell>
-      <TableCell>
-        {row.marca ? (
-          <Typography
-            variant="body2"
-            color="text.secondary"
-            sx={{
-              fontSize: isCompactDesktop ? '0.78rem' : undefined,
-              maxWidth: isCompactDesktop ? 84 : 120,
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
-              whiteSpace: 'nowrap',
-              mx: 'auto',
-            }}
-          >
-            {row.marca}
-          </Typography>
-        ) : (
-          <Typography variant="body2" color="text.secondary">-</Typography>
-        )}
-      </TableCell>
-      <TableCell sx={{ width: isCompactDesktop ? 205 : 380 }}>
-        <Stack spacing={isCompactDesktop ? 0.35 : 0.75} sx={{ alignItems: 'center' }}>
+      <TableCell sx={{ width: isCompactDesktop ? 210 : 280 }}>
+        <Stack spacing={isCompactDesktop ? 0.25 : 0.45} sx={{ alignItems: 'center' }}>
           <Box
             sx={{
               display: 'flex',
@@ -932,8 +1000,8 @@ const CarritoRowPOS = memo(function CarritoRowPOS({
                   : undefined
               }
               sx={{
-                width: isCompactDesktop ? 68 : 92,
-                '& .MuiInputBase-input': isCompactDesktop ? { py: 0.55, px: 0.75, fontSize: '0.82rem' } : undefined,
+                width: isCompactDesktop ? 68 : 88,
+                '& .MuiInputBase-input': isCompactDesktop ? { py: 0.5, px: 0.75, fontSize: '0.82rem' } : undefined,
                 '& .MuiFormHelperText-root': {
                   position: 'absolute',
                   mt: 5,
@@ -954,8 +1022,8 @@ const CarritoRowPOS = memo(function CarritoRowPOS({
               size="small"
               variant="outlined"
               sx={{
-                height: isCompactDesktop ? 30 : 36,
-                maxWidth: isCompactDesktop ? 76 : 118,
+                height: isCompactDesktop ? 28 : 34,
+                maxWidth: isCompactDesktop ? 76 : 112,
                 fontSize: isCompactDesktop ? '0.72rem' : undefined,
                 '& .MuiChip-label': { px: isCompactDesktop ? 0.75 : 1, overflow: 'hidden', textOverflow: 'ellipsis' },
               }}
@@ -975,28 +1043,14 @@ const CarritoRowPOS = memo(function CarritoRowPOS({
             </Typography>
           ) : null}
 
-          {stockExcedido && typeof row.stockDisponible === 'number' ? (
-            <Tooltip
-              title={`Solicitado en ticket: ${formatCantidadCompacta(stockSolicitadoProducto)} ${cleanUnitLabel(row.unidadCompra, row.unidad || 'unidad')} · Disponible: ${formatCantidadCompacta(row.stockDisponible)}`}
-            >
-              <Chip
-                label={`Disponible: ${formatCantidadCompacta(row.stockDisponible)}`}
-                size="small"
-                color="error"
-                variant="outlined"
-                sx={{ height: 22, borderRadius: '6px', fontWeight: 700 }}
-              />
-            </Tooltip>
-          ) : null}
-
           {isDimensionalProduct(row) ? (
             <Stack
-              spacing={0.6}
+              spacing={0.5}
               sx={{
                 alignItems: 'center',
                 px: 1,
-                py: 0.8,
-                borderRadius: 1.5,
+                py: 0.65,
+                borderRadius: 2,
                 bgcolor: alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.12 : 0.06),
                 border: '1px solid',
                 borderColor: alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.24 : 0.12),
@@ -1036,154 +1090,53 @@ const CarritoRowPOS = memo(function CarritoRowPOS({
           ) : null}
         </Stack>
       </TableCell>
-      <TableCell sx={{ width: isCompactDesktop ? 162 : 220 }}>
-        <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-          <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5, justifyContent: 'center' }}>
-            <TextField
-              type="number"
-              size="small"
-              value={row.precioVenta}
-              onChange={(e) => { if (precioEditable) acciones.updateRow(row.lineId, 'precioVenta', e.target.value); }}
-              error={Boolean(row.precioVenta) && !isValidMoney(row.precioVenta)}
-              sx={{
-                width: isCompactDesktop ? 76 : 96,
-                '& .MuiInputBase-input': isCompactDesktop ? { py: 0.55, px: 0.75, fontSize: '0.82rem' } : undefined,
-              }}
-              slotProps={{
-                htmlInput: { min: 0.01, step: '0.01', inputMode: 'decimal', readOnly: !precioEditable },
-              }}
-            />
-            <Select
-              size="small"
-              variant="outlined"
-              value={getCurrentTier(row)}
-              onChange={(e) => acciones.handleTierSelect(row.lineId, e.target.value as CotizacionTipoPrecio)}
-              sx={{
-                height: isCompactDesktop ? 30 : 36,
-                minWidth: isCompactDesktop ? 64 : 78,
-                fontSize: isCompactDesktop ? '0.78rem' : undefined,
-                '& .MuiSelect-select': { py: 0, px: isCompactDesktop ? 0.75 : 1, display: 'flex', alignItems: 'center', height: '100%' },
-              }}
-            >
-              <MenuItem value="MOSTRADOR">Púb</MenuItem>
-              <MenuItem value="MEDIO_MAYOREO">Med</MenuItem>
-              <MenuItem value="MAYOREO">May</MenuItem>
-              <MenuItem value="DISTRIBUIDOR">Dis</MenuItem>
-            </Select>
-            {(bajoCostoBloqueado || manualBajoMinimoBloqueado || (Number(row.precioVenta || 0) > 0
-              && Number(row.precioMinimoVenta || 0) > 0
-              && Number(row.precioVenta || 0) + 0.0001 < Number(row.precioMinimoVenta || 0)
-              && !(row.promocionId && row.permitePerdida)
-              && row.origenPrecioBase !== 'MANUAL'))
-              ? <WarningAmberIcon sx={{ fontSize: 18, color: 'error.main', ml: 0.5 }} />
-              : manualBajoMinimo
-                ? <WarningAmberIcon sx={{ fontSize: 18, color: 'warning.main', ml: 0.5 }} />
-                : null}
-          </Box>
+      <TableCell sx={{ width: isCompactDesktop ? 168 : 210 }}>
+        <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 0.5 }}>
+          <TextField
+            type="number"
+            size="small"
+            value={row.precioVenta}
+            onChange={(e) => { if (precioEditable) acciones.updateRow(row.lineId, 'precioVenta', e.target.value); }}
+            error={Boolean(row.precioVenta) && !isValidMoney(row.precioVenta)}
+            sx={{
+              width: isCompactDesktop ? 76 : 94,
+              '& .MuiInputBase-input': isCompactDesktop ? { py: 0.5, px: 0.75, fontSize: '0.82rem' } : undefined,
+            }}
+            slotProps={{
+              htmlInput: { min: 0.01, step: '0.01', inputMode: 'decimal', readOnly: !precioEditable },
+            }}
+          />
+          <Select
+            size="small"
+            variant="outlined"
+            value={getCurrentTier(row)}
+            onChange={(e) => acciones.handleTierSelect(row.lineId, e.target.value as CotizacionTipoPrecio)}
+            sx={{
+              height: isCompactDesktop ? 28 : 34,
+              minWidth: isCompactDesktop ? 64 : 76,
+              borderRadius: 999,
+              fontSize: isCompactDesktop ? '0.78rem' : undefined,
+              '& .MuiSelect-select': { py: 0, px: isCompactDesktop ? 0.9 : 1.1, display: 'flex', alignItems: 'center', height: '100%' },
+            }}
+          >
+            <MenuItem value="MOSTRADOR">Púb</MenuItem>
+            <MenuItem value="MEDIO_MAYOREO">Med</MenuItem>
+            <MenuItem value="MAYOREO">May</MenuItem>
+            <MenuItem value="DISTRIBUIDOR">Dis</MenuItem>
+          </Select>
         </Box>
-        {bajoCostoBloqueado ? (
-          <Box sx={{ display: 'flex', justifyContent: 'center', mt: 0.5 }}>
-            <Tooltip title={`El precio (${formatMoney(Number(row.precioVenta || 0))}) es menor al costo (${formatMoney(Number(row.costoPromedio || 0))}).`}>
-              <Chip
-                label="Bajo el costo"
-                size="small"
-                color="error"
-                variant="outlined"
-                sx={{ height: 22, borderRadius: '6px', fontWeight: 700 }}
-              />
-            </Tooltip>
-          </Box>
-        ) : manualBajoMinimoBloqueado ? (
-          <Box sx={{ display: 'flex', justifyContent: 'center', mt: 0.5 }}>
-            <Tooltip title={`Precio menor al mínimo configurado (${formatMoney(Number(row.precioMinimoVenta || 0))}). La sucursal bloquea ventas bajo el mínimo.`}>
-              <Chip
-                label="Bajo el mínimo"
-                size="small"
-                color="error"
-                variant="outlined"
-                sx={{ height: 22, borderRadius: '6px', fontWeight: 700 }}
-              />
-            </Tooltip>
-          </Box>
-        ) : manualBajoMinimo ? (
-          <Box sx={{ display: 'flex', justifyContent: 'center', mt: 0.5 }}>
-            <Tooltip
-              title={
-                precioBajoMinimoModo === 'PERMITIR'
-                  ? `Precio menor al mínimo configurado (${formatMoney(Number(row.precioMinimoVenta || 0))}). Permitido por configuración; se registrará en bitácora.`
-                  : `Precio menor al mínimo configurado (${formatMoney(Number(row.precioMinimoVenta || 0))}).`
-              }
-            >
-              <Chip
-                label={precioBajoMinimoModo === 'PERMITIR' ? 'Bajo el mínimo' : 'Requiere autorización'}
-                size="small"
-                color="warning"
-                variant="outlined"
-                sx={{ height: 22, borderRadius: '6px', fontWeight: 700 }}
-              />
-            </Tooltip>
-          </Box>
-        ) : null}
       </TableCell>
-      <TableCell sx={{ width: isCompactDesktop ? 92 : 150 }}>
-        {getDescuentoUnitario(row) > 0 ? (
-          <Stack spacing={0.25} sx={{ alignItems: 'center' }}>
-            <Typography variant="body2" sx={{ color: 'success.main', fontWeight: 800 }}>
-              -{formatMoney(getDescuentoUnitario(row))} c/u
-            </Typography>
-            <Typography variant="caption" sx={{ color: 'text.secondary', textDecoration: 'line-through' }}>
-              Antes: {formatMoney(getPrecioOriginal(row))}
-            </Typography>
-          </Stack>
-        ) : (
-          <Typography variant="body2" color="text.secondary">-</Typography>
-        )}
-      </TableCell>
-      <TableCell sx={{ width: isCompactDesktop ? 112 : 180 }}>
-        {motivosPrecio.length > 0 ? (
-          <Stack spacing={0.5} sx={{ alignItems: 'center' }}>
-            {motivosPrecio.map((motivo) => {
-              const chip = (
-                <Chip
-                  key={`${row.lineId}-${motivo.label}`}
-                  label={motivo.label}
-                  size="small"
-                  color={motivo.color}
-                  variant="outlined"
-                  sx={{
-                    maxWidth: 168,
-                    height: 24,
-                    borderRadius: '6px',
-                    fontWeight: 700,
-                    textDecoration: motivo.tachado ? 'line-through' : undefined,
-                    '& .MuiChip-label': {
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      whiteSpace: 'nowrap',
-                    },
-                  }}
-                />
-              );
-              return motivo.tooltip ? (
-                <Tooltip key={`${row.lineId}-${motivo.label}`} title={motivo.tooltip}>
-                  {chip}
-                </Tooltip>
-              ) : chip;
-            })}
-          </Stack>
-        ) : (
-          <Typography variant="body2" color="text.secondary">-</Typography>
-        )}
-      </TableCell>
-      <TableCell>
-        <Typography variant="body2" sx={{ fontWeight: 800 }}>
+      <TableCell align="right" sx={{ textAlign: 'right !important', width: isCompactDesktop ? 104 : 124 }}>
+        <Typography variant="body2" sx={{ fontWeight: 700, fontVariantNumeric: 'tabular-nums', textAlign: 'right' }}>
           {formatMoney(calcularCantidadBase(Number(row.cantidad || 0), row.presentacion, row.cajaInner, row.cajaMaster) * Number(row.precioVenta || 0))}
         </Typography>
       </TableCell>
-      <TableCell>
-        <Stack direction="row" spacing={0.5} sx={{ justifyContent: 'center' }}>
-          <IconButton size="small" onClick={() => acciones.handleVerInfo(row)}><InfoOutlinedIcon fontSize="small" /></IconButton>
-          <IconButton size="small" color="error" onClick={() => acciones.removeRow(row.lineId)}>
+      <TableCell sx={{ width: 76 }}>
+        <Stack direction="row" spacing={0.25} sx={{ justifyContent: 'center' }}>
+          <IconButton size="small" title="Ver detalle del producto" sx={{ color: 'text.secondary' }} onClick={() => acciones.handleVerInfo(row)}>
+            <InfoOutlinedIcon fontSize="small" />
+          </IconButton>
+          <IconButton size="small" title="Quitar renglón" color="error" onClick={() => acciones.removeRow(row.lineId)}>
             <DeleteIcon fontSize="small" />
           </IconButton>
         </Stack>
@@ -2214,12 +2167,15 @@ void cargar();
     );
     const index = new Map(productosActualizados.map((producto) => [producto.id, producto]));
     const changedProductIds = new Set<string>();
+    let anyRowChanged = false;
     const nextCarrito = carrito.map((row) => {
       if (row.productoId === 'VENTA-DIVERSA') return row;
       const producto = index.get(row.productoId);
       if (!producto) return row;
       if (row.precioYaResuelto) return row;
       if (row.origenPrecioBase === 'MANUAL') {
+        if (row.stockDisponible === producto.stock) return row;
+        anyRowChanged = true;
         return { ...row, stockDisponible: producto.stock };
       }
       let nextRow: VentaRow;
@@ -2260,10 +2216,14 @@ void cargar();
       if (toCents(Number(nextRow.precioVenta || 0)) !== toCents(Number(row.precioVenta || 0))) {
         changedProductIds.add(row.productoId);
       }
+      if (ventaRowSinCambios(row, nextRow)) return row;
+      anyRowChanged = true;
       return nextRow;
     });
     setPreciosCambiadosCount(changedProductIds.size);
-    setCarrito(nextCarrito);
+    if (anyRowChanged) {
+      setCarrito(nextCarrito);
+    }
   };
 
   const prepararCobro = async () => {
@@ -3527,18 +3487,42 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
           display: 'flex',
           justifyContent: 'space-between',
           alignItems: 'center',
-          gap: 2,
-          mb: isCompactDesktop ? 0.75 : 3,
+          gap: 1.5,
+          mb: isCompactDesktop ? 1 : 1.75,
           flexWrap: 'wrap',
           flexShrink: 0,
         }}
       >
-        <Box>
-          <Typography variant={isCompactDesktop ? 'h6' : 'h5'} sx={{ fontWeight: 700, lineHeight: 1.2 }}>
-            Punto de Venta
-          </Typography>
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, flexWrap: 'wrap' }}>
+          <Box>
+            <Typography variant={isCompactDesktop ? 'h6' : 'h5'} sx={{ fontWeight: 700, lineHeight: 1.15 }}>
+              Punto de venta
+            </Typography>
+            <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
+              {`${sucursales.find((s) => s.id === sucursalId)?.nombre ?? 'Sucursal'} · turno de ${user?.nombre ?? 'Usuario'}`}
+            </Typography>
+          </Box>
+          {checkingCaja ? (
+            <StatusChip color="info" label="Verificando caja..." />
+          ) : cajaCheckError ? (
+            <StatusChip color="error" label="Error de caja" />
+          ) : cajaAbierta ? (
+            <StatusChip color="success" label="Caja abierta" />
+          ) : (
+            <StatusChip color="warning" label="Caja cerrada" />
+          )}
+          {!checkingCaja && cajaCheckError && (
+            <Button color="inherit" size="small" onClick={() => void fetchCajaActual()}>
+              Reintentar
+            </Button>
+          )}
         </Box>
-        <Stack direction="row" spacing={0.5} sx={{ alignItems: 'center' }}>
+        <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
+          {!isSmallScreen && (
+            <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 500, whiteSpace: 'nowrap' }}>
+              F2 buscar · F4 cobrar · F8 vaciar
+            </Typography>
+          )}
           <Tooltip title="Atajos de teclado">
             <IconButton onClick={() => setOpenAtajos(true)} size="small">
               <KeyboardIcon fontSize="small" />
@@ -3548,118 +3532,54 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
         </Stack>
       </Box>
 
-      <Paper
-        elevation={1}
-        sx={{
-          p: isCompactDesktop ? 1 : 2,
-          borderRadius: 2,
-          mb: isCompactDesktop ? 1 : 2,
-          flexShrink: 0,
-        }}
-      >
-        <Box
-          sx={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 1,
-            flexWrap: 'wrap',
-            mb: isCompactDesktop ? 0.6 : 1.5,
-          }}
-        >
-          <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap', alignItems: 'center' }}>
-            {checkingCaja ? (
-              <Chip size="small" color="info" variant="outlined" label="Verificando caja..." sx={{ borderRadius: 1.5, fontWeight: 700, height: isCompactDesktop ? 22 : undefined }} />
-            ) : cajaCheckError ? (
-              <Chip size="small" color="error" variant="outlined" label="Error de caja" sx={{ borderRadius: 1.5, fontWeight: 700, height: isCompactDesktop ? 22 : undefined }} />
-            ) : cajaAbierta ? (
-              <Chip size="small" color="success" variant="outlined" label="Caja abierta" sx={{ borderRadius: 1.5, fontWeight: 700, height: isCompactDesktop ? 22 : undefined }} />
-            ) : (
-              <Chip size="small" color="warning" variant="outlined" label="Caja cerrada" sx={{ borderRadius: 1.5, fontWeight: 700, height: isCompactDesktop ? 22 : undefined }} />
-            )}
-            <Typography variant={isCompactDesktop ? 'caption' : 'body2'} color="text.secondary">
-              {checkingCaja
-                ? 'Validando estado operativo de la caja.'
-                : cajaCheckError
-                  ? cajaCheckError
-                  : cajaAbierta
-                    ? 'Lista para cobrar y registrar movimientos.'
-                    : 'Puedes preparar el carrito, pero necesitas abrir caja para cobrar.'}
-            </Typography>
-          </Stack>
-          {!checkingCaja && cajaCheckError && (
-            <Button color="inherit" size="small" onClick={() => void fetchCajaActual()}>
-              Reintentar
-            </Button>
-          )}
-        </Box>
-        <Box
-          sx={{
-            p: isCompactDesktop ? 0.5 : 1.25,
-            borderRadius: 2,
-            border: '1px solid',
-            borderColor: 'divider',
-            bgcolor: (theme) => alpha(theme.palette.background.default, theme.palette.mode === 'dark' ? 0.2 : 0.55),
-          }}
-        >
-          <BuscadorProductosPOS
-            ref={buscadorRef}
-            sucursalId={sucursalId}
-            inputRef={searchInputRef}
-            bloqueadoExterno={resolviendoBusqueda}
-            onProductoSeleccionado={handleBuscadorProducto}
-            onSinCoincidencia={handleBuscadorSinCoincidencia}
-            onError={handleBuscadorError}
-          />
-        </Box>
-      </Paper>
+      <Box sx={{ mb: isCompactDesktop ? 1 : 1.75, flexShrink: 0 }}>
+        <BuscadorProductosPOS
+          ref={buscadorRef}
+          sucursalId={sucursalId}
+          inputRef={searchInputRef}
+          bloqueadoExterno={resolviendoBusqueda}
+          onProductoSeleccionado={handleBuscadorProducto}
+          onSinCoincidencia={handleBuscadorSinCoincidencia}
+          onError={handleBuscadorError}
+        />
+      </Box>
 
       <Box sx={{ flex: 1, minHeight: 0, overflow: 'auto', display: 'flex', flexDirection: 'column' }}>
         <BusinessTable
           density="compact"
+          noShadow
           showRowNumber
           rowNumberPage={0}
           rowNumberPageSize={Math.max(carrito.length, 1)}
           headers={
             isCompactDesktop
               ? [
-                  { label: '', width: 44, sx: { p: 0.5 } },
-                  { label: 'Producto' },
-                  { label: 'Marca', width: 78 },
-                  { label: 'Cantidad', width: 205 },
-                  { label: 'Precio', width: 162 },
-                  { label: 'Desc.', width: 92 },
-                  { label: 'Motivo', width: 112 },
-                  { label: 'Importe', width: 96 },
-                  { label: 'Acc.', width: 72 },
+                  { label: '', width: 46, sx: { p: 0.5 } },
+                  { label: 'Producto', align: 'left', sx: { textAlign: 'left !important' } },
+                  { label: 'Cantidad', width: 210 },
+                  { label: 'Precio', width: 168 },
+                  { label: 'Importe', align: 'right', width: 104, sx: { textAlign: 'right !important' } },
+                  { label: '', width: 76 },
                 ]
               : [
-                  { label: '', width: 64, sx: { p: 1 } },
-                  { label: 'Producto', width: 360 },
-                  { label: 'Marca', width: 96 },
-                  { label: 'Cantidad' },
-                  { label: 'Precio', width: 160 },
-                  { label: 'Descuento', width: 118 },
-                  { label: 'Motivo', width: 150 },
-                  { label: 'Importe', width: 120 },
-                  { label: 'Acciones', width: 92 },
+                  { label: '', width: 46, sx: { p: 0.75 } },
+                  { label: 'Producto', align: 'left', sx: { textAlign: 'left !important' } },
+                  { label: 'Cantidad', width: 280 },
+                  { label: 'Precio', width: 210 },
+                  { label: 'Importe', align: 'right', width: 124, sx: { textAlign: 'right !important' } },
+                  { label: '', width: 76 },
                 ]
           }
           sx={{
             '& th, & td': {
-              textAlign: 'center',
-              ...(isCompactDesktop ? { px: 0.6 } : {}),
+              ...(isCompactDesktop ? { px: 0.65 } : {}),
             },
             '& .MuiTableHead-root .MuiTableCell-root': {
               position: 'sticky',
               top: 0,
               zIndex: 2,
               bgcolor: 'background.paper',
-              fontSize: isCompactDesktop ? '0.72rem' : '0.78rem',
-              py: isCompactDesktop ? 0.6 : undefined,
-              color: 'text.secondary',
-              textTransform: 'uppercase',
-              letterSpacing: 0.2,
+              py: isCompactDesktop ? 0.65 : undefined,
             },
             ...(isCompactDesktop
               ? {
@@ -3693,7 +3613,7 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
               ))}
               {carrito.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={10} align="center" sx={{ py: isCompactDesktop ? 3 : 6, color: 'text.secondary' }}>
+                  <TableCell colSpan={7} align="center" sx={{ py: isCompactDesktop ? 3 : 6, color: 'text.secondary' }}>
                     <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 1 }}>
                       <ShoppingCartOutlinedIcon sx={{ fontSize: isCompactDesktop ? 48 : 72, opacity: 0.2 }} />
                       <Typography variant="body1" sx={{ fontWeight: 600 }}>Carrito vacío</Typography>
@@ -3706,27 +3626,14 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
         </BusinessTable>
       </Box>
 
-      <Box
-        sx={{
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          px: 1.5,
-          py: isCompactDesktop ? 0.35 : 0.75,
-          flexShrink: 0,
-        }}
-      >
-        <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 600 }}>
-          {`${carrito.length} ${carrito.length === 1 ? 'artículo' : 'artículos'} (${totalPiezasCarrito.toFixed(3).replace(/\.?0+$/, '')} piezas en total)`}
-        </Typography>
-      </Box>
-
       <Paper
-        elevation={1}
+        elevation={0}
         sx={{
-          p: isSmallScreen ? 1.5 : isCompactDesktop ? 1 : 3,
-          borderRadius: 2,
-          mt: isCompactDesktop ? 0.25 : 1,
+          p: isSmallScreen ? 1.5 : isCompactDesktop ? 1.25 : 2.25,
+          borderRadius: '20px',
+          border: '1px solid',
+          borderColor: 'divider',
+          mt: isCompactDesktop ? 0.75 : 1.25,
           flexShrink: 0,
           position: 'sticky',
           bottom: 0,
@@ -3734,55 +3641,38 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
           bgcolor: 'background.paper',
         }}
       >
-        <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'stretch', gap: isSmallScreen ? 1.5 : isCompactDesktop ? 1 : 2, flexWrap: 'wrap' }}>
+        <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: isSmallScreen ? 1.5 : isCompactDesktop ? 1 : 2, flexWrap: 'wrap' }}>
           <Box sx={{ display: 'flex', flexDirection: 'column', justifyContent: 'center' }}>
-            {ahorroTotal > 0 && !isSmallScreen && (
-              <Stack direction="row" spacing={1} sx={{ mb: 0.5, alignItems: 'center' }}>
-                <Typography variant="body2" color="text.secondary">Subtotal:</Typography>
-                <Typography variant="body2" sx={{ textDecoration: 'line-through', color: 'text.secondary', fontWeight: 700 }}>
-                  {formatMoney(subtotalSinDescuento)}
-                </Typography>
-                <Chip
-                  label={`${productosConDescuento} ${productosConDescuento === 1 ? 'descuento' : 'descuentos'}`}
-                  color="success" size="small"
-                  sx={{ height: 22, borderRadius: '6px', fontWeight: 800 }}
-                />
-              </Stack>
-            )}
-            <Box
-              sx={{
-                borderRadius: 2,
-                px: 2.5,
-                py: 1,
-              }}
-            >
+            <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 600 }}>
+              {`${carrito.length} ${carrito.length === 1 ? 'artículo' : 'artículos'} (${totalPiezasCarrito.toFixed(3).replace(/\.?0+$/, '')} piezas en total)`}
+            </Typography>
+            <Box sx={{ display: 'flex', alignItems: 'baseline', gap: 1.5, flexWrap: 'wrap', mt: 0.25 }}>
               <Typography
-                variant="caption"
-                color="text.secondary"
-                sx={{ display: 'block', mb: 0.25, textTransform: 'uppercase', fontWeight: 700 }}
+                variant={isSmallScreen ? 'h5' : isCompactDesktop ? 'h4' : 'h3'}
+                sx={{
+                  fontWeight: 700,
+                  color: 'primary.main',
+                  lineHeight: 1.1,
+                  fontVariantNumeric: 'tabular-nums',
+                }}
               >
-                Total a cobrar
-              </Typography>
-              <Typography variant={isSmallScreen ? 'h5' : isCompactDesktop ? 'h4' : 'h3'} sx={{ fontWeight: 900, color: 'primary.main', lineHeight: isCompactDesktop ? 1.05 : 1.2 }}>
                 {formatMoney(total)}
               </Typography>
+              {ahorroTotal > 0 && !isSmallScreen && (
+                <Typography variant="caption" sx={{ color: 'success.main', fontWeight: 700 }}>
+                  Ahorro {formatMoney(ahorroTotal)} ({productosConDescuento} {productosConDescuento === 1 ? 'desc.' : 'descs.'})
+                </Typography>
+              )}
             </Box>
-            {ahorroTotal > 0 && !isSmallScreen && (
-              <Typography variant="body2" sx={{ color: 'success.main', fontWeight: 700 }}>
-                Ahorro total: {formatMoney(ahorroTotal)}
-              </Typography>
-            )}
           </Box>
-          <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1.25, alignItems: { xs: 'stretch', md: 'flex-end' }, flex: 1, minWidth: { xs: '100%', md: 0 } }}>
+          <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1, alignItems: { xs: 'stretch', md: 'flex-end' }, flex: 1, minWidth: { xs: '100%', md: 0 } }}>
             <Box
               sx={{
                 display: 'flex',
                 gap: isSmallScreen ? 0.5 : 0.75,
                 flexWrap: 'wrap',
                 justifyContent: { xs: 'stretch', md: 'flex-end' },
-                p: 0.75,
-                borderRadius: 2,
-                bgcolor: 'action.hover',
+                alignItems: 'center',
               }}
             >
               {!isSmallScreen && canUseVentaRapida && (
@@ -3792,13 +3682,7 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
                     size="small"
                     startIcon={compactFooterActions ? undefined : <AddCircleOutlineIcon fontSize="small" />}
                     onClick={() => setOpenVentaRapida(true)}
-                    sx={{
-                      minHeight: 36,
-                      minWidth: compactFooterActions ? 40 : 150,
-                      px: compactFooterActions ? 0 : 1.5,
-                      borderRadius: 1.5,
-                      fontWeight: 600,
-                    }}
+                    sx={{ minHeight: 36, px: compactFooterActions ? 0 : 1.75, minWidth: compactFooterActions ? 40 : undefined, borderRadius: 999 }}
                   >
                     {compactFooterActions ? <AddCircleOutlineIcon fontSize="small" /> : <ButtonContentWithShortcut shortcut="F1">Artículo diverso</ButtonContentWithShortcut>}
                   </Button>
@@ -3815,13 +3699,7 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
                     setConsultaPrecioOpciones([]);
                     setConsultaPrecioProducto(null);
                   }}
-                  sx={{
-                    minHeight: 36,
-                    minWidth: compactFooterActions ? 40 : 146,
-                    px: compactFooterActions ? 0 : 1.5,
-                    borderRadius: 1.5,
-                    fontWeight: 600,
-                  }}
+                  sx={{ minHeight: 36, px: compactFooterActions ? 0 : 1.75, minWidth: compactFooterActions ? 40 : undefined, borderRadius: 999 }}
                 >
                   {compactFooterActions ? <InfoOutlinedIcon fontSize="small" /> : <ButtonContentWithShortcut shortcut="F3">Consultar precio</ButtonContentWithShortcut>}
                 </Button>
@@ -3834,13 +3712,7 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
                     startIcon={compactFooterActions ? undefined : <PauseCircleOutlineIcon fontSize="small" />}
                     onClick={() => setOpenEspera(true)}
                     disabled={carrito.length === 0}
-                    sx={{
-                      minHeight: 36,
-                      minWidth: compactFooterActions ? 40 : 154,
-                      px: compactFooterActions ? 0 : 1.5,
-                      borderRadius: 1.5,
-                      fontWeight: 600,
-                    }}
+                    sx={{ minHeight: 36, px: compactFooterActions ? 0 : 1.75, minWidth: compactFooterActions ? 40 : undefined, borderRadius: 999 }}
                   >
                     {compactFooterActions ? <PauseCircleOutlineIcon fontSize="small" /> : (isSmallScreen ? 'Espera' : <ButtonContentWithShortcut shortcut="F6">Poner en espera</ButtonContentWithShortcut>)}
                   </Button>
@@ -3854,13 +3726,7 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
                     size="small"
                     onClick={() => setEsperaMenuAnchor(esperaButtonRef.current)}
                     disabled={ticketsEnEspera.length === 0}
-                    sx={{
-                      minHeight: 36,
-                      minWidth: 40,
-                      px: 0,
-                      borderRadius: 1.5,
-                      fontWeight: 600,
-                    }}
+                    sx={{ minHeight: 36, minWidth: 40, px: 0, borderRadius: 999 }}
                   >
                     <Badge color="primary" badgeContent={ticketsEnEspera.length} max={99}>
                       <UndoIcon fontSize="small" />
@@ -3875,13 +3741,7 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
                     size="small"
                     startIcon={compactFooterActions ? undefined : <SearchIcon fontSize="small" />}
                     onClick={handleNuevaVenta}
-                    sx={{
-                      minHeight: 36,
-                      minWidth: compactFooterActions ? 40 : 138,
-                      px: compactFooterActions ? 0 : 1.5,
-                      borderRadius: 1.5,
-                      fontWeight: 600,
-                    }}
+                    sx={{ minHeight: 36, px: compactFooterActions ? 0 : 1.75, minWidth: compactFooterActions ? 40 : undefined, borderRadius: 999 }}
                   >
                     {compactFooterActions ? <SearchIcon fontSize="small" /> : <ButtonContentWithShortcut shortcut="F8">Nueva venta</ButtonContentWithShortcut>}
                   </Button>
@@ -3895,13 +3755,7 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
                     startIcon={compactFooterActions ? undefined : <DescriptionOutlinedIcon fontSize="small" />}
                     onClick={prepararCotizacion}
                     disabled={loading || guardandoCotizacion || carrito.length === 0 || carritoInvalido}
-                    sx={{
-                      minHeight: 36,
-                      minWidth: compactFooterActions ? 40 : 120,
-                      px: compactFooterActions ? 0 : 1.5,
-                      borderRadius: 1.5,
-                      fontWeight: 600,
-                    }}
+                    sx={{ minHeight: 36, px: compactFooterActions ? 0 : 1.75, minWidth: compactFooterActions ? 40 : undefined, borderRadius: 999 }}
                   >
                     {compactFooterActions ? <DescriptionOutlinedIcon fontSize="small" /> : 'Cotizar'}
                   </Button>
@@ -3915,40 +3769,31 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
                     startIcon={compactFooterActions ? undefined : <BookmarkBorderIcon fontSize="small" />}
                     onClick={prepararApartar}
                     disabled={loading || carrito.length === 0 || carritoInvalido}
-                    sx={{
-                      minHeight: 36,
-                      minWidth: compactFooterActions ? 40 : 120,
-                      px: compactFooterActions ? 0 : 1.5,
-                      borderRadius: 1.5,
-                      fontWeight: 600,
-                    }}
+                    sx={{ minHeight: 36, px: compactFooterActions ? 0 : 1.75, minWidth: compactFooterActions ? 40 : undefined, borderRadius: 999 }}
                   >
                     {compactFooterActions ? <BookmarkBorderIcon fontSize="small" /> : 'Apartar'}
                   </Button>
                 </span>
               </Tooltip>
-            </Box>
-            <Box sx={{ display: 'flex', justifyContent: { xs: 'stretch', md: 'flex-end' } }}>
               <Tooltip title={tienePrecioBajoCostoBloqueado ? 'Hay productos con precio por debajo del costo. Corrige o elimina esas líneas para cobrar.' : (tieneManualBajoMinimoBloqueado || tieneAdvertenciaMinimo) ? 'Hay productos con precio por debajo del mínimo. Corrige o elimina esas líneas para cobrar.' : 'Cobrar venta (F4)'} disableHoverListener={!compactFooterActions}>
                 <span style={{ width: isSmallScreen ? '100%' : undefined }}>
                   <Button
                     variant="contained"
-                    size="large"
+                    size="medium"
                     fullWidth={isSmallScreen}
                     startIcon={compactFooterActions ? undefined : <PaymentsIcon />}
                     onClick={() => void prepararCobro()}
                     disabled={loading || checkingCaja || carrito.length === 0 || !cajaAbierta || carritoInvalido || tienePrecioBajoCostoBloqueado || tieneManualBajoMinimoBloqueado || tieneAdvertenciaMinimo}
                     sx={{
-                      minHeight: isCompactDesktop ? 46 : 64,
-                      minWidth: compactFooterActions ? 76 : 240,
+                      minHeight: isCompactDesktop ? 42 : 48,
                       px: compactFooterActions ? 0 : 3,
-                      borderRadius: 2,
-                      fontWeight: 900,
-                      fontSize: isCompactDesktop ? '0.98rem' : '1.05rem',
-                      boxShadow: 3,
+                      minWidth: compactFooterActions ? 64 : 180,
+                      borderRadius: 999,
+                      fontWeight: 700,
+                      fontSize: '0.96rem',
                     }}
                   >
-                    {compactFooterActions ? <PaymentsIcon /> : (isSmallScreen ? 'Cobrar' : <ButtonContentWithShortcut shortcut="F4">Cobrar venta</ButtonContentWithShortcut>)}
+                    {compactFooterActions ? <PaymentsIcon /> : (isSmallScreen ? 'Cobrar' : <ButtonContentWithShortcut shortcut="F4">Cobrar</ButtonContentWithShortcut>)}
                   </Button>
                 </span>
               </Tooltip>
@@ -5127,33 +4972,110 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
         onClose={loading ? undefined : () => { setOpenCobrar(false); setPreciosCambiadosCount(0); }}
         maxWidth="sm"
         fullWidth
-        slotProps={{ paper: { sx: { maxWidth: 500 } } }}
+        slotProps={{ paper: { sx: { maxWidth: 520 } } }}
       >
-        <DialogTitle sx={{ py: isCompactDesktop ? 1.25 : 2, pb: isCompactDesktop ? 0.75 : 1 }}>Cobrar venta</DialogTitle>
-        <DialogContent sx={{ gap: isCompactDesktop ? 1.15 : 2, py: isCompactDesktop ? 1 : undefined, overflowX: 'hidden' }}>
+        <DialogTitle sx={{ py: isCompactDesktop ? 1.25 : 2, pb: isCompactDesktop ? 0.5 : 1 }}>Cobrar venta</DialogTitle>
+        <DialogContent sx={{ gap: isCompactDesktop ? 1 : 1.75, py: isCompactDesktop ? 0.75 : undefined, overflowX: 'hidden' }}>
           {preciosCambiadosCount > 0 && (
-            <Alert severity="warning" sx={isCompactDesktop ? { py: 0.25 } : undefined}>
+            <Box
+              sx={(theme) => ({
+                px: 1.75,
+                py: isCompactDesktop ? 0.75 : 1,
+                borderRadius: '14px',
+                border: '1px solid',
+                borderColor: alpha(theme.palette.warning.main, 0.35),
+                bgcolor: alpha(theme.palette.warning.main, theme.palette.mode === 'dark' ? 0.18 : 0.1),
+                color: theme.palette.mode === 'dark' ? theme.palette.warning.main : theme.palette.warning.dark,
+                fontSize: '0.84rem',
+                fontWeight: 600,
+              })}
+            >
               {`El precio de ${preciosCambiadosCount} ${preciosCambiadosCount === 1 ? 'producto cambió desde que se agregó' : 'productos cambió desde que se agregaron'}`}
-            </Alert>
+            </Box>
           )}
-          <Paper elevation={0} sx={{ p: isCompactDesktop ? 1.15 : 2, borderRadius: 2, textAlign: 'center' }}>
-            <Typography variant="caption" color="text.secondary">Total a cobrar</Typography>
-            <Typography variant={isCompactDesktop ? 'h5' : 'h4'} sx={{ fontWeight: 900, color: 'primary.main', lineHeight: 1.15 }}>{formatMoney(total)}</Typography>
-          </Paper>
+          {(() => {
+            const { subtotal, iva } = splitIvaIncluded(total, ventaConfig.ivaPorcentaje);
+            return (
+              <Box
+                sx={(theme) => ({
+                  p: isCompactDesktop ? 1.15 : 1.75,
+                  borderRadius: '18px',
+                  border: '1px solid',
+                  borderColor: 'divider',
+                  bgcolor: alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.08 : 0.04),
+                  textAlign: 'center',
+                })}
+              >
+                <Typography
+                  variant="caption"
+                  color="text.secondary"
+                  sx={{ display: 'block', fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase' }}
+                >
+                  Total a cobrar
+                </Typography>
+                <Typography
+                  variant={isCompactDesktop ? 'h4' : 'h3'}
+                  sx={{ fontWeight: 700, color: 'primary.main', lineHeight: 1.15, fontVariantNumeric: 'tabular-nums', my: 0.25 }}
+                >
+                  {formatMoney(total)}
+                </Typography>
+                <Typography variant="caption" color="text.secondary" sx={{ fontVariantNumeric: 'tabular-nums' }}>
+                  {`Subtotal (sin IVA) ${formatMoney(subtotal)} + IVA (${ventaConfig.ivaPorcentaje}%) ${formatMoney(iva)} = ${formatMoney(total)}`}
+                </Typography>
+              </Box>
+            );
+          })()}
 
-          <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 700, textTransform: 'uppercase', letterSpacing: 1 }}>Forma de pago</Typography>
-          <ToggleButtonGroup
-            value={metodoPago}
-            exclusive
-            onChange={(_, value) => { if (value) { setMetodoPago(value); if (value !== 'EFECTIVO') setVueltoExacto(false); } }}
-            fullWidth
-            size="small"
+          <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.08em' }}>
+            Forma de pago
+          </Typography>
+          <Box
+            sx={{
+              display: 'grid',
+              gap: 0.75,
+              gridTemplateColumns: canUseCredito ? 'repeat(4, minmax(0, 1fr))' : 'repeat(3, minmax(0, 1fr))',
+            }}
           >
-            <ToggleButton value="EFECTIVO"><Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}><MoneyIcon fontSize="small" />Efectivo</Box></ToggleButton>
-            <ToggleButton value="TARJETA"><Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}><CreditCardIcon fontSize="small" />Tarjeta</Box></ToggleButton>
-            <ToggleButton value="TRANSFERENCIA"><Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}><AccountBalanceIcon fontSize="small" />Transf.</Box></ToggleButton>
-            {canUseCredito && <ToggleButton value="CREDITO"><Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}><PaymentsIcon fontSize="small" />Crédito</Box></ToggleButton>}
-          </ToggleButtonGroup>
+            {(
+              [
+                { value: 'EFECTIVO' as const, label: 'Efectivo', icon: <MoneyIcon fontSize="small" /> },
+                { value: 'TARJETA' as const, label: 'Tarjeta', icon: <CreditCardIcon fontSize="small" /> },
+                { value: 'TRANSFERENCIA' as const, label: 'Transf.', icon: <AccountBalanceIcon fontSize="small" /> },
+                ...(canUseCredito ? [{ value: 'CREDITO' as const, label: 'Crédito', icon: <PaymentsIcon fontSize="small" /> }] : []),
+              ]
+            ).map((opt) => {
+              const active = metodoPago === opt.value;
+              return (
+                <Button
+                  key={opt.value}
+                  size="small"
+                  variant="outlined"
+                  onClick={() => {
+                    setMetodoPago(opt.value);
+                    if (opt.value !== 'EFECTIVO') setVueltoExacto(false);
+                  }}
+                  startIcon={opt.icon}
+                  sx={(theme) => ({
+                    borderRadius: 999,
+                    minHeight: isCompactDesktop ? 34 : 38,
+                    px: 1.25,
+                    fontWeight: 600,
+                    borderColor: active ? 'primary.main' : 'divider',
+                    color: active ? 'primary.main' : 'text.primary',
+                    bgcolor: active
+                      ? alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.2 : 0.12)
+                      : 'transparent',
+                    '&:hover': {
+                      borderColor: 'primary.main',
+                      bgcolor: alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.24 : 0.16),
+                    },
+                  })}
+                >
+                  {opt.label}
+                </Button>
+              );
+            })}
+          </Box>
 
           <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 700, textTransform: 'uppercase', letterSpacing: 1 }}>Cliente</Typography>
           <Autocomplete
@@ -5294,9 +5216,9 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
 
           {metodoPago === 'EFECTIVO' && (
             <>
-              <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 700, textTransform: 'uppercase', letterSpacing: 1 }}>Cobro</Typography>
+              <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.08em' }}>Cobro</Typography>
               <TextField
-                size="small"
+                size={isCompactDesktop ? 'small' : 'medium'}
                 label="Efectivo recibido"
                 type="number"
                 value={vueltoExacto ? String(total) : efectivoRecibido}
@@ -5312,15 +5234,72 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
                     ? 'Usa máximo 2 decimales.'
                     : !vueltoExacto && (efectivoTocado || intentoCobro) && cambio < 0
                       ? 'Efectivo insuficiente.'
-                      : isCompactDesktop
-                        ? undefined
-                        : ' '
+                      : undefined
                 }
                 slotProps={{ htmlInput: { min: 0, step: '0.01', inputMode: 'decimal' } }}
+                sx={{
+                  '& .MuiInputBase-input': {
+                    textAlign: 'right',
+                    fontSize: isCompactDesktop ? '1.1rem' : '1.25rem',
+                    fontWeight: 700,
+                    fontVariantNumeric: 'tabular-nums',
+                    pr: 1.5,
+                  },
+                }}
               />
-              <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                <TextField size="small" label="Cambio" value={formatMoney(vueltoExacto ? 0 : Math.max(cambio, 0))} disabled sx={{ flex: 1 }} />
-                <FormControlLabel control={<Checkbox size={isCompactDesktop ? 'small' : 'medium'} checked={vueltoExacto} onChange={(e) => { setVueltoExacto(e.target.checked); if (e.target.checked) setEfectivoRecibido(String(total)); }} />} label="Cambio exacto" sx={{ mx: 0, whiteSpace: 'nowrap' }} />
+              <Box
+                sx={(theme) => ({
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 1.5,
+                  px: 2,
+                  py: isCompactDesktop ? 0.75 : 1.15,
+                  borderRadius: '16px',
+                  border: '1px solid',
+                  borderColor: alpha(theme.palette.success.main, 0.3),
+                  bgcolor: alpha(theme.palette.success.main, theme.palette.mode === 'dark' ? 0.16 : 0.1),
+                })}
+              >
+                <Box>
+                  <Typography
+                    variant="caption"
+                    sx={(theme) => ({
+                      display: 'block',
+                      fontWeight: 700,
+                      letterSpacing: '0.08em',
+                      textTransform: 'uppercase',
+                      color: theme.palette.mode === 'dark' ? theme.palette.success.main : theme.palette.success.dark,
+                    })}
+                  >
+                    Cambio
+                  </Typography>
+                  <Typography
+                    variant={isCompactDesktop ? 'h6' : 'h5'}
+                    sx={(theme) => ({
+                      fontWeight: 700,
+                      fontVariantNumeric: 'tabular-nums',
+                      lineHeight: 1.1,
+                      color: theme.palette.mode === 'dark' ? theme.palette.success.main : theme.palette.success.dark,
+                    })}
+                  >
+                    {formatMoney(vueltoExacto ? 0 : Math.max(cambio, 0))}
+                  </Typography>
+                </Box>
+                <FormControlLabel
+                  control={
+                    <Checkbox
+                      size={isCompactDesktop ? 'small' : 'medium'}
+                      checked={vueltoExacto}
+                      onChange={(e) => {
+                        setVueltoExacto(e.target.checked);
+                        if (e.target.checked) setEfectivoRecibido(String(total));
+                      }}
+                    />
+                  }
+                  label="Cambio exacto"
+                  sx={{ mx: 0, whiteSpace: 'nowrap' }}
+                />
               </Box>
             </>
           )}
