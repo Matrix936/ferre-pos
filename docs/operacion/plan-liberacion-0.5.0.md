@@ -98,6 +98,7 @@ Si cualquiera de los 6 puntos falla, no se instala. Se corrige con una OT y se r
    - sincronización.
    - Si pasa, seguir con Matriz PC2, Centro y La Ciénega.
 5. **Reingresar la contraseña SMTP nueva** (C3) en cada PC.
+   - **Energía (OT-054):** si la PC es portátil, que quede con el cargador conectado. En Windows, Configuración > Sistema > Energía, modo de energía "Mejor rendimiento" con corriente. En batería, el POS puede pasar a ratos de 50 ms al agregar un renglón.
 6. **Avisar a la dueña y a los cajeros** lo que cambia:
    - precio bajo el mínimo pide autorización;
    - contraseñas mínimas;

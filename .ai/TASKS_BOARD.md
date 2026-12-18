@@ -172,7 +172,7 @@ Fuente: `docs/arquitectura/02-roadmap.md` y `03-plan-de-trabajo.md`; órdenes en
 | OT-052 | Tema visual nuevo (estilo Smart Gym) y color de acento por empresa | Gemini · Neon medium | Fusionada (PR #50): tema Smart Gym, StatusChip, color de acento validado por contraste | feat/OT-052-tema-visual |
 | OT-053 | Ajuste a mano de pantallas clave al tema nuevo (POS, Inicio, barra superior, cobro, tablas) | Gemini · Neon medium | APROBADO (2026-12-18, revisión 1): F4@50 95 ms, tecla 5.7 ms, agregar 46 ms; comparación completa de renglones en F4 (ventaRowSinCambios) | feat/OT-053-pantallas-clave |
 | QA-R3 | Regresión visual y funcional corta después de OT-052/OT-053 | Gemini · Neon medium | APROBADO con 1 Medio (2026-12-18): funcional y visual OK; rendimiento 10.1 / 70 / 164 ms → OT-054. Informe: docs/qa/INF-QA-REGRESION-0.5.0-R3.md | (sin rama) |
-| OT-054 | Rendimiento del POS tras el rediseño (QA-R3-01, A/B de 3 builds) + QA-R3-02/03 | Claude Code · Opus 5.5 medium | Siguiente | fix/OT-054-rendimiento-pos |
+| OT-054 | Rendimiento del POS tras el rediseño (QA-R3-01, A/B de 3 builds) + QA-R3-02/03 | Claude Code · Opus 5.5 medium | APROBADO (2026-12-18): sin regresión de código (A/B de 3 builds iguales, 38–41 ms con corriente); QA-R3 se midió en batería. Compras y Promociones corregidos | fix/OT-054-rendimiento-pos |
 
 **Backlog 0.6.0 (de QA-R1, 2026-12-16):**
 - QA-R1-01 unidad duplicada PIEZA/Pieza al importar (reutilizar sin distinguir mayúsculas).
@@ -182,4 +182,5 @@ Fuente: `docs/arquitectura/02-roadmap.md` y `03-plan-de-trabajo.md`; órdenes en
 - QA-49 crédito para cajera: pista de por qué no está disponible; pago mixto (decisión de producto).
 - D-7 sin nube: en una instalación sin Supabase todas las filas quedan con sincronizado = 0 y la reimportación Truper las omite todas como "cambio local pendiente". Aplicar D-7 solo cuando el sync está configurado (relevante para vender el producto a otras ferreterías).
 - IVA por sucursal en reportes de todas las sucursales: `branch_iva_porcentaje_or_default(None)` promedia el IVA; con sucursales de 16 % y 8 % (zona fronteriza) debe usar el IVA de la sucursal de cada venta.
+- BusinessTable: estabilizar el value de RowNumberCtx (renderiza todas las celdas # en cada cambio) y no medir en updateHints en cada render (OT-054, mejora, no regresión).
 - Virtualización ligera del carrito del POS si aparecen carritos de más de 80 renglones (OT-045 midió 45 ms por renglón y 257 ms en F4 con 50).
