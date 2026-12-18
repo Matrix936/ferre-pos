@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Alert, Box, Button } from '@mui/material';
+import { Alert, Box, Button, useTheme } from '@mui/material';
 import DownloadIcon from '@mui/icons-material/Download';
 import { useAuth } from '../../auth/context/AuthContext';
 import { IndicadorFiltro, IndicadorFiltros, IndicadorLoadingBanner, IndicadorPage, MetricCard, MetricGrid, comparisonText, emptyIndicadorFiltro, money, previousPeriodFiltro, toBackendFiltro } from './IndicadoresCommon';
@@ -29,6 +29,7 @@ interface IndicadorFinancieroResumen {
 }
 
 export function IndicadorFinancieroView() {
+  const theme = useTheme();
   const { user } = useAuth();
   const [filtro, setFiltro] = useState<IndicadorFiltro>(() => emptyIndicadorFiltro());
   const [data, setData] = useState<IndicadorFinancieroResumen | null>(null);
@@ -166,7 +167,7 @@ export function IndicadorFinancieroView() {
           subtitle="Composición de ingresos de ventas"
           data={[
             { label: 'Efectivo', value: data?.ventasEfectivo ?? 0, color: '#2E7D32' },
-            { label: 'Tarjeta', value: data?.ventasTarjeta ?? 0, color: '#1976D2' },
+            { label: 'Tarjeta', value: data?.ventasTarjeta ?? 0, color: theme.palette.primary.main },
             { label: 'Transferencia', value: data?.ventasTransferencia ?? 0, color: '#00897B' },
             { label: 'Crédito', value: data?.ventasCredito ?? 0, color: '#ED6C02' },
             { label: 'Apartado', value: data?.ventasApartado ?? 0, color: '#7B1FA2' },

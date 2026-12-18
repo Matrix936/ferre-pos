@@ -43,6 +43,7 @@ Ferre-POS se vende a ferreterías distintas. Por eso:
 | **Precio bajo el mínimo (D-12 / OT-050)** | **Configurable** | Sucursal | `AUTORIZACION` (pedir autorización con motivo) | `configuracion_general.precio_bajo_minimo_modo` (Configuración → General, SUPERADMIN) |
 | **Política de contraseñas (D-11 / OT-050)** | **Configurable** | Empresa | `8` con letra y número para ADMIN/SUPERADMIN, `6` para USUARIO; pisos inviolables: 6 general, 8 con letra y número | `empresa_config_fiscal.password_min_admin`, `password_requiere_letra_numero_admin`, `password_min_usuario` (Configuración → Fiscal, SUPERADMIN) |
 | **Días de vencimiento de un apartado (D-18 / OT-050)** | **Configurable** | Sucursal | `30` (rango 1–365) | `configuracion_general.apartado_dias_vencimiento` (Configuración → General, SUPERADMIN) |
+| **Color de acento de la empresa (D-19 / OT-052)** | **Configurable** | Empresa | `#0097B2` (hex 6 dígitos, contraste ≥ 3:1 sobre blanco) | `empresa_config_fiscal.color_acento` (Configuración → Apariencia, SUPERADMIN) |
 | Apartado exige cliente identificado (D-18) | Invariante | — | — | Sin cliente no se puede cobrar el saldo ni avisar |
 | Caja nunca negativa (D-8) | Invariante | — | — | — |
 | Una sola autorización por ticket (D-12) | Invariante | — | — | — |

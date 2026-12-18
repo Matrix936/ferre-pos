@@ -4,7 +4,6 @@ import {
   Alert,
   Box,
   Button,
-  Chip,
   CircularProgress,
   MenuItem,
   Paper,
@@ -30,6 +29,7 @@ import { useDebouncedValue } from '../../shared/hooks/useDebouncedValue';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { useLocalPagination } from '../../shared/hooks/useLocalPagination';
 import { downloadCsv } from '../../shared/utils/csv';
+import { StatusChip } from '../../shared/components/StatusChip';
 
 interface FilaConciliacion {
   productoId: string;
@@ -166,10 +166,9 @@ export function ConciliacionInventarioView() {
           </Typography>
         </Box>
         <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, flexWrap: 'wrap' }}>
-          <Chip
+          <StatusChip
             color={rows.length > 0 ? 'warning' : 'success'}
             label={`Filas descuadradas: ${rows.length}`}
-            sx={{ fontWeight: 600 }}
           />
           <Button
             variant="outlined"

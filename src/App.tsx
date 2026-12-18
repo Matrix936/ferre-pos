@@ -1,4 +1,6 @@
-import { lazy, Suspense } from "react";
+import { lazy, Suspense, useContext, useEffect } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { ColorModeContext } from "./theme";
 import { HashRouter, Routes, Route, Navigate, useLocation } from "react-router-dom";
 import { Box, CircularProgress, Typography } from "@mui/material";
 import { AuthProvider, useAuth } from "./auth/context/AuthContext";
@@ -55,7 +57,26 @@ function RouteFallback() {
 // Componente interno para manejar la lógica de rutas
 function Root() {
   const { isAuthenticated, isLoading } = useAuth();
+  const { setAccentColor } = useContext(ColorModeContext);
   const location = useLocation();
+
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    let active = true;
+    invoke<{ colorAcento?: string } | null>("get_empresa_config")
+      .then((cfg) => {
+        if (!active) return;
+        if (cfg?.colorAcento) {
+          setAccentColor(cfg.colorAcento);
+        }
+      })
+      .catch(() => {
+        // Conserva el color recordado en localStorage o el predeterminado si falla la lectura.
+      });
+    return () => {
+      active = false;
+    };
+  }, [isAuthenticated, setAccentColor]);
 
   if (isLoading) {
     return (

@@ -20,7 +20,7 @@ FROM information_schema.columns
 WHERE table_schema = 'public'
   AND (
     (table_name = 'configuracion_general' AND column_name IN ('precio_nivel_roles', 'pago_proveedor_caja_modo', 'precio_bajo_minimo_modo', 'apartado_dias_vencimiento'))
-    OR (table_name = 'empresa_config_fiscal' AND column_name IN ('captura_costo_base', 'acredita_iva', 'password_min_admin', 'password_requiere_letra_numero_admin', 'password_min_usuario'))
+    OR (table_name = 'empresa_config_fiscal' AND column_name IN ('captura_costo_base', 'acredita_iva', 'password_min_admin', 'password_requiere_letra_numero_admin', 'password_min_usuario', 'color_acento'))
     OR (table_name = 'proveedores' AND column_name = 'precios_csv_con_iva')
   )
 ORDER BY table_name, column_name;
@@ -81,6 +81,10 @@ ALTER TABLE public.empresa_config_fiscal
   ADD COLUMN IF NOT EXISTS password_requiere_letra_numero_admin boolean NOT NULL DEFAULT true;
 ALTER TABLE public.empresa_config_fiscal
   ADD COLUMN IF NOT EXISTS password_min_usuario integer NOT NULL DEFAULT 6;
+
+-- 2.5 MIGRACION ADITIVA: OT-052 (D-19) color de acento por empresa
+ALTER TABLE public.empresa_config_fiscal
+  ADD COLUMN IF NOT EXISTS color_acento text NOT NULL DEFAULT '#0097B2';
 
 -- ----------------------------------------------------------------------------
 -- 3. RPC DE WATERMARKS DE SINCRONIZACION (ahorro de egress en plan Free)
@@ -207,15 +211,15 @@ GRANT  EXECUTE ON FUNCTION public.sync_watermarks(text[]) TO service_role;
 NOTIFY pgrst, 'reload schema';
 
 -- ----------------------------------------------------------------------------
--- 4. VERIFICACION POSTERIOR (debe devolver 10 filas en 4.1 y 44 filas en 4.2)
+-- 4. VERIFICACION POSTERIOR (debe devolver 11 filas en 4.1 y 44 filas en 4.2)
 -- ----------------------------------------------------------------------------
--- 4.1 Confirmar columnas nuevas de 0.5.0 (10 filas esperadas)
+-- 4.1 Confirmar columnas nuevas de 0.5.0 (11 filas esperadas)
 SELECT table_name, column_name, data_type, is_nullable, column_default
 FROM information_schema.columns
 WHERE table_schema = 'public'
   AND (
     (table_name = 'configuracion_general' AND column_name IN ('precio_nivel_roles', 'pago_proveedor_caja_modo', 'precio_bajo_minimo_modo', 'apartado_dias_vencimiento'))
-    OR (table_name = 'empresa_config_fiscal' AND column_name IN ('captura_costo_base', 'acredita_iva', 'password_min_admin', 'password_requiere_letra_numero_admin', 'password_min_usuario'))
+    OR (table_name = 'empresa_config_fiscal' AND column_name IN ('captura_costo_base', 'acredita_iva', 'password_min_admin', 'password_requiere_letra_numero_admin', 'password_min_usuario', 'color_acento'))
     OR (table_name = 'proveedores' AND column_name = 'precios_csv_con_iva')
   )
 ORDER BY table_name, column_name;

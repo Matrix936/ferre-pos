@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Alert, Box, Button, TableBody, TableCell, TableRow, Typography } from '@mui/material';
+import { Alert, Box, Button, TableBody, TableCell, TableRow, Typography, useTheme } from '@mui/material';
 import DownloadIcon from '@mui/icons-material/Download';
 import WarningAmberOutlined from '@mui/icons-material/WarningAmberOutlined';
 import { useAuth } from '../../auth/context/AuthContext';
@@ -34,6 +34,7 @@ interface IndicadorInventarioResumen {
 }
 
 export function IndicadorInventarioView() {
+  const theme = useTheme();
   const { user } = useAuth();
   const [filtro, setFiltro] = useState<IndicadorFiltro>(() => emptyIndicadorFiltro());
   const [data, setData] = useState<IndicadorInventarioResumen | null>(null);
@@ -92,7 +93,7 @@ export function IndicadorInventarioView() {
             },
             { label: 'Stock bajo', value: data?.stockBajo ?? 0, color: '#ED6C02' },
             { label: 'Sin stock', value: data?.sinStock ?? 0, color: '#D32F2F' },
-            { label: 'Sobreinventario', value: data?.sobreStock ?? 0, color: '#1976D2' },
+            { label: 'Sobreinventario', value: data?.sobreStock ?? 0, color: theme.palette.primary.main },
           ]}
           formatValue={numberText}
         />

@@ -2,7 +2,6 @@ import { useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
   Box,
-  Chip,
   CircularProgress,
   MenuItem,
   Paper,
@@ -21,6 +20,7 @@ import { useCatalogos } from '../../catalogos/context/CatalogosContext';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 import { ModuleHelpButton } from '../../shared/components/ModuleHelpButton';
 import { rangoDiaLocalIso } from '../../shared/utils/fechas';
+import { StatusChip } from '../../shared/components/StatusChip';
 
 interface TurnoResumen {
   id: string;
@@ -233,12 +233,9 @@ export function TurnosView() {
                   <TableCell>{turno.usuarioNombre}</TableCell>
                   <TableCell>{turno.sucursalNombre}</TableCell>
                   <TableCell align="center">
-                    <Chip
-                      size="small"
+                    <StatusChip
                       label={turno.estado}
                       color={turno.estado === 'ABIERTA' ? 'success' : 'default'}
-                      variant="outlined"
-                      sx={{ borderRadius: '6px', fontWeight: 700 }}
                     />
                   </TableCell>
                   <TableCell align="right">{formatMoneyDisplay(turno.montoInicial)}</TableCell>

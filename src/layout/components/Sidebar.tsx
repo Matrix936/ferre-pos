@@ -14,6 +14,7 @@ import {
 } from "@mui/material";
 
 import { Theme } from "@mui/material/styles";
+import { KeyboardArrowDown as KeyboardArrowDownIcon } from "@mui/icons-material";
 import { ReactNode, useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useLocation, useNavigate } from "react-router-dom";
@@ -188,14 +189,14 @@ export function Sidebar({ isOpen, onClose: _onClose }: SidebarProps) {
 
   const navItemSx = {
     position: "relative",
-    borderRadius: "10px",
+    borderRadius: 999,
     mb: 0.25,
     minHeight: 42,
     overflow: "hidden",
     "&::before": {
       content: '""',
       position: "absolute",
-      left: 5,
+      left: 6,
       top: 10,
       bottom: 10,
       width: 3,
@@ -414,20 +415,19 @@ export function Sidebar({ isOpen, onClose: _onClose }: SidebarProps) {
             const isCollapsed = collapsedGroups.has(group.label);
             return (
               <Box key={group.label} sx={{ mb: 1 }}>
-                <Typography
-                  variant="caption"
+                <Box
                   onClick={() => isOpen && toggleGroup(group.label)}
                   sx={{
                     cursor: isOpen ? "pointer" : "default",
                     userSelect: "none",
-                    display: "block",
-                    height: isOpen ? 24 : 8,
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    height: isOpen ? 26 : 8,
                     px: isOpen ? 1.5 : 0,
                     mb: isOpen ? 0.25 : 0,
                     opacity: isOpen ? 1 : 0,
                     color: "text.disabled",
-                    fontWeight: 800,
-                    textTransform: "uppercase",
                     overflow: "hidden",
                     whiteSpace: "nowrap",
                     transition: (theme) => theme.transitions.create(["height", "opacity", "margin", "padding"], {
@@ -437,8 +437,29 @@ export function Sidebar({ isOpen, onClose: _onClose }: SidebarProps) {
                     "&:hover": isOpen ? { color: "text.primary" } : {},
                   }}
                 >
-                  {group.label}
-                </Typography>
+                  <Typography
+                    variant="caption"
+                    sx={{
+                      fontWeight: 700,
+                      letterSpacing: "0.08em",
+                      textTransform: "uppercase",
+                      color: "inherit",
+                      lineHeight: 1,
+                    }}
+                  >
+                    {group.label}
+                  </Typography>
+                  {isOpen && (
+                    <KeyboardArrowDownIcon
+                      sx={{
+                        fontSize: 16,
+                        color: "inherit",
+                        transform: isCollapsed ? "rotate(-90deg)" : "rotate(0deg)",
+                        transition: (theme) => theme.transitions.create("transform", { duration: 180 }),
+                      }}
+                    />
+                  )}
+                </Box>
                 <Collapse in={isOpen ? !isCollapsed : true} timeout={250} easing="cubic-bezier(0.4, 0, 0.2, 1)">
                   {group.items.map(renderNavItem)}
                 </Collapse>

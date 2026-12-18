@@ -14,6 +14,7 @@ import {
   TableRow,
   TextField,
   Typography,
+  useTheme,
 } from '@mui/material';
 import {
   PointOfSale as PointOfSaleIcon,
@@ -141,6 +142,7 @@ const dateTimeText = (value?: string | null) =>
     : '-';
 
 export function DashboardView() {
+  const theme = useTheme();
   const { user } = useAuth();
   const { sucursales } = useCatalogos();
   const navigate = useNavigate();
@@ -522,7 +524,7 @@ export function DashboardView() {
           subtitle="Composición del periodo"
           data={[
             { label: 'Efectivo', value: financiero?.ventasEfectivo ?? 0, color: '#2E7D32' },
-            { label: 'Tarjeta', value: financiero?.ventasTarjeta ?? 0, color: '#1976D2' },
+            { label: 'Tarjeta', value: financiero?.ventasTarjeta ?? 0, color: theme.palette.primary.main },
             { label: 'Transferencia', value: financiero?.ventasTransferencia ?? 0, color: '#00897B' },
             { label: 'Crédito', value: financiero?.ventasCredito ?? 0, color: '#ED6C02' },
             { label: 'Apartado', value: financiero?.ventasApartado ?? 0, color: '#7B1FA2' },

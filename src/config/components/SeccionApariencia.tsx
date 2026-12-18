@@ -1,4 +1,5 @@
-import { useContext, useRef, useState } from 'react';
+import { useContext, useEffect, useRef, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import {
   Box,
   Button,
@@ -12,27 +13,75 @@ import {
   Typography,
 } from '@mui/material';
 import {
+  Check as CheckIcon,
   CloudUpload as CloudUploadIcon,
   InfoOutlined,
   Palette as PaletteIcon,
   Save as SaveIcon,
 } from '@mui/icons-material';
 import { AsyncButton } from '../../shared/components/AsyncButton';
+import { useAuth } from '../../auth/context/AuthContext';
 import { useConfig } from '../../config/context/ConfigContext';
-import { ColorModeContext } from '../../theme';
+import {
+  ColorModeContext,
+  contrastAgainstWhite,
+  normalizeAccentHex,
+  SUGGESTED_ACCENT_COLORS,
+} from '../../theme';
 import { validateLogoFile } from '../../shared/utils/logoValidation';
 import { configActionButtonSx, configIconBadgeSx, configPanelSx, configSectionHeaderSx } from './configSectionStyles';
 import { useConfirm } from '../../shared/context/ConfirmContext';
 import { useFeedback } from '../../shared/hooks/useFeedback';
 
 export function SeccionApariencia() {
+  const { user } = useAuth();
   const { systemName, setSystemName, logo, setLogo, logoAnimationEnabled, setLogoAnimationEnabled } = useConfig();
   const { confirmAction } = useConfirm();
   const { showFeedback } = useFeedback();
   const colorMode = useContext(ColorModeContext);
+  const isSuperAdmin = String(user?.role ?? '').trim().toUpperCase() === 'SUPERADMIN';
   const [tempName, setTempName] = useState(systemName);
+  const [accentInput, setAccentInput] = useState(colorMode.accentColor);
+  const [savingAccent, setSavingAccent] = useState(false);
   const [logoFileName, setLogoFileName] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    setAccentInput(colorMode.accentColor);
+  }, [colorMode.accentColor]);
+
+  const parsedAccent = normalizeAccentHex(accentInput);
+  const accentContrast = parsedAccent ? contrastAgainstWhite(parsedAccent) : 0;
+  const accentFormatError = !parsedAccent
+    ? 'Usa un código hexadecimal de 6 dígitos (ejemplo: #0097B2).'
+    : accentContrast < 3.0
+      ? `Contraste insuficiente contra blanco (${accentContrast.toFixed(2)}:1; mínimo 3.0:1). Elige un tono más oscuro.`
+      : '';
+
+  const applyAndSaveAccent = async (hexCandidate: string) => {
+    const normalized = normalizeAccentHex(hexCandidate);
+    if (!normalized) {
+      showFeedback('El color de acento debe ser un código hexadecimal de 6 dígitos.', 'error');
+      return;
+    }
+    if (contrastAgainstWhite(normalized) < 3.0) {
+      showFeedback('El color elegido tiene muy poco contraste con texto blanco (mínimo 3:1).', 'error');
+      return;
+    }
+    setSavingAccent(true);
+    try {
+      const saved = await invoke<string>('guardar_color_acento_empresa', {
+        colorAcento: normalized,
+      });
+      colorMode.setAccentColor(saved);
+      setAccentInput(saved);
+      showFeedback(`Color de acento actualizado a ${saved}.`, 'success');
+    } catch (error) {
+      showFeedback(String(error), 'error');
+    } finally {
+      setSavingAccent(false);
+    }
+  };
 
   const nameDirty = tempName.trim() !== systemName;
 
@@ -126,6 +175,79 @@ export function SeccionApariencia() {
             Se aplica de inmediato y se recuerda en esta terminal. Activo: {colorMode.mode === 'dark' ? 'modo oscuro' : 'modo claro'}
           </Typography>
         </Box>
+
+        {isSuperAdmin && (
+          <>
+            <Divider sx={{ width: '100%' }} />
+
+            <Box sx={{ width: '100%' }}>
+              <Typography variant="subtitle2" color="text.secondary">
+                Color de acento de la empresa
+              </Typography>
+              <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5, mb: 1.5 }}>
+                Define el color principal de botones, menú activo y encabezados en todas las sucursales. Debe tener contraste mínimo 3:1 sobre blanco.
+              </Typography>
+
+              <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1.25, mb: 2 }}>
+                {SUGGESTED_ACCENT_COLORS.map((item) => {
+                  const selected = colorMode.accentColor.toUpperCase() === item.hex;
+                  return (
+                    <Tooltip key={item.hex} title={`${item.label} (${item.hex})`}>
+                      <Box
+                        component="button"
+                        type="button"
+                        aria-label={`Color de acento ${item.hex}`}
+                        disabled={savingAccent}
+                        onClick={() => void applyAndSaveAccent(item.hex)}
+                        sx={{
+                          width: 40,
+                          height: 40,
+                          borderRadius: '50%',
+                          bgcolor: item.hex,
+                          border: selected ? '3px solid' : '2px solid',
+                          borderColor: selected ? 'text.primary' : 'divider',
+                          display: 'grid',
+                          placeItems: 'center',
+                          cursor: savingAccent ? 'wait' : 'pointer',
+                          color: '#ffffff',
+                          p: 0,
+                          transition: 'transform 140ms ease',
+                          '&:hover': { transform: 'scale(1.08)' },
+                        }}
+                      >
+                        {selected && <CheckIcon sx={{ fontSize: 18 }} />}
+                      </Box>
+                    </Tooltip>
+                  );
+                })}
+              </Box>
+
+              <Box sx={{ display: 'flex', alignItems: 'flex-start', gap: 1.5, flexWrap: 'wrap' }}>
+                <TextField
+                  label="Color hex personalizado"
+                  value={accentInput}
+                  onChange={(event) => setAccentInput(event.target.value)}
+                  placeholder="#0097B2"
+                  error={Boolean(accentFormatError)}
+                  helperText={
+                    accentFormatError ||
+                    `Contraste contra blanco: ${accentContrast.toFixed(2)}:1 (activo: ${colorMode.accentColor})`
+                  }
+                  sx={{ width: 260 }}
+                />
+                <AsyncButton
+                  variant="contained"
+                  loading={savingAccent}
+                  disabled={Boolean(accentFormatError) || parsedAccent === colorMode.accentColor}
+                  onClick={() => void applyAndSaveAccent(accentInput)}
+                  sx={configActionButtonSx}
+                >
+                  Aplicar color
+                </AsyncButton>
+              </Box>
+            </Box>
+          </>
+        )}
 
         <Divider sx={{ width: '100%' }} />
 

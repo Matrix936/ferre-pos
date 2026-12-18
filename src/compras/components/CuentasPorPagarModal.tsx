@@ -29,6 +29,7 @@ import { formatMoney } from '../../utils/money';
 import { PagoCompraModal } from './PagoCompraModal';
 import { TableActions } from '../../shared/components/TableActions';
 import { AvatarProductoTruper } from '../../shared/components/AvatarProductoTruper';
+import { StatusChip } from '../../shared/components/StatusChip';
 
 interface CuentasPorPagarModalProps {
   open: boolean;
@@ -148,12 +149,12 @@ export function CuentasPorPagarModal({ open, onClose, sucursalId }: CuentasPorPa
 
   const estadoChip = (compra: CompraPendiente) => {
     if (compra.saldoPendiente <= 0 || compra.estadoPago === 'PAGADO') {
-      return <Chip size="small" color="success" variant="outlined" label="Liquidada" />;
+      return <StatusChip color="success" label="Liquidada" />;
     }
-    if (compra.diasVencido > 0) return <Chip size="small" color="error" variant="outlined" label={`Vencida ${compra.diasVencido}d`} />;
-    if (compra.totalPagado > 0) return <Chip size="small" color="info" variant="outlined" label="Parcial" />;
-    if (compra.condicionPago === 'CONTADO') return <Chip size="small" variant="outlined" label="Contado" />;
-    return <Chip size="small" color="warning" variant="outlined" label="Por vencer" />;
+    if (compra.diasVencido > 0) return <StatusChip color="error" label={`Vencida ${compra.diasVencido}d`} />;
+    if (compra.totalPagado > 0) return <StatusChip color="info" label="Parcial" />;
+    if (compra.condicionPago === 'CONTADO') return <StatusChip color="default" label="Contado" />;
+    return <StatusChip color="warning" label="Por vencer" />;
   };
 
   const handleAbrirReabasto = (referenciaOrigen: string | null | undefined) => {
@@ -318,9 +319,7 @@ export function CuentasPorPagarModal({ open, onClose, sucursalId }: CuentasPorPa
                             Pagar
                           </Button>
                         ) : (
-                          <Chip
-                            size="small"
-                            variant="outlined"
+                          <StatusChip
                             color="success"
                             label="Sin saldo"
                           />
