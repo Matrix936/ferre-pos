@@ -33,6 +33,7 @@ interface BusinessTableProps {
   rowNumberPage?: number;
   rowNumberPageSize?: number;
   noShadow?: boolean;
+  layout?: 'auto' | 'fixed';
 }
 
 interface RowNumberCtxValue {
@@ -66,6 +67,7 @@ export function BusinessTable({
   rowNumberPage = 0,
   rowNumberPageSize = 25,
   noShadow = false,
+  layout = 'auto',
 }: BusinessTableProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [showLeftHint, setShowLeftHint] = useState(false);
@@ -208,7 +210,7 @@ export function BusinessTable({
           sx={{
             width: '100%',
             minWidth: minWidth ?? '100%',
-            tableLayout: 'auto',
+            tableLayout: layout,
             '& th, & td': {
               whiteSpace: 'nowrap',
             },

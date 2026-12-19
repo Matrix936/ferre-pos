@@ -8,6 +8,7 @@ interface PresentacionSelectorProps {
   value: Presentacion;
   onChange: (value: Presentacion) => void;
   size?: TextFieldProps['size'];
+  sx?: TextFieldProps['sx'];
 }
 
 export function PresentacionSelector({
@@ -16,6 +17,7 @@ export function PresentacionSelector({
   value,
   onChange,
   size,
+  sx = { minWidth: 150 },
 }: PresentacionSelectorProps) {
   const showInner = cajaInner > 0;
   const showMaster = cajaMaster > 0;
@@ -28,7 +30,7 @@ export function PresentacionSelector({
       size={size}
       value={value}
       onChange={(e) => onChange(e.target.value as Presentacion)}
-      sx={{ minWidth: 150 }}
+      sx={sx}
     >
       <MenuItem value="unidad">Unidad</MenuItem>
       {showInner && <MenuItem value="inner">Caja Inner ({cajaInner})</MenuItem>}
