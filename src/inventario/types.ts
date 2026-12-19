@@ -223,6 +223,7 @@ export interface RegistrarVentaPayload {
   detalles: VentaDetallePayload[];
   proyectoId?: string;
   operacionId?: string;
+  totalEsperado: number;
 }
 
 export interface Cliente {

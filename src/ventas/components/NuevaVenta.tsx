@@ -384,6 +384,8 @@ const getBaseTipoPrecio = (tipo?: string | null): CotizacionTipoPrecio => {
 const inferOrigenPrecioBase = (tipo?: string | null): VentaRow['origenPrecioBase'] => {
   const base = getBaseTipoPrecio(tipo);
   if ((tipo?.trim().toUpperCase() || '') === 'DIVERSO') return 'DIVERSO';
+  // OT-057: la cotización guarda el precio manual como tipo_precio = 'MANUAL'; se cobra por esa ruta.
+  if ((tipo?.trim().toUpperCase() || '') === 'MANUAL') return 'MANUAL';
   return base === 'MOSTRADOR' ? 'MOSTRADOR' : 'CLIENTE';
 };
 const precioPorTipoCliente = (row: VentaRow, tipoCliente?: string | null) => {
@@ -1467,6 +1469,7 @@ const [ventaRapidaDescripcion, setVentaRapidaDescripcion] = useState('');
                 permitePerdida: false,
               }))
             : baseRow.promocionesAplicadas;
+          const nivelCotizado = getBaseTipoPrecio(det.tipoPrecio || baseRow.tipoPrecioVendido);
           rowsToLoad.push({
             ...baseRow,
             descripcion: det.productoDescripcion || baseRow.descripcion,
@@ -1479,19 +1482,31 @@ const [ventaRapidaDescripcion, setVentaRapidaDescripcion] = useState('');
             nombrePromo: det.promocionNombre || baseRow.nombrePromo,
             promocionId: det.promocionId || baseRow.promocionId,
             promocionesAplicadas: promosPrevias,
+            // OT-057: conserva el nivel cotizado si cambia la cantidad, el cliente o el precio vigente.
+            tipoPrecioSeleccionado: nivelCotizado === 'MOSTRADOR' ? undefined : nivelCotizado,
             precioYaResuelto: true,
           });
         } catch {
           showToast(`Producto ${det.productoDescripcion || det.productoId} no encontrado en esta sucursal.`, 'warning');
         }
       }
+      // OT-057: el backend cobra con el tipo de precio y el crédito reales del cliente; se leen aquí para
+      // que el total mostrado sea el mismo.
+      const clienteCotizacion = cotData.clienteId
+        ? await invoke<Cliente[]>('get_clientes', { filtro: cotData.clienteId })
+            .then((lista) => lista.find((cliente) => cliente.id === cotData.clienteId) ?? null)
+            .catch((error) => {
+              console.error('Error al leer el cliente de la cotización:', error);
+              return null;
+            })
+        : null;
       if (mountedRef.current) {
         setCarrito(rowsToLoad);
         setSelectedRowIndex(rowsToLoad.length > 0 ? 0 : null);
       }
       if (cotData.clienteId) {
         setClienteId(cotData.clienteId);
-        setClienteSeleccionado({
+        setClienteSeleccionado(clienteCotizacion ?? {
           id: cotData.clienteId,
           nombre: cotData.clienteNombre,
           nombres: '',
@@ -2217,7 +2232,6 @@ void cargar();
       if (row.productoId === 'VENTA-DIVERSA') return row;
       const producto = index.get(row.productoId);
       if (!producto) return row;
-      if (row.precioYaResuelto) return row;
       if (row.origenPrecioBase === 'MANUAL') {
         if (row.stockDisponible === producto.stock) return row;
         anyRowChanged = true;
@@ -2260,6 +2274,10 @@ void cargar();
       }
       if (toCents(Number(nextRow.precioVenta || 0)) !== toCents(Number(row.precioVenta || 0))) {
         changedProductIds.add(row.productoId);
+      } else if (row.precioYaResuelto) {
+        // OT-057: el precio cotizado sigue vigente; el renglón se queda como se precargó. Si cambió, se
+        // reemplaza por el vigente (D-9), que es el que cobra el backend, y el diálogo lo avisa.
+        return row;
       }
       if (ventaRowSinCambios(row, nextRow)) return row;
       anyRowChanged = true;
@@ -3209,6 +3227,7 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
         clienteId: clienteId || undefined,
         efectivoRecibido: metodoPago === 'EFECTIVO' ? fromCents(toCents(Number(efectivoRecibido || 0))) : undefined,
         cambioEntregado: metodoPago === 'EFECTIVO' ? fromCents(toCents(Math.max(cambio, 0))) : undefined,
+        totalEsperado: total,
         clienteRapidoNombre: clienteRapidoNombreCompleto || clienteRapidoNombre.trim() || undefined,
         clienteRapidoTelefono: clienteRapidoTelefono.trim() || undefined,
         clienteRapidoDomicilio: clienteRapidoDomicilio.trim() || undefined,

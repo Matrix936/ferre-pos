@@ -7729,6 +7729,7 @@ mod tests {
             proyecto_id: None,
             cotizacion_id: None,
             operacion_id: None,
+            total_esperado: None,
         };
         register_sale_transaction(&mut conn, &sale_actor, sale).map_err(|e| e.to_string())?;
         let precio_cobrado: f64 = conn
@@ -28240,9 +28241,12 @@ fn insert_cotizacion_with_details(
             let p = round_money(det.precio_unitario);
             (p, p, 0.0, String::new(), String::new(), String::new(), "0".to_string())
         } else {
-            sales::ensure_price_level_allowed(&price_level_roles, user_role, &tipo_precio_norm)
+            // OT-057: el nivel se resuelve sin el sufijo de promoción, igual que en register_sale; con
+            // "MAYOREO+PROMO" se caía al precio público y el descuento guardado salía de más.
+            let nivel_precio = tipo_precio_norm.strip_suffix("+PROMO").unwrap_or(&tipo_precio_norm);
+            sales::ensure_price_level_allowed(&price_level_roles, user_role, nivel_precio)
                 .map_err(to_command_error)?;
-            let (base_price, _) = precio_por_tipo_cliente(&product, &tipo_precio_norm);
+            let (base_price, _) = precio_por_tipo_cliente(&product, nivel_precio);
             if base_price <= 0.0 {
                 return Err(format!("El producto {} no tiene precio configurado para la lista {}.", product.descripcion, tipo_precio_norm));
             }
@@ -37671,6 +37675,71 @@ mod ot015_precio_nivel_tests {
         Ok(())
     }
 
+    /// OT-057: PROD-1 con mayoreo 45 y promoción vigente del 10 % (público 50, distribuidor 40).
+    fn seed_mayoreo_con_promocion(conn: &Connection) -> Result<(), String> {
+        conn.execute_batch(
+            "
+            UPDATE productos SET precio_mayoreo_con_iva = 45 WHERE id = 'PROD-1';
+            INSERT INTO promociones (
+                id, nombre, producto_id, tipo_descuento, valor, fecha_inicio, fecha_fin, activo, eliminado
+            ) VALUES ('PROMO-1', 'Promo 10', 'PROD-1', 'PORCENTAJE', 10, '2000-01-01 00:00:00', '2999-01-01 00:00:00', 1, 0);
+            INSERT INTO promocion_sucursales (promocion_id, sucursal_id, eliminado) VALUES ('PROMO-1', 'SUC-1', 0);
+            ",
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn ot057_cotizacion_mayoreo_con_promocion_guarda_descuento_contra_mayoreo() -> Result<(), String> {
+        let mut conn = setup_db()?;
+        seed_mayoreo_con_promocion(&conn)?;
+        let (subtotal, total) =
+            cotizar(&mut conn, "COT-1", "USR-U", "USUARIO", linea(40.5, "MAYOREO+PROMO", Some("CLIENTE")))?;
+        assert_eq!((subtotal, total), (45.0, 40.5));
+        let fila: (String, f64, f64, f64, f64, String) = conn
+            .query_row(
+                "SELECT tipo_precio, precio_original, precio_unitario, descuento_unitario, descuento_total, promocion_id
+                 FROM cotizacion_detalles WHERE cotizacion_id = 'COT-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(fila, ("MAYOREO+PROMO".to_string(), 45.0, 40.5, 4.5, 4.5, "PROMO-1".to_string()));
+        Ok(())
+    }
+
+    #[test]
+    fn ot057_cotizacion_publico_con_promocion_conserva_su_descuento() -> Result<(), String> {
+        let mut conn = setup_db()?;
+        seed_mayoreo_con_promocion(&conn)?;
+        cotizar(&mut conn, "COT-1", "USR-U", "USUARIO", linea(45.0, "MOSTRADOR+PROMO", Some("MOSTRADOR")))?;
+        let fila: (f64, f64) = conn
+            .query_row(
+                "SELECT precio_original, descuento_unitario FROM cotizacion_detalles WHERE cotizacion_id = 'COT-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(fila, (50.0, 5.0));
+        Ok(())
+    }
+
+    #[test]
+    fn ot057_cotizacion_guarda_el_tipo_manual_sin_descuento() -> Result<(), String> {
+        let mut conn = setup_db()?;
+        cotizar(&mut conn, "COT-1", "USR-U", "USUARIO", linea(47.0, "MANUAL", Some("MANUAL")))?;
+        let fila: (String, f64, f64, f64) = conn
+            .query_row(
+                "SELECT tipo_precio, precio_unitario, precio_original, descuento_unitario
+                 FROM cotizacion_detalles WHERE cotizacion_id = 'COT-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(fila, ("MANUAL".to_string(), 47.0, 47.0, 0.0));
+        Ok(())
+    }
+
     #[test]
     fn cotizacion_nivel_distribuidor_respeta_precio_nivel_roles() -> Result<(), String> {
         let mut conn = setup_db()?;
@@ -43493,6 +43562,7 @@ mod ot031_idempotencia_tests {
             proyecto_id: None,
             cotizacion_id: None,
             operacion_id: Some("OP-VENTA-1".to_string()),
+            total_esperado: None,
         };
 
         {
@@ -43571,6 +43641,7 @@ mod ot031_idempotencia_tests {
                 proyecto_id: None,
                 cotizacion_id: None,
                 operacion_id: None,
+                total_esperado: None,
             }).map_err(|e| e.to_string())?;
         }
 
@@ -44294,6 +44365,7 @@ mod ot047_costos_iva_tests {
                     diverse_authorization_reason: None,
                     cotizacion_id: None,
                     operacion_id: None,
+                    total_esperado: None,
                 },
             )
             .map(|_| ())
@@ -44871,6 +44943,7 @@ mod ot050_reglas_configurables_tests {
             diverse_authorization_secret: if with_auth { Some("Admin1234".to_string()) } else { None },
             diverse_authorization_reason: if with_auth { Some("Descuento autorizado".to_string()) } else { None },
             operacion_id: None,
+            total_esperado: None,
             detalles: vec![SaleLineInput {
                 id: format!("D-{id}"),
                 producto_id: "P-1".to_string(),
