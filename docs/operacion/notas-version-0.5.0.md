@@ -21,6 +21,7 @@ Fecha de instalación prevista: domingo 10 de enero de 2027, con las cajas cerra
 ## 2. Lo que cambia en la administración
 
 - **Tickets y PDF de cotización:** Subtotal (sin IVA) + IVA = Total, siempre cuadra.
+- El ahorro del ticket ahora muestra solo descuentos por promoción; el precio de mayoreo y los precios capturados a mano se ven como precio, no como descuento.
 - **Devoluciones:** la cantidad empieza en 0, el motivo es obligatorio y se imprime un comprobante.
 - **Apartados:** piden cliente identificado y fecha de vencimiento. Si pagan en efectivo de más, el sistema da el cambio y a la caja solo entra el saldo.
 - **Compras:** se corrigió el **IVA doble** de las compras capturadas a mano. Cuentas por pagar muestra el monto correcto.

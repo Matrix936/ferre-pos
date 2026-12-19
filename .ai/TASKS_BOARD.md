@@ -175,7 +175,8 @@ Fuente: `docs/arquitectura/02-roadmap.md` y `03-plan-de-trabajo.md`; órdenes en
 | OT-054 | Rendimiento del POS tras el rediseño (QA-R3-01, A/B de 3 builds) + QA-R3-02/03 | Claude Code · Opus 5.5 medium | APROBADO (2026-12-18): sin regresión de código (A/B de 3 builds iguales, 38–41 ms con corriente); QA-R3 se midió en batería. Compras y Promociones corregidos | fix/OT-054-rendimiento-pos |
 | OT-055 | Pulido del POS: encabezado sin sucursal/caja, ahorro junto al importe, columnas fijas, avisos flotantes | Claude Code · Opus 5.5 medium | APROBADO (2026-12-18): encabezados 0 px al cambiar unidad/presentación/nivel; líneas verdes = Ahorro del pie; A/B sin Premiere 41 vs 41.5 ms | feat/OT-055-pulido-pos |
 | QA-R4 | Regresión corta con corriente sobre OT-054/OT-055 y venta completa (cierre de código 0.5.0) | Claude Code · Opus 5.5 medium | APROBADO con 1 Medio (2026-12-19): 9 de 11 puntos OK; ahorro del pie/ticket impreso ≠ guardado (QA-R4-01) → OT-056; 5.2 / 39 / 90 ms | (sin rama) |
-| OT-056 | Un solo ahorro (solo promociones) en pie, ticket impreso desde lo guardado, reimpresión e Historial + QA-R4-02/03 | Claude Code · Opus 5.5 high | Siguiente | fix/OT-056-ahorro-unico |
+| OT-056 | Un solo ahorro (solo promociones) en pie, ticket impreso desde lo guardado, reimpresión e Historial + QA-R4-02/03 | Claude Code · Opus 5.5 high | APROBADO (2026-12-19): 6 casos al centavo (renglón = pie = guardado = Historial = ticket del cobro = reimpresión); ticket del cobro desde lo guardado; 5.3 / 41 / 94 ms | fix/OT-056-ahorro-unico |
+| OT-057 | Cotización con precio manual cobrada a otro precio (Alto) + candado de total_esperado en registrar_venta + descuento de cotización en nivel con promoción | Claude Code · Opus 5.5 high | Siguiente | fix/OT-057-cotizacion-total |
 
 **Backlog 0.6.0 (de QA-R1, 2026-12-16):**
 - QA-R1-01 unidad duplicada PIEZA/Pieza al importar (reutilizar sin distinguir mayúsculas).
