@@ -73,6 +73,8 @@ import { useFeedback } from '../../shared/hooks/useFeedback';
 import type { Usuario as UsuarioSistema } from '../../usuarios/types';
 
 import { buildEscposLogoRaster } from '../utils/escposLogo';
+import { getAhorroPromocionUnitario, getPrecioNivelSinPromocion } from '../utils/ahorroPromocion';
+import { armarTicketVentaGuardada, leerVentaGuardada } from '../utils/ticketVenta';
 import { ventaRowSinCambios } from '../utils/ventaRow';
 import { useVentaActiva } from '../context/VentaActivaContext';
 import { formatMoney, toCents, fromCents } from '../../utils/money';
@@ -430,63 +432,64 @@ const formatValorPromo = (tipo?: string | null, valor?: number | null) => {
   if (!valor) return '';
   return tipo === 'PORCENTAJE' ? ` (${formatCantidadCompacta(valor)}%)` : ` (${formatMoney(valor)})`;
 };
-// Precio de lista de un precio tecleado a mano sin `precioOriginal`. Solo informa: no es descuento y el pie no lo suma.
-const getPrecioReferencia = (row: VentaRow) =>
-  row.origenPrecioBase === 'MANUAL' && !row.precioOriginal && row.precioMostrador ? row.precioMostrador : null;
-// La línea verde usa getDescuentoUnitario, igual que ahorroTotal: la suma de los renglones es el "Ahorro" del pie.
+const NIVEL_PRECIO_TEXTO: Record<Exclude<CotizacionTipoPrecio, 'MOSTRADOR'>, { corto: string; largo: string }> = {
+  MEDIO_MAYOREO: { corto: 'Medio', largo: 'medio mayoreo' },
+  MAYOREO: { corto: 'Mayoreo', largo: 'mayoreo' },
+  DISTRIBUIDOR: { corto: 'Distribuidor', largo: 'distribuidor' },
+};
+// OT-056: en verde solo va el descuento por promoción, con la misma función que ahorroTotal: la suma de los
+// renglones es el "Ahorro" del pie. El nivel de precio y el precio manual son informativos y van en gris.
 const getAhorroRenglon = (row: VentaRow, cantidadBase: number) => {
-  const descuentoUnitario = getDescuentoUnitario(row);
-  const precioLista = getPrecioReferencia(row);
-  if (descuentoUnitario <= 0 && precioLista !== null) {
+  const precioPublico = Number(row.precioMostrador || 0);
+  if (row.origenPrecioBase === 'MANUAL') {
+    const precioLista = precioPublico || Number(row.precioOriginal || 0);
     return {
-      texto: `Precio manual · lista ${formatMoney(precioLista)}`,
-      detalle: `Precio capturado manualmente. Precio de lista: ${formatMoney(precioLista)}. No cuenta como descuento.`,
+      texto: precioLista > 0 ? `Precio manual · lista ${formatMoney(precioLista)}` : 'Precio manual',
+      detalle: `Precio capturado manualmente.${precioLista > 0 ? ` Precio de lista: ${formatMoney(precioLista)}.` : ''} No cuenta como descuento.`,
       precioOriginal: null,
       esDescuento: false,
     };
   }
-  const esManual = row.origenPrecioBase === 'MANUAL';
-  const detalle: string[] = [];
-  if (descuentoUnitario > 0) {
-    detalle.push(`Precio original: ${formatMoney(getPrecioOriginal(row))}`);
-    detalle.push(`Ahorro: ${formatMoney(descuentoUnitario)} c/u`);
+
+  const descuentoUnitario = getAhorroPromocionUnitario(row);
+  const tipoBase = getBaseTipoPrecio(row.tipoPrecioVendido);
+  const nivel = tipoBase === 'MOSTRADOR' ? null : NIVEL_PRECIO_TEXTO[tipoBase];
+  const porCantidad = row.origenPrecioBase === 'CANTIDAD' ? ' por cantidad' : '';
+  const descartadas = (row.promoDescartada ?? []).map(
+    (promo) => `No se aplicó ${promo.nombre}: el precio quedaría por debajo del ${promo.motivo === 'COSTO' ? 'costo del producto' : 'precio mínimo permitido'}.`,
+  );
+
+  if (descuentoUnitario <= 0) {
+    if (!nivel) return { texto: '', detalle: descartadas.join('\n'), precioOriginal: null, esDescuento: false };
+    return {
+      texto: precioPublico > 0 ? `${nivel.corto} · público ${formatMoney(precioPublico)}` : nivel.corto,
+      detalle: [`Precio de ${nivel.largo}${porCantidad}. No cuenta como descuento.`, ...descartadas].join('\n'),
+      precioOriginal: null,
+      esDescuento: false,
+    };
   }
 
-  let concepto = '';
-  if (esManual) {
-    concepto = 'Manual';
-    detalle.push('Precio capturado manualmente.');
-  } else {
-    const descartadas = new Set(row.promoDescartada?.map((promo) => promo.nombre) ?? []);
-    const promociones = row.tipoPrecioVendido?.includes('+PROMO')
-      ? Array.from(new Set([row.nombrePromo, ...(row.promocionesActivas ?? [])]))
-          .filter((nombre): nombre is string => Boolean(nombre) && !descartadas.has(nombre as string))
-      : [];
-    promociones.forEach((nombre) => {
-      const aplicada = row.promocionesAplicadas?.find((promo) => promo.nombre === nombre);
-      const valor = aplicada
-        ? formatValorPromo(aplicada.tipoDescuento, aplicada.valor)
-        : nombre === row.nombrePromo ? formatValorPromo(row.promoTipoDescuento, row.promoValor) : '';
-      detalle.push(`Promoción: ${nombre}${valor}`);
-    });
-    row.promoDescartada?.forEach((promo) => {
-      detalle.push(
-        `No se aplicó ${promo.nombre}: el precio quedaría por debajo del ${promo.motivo === 'COSTO' ? 'costo del producto' : 'precio mínimo permitido'}.`,
-      );
-    });
-    const tipoBase = getBaseTipoPrecio(row.tipoPrecioVendido);
-    const nivel = tipoBase === 'MOSTRADOR'
-      ? ''
-      : `${formatTipoPrecioLabel(tipoBase)}${row.origenPrecioBase === 'CANTIDAD' && tipoBase === 'MAYOREO' ? ' por cantidad' : ''}`;
-    if (nivel) detalle.push(`Nivel de precio: ${nivel}`);
-    concepto = promociones.length > 1 ? `${promociones.length} promociones` : promociones[0] ?? nivel;
-  }
-
+  const precioNivel = getPrecioNivelSinPromocion(row);
+  const nombresDescartados = new Set(row.promoDescartada?.map((promo) => promo.nombre) ?? []);
+  const promociones = Array.from(new Set([row.nombrePromo, ...(row.promocionesActivas ?? [])]))
+    .filter((nombre): nombre is string => Boolean(nombre) && !nombresDescartados.has(nombre as string));
+  const detalle = [
+    `${nivel ? `Precio de ${nivel.largo}${porCantidad}` : 'Precio original'}: ${formatMoney(precioNivel)}`,
+    `Ahorro: ${formatMoney(descuentoUnitario)} c/u`,
+  ];
+  promociones.forEach((nombre) => {
+    const aplicada = row.promocionesAplicadas?.find((promo) => promo.nombre === nombre);
+    const valor = aplicada
+      ? formatValorPromo(aplicada.tipoDescuento, aplicada.valor)
+      : nombre === row.nombrePromo ? formatValorPromo(row.promoTipoDescuento, row.promoValor) : '';
+    detalle.push(`Promoción: ${nombre}${valor}`);
+  });
+  const concepto = promociones.length > 1 ? `${promociones.length} promociones` : promociones[0] ?? 'Promoción';
   const monto = fromCents(toCents(descuentoUnitario * cantidadBase));
   return {
-    texto: monto > 0 ? [`\u2212${formatMoney(monto)}`, concepto].filter(Boolean).join(' · ') : '',
-    detalle: detalle.join('\n'),
-    precioOriginal: descuentoUnitario > 0 ? getPrecioOriginal(row) : null,
+    texto: monto > 0 ? `\u2212${formatMoney(monto)} · ${concepto}` : '',
+    detalle: [...detalle, ...descartadas].join('\n'),
+    precioOriginal: precioNivel,
     esDescuento: true,
   };
 };
@@ -1805,8 +1808,13 @@ void cargar();
       const cantidad = calcularCantidadBase(Number(row.cantidad || 0), row.presentacion, row.cajaInner, row.cajaMaster);
       const resolved = resolvePrecioCotizacionRow(row, cotizacionTipoPrecio, ventaConfig.promocionesAcumulables, ventaConfig.permitirVentaBajoCostoGeneral);
       const precioUnitario = Number(resolved.precioVenta || 0);
-      const precioOriginal = Number(resolved.precioOriginal ?? precioUnitario);
-      const descuentoUnitario = Math.max(0, precioOriginal - precioUnitario);
+      const descuentoUnitario = getAhorroPromocionUnitario({
+        ...row,
+        precioVenta: String(precioUnitario),
+        tipoPrecioVendido: resolved.tipoPrecioVendido,
+        origenPrecioBase: resolved.origenPrecioBase,
+      });
+      const precioOriginal = fromCents(toCents(precioUnitario) + toCents(descuentoUnitario));
       const importe = fromCents(toCents(cantidad * precioUnitario));
       return {
         productoId: row.productoId,
@@ -1828,8 +1836,13 @@ void cargar();
       const cantidad = calcularCantidadBase(Number(row.cantidad || 0), row.presentacion, row.cajaInner, row.cajaMaster);
       const resolved = resolvePrecioCotizacionRow(row, apartarTipoPrecio, ventaConfig.promocionesAcumulables, ventaConfig.permitirVentaBajoCostoGeneral);
       const precioUnitario = Number(resolved.precioVenta || 0);
-      const precioOriginal = Number(resolved.precioOriginal ?? precioUnitario);
-      const descuentoUnitario = Math.max(0, precioOriginal - precioUnitario);
+      const descuentoUnitario = getAhorroPromocionUnitario({
+        ...row,
+        precioVenta: String(precioUnitario),
+        tipoPrecioVendido: resolved.tipoPrecioVendido,
+        origenPrecioBase: resolved.origenPrecioBase,
+      });
+      const precioOriginal = fromCents(toCents(precioUnitario) + toCents(descuentoUnitario));
       const importe = fromCents(toCents(cantidad * precioUnitario));
       return {
         productoId: row.productoId,
@@ -1889,27 +1902,19 @@ void cargar();
     );
   }, [mayoreoGlobal, tipoClienteActivo, ventaConfig.promocionesAcumulables, ventaConfig.permitirVentaBajoCostoGeneral]);
 
-  const subtotalSinDescuento = useMemo(
-    () =>
-      fromCents(carrito.reduce((acc, row) => {
-        const cantidad = calcularCantidadBase(Number(row.cantidad || 0), row.presentacion, row.cajaInner, row.cajaMaster);
-        return acc + toCents(cantidad * getPrecioOriginal(row));
-      }, 0)),
-    [carrito],
-  );
-
   const ahorroTotal = useMemo(
     () =>
       fromCents(carrito.reduce((acc, row) => {
         const cantidad = calcularCantidadBase(Number(row.cantidad || 0), row.presentacion, row.cajaInner, row.cajaMaster);
-        if (getDescuentoUnitario(row) <= 0) return acc;
-        return acc + toCents(getDescuentoUnitario(row) * cantidad);
+        return acc + toCents(getAhorroPromocionUnitario(row) * cantidad);
       }, 0)),
     [carrito],
   );
 
+  const subtotalSinDescuento = fromCents(toCents(total) + toCents(ahorroTotal));
+
   const productosConDescuento = useMemo(
-    () => carrito.filter((row) => getDescuentoUnitario(row) > 0).length,
+    () => carrito.filter((row) => getAhorroPromocionUnitario(row) > 0).length,
     [carrito],
   );
   const totalPiezasCarrito = useMemo(
@@ -2746,12 +2751,25 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
     const sucursal = sucursales.find((item) => item.id === venta.sucursalId);
     const paperWidth = config.ticketPaperWidth || 42;
     const logoBytes = await buildEscposLogoRaster(logo, paperWidth, config.ticketLogoWidthDots || 384).catch(() => undefined);
+    const mostrarSubtotalIva = config.mostrarSubtotalIva ?? true;
+    // OT-056: el ticket sale de la venta guardada, igual que la reimpresión. El carrito solo es el respaldo.
+    const guardada = await leerVentaGuardada(venta.id, venta.sucursalId, venta.fecha).catch((error) => {
+      console.error('No se pudo leer la venta guardada; el ticket se imprime con el carrito:', error);
+      return null;
+    });
     await invoke('imprimir_ticket_y_abrir_caja', {
       printerName,
       paperWidth,
       ticketDensity: config.ticketDensity ?? 2,
       abrirCajon: metodoPago === 'EFECTIVO',
-      ticket: {
+      ticket: guardada ? armarTicketVentaGuardada({
+        ...guardada,
+        sucursal,
+        empresa: empresaConfig,
+        logoBytes,
+        mostrarSubtotalIva,
+        ivaPorcentaje: ventaConfig.ivaPorcentaje,
+      }) : {
         folio: venta.id.slice(0, 8).toUpperCase(),
         fecha: new Date(venta.fecha).toLocaleString(),
         cajero: user?.nombre ?? '',
@@ -2788,11 +2806,11 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
         recibido: metodoPago === 'EFECTIVO' ? fromCents(toCents(Number(efectivoRecibido || 0))) : undefined,
         cambio: metodoPago === 'EFECTIVO' ? fromCents(toCents(Math.max(cambio, 0))) : undefined,
         mensaje: 'Gracias por su compra',
-        mostrarSubtotalIva: config.mostrarSubtotalIva ?? true,
+        mostrarSubtotalIva,
         ivaPorcentaje: ventaConfig.ivaPorcentaje,
       },
     });
-    return printerName;
+    return { printerName, desdeVentaGuardada: guardada !== null };
   };
 
   const handleRecuperarTicket = async (ticket: TicketEnEspera) => {
@@ -3217,10 +3235,14 @@ unidad: ventaRapidaUnidad?.nombre || producto.unidad || 'Pieza',
         venta: { ...payload, cotizacionId: cotizacionACobrarId ?? undefined },
       });
       try {
-        const printerName = await imprimirTicketVenta(payload);
-        showToast(`Venta registrada. Ticket enviado a ${printerName}.`, 'success');
+        const { printerName, desdeVentaGuardada } = await imprimirTicketVenta(payload);
+        if (desdeVentaGuardada) {
+          showToast(`Venta registrada. Ticket enviado a ${printerName}.`, 'success');
+        } else {
+          showToast(`Venta registrada. Ticket enviado a ${printerName} con los datos del carrito, porque no se pudo leer la venta guardada.`, 'warning');
+        }
       } catch (printError) {
-        showToast(`Venta registrada, pero la impresora de tickets no está disponible. ${String(printError)}`, 'error');
+        showToast(`Venta registrada, pero la impresora de tickets no está disponible. ${String(printError)}`, 'warning');
       }
       cobroOperacionIdRef.current = '';
       setOpenCobrar(false);

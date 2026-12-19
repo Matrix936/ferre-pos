@@ -38,11 +38,11 @@ import { useFeedback } from '../../shared/hooks/useFeedback';
 
 import { TicketPreview } from './TicketPreview';
 import { buildEscposLogoRaster } from '../utils/escposLogo';
+import { armarTicketVentaGuardada, descuentoVentaGuardada } from '../utils/ticketVenta';
 import { HistorialDevolucionesModal } from './HistorialDevolucionesModal';
 import { HistorialCotizacionesModal } from './HistorialCotizacionesModal';
 import { HistorialApartadosModal } from './HistorialApartadosModal';
 import { formatMoney } from '../../utils/money';
-import { splitIvaIncluded } from '../../utils/iva';
 
 interface HistorialVenta {
   id: string;
@@ -310,51 +310,20 @@ export function HistorialVentasView() {
       const sucursal = sucursales.find((item) => item.id === selectedVenta.sucursalId);
       const paperWidth = config.ticketPaperWidth || 42;
       const logoBytes = await buildEscposLogoRaster(logo, paperWidth, config.ticketLogoWidthDots || 384).catch(() => undefined);
-      const { subtotal } = splitIvaIncluded(selectedVenta.total, ivaPorcentaje);
       await invoke('imprimir_ticket_y_abrir_caja', {
         printerName,
         paperWidth,
         ticketDensity: config.ticketDensity ?? 2,
         abrirCajon: false,
-        ticket: {
-          tituloDocumento: selectedVenta.tipoOrigen === 'APARTADO' ? 'APARTADO' : undefined,
-          folio: selectedVenta.folio || selectedVenta.id.slice(0, 8).toUpperCase(),
-          fecha: new Date(selectedVenta.fecha).toLocaleString(),
-          cajero: selectedVenta.usuarioNombre,
-          sucursal: selectedVenta.sucursalNombre,
-          direccion: sucursal?.direccion,
+        ticket: armarTicketVentaGuardada({
+          venta: selectedVenta,
+          detalle,
+          sucursal,
+          empresa: empresaConfig,
           logoBytes,
-          empresaNombre: empresaConfig?.razonSocial,
-          rfc: empresaConfig?.rfc,
-          regimenFiscal: empresaConfig?.regimenFiscal,
-          codigoPostal: sucursal?.codigoPostal,
-          telefono: sucursal?.telefono,
-          metodoPago: selectedVenta.metodoPago,
-          estado: selectedVenta.estado,
-          cliente: selectedVenta.clienteNombre || undefined,
-          productos: detalle.map((item) => ({
-            descripcion: item.descripcion,
-            marca: item.marca,
-            unidad: item.unidad,
-            cantidad: item.cantidad,
-            precioUnitario: item.precioVentaPactado,
-            importe: item.cantidad * item.precioVentaPactado,
-          })),
-          subtotal,
-          descuento: descuentoDetalleTotal,
-          total: selectedVenta.total,
-          anticipo: selectedVenta.tipoOrigen === 'APARTADO' ? selectedVenta.anticipoTotal : undefined,
-          saldoPendiente: selectedVenta.tipoOrigen === 'APARTADO' ? selectedVenta.saldoPendiente : undefined,
-          fechaVencimiento: selectedVenta.tipoOrigen === 'APARTADO' ? selectedVenta.fechaVencimiento ?? undefined : undefined,
-          recibido: selectedVenta.metodoPago === 'EFECTIVO' ? (selectedVenta.efectivoRecibido ?? selectedVenta.total) : undefined,
-          cambio: selectedVenta.metodoPago === 'EFECTIVO' ? (selectedVenta.cambioEntregado ?? 0) : undefined,
-          mensaje:
-            selectedVenta.tipoOrigen === 'APARTADO'
-              ? 'Gracias por su apartado'
-              : '¡Gracias por su compra!',
           mostrarSubtotalIva,
           ivaPorcentaje,
-        },
+        }),
       });
       showFeedback('Ticket reimpreso correctamente.');
     } catch (error) {
@@ -407,6 +376,7 @@ export function HistorialVentasView() {
       setMotivoCancelacion('');
       setUsuarioAutorizoClave('');
       setCancelStep(0);
+      showFeedback(selectedVenta.tipoOrigen === 'APARTADO' ? 'Apartado cancelado correctamente.' : 'Venta cancelada correctamente.');
     } catch (error) {
       const msg = String(error);
       setCancelError(`Error al cancelar venta: ${msg}`);
@@ -421,10 +391,7 @@ export function HistorialVentasView() {
   const totalPages = Math.max(1, Math.ceil(totalRows / pageSize));
   const fromRow = totalRows === 0 ? 0 : page * pageSize + 1;
   const toRow = Math.min((page + 1) * pageSize, totalRows);
-  const descuentoDetalleTotal = useMemo(
-    () => detalle.reduce((acc, item) => acc + ((item.descuentoAplicado ?? 0) * item.cantidad), 0),
-    [detalle],
-  );
+  const descuentoDetalleTotal = useMemo(() => descuentoVentaGuardada(detalle), [detalle]);
   const setPageSize = (value: number) => {
     setPageSizeState(value);
     setPage(0);
