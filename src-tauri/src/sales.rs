@@ -76,6 +76,9 @@ pub struct RegisterSaleInput {
     pub cotizacion_id: Option<String>,
     #[serde(default)]
     pub operacion_id: Option<String>,
+    /// OT-057: total que vio el cajero al cobrar. Solo se compara con el del backend; no se guarda.
+    #[serde(default)]
+    pub total_esperado: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -555,6 +558,7 @@ pub fn register_sale(
     }
 
     let total = cents_to_money(total_cents);
+    ensure_expected_total(sale.total_esperado, total_cents)?;
     if precio_bajo_minimo_modo == "BLOQUEAR" {
         if let Some(first) = manual_below_min_lines.first() {
             return Err(AppError::Validation(format!(
@@ -1479,6 +1483,23 @@ pub(crate) fn stock_quantity(quantity: f64, factor_conversion: f64) -> f64 {
         quantity
     };
     round_quantity(result)
+}
+
+/// OT-057: si el POS envía el total que mostró, debe coincidir con el calculado (tolerancia de un
+/// centavo). Se llama antes de cualquier escritura y aplica a todas las formas de pago.
+fn ensure_expected_total(expected: Option<f64>, total_cents: i64) -> Result<(), AppError> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let expected_cents = try_money_to_cents(expected)?;
+    if expected_cents.abs_diff(total_cents) > 1 {
+        return Err(AppError::Validation(format!(
+            "El total cambió: el sistema calculó ${:.2} y la pantalla mostraba ${:.2}. Pulsa F4 para actualizar precios y vuelve a cobrar.",
+            cents_to_money(total_cents),
+            cents_to_money(expected_cents)
+        )));
+    }
+    Ok(())
 }
 
 fn calculate_cash_payment(
@@ -2482,6 +2503,7 @@ mod tests {
                 unidad: None,
             }],
             operacion_id: None,
+            total_esperado: None,
         }
     }
 
@@ -4441,6 +4463,180 @@ mod tests {
         .map_err(|error| error.to_string())
     }
 
+    // ---- OT-057: el total que vio el cajero debe coincidir con el del backend ----
+
+    const OT057_METODOS: [&str; 4] = ["EFECTIVO", "TARJETA", "TRANSFERENCIA", "CREDITO"];
+
+    /// Base real con un cliente con crédito. PROD-1 cuesta $50.00 al público.
+    fn ot057_db() -> Result<Connection, String> {
+        let conn = ot034_db()?;
+        conn.execute("UPDATE clientes SET limite_credito = 1000 WHERE id = 'CLI-1'", [])
+            .map_err(|error| error.to_string())?;
+        Ok(conn)
+    }
+
+    /// Venta de PROD-1 que vale $50.00 en el backend.
+    fn ot057_sale(sale_id: &str, metodo: &str, total_esperado: Option<f64>) -> RegisterSaleInput {
+        let mut sale = valid_sale();
+        sale.id = sale_id.to_string();
+        sale.operacion_id = Some(sale_id.to_string());
+        sale.detalles[0].id = format!("DET-{sale_id}");
+        sale.metodo_pago = metodo.to_string();
+        sale.cliente_id = Some("CLI-1".to_string());
+        if metodo == "EFECTIVO" {
+            sale.efectivo_recibido = Some(50.0);
+            sale.cambio_entregado = Some(0.0);
+        } else {
+            sale.efectivo_recibido = None;
+            sale.cambio_entregado = None;
+        }
+        sale.total_esperado = total_esperado;
+        sale
+    }
+
+    /// Todo lo que escribe una venta: filas de venta y detalle, kárdex, movimientos de caja,
+    /// stock, esperado de la caja, saldo del cliente y auditoría.
+    fn ot057_snapshot(conn: &Connection) -> Result<(i64, i64, i64, i64, f64, f64, f64, i64), String> {
+        conn.query_row(
+            "
+            SELECT (SELECT COUNT(*) FROM ventas),
+                   (SELECT COUNT(*) FROM detalle_ventas),
+                   (SELECT COUNT(*) FROM movimientos_inventario),
+                   (SELECT COUNT(*) FROM caja_movimientos),
+                   (SELECT stock FROM inventario_sucursal WHERE producto_id = 'PROD-1' AND sucursal_id = 'SUC-1'),
+                   (SELECT monto_esperado FROM cajas_sesiones WHERE id = 'CAJA-1'),
+                   (SELECT saldo_deudor FROM clientes WHERE id = 'CLI-1'),
+                   (SELECT COUNT(*) FROM bitacora_auditoria)
+            ",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?,
+                    row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?,
+                ))
+            },
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    fn ot057_sale_total(conn: &Connection, sale_id: &str) -> Result<f64, String> {
+        conn.query_row("SELECT total FROM ventas WHERE id = ?1", [sale_id], |row| row.get(0))
+            .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn ot057_total_esperado_igual_o_a_un_centavo_pasa_en_todas_las_formas_de_pago() -> Result<(), String> {
+        for metodo in OT057_METODOS {
+            for esperado in [50.0, 50.01, 49.99] {
+                let mut conn = ot057_db()?;
+                register_sale(&mut conn, &test_actor(), ot057_sale("V-1", metodo, Some(esperado)))
+                    .map_err(|error| format!("{metodo} con {esperado}: {error}"))?;
+                // Se guarda siempre el total del backend, no el de la pantalla.
+                assert_eq!(ot057_sale_total(&conn, "V-1")?, 50.0, "{metodo} con {esperado}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ot057_total_esperado_a_dos_centavos_falla_sin_escribir_nada() -> Result<(), String> {
+        for metodo in OT057_METODOS {
+            for (esperado, texto) in [(50.02, "$50.02"), (49.98, "$49.98")] {
+                let mut conn = ot057_db()?;
+                let antes = ot057_snapshot(&conn)?;
+                let error = register_sale(&mut conn, &test_actor(), ot057_sale("V-1", metodo, Some(esperado)))
+                    .err()
+                    .ok_or_else(|| format!("{metodo} con {esperado} debió rechazarse"))?;
+                assert!(
+                    error.to_string().contains(&format!(
+                        "El total cambió: el sistema calculó $50.00 y la pantalla mostraba {texto}. Pulsa F4 para actualizar precios y vuelve a cobrar."
+                    )),
+                    "{metodo}: {error}"
+                );
+                assert_eq!(ot057_snapshot(&conn)?, antes, "{metodo} con {esperado}");
+                assert_eq!((antes.0, antes.1, antes.2, antes.3), (0, 0, 0, 0));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ot057_sin_total_esperado_pasa_como_antes() -> Result<(), String> {
+        for metodo in OT057_METODOS {
+            let mut conn = ot057_db()?;
+            register_sale(&mut conn, &test_actor(), ot057_sale("V-1", metodo, None))
+                .map_err(|error| format!("{metodo}: {error}"))?;
+            assert_eq!(ot057_sale_total(&conn, "V-1")?, 50.0);
+        }
+        let payload = r#"{"id":"V","usuarioId":"U","sucursalId":"S","fecha":"F","metodoPago":"TARJETA","detalles":[]"#;
+        let sin_campo: RegisterSaleInput =
+            serde_json::from_str(&format!("{payload}}}")).map_err(|error| error.to_string())?;
+        assert_eq!(sin_campo.total_esperado, None);
+        let con_campo: RegisterSaleInput =
+            serde_json::from_str(&format!("{payload},\"totalEsperado\":792.25}}")).map_err(|error| error.to_string())?;
+        assert_eq!(con_campo.total_esperado, Some(792.25));
+        Ok(())
+    }
+
+    #[test]
+    fn ot057_total_esperado_no_finito_se_rechaza() -> Result<(), String> {
+        let mut conn = ot057_db()?;
+        let antes = ot057_snapshot(&conn)?;
+        assert!(register_sale(&mut conn, &test_actor(), ot057_sale("V-1", "TARJETA", Some(f64::NAN))).is_err());
+        assert_eq!(ot057_snapshot(&conn)?, antes);
+        Ok(())
+    }
+
+    #[test]
+    fn ot057_reintento_con_operacion_id_sigue_siendo_idempotente() -> Result<(), String> {
+        let mut conn = ot057_db()?;
+        register_sale(&mut conn, &test_actor(), ot057_sale("V-1", "TARJETA", Some(50.0)))
+            .map_err(|error| error.to_string())?;
+        let despues = ot057_snapshot(&conn)?;
+        // El precio cambia después de guardar: el reintento devuelve la venta existente, sin comparar.
+        conn.execute("UPDATE inventario_sucursal SET precio_venta = 60 WHERE producto_id = 'PROD-1'", [])
+            .map_err(|error| error.to_string())?;
+        register_sale(&mut conn, &test_actor(), ot057_sale("V-1", "TARJETA", Some(50.0)))
+            .map_err(|error| error.to_string())?;
+        assert_eq!(ot057_snapshot(&conn)?, despues);
+
+        // Un rechazo no consume el identificador: se puede volver a cobrar con el total correcto.
+        assert!(register_sale(&mut conn, &test_actor(), ot057_sale("V-2", "TARJETA", Some(49.0))).is_err());
+        register_sale(&mut conn, &test_actor(), ot057_sale("V-2", "TARJETA", None))
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn ot057_precio_manual_de_cotizacion_se_cobra_al_precio_cotizado() -> Result<(), String> {
+        for metodo in OT057_METODOS {
+            let mut conn = ot057_db()?;
+            ot034_seed_quote(&conn, "COT-1", "SUC-1", "ENVIADA", "2999-01-01 00:00:00")?;
+            let manual = |sale_id: &str, origen: &str| {
+                let mut sale = ot057_sale(sale_id, metodo, Some(47.0));
+                if metodo == "EFECTIVO" {
+                    sale.efectivo_recibido = Some(47.0);
+                }
+                sale.cotizacion_id = Some("COT-1".to_string());
+                sale.detalles[0].precio_venta_pactado = 47.0;
+                sale.detalles[0].origen_precio_base = Some(origen.to_string());
+                sale.detalles[0].tipo_precio_vendido = Some("MANUAL".to_string());
+                sale
+            };
+            let antes = ot057_snapshot(&conn)?;
+            // Como llegaba antes (MOSTRADOR): el backend calcula $50.00 y ahora se rechaza.
+            assert!(register_sale(&mut conn, &test_actor(), manual("V-1", "MOSTRADOR")).is_err(), "{metodo}");
+            assert_eq!(ot057_snapshot(&conn)?, antes);
+            assert_eq!(ot034_quote_state(&conn, "COT-1")?.0, "ENVIADA");
+
+            register_sale(&mut conn, &test_actor(), manual("V-1", "MANUAL"))
+                .map_err(|error| format!("{metodo}: {error}"))?;
+            assert_eq!(ot057_sale_total(&conn, "V-1")?, 47.0);
+            assert_eq!(ot034_quote_state(&conn, "COT-1")?.0, "ACEPTADA");
+        }
+        Ok(())
+    }
+
     #[test]
     fn ot034_cobrar_cotizacion_la_deja_aceptada_con_venta_en_la_misma_transaccion() -> Result<(), String> {
         let mut conn = ot034_db()?;
@@ -4752,6 +4948,7 @@ mod tests {
             proyecto_id: None,
             cotizacion_id: None,
             operacion_id: None,
+            total_esperado: None,
         }
     }
 
@@ -4975,6 +5172,7 @@ mod tests {
             proyecto_id: None,
             cotizacion_id: None,
             operacion_id: None,
+            total_esperado: None,
         };
         register_sale(&mut conn, &actor, sale).map_err(|e| e.to_string())?;
         let audit_count: i64 = conn
@@ -5047,6 +5245,7 @@ mod tests {
             proyecto_id: None,
             cotizacion_id: None,
             operacion_id: None,
+            total_esperado: None,
         };
         register_sale(&mut conn, &admin, sale).map_err(|e| e.to_string())?;
         let audit_count: i64 = conn
